@@ -25,7 +25,7 @@
  * transaction; `revision()` is one statement over two in-memory counters.
  */
 import { createRequire } from 'node:module';
-import { existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Database } from 'bun:sqlite';
 import type { RevisionSource } from '../utils/revision.js';
@@ -104,7 +104,12 @@ function isFilePath(path: string): boolean {
 
 /** Open (creating when absent) the SQLite file at `path` and bring its schema to this build's version. */
 export function openSqliteFile(path: string, options: SqliteFileOptions): SqliteFile {
-  if (isFilePath(path)) mkdirSync(dirname(path), { recursive: true });
+  if (isFilePath(path)) {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    // Pre-create with owner-only mode so SQLite creates the DB, -wal, and -shm
+    // private to the owner and pre-migration snapshots inherit private mode.
+    if (!existsSync(path)) closeSync(openSync(path, 'a', 0o600));
+  }
   const db = new (bunDatabase())(path, { create: true, strict: true });
   try {
     return adoptSqliteDatabase(db, path, options);
@@ -218,13 +223,26 @@ function migrate(
 
 /** One consistent copy, readable by the store snapshot list and restore command. */
 function snapshotBeforeMigration(db: Database, path: string, from: number, to: number): string {
+  const sourceMode = statSync(path).mode & 0o777;
+  const privateStore = (sourceMode & 0o077) === 0;
   const dir = storeSnapshotDir(path);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, ...(privateStore ? { mode: 0o700 } : {}) });
+  if (privateStore) chmodSync(dir, 0o700);
   const slug = new Date().toISOString().replace(/[:.]/g, '-');
   let target = join(dir, `${slug}.pre-migration-v${from}-to-v${to}.snapshot`);
-  for (let counter = 1; existsSync(target); counter += 1) {
+  for (let counter = 1; existsSync(target) || existsSync(`${target}.partial-${process.pid}`); counter += 1) {
     target = join(dir, `${slug}-${counter}.pre-migration-v${from}-to-v${to}.snapshot`);
   }
-  db.run('VACUUM INTO ?', [target]);
-  return target;
+  const staged = `${target}.partial-${process.pid}`;
+  try {
+    // Pre-create with the source file's mode before VACUUM INTO writes bytes
+    // (VACUUM INTO accepts an existing empty file), then atomically publish.
+    closeSync(openSync(staged, 'wx', sourceMode));
+    db.run('VACUUM INTO ?', [staged]);
+    renameSync(staged, target);
+    return target;
+  } catch (error) {
+    try { unlinkSync(staged); } catch { /* absent */ }
+    throw error;
+  }
 }

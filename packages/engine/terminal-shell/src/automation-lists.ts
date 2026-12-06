@@ -8,6 +8,7 @@
  * from the methods named in `operator`.
  */
 import { ciTargetText } from '@goodvibes/engine/platform/platform/capabilities/automation-words';
+import { stripAllAnsi } from './ansi-sanitize.js';
 import { runDaemonCapability, type DaemonCapabilityBinding } from './command-actions/capability-actions.js';
 import { defineList, type ListRow } from './command-actions/lists.js';
 import type { CommandActionContext } from './command-actions/types.js';
@@ -16,7 +17,7 @@ let bindingOf: DaemonCapabilityBinding<CommandActionContext> | undefined;
 
 type Row = Readonly<Record<string, unknown>>;
 const isRecord = (value: unknown): value is Row => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-const words = (value: unknown): string => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, '') : '';
+const words = (value: unknown): string => typeof value === 'string' ? stripAllAnsi(value).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '') : '';
 
 async function rowsOf(ctx: CommandActionContext, id: string, field: string): Promise<readonly Row[]> {
   if (!bindingOf) return [];

@@ -50,6 +50,12 @@ interface BuiltinActorAuthorizationContext extends BuiltinAccountActionContext {
  * status. `switchedOn` is the setting this start just switched on, named in
  * the message; undefined when Telegram was already on.
  */
+function stripTrailingDots(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 46 /* '.' */) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 async function startTelegramIngress(
   context: BuiltinAccountActionContext,
   restart: NonNullable<BuiltinAccountActionContext['restartTelegramIngress']>,
@@ -65,7 +71,7 @@ async function startTelegramIngress(
     ? 'Telegram receiving is not available on this node: the host keeps no cursor storage for it.'
     : status.kind === 'receiving' ? `Telegram receiving ${verb}: ${status.reason}`
       : status.kind === 'retrying' ? `Telegram receiving ${verb} but is not receiving yet; it retries by itself: ${status.reason}`
-        : status.kind === 'blocked' ? `Telegram is not receiving: ${status.reason.trim().replace(/\.+$/, '')}. Clear that, then start Telegram again.`
+        : status.kind === 'blocked' ? `Telegram is not receiving: ${stripTrailingDots(status.reason.trim())}. Clear that, then start Telegram again.`
           : `Telegram receiving did not start: ${status.reason}`;
   return {
     ok: restarted,

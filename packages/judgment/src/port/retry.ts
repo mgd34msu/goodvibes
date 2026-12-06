@@ -67,7 +67,10 @@ export async function interruptible<T>(work: PromiseLike<T>, signal: AbortSignal
   }
   let abort: () => void = () => {};
   const interrupted = new Promise<never>((_resolve, reject) => {
-    abort = () => reject(signal.reason);
+    abort = () => {
+      void pending.catch(() => {});
+      reject(signal.reason);
+    };
     signal.addEventListener('abort', abort, { once: true });
   });
   try { return await Promise.race([pending, interrupted]); }

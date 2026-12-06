@@ -7,6 +7,7 @@ import { nativeWorkExecutionRequestSchema, nativeWorkExecutionSnapshotSchema, NA
 import { GatewayVerbError, withholdCommittedResult } from './gateway-verb-error.js';
 import { readInvocationParams } from './invocation-params.js';
 import { requireNativeOwner } from './native-owner.js';
+import { resolveClientOriginFromInvocation, withInvocationClientOrigin } from '../origin-liveness.js';
 import { isTheUser } from '../../daemon/method-owner-decision.js';
 import type { WorkCause } from '../../workflow/work-ledger/work-plans.js';
 
@@ -103,8 +104,10 @@ export function registerNativeWorkExecutionGatewayMethods(catalog: GatewayMethod
         const target = { workId: input.workId, attemptId: input.attemptId, workRevision: input.expectedRevision.work,
           criteriaRevision: input.expectedRevision.criteria, attemptRevision: input.expectedRevision.attempt };
         try {
-          if (operation === 'start') await execution.start(target, authority, invocation.signal ? { signal: invocation.signal } : {});
-          else if (operation === 'cancel') await execution.cancelTarget(target, authority, 'Authenticated owner cancelled native work');
+          if (operation === 'start') {
+            const clientOrigin = resolveClientOriginFromInvocation(invocation, invocation.context.call?.project ? { projectRoot: invocation.context.call.project } : undefined);
+            await withInvocationClientOrigin(clientOrigin, () => execution.start(target, authority, invocation.signal ? { signal: invocation.signal } : {}));
+          } else if (operation === 'cancel') await execution.cancelTarget(target, authority, 'Authenticated owner cancelled native work');
           else if (operation === 'resume') {
             const existing = execution.statusByAttempt(input.workId, input.attemptId, authority);
             const stored = existing.kind === 'execution' ? existing.execution : existing.intent;
@@ -118,7 +121,8 @@ export function registerNativeWorkExecutionGatewayMethods(catalog: GatewayMethod
               await execution.settle(stored.request.key, authority, options);
             } else {
               if (existing.kind === 'execution' && existing.recovery === 'terminal') throw new NativeWorkExecutionError('recovery-required');
-              await execution.resume(stored.request.key, authority, options);
+              const clientOrigin = resolveClientOriginFromInvocation(invocation, invocation.context.call?.project ? { projectRoot: invocation.context.call.project } : undefined);
+              await withInvocationClientOrigin(clientOrigin, () => execution.resume(stored.request.key, authority, options));
             }
           }
         } catch (error) {

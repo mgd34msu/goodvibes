@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { RefusalError, refusal } from '@goodvibes/engine/errors';
 import { assertSynchronousJudgmentGuard } from '@goodvibes/judgment/decisions';
 import { emptyWorkItemUsage } from '../orchestration/types.js';
+import { currentInvocationClientOrigin } from '../control-plane/origin-liveness.js';
 import { captureAutonomousSource, retainAutonomousSource } from '../permissions/autonomous.js';
 import {
   bindContractActionSignal,
@@ -175,6 +176,7 @@ export function createRunnerStart(startDeps: RunnerStartDeps): RunnerStart {
 
   /** The owner record parents and surfaces wait on; it runs no executor. */
   function spawnOwner(input: Omit<StartContractInput, 'proposedUnits'>, id: string, restoredOwnerId?: string): AgentRecord {
+    const clientOrigin = input.clientOrigin ?? currentInvocationClientOrigin();
     return deps.agentManager.spawn(
       {
         mode: 'spawn',
@@ -186,7 +188,8 @@ export function createRunnerStart(startDeps: RunnerStartDeps): RunnerStart {
         ...(input.parentAgentId === undefined ? {} : { parentAgentId: input.parentAgentId }),
       },
       { contractId: id, contractRole: 'owner', progress: `Contract ${id}: queued`, settled: startDeps.reserveSettlement(id).promise,
-        ...(restoredOwnerId === undefined ? {} : { restoredOwnerId }) },
+        ...(restoredOwnerId === undefined ? {} : { restoredOwnerId }),
+        ...(clientOrigin === undefined ? {} : { clientOrigin }) },
     );
   }
 
@@ -204,6 +207,7 @@ export function createRunnerStart(startDeps: RunnerStartDeps): RunnerStart {
     const isolation = execution.isolation;
     const sourceOf = getContractActionSource(owner);
     const originalSource = input.nativeSource === undefined && sourceOf ? captureAutonomousSource(sourceOf()) : undefined;
+    const clientOrigin = input.clientOrigin ?? owner.clientOrigin ?? currentInvocationClientOrigin();
     const contract: Contract = {
       id,
       ...(input.selectedModel === undefined ? {} : { selectedModel: input.selectedModel }),
@@ -211,6 +215,7 @@ export function createRunnerStart(startDeps: RunnerStartDeps): RunnerStart {
       schemaVersion: CURRENT_CONTRACT_SCHEMA_VERSION,
       sessionId: input.sessionId,
       origin: input.origin,
+      ...(clientOrigin === undefined ? {} : { clientOrigin }),
       ...(input.ownerPrincipalId === undefined ? {} : { ownerPrincipalId: input.ownerPrincipalId }),
       ...(input.sessionCreatedForDispatch === true ? { sessionCreatedForDispatch: true as const } : {}),
       ask: input.ask,
@@ -410,6 +415,7 @@ export function createRunnerStart(startDeps: RunnerStartDeps): RunnerStart {
       sessionId: record.sessionId ?? AGENT_MANAGER_SESSION_ID,
       origin: 'agent-tool',
       projectRoot: record.workingDirectory ?? deps.projectRoot,
+      ...(record.clientOrigin === undefined ? {} : { clientOrigin: record.clientOrigin }),
       ...(record.parentAgentId === undefined ? {} : { parentAgentId: record.parentAgentId }),
       ...(record.proposedUnits === undefined ? {} : { proposedUnits: record.proposedUnits }),
     });

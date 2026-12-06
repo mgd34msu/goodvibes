@@ -50,8 +50,8 @@ export interface TtsScheduleOptions {
   readonly retryBaseMs?: number;
   /** Classifies an error as transient (retry) vs terminal (skip now). Default: HTTP 429. */
   readonly isTransient?: (error: unknown) => boolean;
-  /** Injectable sleep so tests don't wait real time. Default: real setTimeout. */
-  readonly sleep?: (ms: number) => Promise<void>;
+  /** Injectable sleep so tests don't wait real time. Default: abort-aware setTimeout. */
+  readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   /** Abort the whole run (a deliberate stop). In-flight fetches see this signal too. */
   readonly signal?: AbortSignal;
 }
@@ -153,8 +153,19 @@ function hardWrap(text: string, maxChars: number): string[] {
   return out;
 }
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
@@ -189,9 +200,10 @@ export function scheduleTtsRequests(
 
   const controller = new AbortController();
   const external = options.signal;
+  const onExternalAbort = (): void => controller.abort();
   if (external) {
     if (external.aborted) controller.abort();
-    else external.addEventListener('abort', () => controller.abort(), { once: true });
+    else external.addEventListener('abort', onExternalAbort, { once: true });
   }
 
   const total = segments.length;
@@ -227,7 +239,7 @@ export function scheduleTtsRequests(
         }
         const canRetry = attempts <= maxRetries && isTransient(error);
         if (!canRetry) break;
-        await sleep(retryBaseMs * 2 ** (attempts - 1));
+        await sleep(retryBaseMs * 2 ** (attempts - 1), controller.signal);
       }
     }
     // Retries exhausted or a terminal error: skip this segment, keep the reply going.
@@ -259,9 +271,15 @@ export function scheduleTtsRequests(
     total,
     resultFor: (index) => slots[index].promise,
     results: () => Promise.all(slots.map((slot) => slot.promise)),
-    cancel: () => controller.abort(),
+    cancel: () => {
+      external?.removeEventListener('abort', onExternalAbort);
+      controller.abort();
+    },
   };
-  // Keep the worker pool referenced so it is not flagged as a floating promise.
-  void Promise.all(workers);
+  // Keep the worker pool referenced so it is not flagged as a floating promise,
+  // and detach the external abort listener once all workers settle.
+  void Promise.all(workers).finally(() => {
+    external?.removeEventListener('abort', onExternalAbort);
+  });
   return run;
 }

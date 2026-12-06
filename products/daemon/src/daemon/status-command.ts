@@ -33,7 +33,16 @@ import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
 import { isChannelWorking, type ChannelHealthState } from '@goodvibes/engine/platform/platform/channels';
 import { describeCrashLog, summarizeCrashLog, type CrashLogSummary } from '@goodvibes/engine/platform/platform/runtime/crash-capture';
 import { resolveRemoteDaemonTarget } from '@goodvibes/engine/terminal-shell/cluster-remote-daemon-target';
-import type { DaemonFailureCode, DaemonFetch, DaemonVerbOutcome, RemoteDaemonTarget } from '@goodvibes/engine/terminal-shell';
+import type { ProcessNode } from '@goodvibes/engine/platform/platform/runtime/fleet';
+import {
+  isHungProcessNode,
+  isOrphanedProcessNode,
+  isTerminalProcessState,
+  type DaemonFailureCode,
+  type DaemonFetch,
+  type DaemonVerbOutcome,
+  type RemoteDaemonTarget,
+} from '@goodvibes/engine/terminal-shell';
 import { callDaemonMethod, callDaemonRoute } from '@goodvibes/engine/terminal-shell/raw-reply-route';
 import { formatDaemonUpdateCheckLine, formatDaemonUpdateStatusLines, type DaemonUpdateStatusView } from '@goodvibes/engine/terminal-shell/daemon-update-status';
 import {
@@ -59,6 +68,8 @@ export interface RemoteCommandFlags {
 export interface RemoteCommandDeps {
   readonly configManager: Pick<ConfigManager, 'get'>;
   readonly daemonHomeDir: string;
+  /** The user's home directory, whose per-origin store holds credentials for paired remote daemons. */
+  readonly homeDirectory?: string | undefined;
   /** Where the daemon writes its own lifecycle/receipt files, for the local-only lines. */
   readonly controlPlaneConfigDir: string;
   /** Asks the daemon, here or remote, with the configured outbound TLS trust (`createDaemonCommandRemote`); never the bare global fetch. */
@@ -147,6 +158,133 @@ interface HostedSessionsPayload {
   readonly sessions?: readonly { readonly id?: string; readonly status?: string }[];
 }
 
+interface FleetSnapshotSummaryPayload {
+  readonly nodes?: readonly ProcessNode[];
+  readonly daemon?: { readonly host?: string };
+}
+
+interface StatusJobsSummary {
+  readonly running: number;
+  readonly hung: number;
+  readonly orphaned: number;
+  readonly total: number;
+}
+
+const NEVER_AUTO_CLEAN_KINDS: ReadonlySet<string> = new Set([
+  'schedule',
+  'trigger',
+  'hook-action',
+  'watcher',
+  'observed-external',
+  'code-index',
+]);
+
+const DETACHED_ORIGIN_PROGRAMS: ReadonlySet<string> = new Set([
+  'schedule',
+  'trigger',
+  'channel',
+  'daemon',
+  'work-plan',
+]);
+
+function isDetachedProtectedFleetNode(
+  node: ProcessNode,
+  byId: ReadonlyMap<string, ProcessNode>,
+): boolean {
+  let cursor: ProcessNode | undefined = node;
+  const visited = new Set<string>();
+  while (cursor && !visited.has(cursor.id)) {
+    visited.add(cursor.id);
+    if (cursor.origin?.detached === true) return true;
+    if (cursor.origin?.program !== undefined && DETACHED_ORIGIN_PROGRAMS.has(cursor.origin.program)) return true;
+    if (NEVER_AUTO_CLEAN_KINDS.has(cursor.kind)) return true;
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+  }
+  return false;
+}
+
+function isProtectedFleetNode(
+  node: ProcessNode,
+  byId: ReadonlyMap<string, ProcessNode>,
+): boolean {
+  return NEVER_AUTO_CLEAN_KINDS.has(node.kind)
+    || node.state === 'awaiting-approval'
+    || node.needsAttention !== undefined
+    || isDetachedProtectedFleetNode(node, byId);
+}
+
+function hasProtectedLiveDescendant(
+  rootId: string,
+  childrenByParent: ReadonlyMap<string, readonly ProcessNode[]>,
+  byId: ReadonlyMap<string, ProcessNode>,
+): boolean {
+  const visited = new Set<string>([rootId]);
+  const stack = [...(childrenByParent.get(rootId) ?? [])];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (visited.has(current.id)) continue;
+    visited.add(current.id);
+    if (!isTerminalProcessState(current.state ?? '') && isProtectedFleetNode(current, byId)) {
+      return true;
+    }
+    const children = childrenByParent.get(current.id);
+    if (children) {
+      for (const child of children) {
+        if (!visited.has(child.id)) stack.push(child);
+      }
+    }
+  }
+  return false;
+}
+
+function summarizeFleetJobs(payload: FleetSnapshotSummaryPayload): StatusJobsSummary {
+  const allNodes = Array.isArray(payload.nodes) ? payload.nodes : [];
+  const byId = new Map<string, ProcessNode>(allNodes.map((node) => [node.id, node]));
+  const childrenByParent = new Map<string, ProcessNode[]>();
+  for (const node of allNodes) {
+    if (!node.parentId || node.parentId === node.id) continue;
+    let list = childrenByParent.get(node.parentId);
+    if (!list) {
+      list = [];
+      childrenByParent.set(node.parentId, list);
+    }
+    list.push(node);
+  }
+  const userNodes = allNodes.filter((node) => node.serves !== 'system');
+  const daemonHost = payload.daemon?.host;
+  let running = 0;
+  let hung = 0;
+  let orphaned = 0;
+  for (const node of userNodes) {
+    if (isTerminalProcessState(node.state ?? '')) continue;
+    running += 1;
+    // Align hung/orphaned counts with `fleet.clean`: require killable capability when
+    // present, walk `parentId` ancestors for detached/scheduled protection, and skip
+    // parents with protected/awaiting-approval live descendants.
+    if (node.capabilities !== undefined && node.capabilities.killable !== true) continue;
+    if (isProtectedFleetNode(node, byId)) continue;
+    if (hasProtectedLiveDescendant(node.id, childrenByParent, byId)) continue;
+    if (isHungProcessNode(node, childrenByParent)) {
+      hung += 1;
+    }
+    if (isOrphanedProcessNode(node, daemonHost)) {
+      orphaned += 1;
+    }
+  }
+  return { running, hung, orphaned, total: userNodes.length };
+}
+
+function jobsLines(outcome: DaemonVerbOutcome<FleetSnapshotSummaryPayload>): string[] {
+  if (!outcome.ok) return [];
+  const summary = summarizeFleetJobs(outcome.data);
+  if (summary.running === 0) return ['  jobs:     0 running'];
+  const flags: string[] = [];
+  if (summary.hung > 0) flags.push(`${summary.hung} hung`);
+  if (summary.orphaned > 0) flags.push(`${summary.orphaned} orphaned`);
+  const detail = flags.length > 0 ? ` (${flags.join(', ')})` : '';
+  return [`  jobs:     ${summary.running} running${detail} — run 'goodvibes-daemon ps'`];
+}
+
 // ---------------------------------------------------------------------------
 
 function failure(code: DaemonFailureCode, error: string, fix: string, json: boolean): DaemonCommandResult {
@@ -154,7 +292,7 @@ function failure(code: DaemonFailureCode, error: string, fix: string, json: bool
     lines: json
       ? [JSON.stringify({ ok: false, code, error, fix }, null, 2)]
       : [error, `  ${fix}`],
-    exitCode: 1,
+    exitCode: code === 'invalid-host' || code === 'invalid-port' ? 2 : 1,
   };
 }
 
@@ -176,6 +314,7 @@ export function resolveTargetOrFailure(
     },
     configManager: deps.configManager,
     daemonHomeDir: deps.daemonHomeDir,
+    ...(deps.homeDirectory ? { homeDirectory: deps.homeDirectory } : {}),
     ...(deps.readToken ? { readToken: deps.readToken } : {}),
   });
   if (!resolved.ok) {
@@ -389,11 +528,12 @@ export async function runStatusCommand(input: RunStatusCommandInput): Promise<Da
       : { exitCode: 1, lines: [identity.error, `  ${identity.fix}`, ...crashLines(crashLog)] };
   }
 
-  const [health, channels, cluster, hosted] = await Promise.all([
+  const [health, channels, cluster, hosted, fleet] = await Promise.all([
     callDaemonRoute<HealthPayload>(target, '/api/health', { method: 'GET', envelope: 'raw' }, fetchImpl),
     callDaemonRoute<ChannelsPayload>(target, '/api/channels/status', { method: 'GET', envelope: 'raw' }, fetchImpl),
     callDaemonRoute<ClusterStatusPayload>(target, '/api/cluster/status', { method: 'GET', envelope: 'wrapped' }, fetchImpl),
     callDaemonMethod<HostedSessionsPayload>(target, 'sessions.hosted.list', { readOnly: true }, fetchImpl),
+    callDaemonMethod<FleetSnapshotSummaryPayload>(target, 'fleet.snapshot', { readOnly: true }, fetchImpl),
   ]);
 
   const local = describeLocalDaemonState({
@@ -418,6 +558,7 @@ export async function runStatusCommand(input: RunStatusCommandInput): Promise<Da
           hostedSessions: hosted.ok
             ? { count: (hosted.data.sessions ?? []).length, sessions: hosted.data.sessions ?? [] }
             : { error: hosted.error },
+          ...(fleet.ok ? { jobs: summarizeFleetJobs(fleet.data) } : {}),
           local: local.available
             ? {
               uptimeMs: local.uptimeMs,
@@ -447,6 +588,7 @@ export async function runStatusCommand(input: RunStatusCommandInput): Promise<Da
       ...channelLines(channels),
       ...clusterLines(identity.data, cluster),
       ...hostedSessionLines(hosted),
+      ...jobsLines(fleet),
     ],
   };
 }

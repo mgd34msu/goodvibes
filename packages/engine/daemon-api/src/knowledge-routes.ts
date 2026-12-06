@@ -4,6 +4,7 @@ import { GoodVibesError, DaemonErrorCategory, readRefusal } from '@goodvibes/eng
 import { authenticationRequiredResponse, jsonErrorResponse, missingScopeRefusal, readServiceErrorResponse } from './error-response.js';
 import { decodeCursor, encodeCursor, listingEnvelope } from './pagination.js';
 import { createArtifactFromUploadRequest, isArtifactUploadRequest } from './artifact-upload.js';
+import { parseStrictContentLength } from './content-length.js';
 import {
   createRouteBodySchema,
   createRouteBodySchemaRegistry,
@@ -66,6 +67,52 @@ type KnowledgeRunJobBody = {
 };
 
 const MAX_KNOWLEDGE_INGEST_TAGS = 64;
+const MAX_JSON_BODY_BYTES = 1 * 1024 * 1024;
+
+async function readGraphqlTextBodyWithinLimit(req: Request, maxBytes: number): Promise<string | Response> {
+  const contentLength = parseStrictContentLength(req);
+  if (contentLength !== null && contentLength > maxBytes) {
+    await req.body?.cancel('GraphQL payload exceeds limit').catch(() => undefined);
+    return jsonErrorResponse(
+      { error: `Payload exceeds the ${maxBytes}-byte limit.`, code: 'PAYLOAD_TOO_LARGE', category: DaemonErrorCategory.BAD_REQUEST },
+      { status: 413 },
+    );
+  }
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        await reader.cancel('GraphQL payload exceeds limit').catch(() => undefined);
+        return jsonErrorResponse(
+          { error: `Payload exceeds the ${maxBytes}-byte limit.`, code: 'PAYLOAD_TOO_LARGE', category: DaemonErrorCategory.BAD_REQUEST },
+          { status: 413 },
+        );
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
 
 export function createDaemonKnowledgeRouteHandlers(
   context: DaemonKnowledgeRouteContext,
@@ -641,9 +688,11 @@ async function parseKnowledgeGraphqlRequest(
     };
   }
 
-  const contentType = req.headers.get('content-type')?.toLowerCase() ?? '';
-  if (contentType.startsWith('application/graphql')) {
-    const query = (await req.text()).trim();
+  const mediaType = (req.headers.get('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase() ?? '';
+  if (mediaType === 'application/graphql') {
+    const raw = await readGraphqlTextBodyWithinLimit(req, MAX_JSON_BODY_BYTES);
+    if (raw instanceof Response) return raw;
+    const query = raw.trim();
     return query
       ? { query }
       : jsonErrorResponse({ error: 'Missing query' }, { status: 400 });

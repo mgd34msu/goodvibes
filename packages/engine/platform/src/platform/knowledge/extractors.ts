@@ -14,6 +14,57 @@ import { loadOptionalDependency } from '../utils/optional-dependency.js';
 import { isRecord } from '../utils/record-coerce.js';
 
 type JsZipModule = typeof import('jszip');
+type JsZipArchive = Awaited<ReturnType<JsZipModule['loadAsync']>>;
+type JsZipEntry = JsZipArchive['files'][string];
+
+const MAX_OFFICE_ZIP_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
+const MAX_OFFICE_ZIP_ENTRIES = 256;
+const MAX_OFFICE_ZIP_PARTS = 128;
+
+interface OfficeZipBudget {
+  remaining: number;
+}
+
+function assertOfficeZipEntryLimit(zip: JsZipArchive): void {
+  if (Object.keys(zip.files).length > MAX_OFFICE_ZIP_ENTRIES) {
+    throw new Error(`archive exceeds maximum entry count (${MAX_OFFICE_ZIP_ENTRIES})`);
+  }
+}
+
+async function readBoundedZipEntryString(entry: JsZipEntry, budget: OfficeZipBudget): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const chunks: Uint8Array[] = [];
+    let settled = false;
+    const stream = entry.nodeStream('nodebuffer') as NodeJS.ReadableStream & { destroy?: () => void };
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      stream.pause();
+      stream.destroy?.();
+      reject(error);
+    };
+    stream.on('data', (chunk: Uint8Array) => {
+      if (settled) return;
+      budget.remaining -= chunk.byteLength;
+      if (budget.remaining < 0) {
+        fail(new Error(`archive decompressed content exceeds ${MAX_OFFICE_ZIP_DECOMPRESSED_BYTES} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on('error', (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(error instanceof Error ? error : new Error(String(error)));
+    });
+    stream.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString('utf-8'));
+    });
+    stream.resume();
+  });
+}
 
 /**
  * `jszip` is an optionalDependency and the Office extractors are the only
@@ -46,14 +97,17 @@ export interface KnowledgeExtractionResult {
   readonly metadata: Record<string, unknown>;
 }
 
+const HTML_ENTITIES: Readonly<Record<string, string>> = {
+  '&nbsp;': ' ',
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+};
+
 function decodeHtmlEntities(value: string): string {
-  return value
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
+  return value.replace(/&(?:nbsp|amp|lt|gt|quot|#39);/g, (entity) => HTML_ENTITIES[entity] ?? entity);
 }
 
 function cleanText(value: string): string {
@@ -61,10 +115,36 @@ function cleanText(value: string): string {
     .replace(/\u0000/g, ' ')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
     .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
+}
+
+/** Linear O(N) replacement for `/<[^>]+>/g` (`allowEmpty=false`) and `/<[^>]*>/g` (`allowEmpty=true`). */
+function stripAngleTags(value: string, allowEmpty: boolean): string {
+  let cursor = 0;
+  const parts: string[] = [];
+  while (cursor < value.length) {
+    const ltIdx = value.indexOf('<', cursor);
+    if (ltIdx === -1) {
+      parts.push(value.slice(cursor));
+      break;
+    }
+    const gtIdx = value.indexOf('>', ltIdx + 1);
+    if (gtIdx === -1) {
+      parts.push(value.slice(cursor));
+      break;
+    }
+    if (!allowEmpty && gtIdx === ltIdx + 1) {
+      parts.push(value.slice(cursor, gtIdx + 1));
+      cursor = gtIdx + 1;
+      continue;
+    }
+    parts.push(value.slice(cursor, ltIdx), ' ');
+    cursor = gtIdx + 1;
+  }
+  return parts.join('');
 }
 
 /**
@@ -353,7 +433,7 @@ function extractDelimited(buffer: Buffer, delimiter: ',' | '\t', format: 'csv' |
 function extractXml(buffer: Buffer): KnowledgeExtractionResult {
   const text = decodeBuffer(buffer);
   const tags = uniqueStrings(Array.from(text.matchAll(/<([a-zA-Z0-9:_-]+)(?:\s|>)/g), (match) => match[1] ?? ''), 20);
-  const readable = cleanText(decodeHtmlEntities(text.replace(/<[^>]+>/g, ' ')));
+  const readable = cleanText(decodeHtmlEntities(stripAngleTags(text, false)));
   return {
     extractorId: 'xml',
     format: 'xml',
@@ -388,21 +468,141 @@ function extractYaml(buffer: Buffer): KnowledgeExtractionResult {
   };
 }
 
+interface ScannedXmlElement {
+  readonly full: string;
+  readonly attrs: string;
+  readonly body: string;
+  readonly selfClosing: boolean;
+}
+
+function isXmlNameBoundary(ch: string | undefined): boolean {
+  return ch === '>' || ch === '/' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function scanXmlStartTags(xml: string, tagName: string): string[] {
+  const openToken = `<${tagName}`;
+  const results: string[] = [];
+  let cursor = 0;
+  while (cursor < xml.length) {
+    const openIdx = xml.indexOf(openToken, cursor);
+    if (openIdx === -1) break;
+    const afterName = openIdx + openToken.length;
+    if (!isXmlNameBoundary(xml[afterName])) {
+      cursor = afterName;
+      continue;
+    }
+    const gtIdx = xml.indexOf('>', afterName);
+    if (gtIdx === -1) break;
+    results.push(xml.slice(openIdx, gtIdx + 1));
+    cursor = gtIdx + 1;
+  }
+  return results;
+}
+
+function scanXmlElements(
+  xml: string,
+  tagName: string,
+  options: { readonly allowSelfClosing?: boolean } = {},
+): ScannedXmlElement[] {
+  const openToken = `<${tagName}`;
+  const closeToken = `</${tagName}>`;
+  const allowSelfClosing = options.allowSelfClosing === true;
+  const results: ScannedXmlElement[] = [];
+  let cursor = 0;
+  while (cursor < xml.length) {
+    const openIdx = xml.indexOf(openToken, cursor);
+    if (openIdx === -1) break;
+    const afterName = openIdx + openToken.length;
+    if (!isXmlNameBoundary(xml[afterName])) {
+      cursor = afterName;
+      continue;
+    }
+    const gtIdx = xml.indexOf('>', afterName);
+    if (gtIdx === -1) break;
+    const selfClosing = gtIdx > afterName && xml[gtIdx - 1] === '/';
+    if (selfClosing) {
+      if (allowSelfClosing) {
+        results.push({
+          full: xml.slice(openIdx, gtIdx + 1),
+          attrs: xml.slice(afterName, gtIdx - 1),
+          body: '',
+          selfClosing: true,
+        });
+      }
+      cursor = gtIdx + 1;
+      continue;
+    }
+    const closeIdx = xml.indexOf(closeToken, gtIdx + 1);
+    if (closeIdx === -1) break;
+    const endIdx = closeIdx + closeToken.length;
+    results.push({
+      full: xml.slice(openIdx, endIdx),
+      attrs: xml.slice(afterName, gtIdx),
+      body: xml.slice(gtIdx + 1, closeIdx),
+      selfClosing: false,
+    });
+    cursor = endIdx;
+  }
+  return results;
+}
+
+function stripXmlElements(xml: string, tagName: string): string {
+  const openToken = `<${tagName}`;
+  const closeToken = `</${tagName}>`;
+  let out = '';
+  let cursor = 0;
+  while (cursor < xml.length) {
+    const openIdx = xml.indexOf(openToken, cursor);
+    if (openIdx === -1) {
+      out += xml.slice(cursor);
+      break;
+    }
+    const afterName = openIdx + openToken.length;
+    if (!isXmlNameBoundary(xml[afterName])) {
+      out += xml.slice(cursor, afterName);
+      cursor = afterName;
+      continue;
+    }
+    const gtIdx = xml.indexOf('>', afterName);
+    if (gtIdx === -1) {
+      out += xml.slice(cursor);
+      break;
+    }
+    if (gtIdx > afterName && xml[gtIdx - 1] === '/') {
+      out += xml.slice(cursor, openIdx);
+      cursor = gtIdx + 1;
+      continue;
+    }
+    const closeIdx = xml.indexOf(closeToken, gtIdx + 1);
+    if (closeIdx === -1) {
+      out += xml.slice(cursor);
+      break;
+    }
+    out += xml.slice(cursor, openIdx);
+    cursor = closeIdx + closeToken.length;
+  }
+  return out;
+}
+
 async function extractDocx(buffer: Buffer): Promise<KnowledgeExtractionResult> {
   const JSZip = await loadJsZip();
   const zip = await JSZip.loadAsync(buffer);
+  assertOfficeZipEntryLimit(zip);
   const file = zip.file('word/document.xml');
   if (!file) throw new Error('the archive has no word/document.xml');
-  const xml = await file.async('string');
-  const paragraphXml = Array.from(xml.matchAll(/<w:p[\s>][\s\S]*?<\/w:p>/g), (match) => match[0]);
-  const paragraphText = (paragraph: string): string => Array.from(
-    paragraph.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g), (part) => decodeHtmlEntities(part[1] ?? ''),
-  ).join('');
+  const budget: OfficeZipBudget = { remaining: MAX_OFFICE_ZIP_DECOMPRESSED_BYTES };
+  const xml = await readBoundedZipEntryString(file, budget);
+  const paragraphXml = scanXmlElements(xml, 'w:p').map((el) => el.full);
+  const paragraphText = (paragraph: string): string => scanXmlElements(paragraph, 'w:t')
+    .map((part) => decodeHtmlEntities(part.body))
+    .join('');
   const paragraphs = contentLines(paragraphXml.map(paragraphText));
   // Test each paragraph on its own: a pattern that starts at the first `<w:p`
   // and looks ahead for a heading style would swallow every paragraph before it.
   const headings = uniqueStrings(
-    paragraphXml.filter((paragraph) => /<w:pStyle[^>]*w:val="Heading[0-9]+"/.test(paragraph)).map(paragraphText),
+    paragraphXml
+      .filter((paragraph) => scanXmlStartTags(paragraph, 'w:pStyle').some((tag) => /w:val="Heading[0-9]+"/.test(tag)))
+      .map(paragraphText),
     12,
   );
   const text = paragraphs.join('\n\n');
@@ -432,22 +632,21 @@ async function extractDocx(buffer: Buffer): Promise<KnowledgeExtractionResult> {
  * self-closing `<t/>` read as empty.
  */
 function stringItemText(itemXml: string): string {
-  const withoutPhonetic = itemXml.replace(/<rPh\b[\s\S]*?<\/rPh>/g, '');
-  return Array.from(
-    withoutPhonetic.matchAll(/<t\b[^>]*?(?:\/>|>([\s\S]*?)<\/t>)/g),
-    (match) => decodeHtmlEntities(match[1] ?? ''),
-  ).join('');
+  const withoutPhonetic = stripXmlElements(itemXml, 'rPh');
+  return scanXmlElements(withoutPhonetic, 't', { allowSelfClosing: true })
+    .map((el) => decodeHtmlEntities(el.body))
+    .join('');
 }
 
 /** The shared-string table: exactly one entry per `<si>` item, so a cell's index finds its own text. */
 function readSharedStrings(xml: string): string[] {
-  return Array.from(xml.matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g), (match) => stringItemText(match[1] ?? ''));
+  return scanXmlElements(xml, 'si', { allowSelfClosing: true }).map((el) => stringItemText(el.body));
 }
 
 /** The attributes of one XML start tag, by their name as written (prefix included). */
 function xmlAttributes(tag: string): Map<string, string> {
   const attributes = new Map<string, string>();
-  for (const match of tag.matchAll(/([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+  for (const match of tag.matchAll(/(?<![\w:.-])([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
     attributes.set(match[1]!, decodeHtmlEntities(match[2] ?? match[3] ?? ''));
   }
   return attributes;
@@ -471,15 +670,17 @@ function workbookPartPath(target: string): string {
  * xl/worksheets/sheetN.xml files are paired with the tab names in number order.
  */
 async function xlsxWorksheets(
-  zip: Awaited<ReturnType<JsZipModule['loadAsync']>>,
+  zip: JsZipArchive,
   workbookXml: string,
+  budget: OfficeZipBudget,
 ): Promise<Array<{ name: string; path: string }>> {
-  const tabs = Array.from(workbookXml.matchAll(/<sheet\b[^>]*>/g), (match) => {
-    const attributes = xmlAttributes(match[0]);
+  const tabs = scanXmlStartTags(workbookXml, 'sheet').map((tag) => {
+    const attributes = xmlAttributes(tag);
     const relationshipId = [...attributes].find(([key]) => /^[A-Za-z_][\w.-]*:id$/.test(key))?.[1];
     return { name: attributes.get('name') ?? '', relationshipId };
   });
-  const relsXml = await zip.file('xl/_rels/workbook.xml.rels')?.async('string');
+  const relsFile = zip.file('xl/_rels/workbook.xml.rels');
+  const relsXml = relsFile ? await readBoundedZipEntryString(relsFile, budget) : undefined;
   if (relsXml === undefined) {
     const sheetNumber = (name: string) => Number(name.match(/sheet(\d+)\.xml$/i)?.[1] ?? 0);
     return Object.keys(zip.files)
@@ -488,8 +689,8 @@ async function xlsxWorksheets(
       .map((path, index) => ({ name: tabs[index]?.name || path, path }));
   }
   const worksheetTargets = new Map<string, string>();
-  for (const match of relsXml.matchAll(/<Relationship\b[^>]*>/g)) {
-    const attributes = xmlAttributes(match[0]);
+  for (const tag of scanXmlStartTags(relsXml, 'Relationship')) {
+    const attributes = xmlAttributes(tag);
     const id = attributes.get('Id');
     const target = attributes.get('Target');
     if (id && target && /\/worksheet$/.test(attributes.get('Type') ?? '')) {
@@ -505,28 +706,37 @@ async function xlsxWorksheets(
 async function extractXlsx(buffer: Buffer): Promise<KnowledgeExtractionResult> {
   const JSZip = await loadJsZip();
   const zip = await JSZip.loadAsync(buffer);
-  const workbookXml = await zip.file('xl/workbook.xml')?.async('string') ?? '';
-  const sharedStringsXml = await zip.file('xl/sharedStrings.xml')?.async('string') ?? '';
+  assertOfficeZipEntryLimit(zip);
+  const budget: OfficeZipBudget = { remaining: MAX_OFFICE_ZIP_DECOMPRESSED_BYTES };
+  const workbookFile = zip.file('xl/workbook.xml');
+  const workbookXml = workbookFile ? await readBoundedZipEntryString(workbookFile, budget) : '';
+  const sharedStringsFile = zip.file('xl/sharedStrings.xml');
+  const sharedStringsXml = sharedStringsFile ? await readBoundedZipEntryString(sharedStringsFile, budget) : '';
   const sharedStrings = readSharedStrings(sharedStringsXml);
   // The capped, deduplicated tab list is for display only; each sheet's rows
   // are named by its own tab below.
   const sheetNames = uniqueStrings(
-    Array.from(workbookXml.matchAll(/<sheet\b[^>]*>/g), (match) => xmlAttributes(match[0]).get('name') ?? ''),
+    scanXmlStartTags(workbookXml, 'sheet').map((tag) => xmlAttributes(tag).get('name') ?? ''),
     20,
   );
+  const worksheets = await xlsxWorksheets(zip, workbookXml, budget);
+  if (worksheets.length > MAX_OFFICE_ZIP_PARTS) {
+    throw new Error(`workbook exceeds maximum worksheet count (${MAX_OFFICE_ZIP_PARTS})`);
+  }
   const sheets: Array<{ name: string; rows: string[][] }> = [];
-  for (const worksheet of await xlsxWorksheets(zip, workbookXml)) {
-    const xml = await zip.file(worksheet.path)?.async('string');
+  for (const worksheet of worksheets) {
+    const worksheetFile = zip.file(worksheet.path);
+    const xml = worksheetFile ? await readBoundedZipEntryString(worksheetFile, budget) : undefined;
     if (!xml) continue;
-    const rows = Array.from(xml.matchAll(/<row[^>]*>([\s\S]*?)<\/row>/g), (rowMatch) => {
+    const rows = scanXmlElements(xml, 'row').map((rowEl) => {
       // Attributes are read from the tag itself: `t` is rarely the first one
       // (`<c r="A1" s="1" t="s">`), and a self-closing styled blank cell must
       // not swallow the next cell's value.
-      return Array.from((rowMatch[1] ?? '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g), (cellMatch) => {
-        const type = (cellMatch[1] ?? '').match(/\bt="([^"]*)"/)?.[1] ?? '';
-        const body = cellMatch[2] ?? '';
-        const stored = body.match(/<v[^>]*>([\s\S]*?)<\/v>/)?.[1];
-        const inline = body.match(/<is\b[^>]*>([\s\S]*?)<\/is>/)?.[1];
+      return scanXmlElements(rowEl.body, 'c', { allowSelfClosing: true }).map((cellEl) => {
+        const type = cellEl.attrs.match(/\bt="([^"]*)"/)?.[1] ?? '';
+        const body = cellEl.body;
+        const stored = scanXmlElements(body, 'v')[0]?.body;
+        const inline = scanXmlElements(body, 'is')[0]?.body;
         const value = type === 'inlineStr' && inline !== undefined
           ? stringItemText(inline)
           : stored === undefined
@@ -572,15 +782,21 @@ async function extractXlsx(buffer: Buffer): Promise<KnowledgeExtractionResult> {
 async function extractPptx(buffer: Buffer): Promise<KnowledgeExtractionResult> {
   const JSZip = await loadJsZip();
   const zip = await JSZip.loadAsync(buffer);
+  assertOfficeZipEntryLimit(zip);
   const slideNumber = (name: string) => Number(name.match(/slide(\d+)\.xml$/i)?.[1] ?? 0);
   const slideEntries = Object.keys(zip.files)
     .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
     .sort((a, b) => slideNumber(a) - slideNumber(b));
+  if (slideEntries.length > MAX_OFFICE_ZIP_PARTS) {
+    throw new Error(`presentation exceeds maximum slide count (${MAX_OFFICE_ZIP_PARTS})`);
+  }
+  const budget: OfficeZipBudget = { remaining: MAX_OFFICE_ZIP_DECOMPRESSED_BYTES };
   const slides: Array<{ title: string; text: string }> = [];
   for (const path of slideEntries) {
-    const xml = await zip.file(path)?.async('string');
+    const slideFile = zip.file(path);
+    const xml = slideFile ? await readBoundedZipEntryString(slideFile, budget) : undefined;
     if (!xml) continue;
-    const text = contentLines(Array.from(xml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g), (match) => decodeHtmlEntities(match[1] ?? ''))).join('\n');
+    const text = contentLines(scanXmlElements(xml, 'a:t').map((el) => decodeHtmlEntities(el.body))).join('\n');
     if (!text) continue;
     slides.push({
       title: firstNonEmptyLine(text) ?? path,
@@ -688,12 +904,18 @@ export async function readKnowledgeArtifactJudgmentSource(
         }).on('error', () => reject(refuse()))
           .on('end', () => resolve(Buffer.concat(chunks).toString('utf-8'))).resume();
       });
-      const decode = (value: string) => decodeHtmlEntities(value).replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_match, hex: string | undefined, decimal: string | undefined) => {
-        const code = Number.parseInt(hex ?? decimal!, hex ? 16 : 10);
-        if (!Number.isInteger(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw refuse();
-        return String.fromCodePoint(code);
-      });
-      const text = decode([xml.replace(/<[^>]*>/g, ' '), ...Array.from(xml.matchAll(/=["']([^"']*)["']/g), match => match[1] ?? '')].join(' '));
+      const decode = (value: string) => value.replace(
+        /&(?:nbsp|amp|lt|gt|quot|#[xX]([0-9a-fA-F]+)|#(\d+));/g,
+        (entity, hex: string | undefined, decimal: string | undefined) => {
+          if (hex !== undefined || decimal !== undefined) {
+            const code = Number.parseInt(hex ?? decimal!, hex ? 16 : 10);
+            if (!Number.isInteger(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw refuse();
+            return String.fromCodePoint(code);
+          }
+          return HTML_ENTITIES[entity] ?? entity;
+        },
+      );
+      const text = decode([stripAngleTags(xml, true), ...Array.from(xml.matchAll(/=["']([^"']*)["']/g), match => match[1] ?? '')].join(' '));
       assertJudgmentInput({ xml, text });
       sourceTexts.push(text);
     }

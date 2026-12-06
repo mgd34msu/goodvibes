@@ -32,7 +32,7 @@ export function readFirstEnv(envVars: readonly string[]): string | null {
 
 export function normalizeBaseUrl(value: string | null | undefined, fallback: string): string {
   const trimmed = value?.trim();
-  return (trimmed && trimmed.length > 0 ? trimmed : fallback).replace(/\/+$/, '');
+  return (trimmed && trimmed.length > 0 ? trimmed : fallback).replace(/(?<!\/)\/+$/, '');
 }
 
 /** Bound on one cloud voice request, response body included. */
@@ -40,6 +40,9 @@ export const VOICE_REQUEST_TIMEOUT_MS = 60_000;
 
 /** Bound on waiting for a streaming synthesis response to start; the audio itself may then run as long as it needs. */
 export const VOICE_STREAM_FIRST_BYTE_TIMEOUT_MS = 30_000;
+
+/** Maximum audio payload accepted when downloading a remote `audio.uri` (25 MiB). */
+export const MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024;
 
 /** `{ signal }` when there is a caller signal, `{}` otherwise (exactOptionalPropertyTypes forbids `signal: undefined`). */
 export function signalInit(signal: AbortSignal | undefined): { signal?: AbortSignal } {
@@ -55,7 +58,13 @@ export function voiceFetch(
   init: RequestInit = {},
   timeoutMs: number = VOICE_REQUEST_TIMEOUT_MS,
 ): Promise<Response> {
-  return fetchWithTimeout(url, init, timeoutMs, instrumentedFetch);
+  return fetchWithTimeout(url, { ...init, redirect: init.redirect ?? 'manual' }, timeoutMs, instrumentedFetch);
+}
+
+export interface VoiceStreamFetchResult {
+  readonly response: Response;
+  /** Detaches the caller-signal abort listener once the stream finishes or is cancelled. */
+  readonly release: () => void;
 }
 
 /** Like {@link voiceFetch} but the timeout only covers the wait for the response to start. */
@@ -64,9 +73,12 @@ export async function voiceStreamFetch(
   init: RequestInit,
   signal: AbortSignal | undefined,
   firstByteTimeoutMs: number = VOICE_STREAM_FIRST_BYTE_TIMEOUT_MS,
-): Promise<Response> {
+): Promise<VoiceStreamFetchResult> {
   const controller = new AbortController();
   const abortFromCaller = (): void => controller.abort(signal?.reason);
+  const release = (): void => {
+    signal?.removeEventListener('abort', abortFromCaller);
+  };
   if (signal?.aborted) abortFromCaller();
   else signal?.addEventListener('abort', abortFromCaller, { once: true });
   const timer = setTimeout(
@@ -74,9 +86,10 @@ export async function voiceStreamFetch(
     firstByteTimeoutMs,
   );
   try {
-    return await instrumentedFetch(url, { ...init, signal: controller.signal });
+    const response = await instrumentedFetch(url, { ...init, redirect: init.redirect ?? 'manual', signal: controller.signal });
+    return { response, release };
   } catch (error) {
-    signal?.removeEventListener('abort', abortFromCaller);
+    release();
     throw error;
   } finally {
     clearTimeout(timer);
@@ -116,15 +129,59 @@ function nextStepFor(provider: string, status: number, retryAfterMs: number | un
   return 'Check the request: the voice, model, format and text length.';
 }
 
+/** Maximum bytes read from an error response body when extracting a provider reason. */
+const MAX_VOICE_ERROR_BODY_BYTES = 64 * 1024;
+
+async function readBoundedErrorText(response: Response, maxBytes: number = MAX_VOICE_ERROR_BODY_BYTES): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return new TextDecoder().decode(bytes.byteLength > maxBytes ? bytes.subarray(0, maxBytes) : bytes);
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - totalBytes;
+      if (value.byteLength >= remaining) {
+        if (remaining > 0) {
+          text += decoder.decode(value.subarray(0, remaining), { stream: true });
+        }
+        cancelled = true;
+        await reader.cancel('Voice error response body exceeded preview limit').catch(() => undefined);
+        break;
+      }
+      totalBytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
+
 /**
  * The error for a voice provider's non-2xx response: it carries the status,
  * the `Retry-After` wait and the provider's stated reason, so a retry is
- * decided from the status table and the message says what to fix. Reads the
- * body once, on the failure path only.
+ * decided from the status table and the message says what to fix. Reads at most
+ * 64 KiB of the error body once, on the failure path only.
  */
 export async function voiceHttpError(provider: string, operation: string, response: Response): Promise<HttpStatusError> {
   let body = '';
-  try { body = await response.text(); } catch { /* The status alone still classifies the failure. */ }
+  try { body = await readBoundedErrorText(response, MAX_VOICE_ERROR_BODY_BYTES); } catch { /* The status alone still classifies the failure. */ }
   const reason = providerReason(body);
   const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after') ?? undefined, Date.now());
   const next = nextStepFor(provider, response.status, retryAfterMs);
@@ -139,6 +196,66 @@ export async function voiceHttpError(provider: string, operation: string, respon
     ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
     ...(reason !== undefined ? { body: reason } : {}),
   });
+}
+
+/**
+ * Read a response body as bytes, enforcing `maxBytes` via Content-Length and
+ * streaming cancellation so an oversized or chunked payload is stopped before
+ * buffering in memory.
+ */
+export async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+  label: string,
+): Promise<Uint8Array> {
+  if (!response.headers.has('transfer-encoding')) {
+    const contentLengthHeader = response.headers.get('content-length')?.trim();
+    if (contentLengthHeader && /^\d+$/.test(contentLengthHeader) && Number(contentLengthHeader) > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`${label} exceeds the maximum allowed size of ${maxBytes} bytes.`);
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`${label} exceeds the maximum allowed size of ${maxBytes} bytes.`);
+    }
+    return bytes;
+  }
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let completed = false;
+  let cancelled = false;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        await reader.cancel(`${label} exceeded maximum allowed size`).catch(() => undefined);
+        throw new Error(`${label} exceeds the maximum allowed size of ${maxBytes} bytes.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+  const buffer = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    buffer.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return buffer;
 }
 
 export async function resolveAudioInput(
@@ -169,8 +286,9 @@ export async function resolveAudioInput(
       throw new Error(`Voice audio uri answered with a redirect (HTTP ${response.status}), which is not followed. Send the final https URL or the audio as dataBase64.`);
     }
     if (!response.ok) throw await voiceHttpError('Voice audio uri', 'download', response);
+    const buffer = await readBoundedResponseBytes(response, MAX_VOICE_AUDIO_BYTES, 'Voice audio uri');
     return {
-      buffer: new Uint8Array(await response.arrayBuffer()),
+      buffer,
       mimeType: response.headers.get('content-type')?.trim() || audio.mimeType,
     };
   }

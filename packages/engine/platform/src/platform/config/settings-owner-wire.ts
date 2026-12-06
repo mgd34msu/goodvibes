@@ -11,6 +11,7 @@
  */
 import { RefusalError, formatRefusal, readNextSteps, refusal, type Refusal } from '@goodvibes/engine/errors';
 import { fetchFailurePhase } from '../state/operation.js';
+import { cancelResponseBody, readBoundedResponseJson } from '../utils/bounded-response.js';
 import { VERSION } from '../version.js';
 import type { DaemonConfigEndpoint } from './daemon-config-route.js';
 import { SettingsRefusalError, refusalReasonOf, refusalText } from './settings-refusal.js';
@@ -113,8 +114,16 @@ export function settingsOwnerVersionMismatch(subject: SettingsSubject, detail: s
   });
 }
 
+const SETTINGS_OWNER_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+
 async function readBody(response: Response): Promise<Record<string, unknown> | undefined> {
-  try { const body: unknown = await response.json(); return isRecord(body) ? body : undefined; } catch { return undefined; }
+  try {
+    const body: unknown = await readBoundedResponseJson(response, SETTINGS_OWNER_MAX_RESPONSE_BYTES, 'Settings owner');
+    return isRecord(body) ? body : undefined;
+  } catch {
+    await cancelResponseBody(response);
+    return undefined;
+  }
 }
 
 /**
@@ -124,8 +133,14 @@ async function readBody(response: Response): Promise<Record<string, unknown> | u
  */
 export async function settingsCaptureRefusal(subject: SettingsSubject, response: Response): Promise<Error> {
   const status = response.status;
-  if (status === 401 || status === 403) return notAuthorized(subject, status);
-  if (status === 404 || status === 405 || status === 501) return settingsOwnerVersionMismatch(subject, `the daemon has no settings ${subject === 'Settings import' ? 'import' : 'change'} route (status ${status})`, false);
+  if (status === 401 || status === 403) {
+    await cancelResponseBody(response);
+    return notAuthorized(subject, status);
+  }
+  if (status === 404 || status === 405 || status === 501) {
+    await cancelResponseBody(response);
+    return settingsOwnerVersionMismatch(subject, `the daemon has no settings ${subject === 'Settings import' ? 'import' : 'change'} route (status ${status})`, false);
+  }
   const body = await readBody(response);
   if (status === 409 && body?.code === 'PAIRING_STORE_FAULTED') {
     return new SettingsRefusalError('pairing-store-faulted', `${subject} refused: the daemon's pairing token store is faulted, so paired and shared-token settings authority is held. Nothing was applied. Retrying will not help until the store is readable again; a failed revoke, rename or grant write holds until the daemon restarts.`);
@@ -165,8 +180,12 @@ export async function settingsApplyFailure(subject: SettingsSubject, response: R
   readonly refusedBeforeEffect: boolean; readonly reason?: ReturnType<typeof refusalReasonOf>; readonly refusal: Refusal;
 }> {
   const status = response.status;
-  if (status === 401 || status === 403) return { refusedBeforeEffect: true, refusal: notAuthorized(subject, status).refusal };
+  if (status === 401 || status === 403) {
+    await cancelResponseBody(response);
+    return { refusedBeforeEffect: true, refusal: notAuthorized(subject, status).refusal };
+  }
   if (status === 404 || status === 405 || status === 501) {
+    await cancelResponseBody(response);
     return { refusedBeforeEffect: true, refusal: settingsOwnerVersionMismatch(subject, `the daemon has no settings apply route (status ${status})`, false).refusal };
   }
   const body = await readBody(response);

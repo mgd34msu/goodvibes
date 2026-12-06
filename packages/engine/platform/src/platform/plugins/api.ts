@@ -361,6 +361,20 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
     if (tracker?.isClosed(ctx.pluginName) || ctx.registrations?.isClosed(ctx.pluginName)) {
       throw new PluginClosedError(ctx.pluginName);
     }
+    if (tracker?.isQuiescing(ctx.pluginName) || ctx.registrations?.isQuiescing(ctx.pluginName)) {
+      throw new PluginQuiescingError(ctx.pluginName);
+    }
+  };
+  const ALLOWED_LOG_LEVELS: ReadonlySet<string> = new Set(['debug', 'info', 'warn', 'warning', 'error']);
+  const normalizeLogLevel = (level: unknown): 'debug' | 'info' | 'warn' | 'error' => {
+    const raw = typeof level === 'string' && ALLOWED_LOG_LEVELS.has(level) ? level : 'info';
+    return raw === 'warning' ? 'warn' : (raw as 'debug' | 'info' | 'warn' | 'error');
+  };
+  const normalizeNotifyHostLevel = (level: unknown): 'info' | 'warning' | 'error' => {
+    const raw = typeof level === 'string' && ALLOWED_LOG_LEVELS.has(level) ? level : 'info';
+    if (raw === 'error') return 'error';
+    if (raw === 'warning' || raw === 'warn') return 'warning';
+    return 'info';
   };
   const register = <T>(action: () => T): T => {
     assertRegistrationOpen();
@@ -370,6 +384,19 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
   const guard = ctx.bundleGuard;
   const grant = ctx.grant;
   const activeHooksBySlot = new Map<string, HookDefinition>();
+  const activeStatusKeys = new Set<string>();
+  const activeWidgetIds = new Set<string>();
+  let uiCleanupRegistered = false;
+  const ensureUiCleanup = (): void => {
+    if (uiCleanupRegistered) return;
+    uiCleanupRegistered = true;
+    ctx.cleanup.push(() => {
+      for (const key of activeStatusKeys) ctx.uiHost?.setStatus?.(key, null);
+      activeStatusKeys.clear();
+      for (const id of activeWidgetIds) ctx.uiHost?.setWidget?.(id, null);
+      activeWidgetIds.clear();
+    });
+  };
   /**
    * Refuse a registration the plugin's trust tier does not grant, then one the
    * bundle's grant does not cover (BundleCapabilityViolation); either throw
@@ -755,43 +782,76 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
 
     ui: {
       notify(message, level = 'info') {
-        permit('register.panel');
-        if (ctx.uiHost?.notify) {
-          ctx.uiHost.notify(`[${ctx.pluginName}] ${message}`, level);
-        } else {
-          logger[level === 'warning' ? 'warn' : level](`[plugin:${ctx.pluginName}] ${message}`);
-        }
+        return register(() => {
+          permit('register.panel');
+          if (ctx.uiHost?.notify) {
+            ctx.uiHost.notify(`[${ctx.pluginName}] ${message}`, normalizeNotifyHostLevel(level));
+          } else {
+            logger[normalizeLogLevel(level)](`[plugin:${ctx.pluginName}] ${message}`);
+          }
+        });
       },
       setStatus(key, text) {
-        permit('register.panel');
-        const scopedKey = `plugin:${ctx.pluginName}:${key}`;
-        ctx.uiHost?.setStatus?.(scopedKey, text);
-        if (text !== null) {
-          ctx.cleanup.push(() => ctx.uiHost?.setStatus?.(scopedKey, null));
-        }
+        return register(() => {
+          permit('register.panel');
+          const scopedKey = `plugin:${ctx.pluginName}:${key}`;
+          ctx.uiHost?.setStatus?.(scopedKey, text);
+          if (text !== null) {
+            activeStatusKeys.add(scopedKey);
+            ensureUiCleanup();
+          } else {
+            activeStatusKeys.delete(scopedKey);
+          }
+        });
       },
       setWidget(id, widget) {
-        permit('register.panel');
-        const scopedId = `plugin:${ctx.pluginName}:${id}`;
-        ctx.uiHost?.setWidget?.(scopedId, widget);
-        if (widget !== null) {
-          ctx.cleanup.push(() => ctx.uiHost?.setWidget?.(scopedId, null));
+        return register(() => {
+          permit('register.panel');
+          const scopedId = `plugin:${ctx.pluginName}:${id}`;
+          ctx.uiHost?.setWidget?.(scopedId, widget);
+          if (widget !== null) {
+            activeWidgetIds.add(scopedId);
+            ensureUiCleanup();
+          } else {
+            activeWidgetIds.delete(scopedId);
+          }
+        });
+      },
+      select(prompt, choices) {
+        try {
+          return track(async () => {
+            assertRegistrationOpen();
+            permit('register.panel');
+            if (!ctx.uiHost?.select) return null;
+            return await ctx.uiHost.select(prompt, choices);
+          });
+        } catch (err) {
+          return Promise.reject(err);
         }
       },
-      async select(prompt, choices) {
-        permit('register.panel');
-        if (!ctx.uiHost?.select) return null;
-        return ctx.uiHost.select(prompt, choices);
+      confirm(prompt) {
+        try {
+          return track(async () => {
+            assertRegistrationOpen();
+            permit('register.panel');
+            if (!ctx.uiHost?.confirm) return false;
+            return await ctx.uiHost.confirm(prompt);
+          });
+        } catch (err) {
+          return Promise.reject(err);
+        }
       },
-      async confirm(prompt) {
-        permit('register.panel');
-        if (!ctx.uiHost?.confirm) return false;
-        return ctx.uiHost.confirm(prompt);
-      },
-      async input(prompt, options) {
-        permit('register.panel');
-        if (!ctx.uiHost?.input) return null;
-        return ctx.uiHost.input(prompt, options);
+      input(prompt, options) {
+        try {
+          return track(async () => {
+            assertRegistrationOpen();
+            permit('register.panel');
+            if (!ctx.uiHost?.input) return null;
+            return await ctx.uiHost.input(prompt, options);
+          });
+        } catch (err) {
+          return Promise.reject(err);
+        }
       },
     },
 
@@ -800,7 +860,7 @@ export function createPluginAPI(ctx: PluginAPIContext): PluginAPI {
     },
 
     log(level, message) {
-      logger[level](`[plugin:${ctx.pluginName}] ${message}`);
+      logger[normalizeLogLevel(level)](`[plugin:${ctx.pluginName}] ${message}`);
     },
   };
 }

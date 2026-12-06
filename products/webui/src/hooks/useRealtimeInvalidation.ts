@@ -47,30 +47,30 @@ const APP_DOMAINS: readonly RuntimeEventDomain[] = [
  * views showing it read it again. The focus and reconnect re-reads stay as the
  * fallback (lib/queries NO_EVENT_LIST_FRESHNESS).
  */
-const LIST_CHANGED_KEYS: Readonly<Record<string, readonly (readonly unknown[])[]>> = {
-  memory: [['memory']],
-  checkpoints: [queryKeys.checkpoints],
+const LIST_CHANGED_KEYS: ReadonlyMap<string, readonly (readonly unknown[])[]> = new Map<string, readonly (readonly unknown[])[]>([
+  ['memory', [['memory']]],
+  ['checkpoints', [queryKeys.checkpoints]],
   // The places (views/places) follow these lists themselves (hooks/usePlaceLists.ts); the keys here are other views'.
-  'ci-watches': [queryKeys.ciWatches],
-  'check-ins': [queryKeys.checkinConfig, queryKeys.checkinReceipts],
-  people: [queryKeys.principals],
+  ['ci-watches', [queryKeys.ciWatches]],
+  ['check-ins', [queryKeys.checkinConfig, queryKeys.checkinReceipts]],
+  ['people', [queryKeys.principals]],
   // Package E's lists: the inbox and the message read, the calendar's events and calendars, every
   // occasions read, paired devices, local voice and the wake word, Tailscale.
-  mail: [['email']],
-  calendar: [['calendar']],
-  dates: [['occasions']],
-  'paired-devices': [queryKeys.pairingTokens],
-  voice: [['voice']],
-  tailscale: [queryKeys.tailscale],
+  ['mail', [['email']]],
+  ['calendar', [['calendar']]],
+  ['dates', [['occasions']]],
+  ['paired-devices', [queryKeys.pairingTokens]],
+  ['voice', [['voice']]],
+  ['tailscale', [queryKeys.tailscale]],
   // Settings > Payments (RepeatPurchases.tsx): a repeat purchase allowed or stopped.
-  payments: [['command-screen', 'repeat-purchases']],
-  safety: [queryKeys.permissionRules],
+  ['payments', [['command-screen', 'repeat-purchases']]],
+  ['safety', [queryKeys.permissionRules]],
   // Settings > Secure address (SecureAddressSettings.tsx): this machine's group or the group's certificate changed,
   // here or on another machine (the Devices and network place follows the same list itself).
-  'machine-group': [['secureAddress', 'get']],
+  ['machine-group', [['secureAddress', 'get']]],
   // Work (delegated contracts & planning/finalizing phase updates): wake contract & live work-run queries immediately.
-  work: [queryKeys.contracts, queryKeys.workList],
-};
+  ['work', [queryKeys.contracts, queryKeys.workList]],
+]);
 
 /** Session changes are built from checkpoints: every `['sessions', <id>, 'changes']` read follows that list too. */
 const isSessionChangesKey = (query: { queryKey: readonly unknown[] }): boolean => query.queryKey[0] === 'sessions' && query.queryKey[2] === 'changes';
@@ -91,45 +91,45 @@ function changedListOf(frame: unknown): string | undefined {
  * the broker's wire events (session-update, hosted-session-update, approval-update,
  * owner-inbox-update) carry their own names on the same stream.
  */
-const DOMAIN_INVALIDATIONS: Record<string, readonly (readonly unknown[])[]> = {
-  tasks: [queryKeys.tasks],
-  contracts: [queryKeys.contracts, queryKeys.workList],
+const DOMAIN_INVALIDATIONS: ReadonlyMap<string, readonly (readonly unknown[])[]> = new Map<string, readonly (readonly unknown[])[]>([
+  ['tasks', [queryKeys.tasks]],
+  ['contracts', [queryKeys.contracts, queryKeys.workList]],
   // PERMISSION_MODE_CHANGED rides `gate` without a session id, so the broad
   // `sessions` prefix revalidates whichever session's permission chip is mounted.
-  gate: [queryKeys.approvals, queryKeys.sessions, queryKeys.permissionRules],
-  [APPROVAL_UPDATE_WIRE_EVENT]: [queryKeys.approvals, queryKeys.permissionRules],
+  ['gate', [queryKeys.approvals, queryKeys.sessions, queryKeys.permissionRules]],
+  [APPROVAL_UPDATE_WIRE_EVENT, [queryKeys.approvals, queryKeys.permissionRules]],
   // A question posted, answered (from any surface), withdrawn or delivered, and Jev's decisions.
-  [OWNER_INBOX_UPDATE_WIRE_EVENT]: [queryKeys.ownerInbox],
+  [OWNER_INBOX_UPDATE_WIRE_EVENT, [queryKeys.ownerInbox]],
   // MODEL_CHANGED, provider metadata and a provider's model list read again ride
   // `providers`; a model change can also replace a session's context window, so
   // mounted context usage is re-read too.
-  providers: [queryKeys.providers, ['models'], queryKeys.sessions, ['daemon-health', 'model']],
-  knowledge: [['knowledge']],
-  'control-plane': [queryKeys.control],
+  ['providers', [queryKeys.providers, ['models'], queryKeys.sessions, ['daemon-health', 'model']]],
+  ['knowledge', [['knowledge']]],
+  ['control-plane', [queryKeys.control]],
   // Fleet node lifecycle deltas revalidate the snapshot and archive, at most once per
   // REFETCH_WINDOW_MS; the snapshot stays the one source of truth, so no
   // client-side tree is built from the deltas.
-  fleet: [queryKeys.fleet, queryKeys.fleetArchived, queryKeys.workList],
+  ['fleet', [queryKeys.fleet, queryKeys.fleetArchived, queryKeys.workList]],
   // OPS_POWER_STATE_CHANGED and OPS_MEMORY_PRESSURE ride `ops`.
-  ops: [queryKeys.power, queryKeys.opsMemory],
+  ['ops', [queryKeys.power, queryKeys.opsMemory]],
   // A setting changed from any surface (another tab or device, the daemon's CLI):
   // the one settings cache and the restart-pending report are re-read, at most once
   // per window, so a config.setMany burst costs one config.get.
   // A serving setting (network binding, https) changes who can reach the daemon: the origin's
   // posture and the pairing page's reach are re-read with it.
-  config: [queryKeys.config, queryKeys.featureRestartStatus, queryKeys.originPosture, queryKeys.pairingAddress],
-  [SESSION_UPDATE_WIRE_EVENT]: [queryKeys.sessions],
-  [HOSTED_SESSION_UPDATE_WIRE_EVENT]: [queryKeys.hostedSessionsAll],
+  ['config', [queryKeys.config, queryKeys.featureRestartStatus, queryKeys.originPosture, queryKeys.pairingAddress]],
+  [SESSION_UPDATE_WIRE_EVENT, [queryKeys.sessions]],
+  [HOSTED_SESSION_UPDATE_WIRE_EVENT, [queryKeys.hostedSessionsAll]],
   // A device asked to pair as a node, or a request was answered from another surface:
   // Settings, Devices re-reads its "Waiting to pair" list.
-  'remote-pair-requested': [queryKeys.remotePairRequests, ['command-screen', 'devices-waiting']],
-  'remote-pair-approved': [queryKeys.remotePairRequests, ['command-screen', 'devices-waiting']],
-  'remote-pair-rejected': [queryKeys.remotePairRequests, ['command-screen', 'devices-waiting']],
+  ['remote-pair-requested', [queryKeys.remotePairRequests, ['command-screen', 'devices-waiting']]],
+  ['remote-pair-approved', [queryKeys.remotePairRequests, ['command-screen', 'devices-waiting']]],
+  ['remote-pair-rejected', [queryKeys.remotePairRequests, ['command-screen', 'devices-waiting']]],
   // The channels' own frames (SURFACE_ENABLED, SURFACE_ACCOUNT_DEGRADED, ...): the Channels tab's one list.
-  surfaces: [['channels', 'status']],
+  ['surfaces', [['channels', 'status']]],
   // The automation domain's frames (a schedule or a run changed anywhere): Automation's schedules and runs (AutomationPanel.tsx).
-  automation: [['command-screen', 'automation-schedules']],
-};
+  ['automation', [['command-screen', 'automation-schedules']]],
+]);
 
 const FALLBACK_REFRESH_MS = 15_000;
 
@@ -167,7 +167,7 @@ export function useRealtimeInvalidation(enabled: boolean): string | null {
     // Per windowed frame name: the open window's timer, and whether a frame arrived inside it.
     const windows = new Map<string, { timer: ReturnType<typeof setTimeout>; pending: boolean }>();
     const refetchFrame = (frame: string) => {
-      for (const key of DOMAIN_INVALIDATIONS[frame] ?? []) void queryClient.invalidateQueries({ queryKey: key });
+      for (const key of DOMAIN_INVALIDATIONS.get(frame) ?? []) void queryClient.invalidateQueries({ queryKey: key });
     };
     const onWindowedFrame = (frame: string) => {
       const open = windows.get(frame);
@@ -203,7 +203,7 @@ export function useRealtimeInvalidation(enabled: boolean): string | null {
     };
     const unsubscribe = subscribeEvents({
       domains: APP_DOMAINS,
-      events: [...Object.keys(DOMAIN_INVALIDATIONS), 'workspace'],
+      events: [...DOMAIN_INVALIDATIONS.keys(), 'workspace'],
       onEvent: (name, payload) => {
         // A provider warning (a model you use stopped being free, a provider in trouble) is
         // said in its own words, as the terminal app says it, besides re-reading the lists.
@@ -211,15 +211,18 @@ export function useRealtimeInvalidation(enabled: boolean): string | null {
         if (warning) toastRef.current?.toast({ title: 'Model provider', description: warning, tone: 'warning', durationMs: 0 });
         if (name === 'workspace') {
           const list = changedListOf(payload);
-          for (const key of (list ? LIST_CHANGED_KEYS[list] : undefined) ?? []) void queryClient.invalidateQueries({ queryKey: key });
+          for (const key of (list ? LIST_CHANGED_KEYS.get(list) : undefined) ?? []) void queryClient.invalidateQueries({ queryKey: key });
           if (list === 'checkpoints') void queryClient.invalidateQueries({ predicate: isSessionChangesKey });
           return;
         }
         if (WINDOWED_FRAMES.has(name)) { onWindowedFrame(name); return; }
-        for (const key of DOMAIN_INVALIDATIONS[name] ?? []) invalidate(key, name);
+        for (const key of DOMAIN_INVALIDATIONS.get(name) ?? []) invalidate(key, name);
       },
       onReady: (resumed) => {
         if (resumed) void queryClient.invalidateQueries({ type: 'active' });
+      },
+      onGap: () => {
+        void queryClient.invalidateQueries({ type: 'active' });
       },
     });
     return () => {

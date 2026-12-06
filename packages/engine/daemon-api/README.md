@@ -2,7 +2,7 @@
 
 Public GoodVibes daemon package for embeddable route contracts, dispatchers, handler builders, and daemon-side helpers.
 
-Most applications should install `@goodvibes/engine` and import `@goodvibes/engine/platform/daemon`. These modules are subpath exports of the engine package.
+Most workspace applications depend on `"@goodvibes/engine": "workspace:*"` from a release-tag checkout (npm publishing is opt-in via `PUBLISH_NPM=true`) and import `@goodvibes/engine/platform/daemon`. These modules are subpath exports of the engine package.
 
 Consumer import:
 

@@ -22,6 +22,7 @@
  * composer waits on are keys of the conversation itself, not rows here: a
  * context of the key table read while writing a message (`SESSIONS_VIEW_KEYS`).
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import type { KeyContext } from '../keybindings.js';
 import type { PlaceHost } from './place-host.js';
 import { definePlace, type PlaceItem } from './place-types.js';
@@ -104,9 +105,9 @@ const count = (value: unknown): number => typeof value === 'number' && Number.is
 const time = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : undefined;
 const record = (value: unknown): Readonly<Record<string, unknown>> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`;
-/** Text that came from a file or another process, with control characters taken out before it is drawn. */
+/** Text that came from a file or another process, with ANSI, control, and bidi characters taken out before it is drawn. */
 // eslint-disable-next-line no-control-regex
-const plain = (value: string): string => value.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim();
+const plain = (value: string): string => stripAllAnsi(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').trim();
 
 /** What a saved session was doing when it was left, from its return context. */
 function leftWith(context: unknown): string | undefined {
@@ -191,7 +192,7 @@ function tasksOf(raw: unknown): readonly TaskItem[] {
   const refs = Object.values(record(body.refs)).map(record);
   const edges = Array.isArray(body.edges) ? body.edges.map(record) : [];
   const handoffs = Array.isArray(body.handoffs) ? body.handoffs.map(record) : [];
-  const titleOf = (session: string): string => plain(text(titles[session])) || session;
+  const titleOf = (session: string): string => plain(text(Object.hasOwn(titles, session) ? titles[session] : undefined)) || session;
   // A program that changes only its own session's part (the Agent) shows controls only there: a hand-off to this
   // session (`handed-to-here`: accept), one from it (`handed-from-here`: take back, cancel), its own open tasks.
   const here = text(body.here);
@@ -396,7 +397,7 @@ export const SESSIONS_PLACE = definePlace<Item>({
           { label: 'So far', text: `${plural(hosted.turns, 'turn')}, ${plural(hosted.messages, 'message')}` },
           { label: 'When everyone leaves', text: hosted.onLeave },
           ...(hosted.model ? [{ label: 'Model', text: hosted.model }] : []),
-          ...(FROM_WORDS[hosted.from] ? [{ label: 'Started for', text: FROM_WORDS[hosted.from]! }] : []),
+          ...(Object.hasOwn(FROM_WORDS, hosted.from) ? [{ label: 'Started for', text: FROM_WORDS[hosted.from]! }] : []),
         ];
       },
     },

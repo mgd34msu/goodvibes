@@ -19,6 +19,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { verifyOAuthCallbackIssuer } from '../runtime/auth/oauth-core.js';
+import { cancelResponseBody, readBoundedResponseJson } from '../utils/bounded-response.js';
 
 const AUTHORIZATION_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_OAUTH_ISSUER = 'https://accounts.google.com';
@@ -90,7 +91,7 @@ export function generatePkcePair(): PkcePair {
 }
 
 function base64UrlEncode(buffer: Buffer): string {
-  return buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return buffer.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/(?<!=)=+$/, '');
 }
 
 // ---------------------------------------------------------------------------
@@ -438,6 +439,7 @@ async function postToken(
   try {
     response = await fetchPort.fetch(TOKEN_ENDPOINT, {
       method: 'POST',
+      redirect: 'manual',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: body.toString(),
       signal,
@@ -453,8 +455,9 @@ async function postToken(
 
   let payload: unknown;
   try {
-    payload = await response.json();
+    payload = await readBoundedResponseJson(response, 1024 * 1024, 'Google OAuth token');
   } catch {
+    await cancelResponseBody(response);
     if (signal.aborted) return timedOut();
     return {
       ok: false,

@@ -33,7 +33,8 @@ export async function run(
   }
 
   const strict = strictJson ?? options?.strictJson ?? false;
-  const resolvedPrompt = promptTemplate.replaceAll('$ARGUMENTS', JSON.stringify(event));
+  const serializedEvent = JSON.stringify(event);
+  const resolvedPrompt = promptTemplate.replaceAll('$ARGUMENTS', () => serializedEvent);
   const timeoutSeconds = hookTimeoutSeconds(hook, 'prompt');
   const timeoutMs = timeoutSeconds * 1000;
   const modelOverride = typeof hook.model === 'string' && hook.model.trim().length > 0 ? hook.model.trim() : undefined;
@@ -44,36 +45,17 @@ export async function run(
     ...(modelOverride !== undefined ? { model: modelOverride } : {}),
   });
 
-  let timerId: ReturnType<typeof setTimeout> | undefined;
-  const execution = options === undefined ? undefined : createHookExecution(options, timeoutSeconds, 'prompt');
+  const execution = createHookExecution(options ?? {}, timeoutSeconds, 'prompt');
 
   try {
-    let response: string;
-    if (execution) {
-      execution.signal.throwIfAborted();
-      // A provider may need time to unwind, or may ignore cancellation. The
-      // owned invocation remains pending until that provider actually settles.
-      response = await retainHookWork(toolLLM.chat(resolvedPrompt, {
-        signal: execution.signal,
-        ...(modelOverride !== undefined ? { model: modelOverride } : {}),
-      }));
-      execution.signal.throwIfAborted();
-    } else {
-      const timeoutPromise = new Promise<never>((_resolve, reject) => {
-        if (timeoutMs > 0) timerId = setTimeout(() => {
-          reject(new Error(`prompt hook timed out after ${timeoutSeconds}s`));
-        }, timeoutMs);
-        timerId?.unref?.();
-      });
-      try {
-        const chatPromise = modelOverride !== undefined
-          ? toolLLM.chat(resolvedPrompt, { model: modelOverride })
-          : toolLLM.chat(resolvedPrompt);
-        response = await Promise.race([retainHookWork(chatPromise), timeoutPromise]);
-      } finally {
-        clearTimeout(timerId);
-      }
-    }
+    execution.signal.throwIfAborted();
+    // A provider may need time to unwind, or may ignore cancellation. The
+    // owned invocation remains pending until that provider actually settles.
+    const response = await retainHookWork(toolLLM.chat(resolvedPrompt, {
+      signal: execution.signal,
+      ...(modelOverride !== undefined ? { model: modelOverride } : {}),
+    }));
+    execution.signal.throwIfAborted();
 
     return parseHookJsonResponse(response, strict);
   } catch (err) {
@@ -81,6 +63,6 @@ export async function run(
     logger.error('prompt hook error', { event: event.path, error: message });
     return { ok: false, error: message };
   } finally {
-    execution?.dispose();
+    execution.dispose();
   }
 }

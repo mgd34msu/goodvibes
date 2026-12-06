@@ -45,7 +45,7 @@ export function shortcutGroups(keybindingsManager: KeybindingsManager): Shortcut
     ['Enter on lane', 'Open that agent; typing steers it'],
     ['Enter on ▶ bead', "Open that process's live output"],
     [`${bound('next-session')} / ${bound('previous-session')}`, 'Next / previous session in the session row'],
-    ['Esc in a view', 'Go up one level; stops nothing'],
+    [`${bound('back')} in a view`, 'Go up one level; stops nothing'],
     ['ctrl+x in view', 'Stop what the view shows (twice)'],
   ];
   return [

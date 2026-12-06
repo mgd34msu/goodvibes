@@ -293,6 +293,9 @@ function splitContractInput(path: string, input: Record<string, unknown> = {}): 
   // Contract generators must not emit dotted param names like {foo.bar}.
   const interpolatedPath = path.replace(/\{([A-Za-z_][A-Za-z0-9_-]*)\}/g, (_match, key: string) => {
     const value = toStringValue(remaining[key], key);
+    if (value === '.' || value === '..') {
+      throw new ContractError(`Contract path parameter "${key}" must not be "." or "..".`);
+    }
     delete remaining[key];
     // encodeURIComponent leaves RFC 3986 sub-delimiters (!'()*~) unencoded.
     // If the server uses regex routing, an unencoded `!`, `(`, `)`, `*`, `~`, or
@@ -373,8 +376,73 @@ export function parseRetryAfterMs(headers: Headers): number | undefined {
   return undefined;
 }
 
+const MAX_TRANSPORT_JSON_BYTES = 64 * 1024 * 1024;
+const MAX_TRANSPORT_ERROR_BYTES = 1024 * 1024;
+
+async function readBoundedTransportText(response: Response, maxBytes: number): Promise<string> {
+  if (response.headers && typeof response.headers.get === 'function' && !(typeof response.headers.has === 'function' && response.headers.has('transfer-encoding'))) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`HTTP response body exceeds ${maxBytes} bytes`);
+      }
+    }
+  }
+  const reader = response.body && typeof response.body.getReader === 'function'
+    ? response.body.getReader()
+    : undefined;
+  if (!reader) {
+    const text = typeof response.text === 'function' ? await response.text() : '';
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw new Error(`HTTP response body exceeds ${maxBytes} bytes`);
+    }
+    return text;
+  }
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`HTTP response body exceeds ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+  if (chunks.length === 0) return '';
+  if (chunks.length === 1) return new TextDecoder().decode(chunks[0]!);
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(combined);
+}
+
 export async function readJsonBody(response: Response): Promise<unknown> {
-  const text = await response.text();
+  const maxBytes = response.ok ? MAX_TRANSPORT_JSON_BYTES : MAX_TRANSPORT_ERROR_BYTES;
+  const text = await readBoundedTransportText(response, maxBytes).catch(async () => {
+    await response.body?.cancel().catch(() => undefined);
+    return '';
+  });
   if (!text.trim()) return null;
   try {
     return JSON.parse(text) as unknown;
@@ -389,7 +457,22 @@ export async function readJsonBody(response: Response): Promise<unknown> {
  * is a protocol failure here, not a string typed as the caller's `T`.
  */
 async function readSuccessBody(response: Response, url: string, method: string): Promise<unknown> {
-  const text = await response.text();
+  let text: string;
+  try {
+    text = await readBoundedTransportText(response, MAX_TRANSPORT_JSON_BYTES);
+  } catch (cause) {
+    throw new GoodVibesError(
+      cause instanceof Error ? cause.message : `Failed to read response from ${url}`,
+      {
+        category: 'protocol',
+        source: 'transport',
+        recoverable: false,
+        url,
+        method,
+        cause,
+      },
+    );
+  }
   if (!text.trim()) return null;
   try {
     return JSON.parse(text) as unknown;
@@ -421,7 +504,7 @@ export async function requestJsonRaw<T>(
 ): Promise<T> {
   let response: Response;
   try {
-    response = await fetchImpl(url, init);
+    response = await fetchImpl(url, { ...init, redirect: init.redirect ?? 'manual' });
   } catch (error) {
     throw createNetworkTransportError(error, url, init.method ?? 'GET');
   }
@@ -577,6 +660,7 @@ export function createHttpJsonTransport(options: HttpJsonTransportOptions): Http
         const init: RequestInit = {
           method: c.method,
           credentials: 'include',
+          redirect: 'manual',
           ...(c.signal !== undefined ? { signal: c.signal } : {}),
           headers: c.headers,
           ...(c.body !== undefined ? { body: JSON.stringify(c.body) } : {}),
@@ -609,7 +693,7 @@ export function createHttpJsonTransport(options: HttpJsonTransportOptions): Http
           if (ctx.parsedBody !== undefined) {
             result = ctx.parsedBody as T;
           } else if (ctx.response) {
-            result = await ctx.response.json() as T;
+            result = await readSuccessBody(ctx.response, url, method) as T;
           } else {
             throw new GoodVibesError('HTTP middleware chain completed without producing a response.', {
               category: 'protocol',
@@ -740,7 +824,7 @@ export function createHttpJsonTransport(options: HttpJsonTransportOptions): Http
     const signal = init.signal ?? undefined;
     const ctx: TransportContext = { method, url, headers, body: undefined, options: { ...(signal ? { signal } : {}) }, signal };
     const innerFetch = async (c: TransportContext): Promise<void> => {
-      c.response = await fetchImpl(c.url, { ...init, method: c.method, headers: c.headers, ...(c.signal ? { signal: c.signal } : {}) });
+      c.response = await fetchImpl(c.url, { ...init, redirect: init.redirect ?? 'manual', method: c.method, headers: c.headers, ...(c.signal ? { signal: c.signal } : {}) });
     };
     if (middlewareChain.length === 0) {
       await innerFetch(ctx);

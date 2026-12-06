@@ -11,7 +11,7 @@ All values are in milliseconds unless stated otherwise.
 | `DEFAULT_HTTP_RETRY_POLICY.baseDelayMs` | 250 | Base delay between retry attempts |
 | `DEFAULT_HTTP_RETRY_POLICY.maxDelayMs` | 2 000 | Backoff cap per retry |
 | `DEFAULT_HTTP_RETRY_POLICY.backoffFactor` | 2 | Exponential multiplier |
-| `DEFAULT_HTTP_RETRY_POLICY.retryOnStatuses` | `[408, 429, 500, 502, 503, 504]` | HTTP statuses eligible for retry |
+| `DEFAULT_HTTP_RETRY_POLICY.retryOnStatuses` | `[408, 429, 500, 502, 503, 504, 529]` | HTTP statuses eligible for retry |
 | `DEFAULT_HTTP_RETRY_POLICY.retryOnMethods` | `['GET', 'HEAD', 'OPTIONS']` | Safe methods only |
 | `DEFAULT_HTTP_RETRY_POLICY.retryOnNetworkError` | `true` | Network-level failures are retried |
 | Request timeout | None (platform fetch default) | Use `AbortSignal` with timeout on the call site |
@@ -141,7 +141,7 @@ See [Voice and streaming TTS](./voice.md) for the provider-agnostic streaming ro
 | `reconnect.maxDelayMs` | 30 000 (inherited from SSE policy) | |
 | `reconnect.backoffFactor` | 2 | |
 
-**Rationale:** Matches SSE for a symmetric schedule. Finite cap prevents infinite auth-failure loops.
+**Rationale:** Matches SSE for a symmetric schedule. Immediate termination on HTTP 401/403 (a refused or revoked credential) prevents auth-failure loops rather than relying on a finite attempt cap.
 
 ## Auth (`@goodvibes/engine/platform/auth`)
 
@@ -157,7 +157,7 @@ There is no separate auth-specific timeout; callers should pass an `AbortSignal`
 
 | Constant | Default | Notes |
 |----------|---------|-------|
-| `DEFAULT_SESSION_TTL_MS` | `3 600 000` (1 hour) | Session tokens expire after 1 hour of creation; expired sessions are rejected and pruned on access |
+| `OPERATOR_SESSION_TTL_MS` | `43 200 000` (12 hours) | Sliding inactivity expiry: sessions expire after 12 hours without use, and authenticated use extends `expiresAt` by 12 hours at most once per minute; expired sessions are rejected and pruned on access |
 
 **Source:** `packages/engine/platform/src/platform/security/user-auth.ts`. Not a public configurable and not a daemon config key. A daemon embedding can override it only by passing `sessionTtlMs` when constructing the user-auth manager.
 

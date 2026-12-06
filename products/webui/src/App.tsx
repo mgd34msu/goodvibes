@@ -1,5 +1,5 @@
 import { Plug, TriangleAlert } from 'lucide-react';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useReducer, useState, useSyncExternalStore } from 'react';
 import AppShell from './components/shell/AppShell';
 import { ModeChip } from './components/shell/ModeChip';
 import { UpdateReload } from './components/shell/UpdateReload';
@@ -28,7 +28,9 @@ import { RelayOverflowBanner } from './components/status/RelayOverflowBanner';
 import { WakeBanner } from './components/voice/WakeBanner';
 import { useWakeHost } from './lib/voice/useWake';
 import { DaemonReceipts } from './components/status/DaemonReceipts';
-import { getCurrentAuth, hasSignInSync, client as platformClient } from './lib/goodvibes';
+import { getCurrentAuth, hasSignInSync, client as platformClient, setChatCallProject } from './lib/goodvibes';
+import { currentIdentityKey, getClientLifetime, isClientLifetimeCurrent, isRouteAndLifetimeCurrent, subscribeClientLifetime } from './lib/client-lifetime';
+import { getActiveRoute, subscribeActiveRoute, type ConnectionRoute } from './lib/relay-connection';
 import { useSignOut } from './hooks/useSignOut';
 import { queryKeys } from './lib/queries';
 import { hostedSessionsFromListResult } from './lib/hosted-sessions';
@@ -106,9 +108,22 @@ export default function App() {
   // operator confirms (relayOffer below), and a malformed code surfaces as a banner on
   // the signed-out gate.
   const relayPairing = useRelayPairingHandoff();
+  // Active transport route: switching direct <-> relay changes which daemon/credential
+  // answers requests without bumping ClientLifetime, so auth and authenticated queries
+  // must revalidate cleanly for the active route and never reuse the old route's cache.
+  const route = useSyncExternalStore(subscribeActiveRoute, getActiveRoute, getActiveRoute);
+  const [syncedRoute, setSyncedRoute] = useState<ConnectionRoute>(route);
+  const routeReady = syncedRoute === route;
+  const hasToken = hasSignInSync();
   const auth = useQuery({
     queryKey: queryKeys.auth,
-    queryFn: getCurrentAuth,
+    queryFn: async () => {
+      const fetchRoute = getActiveRoute();
+      const snapshot = await getCurrentAuth();
+      if (getActiveRoute() !== fetchRoute) throw new DOMException('Connection route changed', 'AbortError');
+      return snapshot;
+    },
+    enabled: hasToken && routeReady,
     retry: false,
     // Auto-recovery: while the daemon is unreachable, keep re-probing so the shell
     // reveals itself the moment the daemon answers again. A 401 (genuinely signed out)
@@ -119,30 +134,31 @@ export default function App() {
       ? 5_000 : sessionEndRereadDelay(query.state.data)),
     refetchIntervalInBackground: true,
   });
+  const isSignedIn = hasToken && routeReady && auth.isSuccess;
   // D-WEBUI-3: auth.current only re-probes once it has ALREADY errored (see
   // refetchInterval above), while healthy it never re-runs on its own, so a daemon
   // death during an idle session would otherwise surface nothing until the user does
   // something that happens to trigger a query. Health (useDaemonHealth) watches the live
   // event stream and probes the daemon whenever that stream is down, so it is the signal
   // that catches an outage while auth.current is sitting on stale "everything is fine" data.
-  const health = useDaemonHealth();
+  const health = useDaemonHealth(routeReady, routeReady && hasToken);
   // Wake-word detection, mounted at the shell rather than in a view: it holds a
   // microphone for as long as the user has it on, so its lifetime cannot be a view's
   // lifetime. This resolves voice.wake.* for this surface and applies it; while
-  // voice.wake.surfaces.webui is off (the default) it loads no model and calls no
-  // getUserMedia, so no permission prompt appears. The transcript sink is registered
-  // separately by the view that owns a composer (ChatView).
-  useWakeHost();
+  // voice.wake.surfaces.webui is off (the default) or signed out it loads no model
+  // and calls no getUserMedia, and stops the microphone immediately upon 401 expiry.
+  // The transcript sink is registered separately by the view that owns a composer (ChatView).
+  useWakeHost(isSignedIn);
   // Live invalidation, session lifecycle and approval updates: one subscriber on the
   // tab's shared event stream (lib/event-stream.ts), opened only once signed in (opening
   // it signed-out just 401s) and re-subscribed on every auth transition. The message is
   // the stream's own while it is paused or stopped, else null.
-  const realtimeError = useRealtimeInvalidation(auth.isSuccess);
+  const realtimeError = useRealtimeInvalidation(isSignedIn);
   const liveUpdates = useEventStreamState('app');
   // Push self-heal: on every rising edge into connected+signed-in (first open, or a
   // reconnect after an outage), compare this browser's live push subscription against
   // the daemon's own record and heal any drift in place. See usePushSubscriptionReconcile.
-  usePushSubscriptionReconcile(health.connection === 'connected' && auth.isSuccess);
+  usePushSubscriptionReconcile(health.connection === 'connected' && isSignedIn);
   // The fleet subscription rides the SAME multiplexed stream as the invalidation
   // hook above; realtimeError == null means that stream is live, so fleet events are
   // flowing and the poll can recede to a safety cadence (FleetView reads this to gate
@@ -158,18 +174,18 @@ export default function App() {
   const fleetSnapshot = useQuery({
     queryKey: queryKeys.fleet,
     queryFn: () => platformClient.operator.fleet.snapshot(),
-    enabled: auth.isSuccess,
+    enabled: isSignedIn,
     refetchInterval: fleetSubscriptionActive ? 60_000 : 15_000,
   });
   // The badge and the account menu's "running" are the work board's counts (lib/needs-you.ts):
   // the asks waiting for you (approvals and open inbox items), ready best-of-N groups, the
   // fleet and runtime tasks. Every read shares the Work page's cache keys, so opening the
   // page re-uses them rather than adding more.
-  const { asks: openAskList } = useOpenAsks(auth.isSuccess);
+  const { asks: openAskList } = useOpenAsks(isSignedIn);
   const attemptGroupList = useQuery({
     queryKey: queryKeys.fleetAttempts,
     queryFn: () => platformClient.operator.fleet.attempts.list(),
-    enabled: auth.isSuccess,
+    enabled: isSignedIn,
     refetchInterval: fleetSubscriptionActive ? 60_000 : 15_000,
     retry: false,
   });
@@ -177,7 +193,7 @@ export default function App() {
   const taskList = useQuery({
     queryKey: queryKeys.tasks,
     queryFn: () => platformClient.operator.tasks.list(),
-    enabled: auth.isSuccess,
+    enabled: isSignedIn,
     retry: 0,
   });
   // Daemon-hosted sessions: the same key, request and cadence Work's list reads (Work shows finished
@@ -185,7 +201,7 @@ export default function App() {
   const hostedList = useQuery({
     queryKey: queryKeys.hostedSessions(true),
     queryFn: () => platformClient.operator.sessions.hosted.list({ includeTerminated: true }),
-    enabled: auth.isSuccess,
+    enabled: isSignedIn,
     refetchInterval: liveUpdates.status === 'live' ? 60_000 : 15_000,
     retry: false,
   });
@@ -207,47 +223,90 @@ export default function App() {
     queryFn: () => platformClient.chat.sessions.list({ limit: 100 }),
     // The sidebar's "Recent" list shows in every view, so the list loads whenever
     // signed in (it used to load only on the chat view).
-    enabled: auth.isSuccess,
+    enabled: isSignedIn,
   });
 
   // Older chats: the list above is the newest page; "Show older chats" reads the page
   // after it with the daemon's cursor, one request per press and none otherwise, so
-  // every chat stays reachable from the sidebar however many there are.
+  // every chat stays reachable from the sidebar however many there are. Scoped to the
+  // current client lifetime + identity so switching accounts or signing out never leaks
+  // prior-account pages or lets a stale in-flight response populate the next account.
+  const emptyOlderChats = useMemo(
+    () => ({ owner: '', started: false, sessions: [] as readonly unknown[], cursor: '', loading: false, failed: false }),
+    [],
+  );
   const [olderChats, setOlderChats] = useState<{
+    readonly owner: string;
     readonly started: boolean;
     readonly sessions: readonly unknown[];
     readonly cursor: string;
     readonly loading: boolean;
     readonly failed: boolean;
-  }>({ started: false, sessions: [], cursor: '', loading: false, failed: false });
+  }>(emptyOlderChats);
+  const [lifetimeOwner, setLifetimeOwner] = useState(() => `${getClientLifetime().revision}:${currentIdentityKey()}`);
+  useEffect(() => subscribeClientLifetime(() => {
+    setLifetimeOwner(`${getClientLifetime().revision}:${currentIdentityKey()}`);
+    setOlderChats(emptyOlderChats);
+  }), [emptyOlderChats]);
+  useEffect(() => {
+    if (syncedRoute === route) return;
+    // Purge every query except the unauthenticated liveness probe (`['daemon-health', 'probe']`),
+    // so authenticated queries including `['daemon-health', 'model']` never persist across routes.
+    const nonProbe = (query: { readonly queryKey: readonly unknown[] }) =>
+      !(query.queryKey[0] === 'daemon-health' && query.queryKey[1] === 'probe');
+    void queryClient.cancelQueries({ predicate: nonProbe });
+    queryClient.removeQueries({ predicate: nonProbe });
+    setChatCallProject(undefined);
+    dispatchChatSessions({ type: 'storage-reloaded', stored: readStoredCompanionSessions() });
+    setOlderChats(emptyOlderChats);
+    setSyncedRoute(route);
+  }, [route, syncedRoute, queryClient, emptyOlderChats]);
+  const currentOlderOwner = isSignedIn ? `${route}:${lifetimeOwner}` : '';
+  useEffect(() => {
+    setOlderChats((current) => (current.owner === currentOlderOwner ? current : emptyOlderChats));
+  }, [currentOlderOwner, emptyOlderChats]);
+  const activeOlderChats = olderChats.owner === currentOlderOwner ? olderChats : emptyOlderChats;
   const firstPageCursor = typeof asRecord(chatSessions.data).nextCursor === 'string' ? asRecord(chatSessions.data).nextCursor as string : '';
-  const olderCursor = olderChats.started ? olderChats.cursor : firstPageCursor;
+  const olderCursor = activeOlderChats.started ? activeOlderChats.cursor : firstPageCursor;
   const showOlderChats = useCallback(() => {
-    if (!olderCursor || olderChats.loading) return;
-    setOlderChats((current) => ({ ...current, loading: true, failed: false }));
+    if (!olderCursor || activeOlderChats.loading || !currentOlderOwner) return;
+    const lifetime = getClientLifetime();
+    const startRoute = getActiveRoute();
+    const owner = currentOlderOwner;
+    setOlderChats((current) => (
+      current.owner === owner
+        ? { ...current, loading: true, failed: false }
+        : { owner, started: false, sessions: [], cursor: '', loading: true, failed: false }
+    ));
     // `cursor` is on the method's schema; the generated input type gains it when the contract is regenerated.
     const input: OperatorMethodInput<'companion.chat.sessions.list'> & { readonly cursor: string } = { limit: 100, cursor: olderCursor };
     platformClient.chat.sessions.list(input).then((page) => {
+      if (!isClientLifetimeCurrent(lifetime) || getActiveRoute() !== startRoute) return;
       const next = asRecord(page).nextCursor;
-      setOlderChats((current) => ({
-        started: true,
-        sessions: [...current.sessions, ...companionSessionsFromListResponse(page)],
-        cursor: typeof next === 'string' ? next : '',
-        loading: false,
-        failed: false,
-      }));
+      setOlderChats((current) => {
+        const base = current.owner === owner ? current.sessions : [];
+        return {
+          owner,
+          started: true,
+          sessions: [...base, ...companionSessionsFromListResponse(page)],
+          cursor: typeof next === 'string' ? next : '',
+          loading: false,
+          failed: false,
+        };
+      });
     }, () => {
-      setOlderChats((current) => ({ ...current, loading: false, failed: true }));
+      if (!isClientLifetimeCurrent(lifetime) || getActiveRoute() !== startRoute) return;
+      setOlderChats((current) => (current.owner === owner ? { ...current, loading: false, failed: true } : current));
     });
-  }, [olderCursor, olderChats.loading]);
+  }, [olderCursor, activeOlderChats.loading, currentOlderOwner]);
 
   const fetchedChatSessions = useMemo(() => {
     const newest = companionSessionsFromListResponse(chatSessions.data);
-    if (olderChats.sessions.length === 0) return newest;
+    if (!isSignedIn || activeOlderChats.sessions.length === 0) return newest;
     // A chat updated since its older page was read is in the newest page now: listed once, there.
     const listed = new Set(newest.map((session) => bestId(session)));
-    return [...newest, ...olderChats.sessions.filter((session) => !listed.has(bestId(session)))];
-  }, [chatSessions.data, olderChats.sessions]);
+    return [...newest, ...activeOlderChats.sessions.filter((session) => !listed.has(bestId(session)))];
+  }, [isSignedIn, chatSessions.data, activeOlderChats.sessions]);
   const chatSessionItems = useMemo(
     () => selectVisibleSessions(chatSessionsState, {
       serverSessions: fetchedChatSessions,
@@ -280,39 +339,60 @@ export default function App() {
   // rather than a false "Deleted".
   const deleteChat = useMutation({
     mutationFn: async (sessionId: string) => {
+      const startLifetime = getClientLifetime();
+      const startRoute = getActiveRoute();
+      const assertSameConnection = () => {
+        if (!isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
+          throw new DOMException('Connection changed while deleting chat', 'AbortError');
+        }
+      };
+      assertSameConnection();
       try {
         await platformClient.chat.sessions.close(sessionId);
       } catch (error) {
+        assertSameConnection();
         if (!isMethodUnavailableError(error) && !isSessionNotFoundError(error)) throw error;
       }
+      assertSameConnection();
       try {
         await platformClient.chat.sessions.delete(sessionId);
       } catch (error) {
+        assertSameConnection();
         if (!isSessionNotFoundError(error)) throw error;
       }
-      // Proof of gone is a read of this one session: 404 means the record left disk; an
-      // answer means it is still there (an older daemon only closes on delete).
+      assertSameConnection();
+      // Proof of gone is a read of this one session on the same connection: 404 means the
+      // record left disk; an answer means it is still there (an older daemon only closes on delete).
       try {
         await platformClient.chat.sessions.get(sessionId);
       } catch (error) {
+        assertSameConnection();
         if (isSessionNotFoundError(error)) return;
         throw error;
       }
+      assertSameConnection();
       throw Object.assign(
         new Error('Delete did not complete, the record still exists'),
         { code: 'DELETE_INCOMPLETE' },
       );
     },
     onMutate: async (sessionId) => {
+      const startLifetime = getClientLifetime();
+      const startRoute = getActiveRoute();
       await queryClient.cancelQueries({ queryKey: ['companion-chat', 'sessions'] });
+      if (!isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
+        return { lifetime: startLifetime, route: startRoute };
+      }
       const nextSessionId = selectNextSessionId(chatSessionItems, sessionId);
       dispatchChatSessions({ type: 'session-delete-requested', sessionId });
       if (activeChatSessionId === sessionId) {
         setSession(nextSessionId, { replace: true });
         setDraftChatRequested(!nextSessionId);
       }
+      return { lifetime: startLifetime, route: startRoute };
     },
-    onError: (error, sessionId) => {
+    onError: (error, sessionId, context) => {
+      if (context && !isRouteAndLifetimeCurrent(context.lifetime, context.route)) return;
       // A 404 here means the target is already gone (e.g. a double-delete race),
       // the outcome the user wanted is already true, so leave it hidden. Every OTHER
       // failure, including DELETE_INCOMPLETE from the proof-of-gone reconcile above,
@@ -323,7 +403,8 @@ export default function App() {
       if (isSessionNotFoundError(error)) return;
       dispatchChatSessions({ type: 'session-delete-failed', sessionId });
     },
-    onSettled: async () => {
+    onSettled: async (_data, _error, _sessionId, context) => {
+      if (context && !isRouteAndLifetimeCurrent(context.lifetime, context.route)) return;
       await queryClient.invalidateQueries({ queryKey: ['companion-chat', 'sessions'] });
     },
   });
@@ -357,18 +438,29 @@ export default function App() {
     if (draftChatRequested && activeChatSessionId) setDraftChatRequested(false);
   }, [draftChatRequested, activeChatSessionId]);
 
-  useEffect(() => {
-    if (sessionRestored) writeStoredActiveCompanionSessionId(activeChatSessionId);
-  }, [activeChatSessionId, sessionRestored]);
+  const activeChatLookup = useQuery({
+    queryKey: ['companion-chat', activeChatSessionId, 'lookup'],
+    queryFn: () => platformClient.chat.sessions.get(activeChatSessionId),
+    enabled: isSignedIn && sessionRestored && view === 'chat' && chatSessions.isSuccess && Boolean(activeChatSessionId)
+      && !activeChatListed && !activeChatRemoved,
+    retry: false,
+  });
 
   useEffect(() => {
+    if (!sessionRestored || !isSignedIn) return;
+    if (activeChatSessionId && !activeChatListed && !activeChatLookup.isSuccess) return;
+    writeStoredActiveCompanionSessionId(activeChatSessionId);
+  }, [activeChatSessionId, activeChatListed, activeChatLookup.isSuccess, isSignedIn, sessionRestored]);
+
+  useEffect(() => {
+    if (!isSignedIn) return;
     if (chatSessions.isSuccess || chatSessionItems.length) writeStoredCompanionSessions(chatSessionItems);
-  }, [chatSessionItems, chatSessions.isSuccess]);
+  }, [chatSessionItems, chatSessions.isSuccess, isSignedIn]);
 
   useEffect(() => {
-    if (!chatSessions.isSuccess) return;
+    if (!isSignedIn || !chatSessions.isSuccess) return;
     dispatchChatSessions({ type: 'server-sessions-synced', sessionIds: fetchedChatSessions.map(bestId) });
-  }, [chatSessions.isSuccess, fetchedChatSessions]);
+  }, [chatSessions.isSuccess, fetchedChatSessions, isSignedIn]);
 
   const handleMissingChatSession = useCallback((sessionId: string) => {
     dispatchChatSessions({ type: 'session-reported-missing', sessionId });
@@ -383,13 +475,6 @@ export default function App() {
     void queryClient.invalidateQueries({ queryKey: ['companion-chat', 'sessions'] });
   }, [activeChatSessionId, chatSessionItems, chatSessions.isSuccess, queryClient, setSession]);
 
-  const activeChatLookup = useQuery({
-    queryKey: ['companion-chat', activeChatSessionId, 'lookup'],
-    queryFn: () => platformClient.chat.sessions.get(activeChatSessionId),
-    enabled: sessionRestored && view === 'chat' && chatSessions.isSuccess && Boolean(activeChatSessionId)
-      && !activeChatListed && !activeChatRemoved,
-    retry: false,
-  });
   useEffect(() => {
     if (activeChatLookup.data) dispatchChatSessions({ type: 'session-opened-by-id', session: activeChatLookup.data });
   }, [activeChatLookup.data]);
@@ -495,7 +580,7 @@ export default function App() {
   const ownerName = useQuery({
     queryKey: queryKeys.ownerProfileField('identity.name'),
     queryFn: () => platformClient.operator.profile.get('identity.name'),
-    enabled: auth.isSuccess && !signedInName && ownerDevice,
+    enabled: isSignedIn && !signedInName && ownerDevice,
     staleTime: Infinity,
     retry: false,
   });
@@ -570,8 +655,7 @@ export default function App() {
   // instead of the shell. On first load with a stored token, show a neutral splash while
   // it validates; with NO stored token, show the gate immediately (no white-screen, and
   // no working-looking-but-401ing shell).
-  const authPending = auth.isPending;
-  const hasToken = hasSignInSync();
+  const authPending = !routeReady || auth.isPending;
   // A genuine 401 (not a network failure) is the ONLY thing that means "signed out",
   // this classification must win over everything else below, including a health-poll
   // outage that happens to be in flight at the same moment: a bad token always routes
@@ -579,8 +663,8 @@ export default function App() {
   // The read of who is signed in is one of three answers: a principal, absent
   // (the daemon said this token is not signed in), or failed (no answer: the
   // network, status 0, or a server fault). Only absent signs out.
-  const authReadFailed = auth.isError && (isDaemonUnreachableError(auth.error) || isServerFaultError(auth.error));
-  const authIsUnauthorized = auth.isError && !authReadFailed;
+  const authReadFailed = routeReady && auth.isError && (isDaemonUnreachableError(auth.error) || isServerFaultError(auth.error));
+  const authIsUnauthorized = routeReady && auth.isError && !authReadFailed;
   // D-WEBUI-3: the daemon is "unreachable" either because auth.current itself just
   // failed with a network error, OR because health has declared the connection 'down'
   // (the event stream dropped and the probes since have failed), the latter is what catches
@@ -600,7 +684,7 @@ export default function App() {
   // full authenticated shell (401 banners and all) before the query re-settled; a
   // missing token is knowable synchronously, so show the gate immediately.
   const signedOut = !hasToken || authIsUnauthorized;
-  const showSplash = hasToken && authPending && !auth.isError;
+  const showSplash = hasToken && authPending && !authIsUnauthorized && !authReadFailed;
 
   // The daemon-unreachable gate promises the operator will "pick up where it left
   // off" once the daemon comes back, that's only true if the workspace underneath
@@ -613,7 +697,7 @@ export default function App() {
   // auth flow below takes over (success → shell; failure → gate with pairing.error).
   if (pairing.status === 'pending') {
     return (
-      <AppShell view={view} onNavigate={handleNavigate} onOpenSettings={openSettings}>
+      <AppShell view={view} onNavigate={handleNavigate} onOpenSettings={openSettings} signedIn={false}>
         <div className="app-splash" role="status" aria-live="polite">
           <img className="app-splash__mark" src="/goodvibes-icon.png" alt="" aria-hidden="true" />
           <span>Pairing this device…</span>
@@ -628,7 +712,7 @@ export default function App() {
 
   if (signedOut) {
     return (
-      <AppShell view={view} onNavigate={handleNavigate} onOpenSettings={openSettings}>
+      <AppShell view={view} onNavigate={handleNavigate} onOpenSettings={openSettings} signedIn={false}>
         {relayOffer}
         {signOutProblem !== null && (
           <div className="banner warning" role="alert">
@@ -650,7 +734,7 @@ export default function App() {
 
   if (showSplash) {
     return (
-      <AppShell view={view} onNavigate={handleNavigate} onOpenSettings={openSettings}>
+      <AppShell view={view} onNavigate={handleNavigate} onOpenSettings={openSettings} signedIn={false}>
         <div className="app-splash" role="status" aria-live="polite">
           <img className="app-splash__mark" src="/goodvibes-icon.png" alt="" aria-hidden="true" />
           <span>Signing in…</span>
@@ -660,7 +744,7 @@ export default function App() {
   }
 
   return (
-    <AppShell view={view} onNavigate={handleNavigate} onOpenSettings={openSettings}>
+    <AppShell view={view} onNavigate={handleNavigate} onOpenSettings={openSettings} signedIn={isSignedIn}>
     <div className="app-shell-root">
     <StepUpHost />
     {confirmDialog.element}
@@ -705,7 +789,7 @@ export default function App() {
       activeChatId={activeChatSessionId}
       draftChat={draftChatRequested || !activeChatSessionId}
       recentChats={recentChats}
-      olderChats={olderCursor ? { loading: olderChats.loading, failed: olderChats.failed, onShow: showOlderChats } : undefined}
+      olderChats={olderCursor ? { loading: activeOlderChats.loading, failed: activeOlderChats.failed, onShow: showOlderChats } : undefined}
       deletingChatId={deleteChat.isPending ? (deleteChat.variables ?? null) : null}
       workAttention={fleetAttentionCount}
       runningNow={runningWork}
@@ -742,7 +826,7 @@ export default function App() {
               Renders nothing for 'statusline' (the header's WakeChip owns that) or 'off'. */}
           <WakeBanner />
           {/* Undelivered daemon receipts, read on connect and acknowledged once shown (see DaemonReceipts). */}
-          <DaemonReceipts connected={health.connection === 'connected'} signedIn={auth.isSuccess} />
+          <DaemonReceipts connected={health.connection === 'connected'} signedIn={isSignedIn} />
           {health.daemonCompatibility?.notice && (
             <div className="banner warning" role="status">
               <TriangleAlert size={16} aria-hidden="true" />

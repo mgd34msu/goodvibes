@@ -16,6 +16,57 @@
 import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, readlinkSync } from 'node:fs';
 
+/** Default characters of one stream held in memory; the rest is dropped and the result says so. */
+const DEFAULT_MAX_CAPTURE_CHARS = 4_000_000;
+
+export interface CaptureSink {
+  text: string;
+  dropped: boolean;
+}
+
+export interface CappedSink extends CaptureSink {
+  /** Monotonic count of characters appended, even after `text` hits its cap. */
+  totalChars: number;
+  /** Bounded rolling tail of the most recent characters appended. */
+  readonly tail: string;
+  append(chunk: string): void;
+}
+
+export function appendCapped(sink: CaptureSink, chunk: string, maxChars: number = DEFAULT_MAX_CAPTURE_CHARS): void {
+  const room = maxChars - sink.text.length;
+  if (room <= 0) { sink.dropped = true; return; }
+  if (chunk.length > room) { sink.text += chunk.slice(0, room); sink.dropped = true; return; }
+  sink.text += chunk;
+}
+
+export function createCappedSink(maxChars: number = DEFAULT_MAX_CAPTURE_CHARS, tailWindowChars = 8_000): CappedSink {
+  const sink: CaptureSink = { text: '', dropped: false };
+  let totalChars = 0;
+  let tail = '';
+  return {
+    get text() { return sink.text; },
+    set text(value: string) { sink.text = value; },
+    get dropped() { return sink.dropped; },
+    set dropped(value: boolean) { sink.dropped = value; },
+    get totalChars() { return totalChars; },
+    set totalChars(value: number) { totalChars = value; },
+    get tail() { return tail; },
+    append(chunk: string): void {
+      if (chunk.length === 0) return;
+      totalChars += chunk.length;
+      appendCapped(sink, chunk, maxChars);
+      if (tailWindowChars > 0) {
+        if (chunk.length >= tailWindowChars) {
+          tail = chunk.slice(-tailWindowChars);
+        } else {
+          const combined = tail + chunk;
+          tail = combined.length > tailWindowChars ? combined.slice(-tailWindowChars) : combined;
+        }
+      }
+    },
+  };
+}
+
 /** A mark no command prints by chance. */
 export function newEndMark(): string {
   return `__GOODVIBES_EXEC_END_${randomUUID().replaceAll('-', '')}__`;
@@ -72,22 +123,47 @@ export async function readToEndMark(
   stream: ReadableStream<Uint8Array>,
   mark: EndMarkReader,
   append: (text: string) => void,
+  signal?: AbortSignal,
 ): Promise<() => void> {
   const decoder = new TextDecoder();
   const reader = stream.getReader();
-  for (;;) {
-    let chunk: Awaited<ReturnType<typeof reader.read>>;
-    try { chunk = await reader.read(); } catch (error) { reader.releaseLock(); throw error; }
-    if (chunk.done) {
-      const tail = mark.take(decoder.decode()) + mark.flush();
-      if (tail) append(tail);
-      reader.releaseLock();
-      return () => {};
-    }
-    const text = mark.take(decoder.decode(chunk.value, { stream: true }));
-    if (text) append(text);
+  let released = false;
+  const release = (): void => {
+    if (released) return;
+    released = true;
     // Not awaited: a pipe another process still holds never completes a cancel.
-    if (mark.found) return () => { void reader.cancel().catch(() => {}); };
+    void reader.cancel().catch(() => {});
+  };
+  const onAbort = (): void => { release(); };
+  if (signal) {
+    if (signal.aborted) {
+      release();
+      return release;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    for (;;) {
+      let chunk: Awaited<ReturnType<typeof reader.read>>;
+      try { chunk = await reader.read(); } catch (error) {
+        if (released) return release;
+        released = true;
+        try { reader.releaseLock(); } catch { /* already released */ }
+        throw error;
+      }
+      if (chunk.done) {
+        const tail = mark.take(decoder.decode()) + mark.flush();
+        if (tail) append(tail);
+        released = true;
+        try { reader.releaseLock(); } catch { /* already released */ }
+        return () => {};
+      }
+      const text = mark.take(decoder.decode(chunk.value, { stream: true }));
+      if (text) append(text);
+      if (mark.found) return release;
+    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
   }
 }
 

@@ -101,6 +101,10 @@ export async function unpairAgentHost(options: Pick<AgentDaemonVerbCallerOptions
 export async function pairAgentHostWithCode(options: AgentDaemonVerbCallerOptions, code: string, name = 'GoodVibes Agent', signal?: AbortSignal): Promise<AgentHostPairingResult> {
   const trimmed = code.trim();
   if (!/^gvp_[A-Za-z0-9_-]{16,}$/.test(trimmed)) return { status: 'cancelled', message: `That is not a sign-in code the daemon makes. In your signed-in web UI: Devices and network, Pair something, then "Show the sign-in code once"; type that code here. Nothing was changed.` };
+  const trimmedName = name.trim();
+  if (!trimmedName || name.length > 80 || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(name)) {
+    return { status: 'blocked', message: 'Use a nonempty device name of at most 80 characters without control characters. Nothing was sent.' };
+  }
   if (!resolveConnectedHostDialEnabled(options.configManager)) return { status: 'blocked', message: 'This Agent is set not to reach its daemon (daemon.connectedHost.enabled is false). Turn it on in settings, then pair again. Nothing was sent.' };
   const home = typeof options.homeDirectory === 'function' ? options.homeDirectory() : options.homeDirectory;
   const address = resolveConnectedHostAddress(options.configManager);
@@ -126,9 +130,9 @@ export async function pairAgentHostWithCode(options: AgentDaemonVerbCallerOption
   if (!isNativePairedPrincipal(auth)) return { status: 'blocked', host, message: 'The host took that code, but not as a device of yours. Make a new one in your signed-in web UI (Devices and network, Pair something), then pair again. Nothing was kept.' };
   const tokenId = auth.principalId.slice('pairing:'.length);
   const attemptId = randomUUID();
-  const begun = await beginAgentHostPairing(home, host, { attemptId, name, startedAt: Date.now() }, {}, () => !signal?.aborted);
+  const begun = await beginAgentHostPairing(home, host, { attemptId, name: trimmedName, startedAt: Date.now() }, {}, () => !signal?.aborted);
   if (begun.status !== 'begun') return begun.status === 'cancelled' ? cancelled() : begun.status === 'conflict' ? changed() : storeUnreadable(home, begun);
-  const complete = await completeAgentHostPairing(home, host, attemptId, { token: trimmed, tokenId, name, createdAt: Date.now() });
+  const complete = await completeAgentHostPairing(home, host, attemptId, { token: trimmed, tokenId, name: trimmedName, createdAt: Date.now() });
   if (complete.status !== 'paired') return unknown(host);
   return { status: 'paired', host, message: 'Paired as your own device, with the code your screen showed: this Agent has its own key for the host, and the host confirmed it. It runs your turns under your mode and answers questions other callers raised; its own risky acts are decided under your permission mode, as anyone\'s are.' };
 }

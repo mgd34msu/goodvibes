@@ -214,7 +214,7 @@ export function inferHomeGraphSourceType(
 }
 
 export function safeHomeGraphFilename(value: string): string {
-  return value.trim().toLowerCase().replace(/[^a-z0-9_.-]+/g, '-').replace(/^-+|-+$/g, '') || 'home-graph';
+  return value.trim().toLowerCase().replace(/[^a-z0-9_.-]+/g, '-').replace(/^-+|(?<!-)-+$/g, '') || 'home-graph';
 }
 
 export function renderAskAnswer(

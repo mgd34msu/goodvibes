@@ -17,6 +17,7 @@ import { closeSync, constants as fsConstants, existsSync, openSync, rmSync, writ
 import { tmpdir } from 'node:os';
 import { captureUpdateFileIo, createOwnedNativeUpdateFile, createUpdateDownloadDirectory, digestUpdateFile, retainNativeUpdateDirectory, observesUpdateFiles, realUpdateFileIo, releaseAbandonedUpdateClaim, updatePayloadBytes, UPDATE_CLAIM_SUFFIX, UPDATE_TRANSIENT_SLOT_SUFFIXES, type OwnedNativeUpdateFile, type NativeUpdateDirectoryOwner, type UpdateFileIo, type UpdatePayload } from './update-file-io.js';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { cancelResponseBody, readBoundedResponseBytes, readBoundedResponseText } from '../utils/bounded-response.js';
 import { runProcess } from '../utils/process-runner.js';
 import { formatReceiptTime } from '../daemon/receipts.js';
 import { compareSemanticVersions, parseSemanticVersion } from './semantic-version.js';
@@ -124,6 +125,7 @@ export async function resolveLatestReleaseTag(
     || !latest.pathname.endsWith('/releases/latest')) throw new Error('invalid releases/latest URL');
   return await withUpdateCancellation(options, async (signal) => {
     const response = await fetchImpl(releasesLatestUrl, { method: 'HEAD', redirect: 'manual', signal });
+    await cancelResponseBody(response);
     signal.throwIfAborted();
     const location = response.headers.get('location');
     if (![301, 302, 303, 307, 308].includes(response.status) || !location || response.url !== releasesLatestUrl) {
@@ -283,6 +285,7 @@ async function downloadToFile(
   } finally {
     closeSync(fd);
     if (!finished) await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
   signal.throwIfAborted();
   return { file, size, sha256: hash.digest('hex') };
@@ -786,8 +789,11 @@ export async function applyVerifiedUpdate(options: ApplyVerifiedUpdateOptions): 
     const manifestUrl = `${options.downloadBaseUrl}/${CHECKSUM_MANIFEST_NAME}`;
     const manifestResponse = await fetchCurrent(manifestUrl);
     signal.throwIfAborted();
-    if (!manifestResponse.ok) throw new Error(`download failed (${manifestResponse.status}) for ${manifestUrl}`);
-    const checksumText = await manifestResponse.text();
+    if (!manifestResponse.ok) {
+      await cancelResponseBody(manifestResponse);
+      throw new Error(`download failed (${manifestResponse.status}) for ${manifestUrl}`);
+    }
+    const checksumText = await readBoundedResponseText(manifestResponse, 2 * 1024 * 1024, 'release checksum manifest');
     assertDownloadCurrent();
     const checksums = parseChecksumFile(checksumText);
     signal.throwIfAborted();
@@ -809,7 +815,10 @@ export async function applyVerifiedUpdate(options: ApplyVerifiedUpdateOptions): 
       const url = `${options.downloadBaseUrl}/${target.assetName}`;
       const response = await fetchCurrent(url);
       signal.throwIfAborted();
-      if (!response.ok) throw new Error(`download failed (${response.status}) for ${url}`);
+      if (!response.ok) {
+        await cancelResponseBody(response);
+        throw new Error(`download failed (${response.status}) for ${url}`);
+      }
       const downloaded = await downloadToFile(response, join(downloads, `${verified.length}-${target.assetName}`), target.assetName, signal, options.onReceived);
       assertDownloadCurrent();
       signal.throwIfAborted();
@@ -840,8 +849,11 @@ export async function applyVerifiedUpdate(options: ApplyVerifiedUpdateOptions): 
       if (readerAsset !== undefined && readerPin !== undefined) {
         const response = await fetchCurrent(`${options.downloadBaseUrl}/${readerAsset}`);
         signal.throwIfAborted();
-        if (!response.ok) throw new Error('Native daemon reader artifact download failed');
-        const bytes = Buffer.from(await response.arrayBuffer()); signal.throwIfAborted();
+        if (!response.ok) {
+          await cancelResponseBody(response);
+          throw new Error('Native daemon reader artifact download failed');
+        }
+        const bytes = Buffer.from(await readBoundedResponseBytes(response, 4 * 1024 * 1024, 'daemon reader artifact')); signal.throwIfAborted();
         assertDownloadCurrent();
         verifyChecksum(readerAsset, sha256(bytes), readerPin);
         const candidate = parseDaemonCiArtifact(JSON.parse(bytes.toString('utf8')), target);

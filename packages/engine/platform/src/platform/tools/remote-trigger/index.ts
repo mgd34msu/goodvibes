@@ -1,5 +1,3 @@
-import { readFile } from 'node:fs/promises';
-import { isDeepStrictEqual } from 'node:util';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { Tool } from '../../types/tools.js';
 import { summarizeError } from '../../utils/error-display.js';
@@ -61,17 +59,6 @@ function ofProject(project: string | undefined, root: string | undefined): boole
   return typeof root === 'string' && root.trim() !== '' && projectIdentityOf(root.trim()) === project;
 }
 
-/** The runner contract an artifact file (an absolute path) carries, or undefined when the file does not hold one. */
-async function contractInFile(path: string): Promise<{ runnerId: string } & Record<string, unknown> | undefined> {
-  try {
-    const parsed: unknown = JSON.parse(await readFile(path, 'utf-8'));
-    const contract = (parsed as { runnerContract?: Record<string, unknown> } | null)?.runnerContract;
-    return typeof contract?.runnerId === 'string' ? { ...contract, runnerId: contract.runnerId } : undefined;
-  } catch {
-    return undefined; // importArtifact reports unreadable or malformed files with its own message
-  }
-}
-
 export function createRemoteTool(registry: RemoteRunnerRegistry, options: RemoteToolOptions = {}): Tool {
   // The project this registry's turns are held to, read once: its runners and results only.
   const project = options.onlyProject !== undefined && options.onlyProject.trim() !== '' ? projectIdentityOf(options.onlyProject.trim()) : undefined;
@@ -99,7 +86,8 @@ export function createRemoteTool(registry: RemoteRunnerRegistry, options: Remote
         if (!input.poolId) return { success: false, error: 'create-pool requires poolId.' };
         const known = registry.getPool(input.poolId);
         if (known) {
-          return { success: false, error: `Pool ${input.poolId} already exists (label "${known.label}", ${known.runnerIds.length} runner(s)). Nothing was changed. Use assign to add runners to it.` };
+          const visible = poolHere(known);
+          return { success: false, error: `Pool ${input.poolId} already exists (label "${visible.label}", ${visible.runnerIds.length} runner(s)). Nothing was changed. Use assign to add runners to it.` };
         }
         const pool = registry.createPool({ id: input.poolId, label: input.label });
         return { success: true, output: JSON.stringify(pool) };
@@ -132,7 +120,7 @@ export function createRemoteTool(registry: RemoteRunnerRegistry, options: Remote
         if (!pool) return { success: false, error: `Pool ${input.poolId} is full (maxRunners ${target.maxRunners ?? 'unset'}); ${input.runnerId} was not assigned. Unassign a runner first or use another pool.` };
         // A runner is in one pool at a time: movedFrom names the pool it left.
         const movedFrom = previousPoolId !== undefined && previousPoolId !== input.poolId ? previousPoolId : undefined;
-        return { success: true, output: JSON.stringify({ pool, ...(movedFrom !== undefined ? { movedFrom } : {}) }) };
+        return { success: true, output: JSON.stringify({ pool: poolHere(pool), ...(movedFrom !== undefined ? { movedFrom } : {}) }) };
       }
 
       if (input.mode === 'unassign') {
@@ -140,7 +128,7 @@ export function createRemoteTool(registry: RemoteRunnerRegistry, options: Remote
         if (!runnerHere(input.runnerId)) return { success: false, error: `Unknown runner: ${input.runnerId}. Nothing was changed. Use mode=contracts to see the runners of this project.` };
         const pool = registry.removeRunnerFromPool(input.poolId, input.runnerId);
         if (!pool) return { success: false, error: `Unknown pool: ${input.poolId}` };
-        return { success: true, output: JSON.stringify(pool) };
+        return { success: true, output: JSON.stringify(poolHere(pool)) };
       }
 
       if (input.mode === 'contracts') {
@@ -188,15 +176,13 @@ export function createRemoteTool(registry: RemoteRunnerRegistry, options: Remote
             return { success: false, error: `import-artifact reads only files inside the project (${resolve(options.importRoot)}); ${artifactPath} is outside it. Nothing was imported.` };
           }
         }
-        // An import installs the file's runner contract, so it may add a runner but never replace one that is registered.
-        const incoming = await contractInFile(artifactPath);
-        const current = incoming ? registry.listContracts().find((contract) => contract.runnerId === incoming.runnerId) : undefined;
-        // Compared as JSON so optional fields the registry leaves undefined match a file that omits them.
-        if (incoming && current && !isDeepStrictEqual(JSON.parse(JSON.stringify(current)), JSON.parse(JSON.stringify(incoming)))) {
-          return { success: false, error: `Runner ${incoming.runnerId} already has a contract, and the file carries a different one (trust class ${current.trustClass}, workspace, transport, template or pool may differ). Nothing was imported; a registered contract is not replaced by a file.` };
-        }
         try {
-          const artifact = await registry.importArtifact(artifactPath);
+          // Single-read validation + import inside registry.importArtifact avoids TOCTOU
+          // and enforces project scoping + no-contract-replacement atomically.
+          const artifact = await registry.importArtifact(artifactPath, {
+            ...(options.onlyProject !== undefined ? { onlyProject: options.onlyProject } : {}),
+            forbidContractReplacement: true,
+          });
           return { success: true, output: JSON.stringify(artifact) };
         } catch (error) {
           return { success: false, error: summarizeError(error) };

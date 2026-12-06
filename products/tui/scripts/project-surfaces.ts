@@ -4,8 +4,8 @@ import { isPinnedWorkspaceVersion } from '@goodvibes/engine/toolchain';
 import { getPeerContract } from '@goodvibes/engine/platform/contracts';
 import { GatewayMethodCatalog, buildOperatorContract } from '@goodvibes/engine/platform/platform/control-plane';
 import { getKnowledgeGraphqlSchemaText, renderKnowledgeSchemaSql } from '@goodvibes/engine/platform/platform/knowledge';
-import { categorizeBuiltinCommands } from '../src/input/commands.ts';
-import { renderCommandReferenceMarkdown } from '../src/input/command-reference.ts';
+import { PLACES } from '@goodvibes/engine/terminal-shell/places';
+import { collectCommandReferenceEntries, renderCommandReferenceMarkdown } from '../src/input/command-reference.ts';
 
 const ROOT = join(import.meta.dir, '..');
 
@@ -85,12 +85,12 @@ export function syncFoundationArtifacts(root = ROOT): void {
 }
 
 /**
- * Generate docs/commands-reference.md from the live slash-command registry.
+ * Generate docs/commands-reference.md from the live slash-command and Places registries.
  * Rewritten by `scripts/prebuild.ts` (run it by hand) and by `bun run docs:commands`.
- * Nothing runs it on a plain build, so rerun it after changing a command.
+ * Nothing runs it on a plain build, so rerun it after changing a command or place.
  */
 export function syncCommandReference(root = ROOT): void {
-  const markdown = renderCommandReferenceMarkdown(categorizeBuiltinCommands());
+  const markdown = renderCommandReferenceMarkdown(collectCommandReferenceEntries(), PLACES);
   const target = join(root, 'docs', 'commands-reference.md');
   writeFileSync(target, markdown, 'utf8');
   console.log(`command reference written to ${target}`);

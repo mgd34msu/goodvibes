@@ -232,7 +232,7 @@ export async function publishApp(
   });
 }
 
-const CLIENT_ID_PATTERN = /[\w-]+\.apps\.googleusercontent\.com/g;
+const CLIENT_ID_PATTERN = /(?<![\w-])[\w-]+\.apps\.googleusercontent\.com/g;
 const CLIENT_SECRET_PATTERN = /GOCSPX-[\w-]+/g;
 
 /**

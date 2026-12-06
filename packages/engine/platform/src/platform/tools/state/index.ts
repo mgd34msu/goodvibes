@@ -207,7 +207,7 @@ export function createStateTool(
         case 'telemetry': return await runTelemetry();
         case 'hooks':
           if (!hookDispatcher) return unavailableMode('hooks', 'hook registration belongs to the user\'s hook settings, not this tool', availableModes);
-          return await runHooks(input, hookDispatcher, hookGate, signal);
+          return await runHooks(input, hookDispatcher, hookGate, signal, current);
         case 'mode': return runMode(input, modeManager, options.setPrintLevel);
         case 'analytics':
           if (!telemetryDB) return unavailableMode('analytics', 'this session has no telemetry store; mode=telemetry reports this tool\'s call counts', availableModes);
@@ -368,6 +368,7 @@ async function runHooks(
   dispatcher: HookDispatcher | undefined,
   gate: HookChangeGate | undefined,
   signal: AbortSignal | undefined,
+  assertCurrent: () => void,
 ): Promise<{ success: boolean; output?: string; error?: string }> {
   if (!dispatcher) {
     return { success: false, error: 'hooks mode requires a HookDispatcher (not provided at startup)' };
@@ -386,7 +387,17 @@ async function runHooks(
     if (verdict.approved) return undefined;
     return { success: false, error: `Hook change refused${verdict.reason ? `: ${verdict.reason}` : ''}. Nothing was changed; do not retry the same change.` };
   };
-  const existing = (name: string | undefined) => name === undefined ? undefined : dispatcher.listHooks().find(entry => entry.hook.name === name);
+  type HookSourceReader = {
+    readonly hookSources?: WeakMap<import('../../hooks/types.js').HookDefinition, string> | undefined;
+  };
+  const isGlobalMirror = (hook: import('../../hooks/types.js').HookDefinition): boolean => {
+    const sources = (dispatcher as unknown as HookSourceReader).hookSources;
+    return sources instanceof WeakMap && sources.get(hook) === 'global-mirror';
+  };
+  const matchingHooks = (name: string | undefined) => name === undefined
+    ? []
+    : dispatcher.listHooks().filter((entry) => entry.hook.name === name);
+  const mutableHooks = (name: string | undefined) => matchingHooks(name).filter((entry) => !isGlobalMirror(entry.hook));
 
   if (action === 'list') {
     const entries = dispatcher.listHooks();
@@ -413,19 +424,32 @@ async function runHooks(
     };
   }
 
-  // Enable, disable and remove act on the hook that was approved: the approval awaits, and a hooks-file
-  // reload meanwhile can put a different definition under the same name.
+  // Enable, disable and remove act only on the exact mutable hooks that were approved:
+  // mirrored global hooks are skipped by the dispatcher and excluded here, every matching
+  // mutable hook is approved, and both call liveness and target identity are re-verified
+  // after awaiting approval before mutating.
   const changeNamedHook = async (
     change: 'enable' | 'disable' | 'remove',
     apply: (name: string) => boolean,
   ): Promise<{ success: boolean; output?: string; error?: string }> => {
     const name = input.hookName;
     if (!name) return { success: false, error: `hooks action "${change}" requires "hookName"` };
-    const target = existing(name);
-    if (!target) return { success: false, error: `No hook named "${name}" found` };
-    const refused = await approve({ action: change, eventPattern: target.pattern, hook: target.hook });
-    if (refused) return refused;
-    if (existing(name)?.hook !== target.hook) {
+    const targets = mutableHooks(name);
+    if (targets.length === 0) {
+      if (matchingHooks(name).length > 0) {
+        return { success: false, error: `Hook "${name}" is a mirrored global hook and cannot be changed from this session. Nothing was changed.` };
+      }
+      return { success: false, error: `No hook named "${name}" found` };
+    }
+    for (const target of targets) {
+      const refused = await approve({ action: change, eventPattern: target.pattern, hook: target.hook });
+      if (refused) return refused;
+      assertCurrent();
+    }
+    const afterTargets = mutableHooks(name);
+    const sameTargets = afterTargets.length === targets.length
+      && afterTargets.every((entry, idx) => entry.pattern === targets[idx]!.pattern && entry.hook === targets[idx]!.hook);
+    if (!sameTargets) {
       return { success: false, error: `The hook "${name}" changed while this call waited for approval. Nothing was changed; list the hooks and ask again.` };
     }
     if (!apply(name)) return { success: false, error: `No hook named "${name}" found` };
@@ -451,7 +475,7 @@ async function runHooks(
     if (typeof hookDef.name !== 'string' || hookDef.name.trim().length === 0) {
       return { success: false, error: 'hookDefinition.name is required: it is how the hook is later enabled, disabled or removed. Nothing was added.' };
     }
-    if (existing(hookDef.name)) {
+    if (matchingHooks(hookDef.name).length > 0) {
       return { success: false, error: `A hook named "${hookDef.name}" already exists. Choose another name, or remove the existing one first. Nothing was added.` };
     }
     const typeField = { command: 'command', http: 'url', ts: 'path' } as const;
@@ -466,8 +490,9 @@ async function runHooks(
     }
     const refused = await approve({ action: 'add', eventPattern, hook: hookDef as import('../../hooks/types.js').HookDefinition });
     if (refused) return refused;
+    assertCurrent();
     // The approval above awaits; a parallel add of the same name may have registered while this one waited.
-    if (existing(hookDef.name)) {
+    if (matchingHooks(hookDef.name).length > 0) {
       return { success: false, error: `A hook named "${hookDef.name}" was added while this call waited for approval. Nothing was added; remove it first or choose another name.` };
     }
     dispatcher.register(eventPattern, hookDef as import('../../hooks/types.js').HookDefinition);
@@ -574,7 +599,7 @@ async function runSet(
   workingDir: string | undefined,
 ): Promise<{ success: boolean; output?: string; error?: string }> {
   const values = input.values;
-  if (!values || typeof values !== 'object') {
+  if (!values || typeof values !== 'object' || Array.isArray(values)) {
     return { success: false, error: 'mode "set" requires a "values" object' };
   }
 

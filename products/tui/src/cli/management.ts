@@ -6,8 +6,12 @@ import { resolveGoodVibesDaemonHome } from '@goodvibes/engine/platform/platform/
 import { createNetworkFetch } from '@goodvibes/engine/platform/platform/runtime/network/outbound';
 import { resolveRemoteDaemonTarget, type DaemonFailure, type RemoteDaemonTarget } from '@goodvibes/engine/terminal-shell/cluster-remote-daemon-target';
 import { callDaemonMethod } from '@goodvibes/engine/terminal-shell/raw-reply-route';
+import { runPsCli, type DaemonFetch, type PsDaemonInvoke } from '@goodvibes/engine/terminal-shell';
+import { markCommandLineCall } from '@goodvibes/engine/platform/platform/runtime/client';
 import { withProviderServices, type OneShotProviderServices } from './one-shot-services.ts';
 import { daemonTargetInvoke, runCapabilityCommand } from '@goodvibes/engine/terminal-shell/capability-cli';
+import { cliCommandRefusal } from '@goodvibes/engine/terminal-shell/cli-output';
+import { commandArgsWithLiteralMarker, optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 
@@ -42,6 +46,7 @@ import {
   readOptionValues,
   commandValues,
   readPassword,
+  splitCommandOption,
 } from './management-utils.ts';
 
 interface CliCommandResult {
@@ -160,49 +165,110 @@ interface LocalAuthStatus {
   readonly sessions?: readonly DaemonAuthSession[];
 }
 
+const AUTH_BOOLEAN_FLAGS = new Set(['--password-stdin']);
+const AUTH_VALUED_FLAGS = new Set(['--password', '--role']);
+const AUTH_ADD_USER_FLAGS = new Set(['--password', '--password-stdin', '--role']);
+const AUTH_ROTATE_PASSWORD_FLAGS = new Set(['--password', '--password-stdin']);
+
+function hasUnknownAuthFlag(optionArgs: readonly string[], allowedFlags: ReadonlySet<string>): boolean {
+  for (let index = 0; index < optionArgs.length; index += 1) {
+    const token = optionArgs[index]!;
+    if (!token.startsWith('--')) continue;
+    const { name, value } = splitCommandOption(token);
+    if (!allowedFlags.has(name)) return true;
+    if (AUTH_BOOLEAN_FLAGS.has(name) && value !== undefined) return true;
+    if (AUTH_VALUED_FLAGS.has(name) && value === undefined) {
+      const next = optionArgs[index + 1];
+      if (next !== undefined && !next.startsWith('--')) index += 1;
+    }
+  }
+  return false;
+}
+
 async function renderAuth(runtime: CliCommandRuntime): Promise<AuthCommandResult> {
   const ok = (output: string): AuthCommandResult => ({ output, exitCode: 0 });
   // A sign-in change the daemon did not make exits 1 (`do` never exits 3: it is not held, docs/exit-codes.md); a daemon that
   // still answers that it put the change to the owner exits 3.
-  const notFound = (output: string): AuthCommandResult => ({ output, exitCode: /Answer it in Waiting for you/.test(output) ? 3 : 1 });
-  const usage = (output: string): AuthCommandResult => ({ output, exitCode: 2 });
+  const notFound = (error: string): AuthCommandResult => {
+    const exitCode = /Answer it in Waiting for you/.test(error) ? 3 : 1;
+    return {
+      output: formatJsonOrText(runtime.cli)({ ok: false, kind: 'auth_failed', error, exitCode }, error),
+      exitCode,
+    };
+  };
+  const usage = (text: string): AuthCommandResult => cliCommandRefusal(runtime.cli, 'usage', text);
   const call = localAuthCaller(runtime);
   {
-    const [sub = 'status', ...rawRest] = runtime.cli.commandArgs;
-    const rest = commandValues(rawRest);
+    const optionArgs = optionArgsOf(runtime.cli);
+    const literalArgs = runtime.cli.literalArgs ?? [];
+    const preLiteralPositionals = commandValues(optionArgs, {
+      booleanFlags: AUTH_BOOLEAN_FLAGS,
+      valuedFlags: AUTH_VALUED_FLAGS,
+    });
+    if (preLiteralPositionals.length === 0 && literalArgs.length > 0) {
+      return usage('Usage: goodvibes auth [status|users|sessions|add-user|delete-user|rotate-password|revoke-session|revoke-sessions|clear-bootstrap]');
+    }
+    const [sub = 'status', ...restBeforeLiteral] = preLiteralPositionals;
+    const rest = [...restBeforeLiteral, ...literalArgs];
+    const hasAuthFlags = optionArgs.some((arg) => arg.startsWith('--'));
     if (sub === 'add-user' || sub === 'add') {
-      const username = rest[0];
-      if (!username) return usage('Usage: goodvibes auth add-user <username> [--password <value>|--password-stdin] [--role <role>]');
-      const password = readPassword(rawRest);
+      if (rest.length !== 1 || !rest[0] || hasUnknownAuthFlag(optionArgs, AUTH_ADD_USER_FLAGS)) {
+        return usage('Usage: goodvibes auth add-user <username> [--password <value>|--password-stdin] [--role <role>]');
+      }
+      const username = rest[0]!;
+      const password = readPassword(optionArgs);
       if (!password) return usage('Usage: goodvibes auth add-user <username> [--password <value>|--password-stdin] [--role <role>]');
-      const roles = readOptionValues(rawRest, '--role').filter((role) => role.length > 0);
-      const added = await call('local_auth.users.create', { username, password, roles: roles.length > 0 ? roles : ['user'] }, true);
-      return added.ok ? ok(`Auth user added: ${username} (${(roles.length > 0 ? roles : ['user']).join(', ')})`) : notFound(daemonFailureText(added));
+      const roles = readOptionValues(optionArgs, '--role').filter((role) => role.length > 0);
+      const effectiveRoles = roles.length > 0 ? roles : ['user'];
+      const added = await call('local_auth.users.create', { username, password, roles: effectiveRoles }, true);
+      return added.ok
+        ? ok(formatJsonOrText(runtime.cli)(
+          { ok: true, action: 'add-user', username, roles: effectiveRoles, created: true },
+          `Auth user added: ${username} (${effectiveRoles.join(', ')})`,
+        ))
+        : notFound(daemonFailureText(added));
     }
     if (sub === 'delete-user' || sub === 'remove-user') {
-      const username = rest[0];
-      if (!username) return usage('Usage: goodvibes auth delete-user <username>');
+      if (rest.length !== 1 || hasAuthFlags) return usage('Usage: goodvibes auth delete-user <username>');
+      const username = rest[0]!;
       const deleted = await call<{ readonly deleted?: boolean }>('local_auth.users.delete', { username }, true);
       if (!deleted.ok) return notFound(daemonFailureText(deleted));
-      return deleted.data?.deleted === false ? notFound(`No auth user found: ${username}`) : ok(`Auth user deleted: ${username}; their sign-in sessions ended with it.`);
+      return deleted.data?.deleted === false
+        ? notFound(`No auth user found: ${username}`)
+        : ok(formatJsonOrText(runtime.cli)(
+          { ok: true, action: 'delete-user', username, deleted: true },
+          `Auth user deleted: ${username}; their sign-in sessions ended with it.`,
+        ));
     }
     if (sub === 'rotate-password' || sub === 'passwd') {
-      const username = rest[0];
-      if (!username) return usage('Usage: goodvibes auth rotate-password <username> [--password <value>|--password-stdin]');
-      const password = readPassword(rawRest);
+      if (rest.length !== 1 || hasUnknownAuthFlag(optionArgs, AUTH_ROTATE_PASSWORD_FLAGS)) {
+        return usage('Usage: goodvibes auth rotate-password <username> [--password <value>|--password-stdin]');
+      }
+      const username = rest[0]!;
+      const password = readPassword(optionArgs);
       if (!password) return usage('Usage: goodvibes auth rotate-password <username> [--password <value>|--password-stdin]');
       const rotated = await call('local_auth.users.password.rotate', { username, password }, true);
-      return rotated.ok ? ok(`Auth password rotated: ${username}`) : notFound(daemonFailureText(rotated));
+      return rotated.ok
+        ? ok(formatJsonOrText(runtime.cli)(
+          { ok: true, action: 'rotate-password', username, rotated: true },
+          `Auth password rotated: ${username}`,
+        ))
+        : notFound(daemonFailureText(rotated));
     }
     if (sub === 'revoke-session') {
-      const token = rest[0];
-      if (!token) return usage('Usage: goodvibes auth revoke-session <session-id-or-token>');
+      if (rest.length !== 1 || hasAuthFlags) return usage('Usage: goodvibes auth revoke-session <session-id-or-token>');
+      const token = rest[0]!;
       const revoked = await call('local_auth.sessions.delete', { sessionId: token }, true);
-      return revoked.ok ? ok('Auth session revoked on the running daemon.') : notFound(daemonFailureText(revoked));
+      return revoked.ok
+        ? ok(formatJsonOrText(runtime.cli)(
+          { ok: true, action: 'revoke-session', revoked: true },
+          'Auth session revoked on the running daemon.',
+        ))
+        : notFound(daemonFailureText(revoked));
     }
     if (sub === 'revoke-sessions') {
-      const username = rest[0];
-      if (!username) return usage('Usage: goodvibes auth revoke-sessions <username>');
+      if (rest.length !== 1 || hasAuthFlags) return usage('Usage: goodvibes auth revoke-sessions <username>');
+      const username = rest[0]!;
       const listed = await call<LocalAuthStatus>('local_auth.status', {}, false);
       if (!listed.ok) return notFound(daemonFailureText(listed));
       const owned = (listed.data?.sessions ?? []).filter((session) => session.username === username);
@@ -213,15 +279,28 @@ async function renderAuth(runtime: CliCommandRuntime): Promise<AuthCommandResult
         if (revoked.ok || revoked.code === 'refused') count += 1;
         else return notFound(`Auth sessions revoked for ${username} before the daemon stopped answering: ${count} of ${owned.length}\n${daemonFailureText(revoked)}`);
       }
-      return count > 0 ? ok(`Auth sessions revoked for ${username} on the running daemon: ${count}`) : notFound(`The running daemon holds no auth sessions for ${username}.`);
+      return count > 0
+        ? ok(formatJsonOrText(runtime.cli)(
+          { ok: true, action: 'revoke-sessions', username, revokedCount: count },
+          `Auth sessions revoked for ${username} on the running daemon: ${count}`,
+        ))
+        : notFound(`The running daemon holds no auth sessions for ${username}.`);
     }
     if (sub === 'clear-bootstrap') {
+      if (rest.length > 0 || hasAuthFlags) return usage('Usage: goodvibes auth clear-bootstrap');
       const cleared = await call<{ readonly removed?: boolean }>('local_auth.bootstrap.delete', {}, true);
       if (!cleared.ok) return notFound(daemonFailureText(cleared));
-      return ok(cleared.data?.removed === false ? 'Bootstrap credential file was already absent.' : 'Bootstrap credential file removed.');
+      const removed = cleared.data?.removed !== false;
+      return ok(formatJsonOrText(runtime.cli)(
+        { ok: true, action: 'clear-bootstrap', removed },
+        removed ? 'Bootstrap credential file removed.' : 'Bootstrap credential file was already absent.',
+      ));
     }
     if (sub !== 'status' && sub !== 'list' && sub !== 'users' && sub !== 'sessions') {
       return usage('Usage: goodvibes auth [status|users|sessions|add-user|delete-user|rotate-password|revoke-session|revoke-sessions|clear-bootstrap]');
+    }
+    if (rest.length > 0 || hasAuthFlags) {
+      return usage(`Usage: goodvibes auth ${sub === 'list' ? 'status' : sub}`);
     }
     const paths = readAuthPaths(runtime);
     // Users and sessions are the daemon's: one request answers both.
@@ -266,6 +345,78 @@ async function renderAuth(runtime: CliCommandRuntime): Promise<AuthCommandResult
   }
 }
 
+async function runTuiPs(runtime: CliCommandRuntime): Promise<number> {
+  markCommandLineCall('tui');
+  const json = runtime.cli.flags.outputFormat === 'json';
+  const resolved = resolveRemoteDaemonTarget({
+    flags: {
+      ...(runtime.cli.flags.hostname !== undefined ? { host: runtime.cli.flags.hostname } : {}),
+      ...(runtime.cli.flags.port !== undefined ? { port: runtime.cli.flags.port } : {}),
+    },
+    configManager: runtime.configManager,
+    daemonHomeDir: resolveGoodVibesDaemonHome(runtime.homeDirectory),
+    homeDirectory: runtime.homeDirectory,
+  });
+  if (!resolved.ok) {
+    if (json) {
+      console.log(JSON.stringify({ ok: false, code: resolved.code, error: resolved.error, fix: resolved.fix }, null, 2));
+    } else {
+      console.error(`${runtime.cli.binary || 'goodvibes'} ps: ${resolved.error}\n  ${resolved.fix}`);
+    }
+    return resolved.code === 'invalid-host' || resolved.code === 'invalid-port' ? 2 : 1;
+  }
+  const target = resolved.target;
+  const baseFetch = createNetworkFetch(globalThis.fetch, runtime.configManager);
+  const invoke: PsDaemonInvoke = async <T = unknown>(
+    methodId: string,
+    body: Record<string, unknown>,
+    options: { readonly readOnly?: boolean; readonly explicitUserRequest?: boolean },
+  ) => {
+    const fetchImpl: DaemonFetch = options.explicitUserRequest === true
+      ? (url, init) => {
+          const headers = new Headers(init?.headers);
+          headers.set('x-goodvibes-explicit-user-request', 'true');
+          return baseFetch(url, { ...init, headers });
+        }
+      : baseFetch;
+    const outcome = await callDaemonMethod<T>(
+      target,
+      methodId,
+      { input: body, ...(options.readOnly ? { readOnly: true } : {}) },
+      fetchImpl,
+    );
+    if (outcome.ok) return outcome;
+    if (outcome.code === 'unreachable') {
+      return {
+        ok: false,
+        code: 'unreachable',
+        error: target.isLocal
+          ? `daemon is not running (could not reach ${target.baseUrl})`
+          : `daemon is not reachable at ${target.baseUrl}`,
+        fix: target.isLocal
+          ? 'start it with `goodvibes service start` or `goodvibes-daemon serve`'
+          : outcome.fix,
+      };
+    }
+    return {
+      ok: false,
+      code: outcome.daemonCode ?? outcome.code,
+      error: outcome.error,
+      fix: outcome.fix,
+    };
+  };
+  return runPsCli({
+    program: runtime.cli.binary || 'goodvibes',
+    args: commandArgsWithLiteralMarker(runtime.cli),
+    json,
+    targetUrl: target.baseUrl,
+    cwd: runtime.workingDirectory,
+    invoke,
+    stdout: (text) => { console.log(text); },
+    stderr: (text) => { console.error(text); },
+  });
+}
+
 export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Promise<CliCommandResult> {
   try {
     switch (runtime.cli.command) {
@@ -275,13 +426,21 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
       case 'do':
       case 'find':
         return { handled: true, exitCode: await runCapabilityCommand({
-          program: 'goodvibes', verb: runtime.cli.command, args: runtime.cli.commandArgs, json: runtime.cli.flags.outputFormat === 'json', caller: 'tui',
+          program: 'goodvibes', verb: runtime.cli.command, args: commandArgsWithLiteralMarker(runtime.cli), json: runtime.cli.flags.outputFormat === 'json', caller: 'tui',
           // The daemon on this machine is started first when it is stopped, as the programs and the bundle forms do.
           invoke: daemonStartingInvoke(daemonTargetInvoke(runtime), runtime), workingDirectory: runtime.workingDirectory,
         }) };
-      case 'web':
+      case 'web': {
+        const optionArgs = optionArgsOf(runtime.cli);
+        const literalArgs = runtime.cli.literalArgs ?? [];
+        if (optionArgs.length > 0 || literalArgs.length > 0) {
+          const refusal = cliCommandRefusal(runtime.cli, 'usage', 'Usage: goodvibes web [--open]');
+          console.log(refusal.output);
+          return { handled: true, exitCode: 2 };
+        }
         console.log(renderWeb(runtime));
         return { handled: true, exitCode: 0 };
+      }
       case 'service': {
         const result = await handleServiceCommand(runtime);
         console.log(result.output);
@@ -323,17 +482,33 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
         if (result.output) console.log(result.output);
         return { handled: true, exitCode: result.exitCode };
       }
+      case 'ps':
+        return { handled: true, exitCode: await runTuiPs(runtime) };
       case 'surfaces': {
         const result = await handleSurfacesCommand(runtime);
         console.log(result.output);
         return { handled: true, exitCode: result.exitCode };
       }
       case 'listener': {
+        const optionArgs = optionArgsOf(runtime.cli);
+        const literalArgs = runtime.cli.literalArgs ?? [];
+        if (literalArgs.length > 0 || !(optionArgs.length === 0 || (optionArgs.length === 1 && optionArgs[0] === 'test'))) {
+          const refusal = cliCommandRefusal(runtime.cli, 'usage', 'Usage: goodvibes listener [test]');
+          console.log(refusal.output);
+          return { handled: true, exitCode: 2 };
+        }
         const result = await buildListenerTestResult(runtime);
         console.log(formatListenerTestResult(runtime, result));
         return { handled: true, exitCode: result.issues.length > 0 ? 1 : 0 };
       }
       case 'control-plane': {
+        const optionArgs = optionArgsOf(runtime.cli);
+        const literalArgs = runtime.cli.literalArgs ?? [];
+        if (literalArgs.length > 0 || !(optionArgs.length === 0 || (optionArgs.length === 1 && optionArgs[0] === 'status'))) {
+          const refusal = cliCommandRefusal(runtime.cli, 'usage', 'Usage: goodvibes control-plane [status]');
+          console.log(refusal.output);
+          return { handled: true, exitCode: 2 };
+        }
         const result = await buildControlPlaneStatusResult(runtime);
         console.log(formatControlPlaneStatus(runtime, result));
         return { handled: true, exitCode: result.issues.length > 0 ? 1 : 0 };
@@ -346,7 +521,7 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
       // The support bundle is the daemon's: bundle.export, bundle.inspect and bundle.import, as `do` runs them.
       case 'support-bundle':
         return { handled: true, exitCode: await runSupportBundleCommand({
-          binary: 'goodvibes', command: 'support-bundle', caller: 'tui', args: runtime.cli.commandArgs,
+          binary: 'goodvibes', command: 'support-bundle', caller: 'tui', args: commandArgsWithLiteralMarker(runtime.cli),
           json: runtime.cli.flags.outputFormat === 'json', yes: runtime.cli.flags.yes === true,
           invoke: daemonTargetInvoke(runtime), configManager: runtime.configManager, workingDirectory: runtime.workingDirectory,
         }) };
@@ -360,17 +535,26 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
         console.log(result.output);
         return { handled: true, exitCode: result.exitCode };
       }
-      case 'remote':
-        console.log(await renderRemote(runtime, 'remote'));
-        return { handled: true, exitCode: 0 };
-      case 'bridge':
-        console.log(await renderRemote(runtime, 'bridge'));
-        return { handled: true, exitCode: 0 };
+      case 'remote': {
+        const result = await renderRemote(runtime, 'remote');
+        console.log(result.output);
+        return { handled: true, exitCode: result.exitCode };
+      }
+      case 'bridge': {
+        const result = await renderRemote(runtime, 'bridge');
+        console.log(result.output);
+        return { handled: true, exitCode: result.exitCode };
+      }
       default:
         return { handled: false, exitCode: 0 };
     }
   } catch (error) {
-    console.error(summarizeError(error));
+    const message = summarizeError(error);
+    if (runtime.cli.flags.outputFormat === 'json') {
+      console.log(JSON.stringify({ ok: false, kind: 'command_failed', error: message }, null, 2));
+    } else {
+      console.error(message);
+    }
     return { handled: true, exitCode: 1 };
   }
 }

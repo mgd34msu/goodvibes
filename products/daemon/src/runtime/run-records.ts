@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { projectIdentityOf } from '@goodvibes/engine/platform/platform/workspace';
 import { logger, summarizeError } from '@goodvibes/engine/platform/platform/utils';
@@ -12,8 +12,11 @@ import { logger, summarizeError } from '@goodvibes/engine/platform/platform/util
 export function carriedRecordsFile(recordsPath: string, formerPath: string): string {
   if (existsSync(recordsPath) || !existsSync(formerPath)) return recordsPath;
   try {
-    mkdirSync(dirname(recordsPath), { recursive: true });
+    mkdirSync(dirname(recordsPath), { recursive: true, mode: 0o700 });
     copyFileSync(formerPath, recordsPath);
+    if (process.platform !== 'win32') {
+      try { chmodSync(recordsPath, 0o600); } catch { /* unsupported filesystem */ }
+    }
   } catch (error) {
     logger.warn('a project record was not carried to the daemon\'s records; it is kept where it was', { from: formerPath, error: summarizeError(error) });
   }

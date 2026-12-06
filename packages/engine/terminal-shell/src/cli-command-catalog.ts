@@ -25,6 +25,7 @@
 import { parseSshTarget } from '@goodvibes/engine/platform/platform/runtime/remote';
 import type { CliCatalog, CommandFlagSpec, CommandOptionSpec, CommandSpec, EngineParseResult } from './cli-catalog-types.js';
 import type { GoodVibesCliCommand, GoodVibesCliFlags, GoodVibesCliOutputFormat } from './cli-types.js';
+import { PS_COMMAND_OPTIONS, PS_SUBCOMMANDS } from './ps-cli.js';
 
 /** Every field a flag in this vocabulary can land on. */
 export type GoodVibesCliFlagField = keyof GoodVibesCliFlags;
@@ -261,6 +262,7 @@ const COMMAND_OPTIONS: Partial<Record<GoodVibesCliCommand, readonly CommandOptio
   ],
   pair: [{ tokens: ['--name'], takesValue: true }],
   do: [{ tokens: ['--input', '-i'], takesValue: true }],
+  ps: PS_COMMAND_OPTIONS,
   'support-bundle': [{ tokens: ['--include-security'], takesValue: false }],
   plugin: [
     { tokens: ['--ref'], takesValue: true },
@@ -292,6 +294,7 @@ const COMMANDS: readonly CommandSpec<GoodVibesCliCommand, GoodVibesCliFlagField>
   ['secrets', ['secret'], ['list', 'providers', 'test', 'set', 'link', 'delete']],
   ['sessions', ['session'], ['list', 'show', 'export', 'resume']],
   ['tasks', ['task'], ['list', 'show', 'submit']],
+  ['ps', [], [...PS_SUBCOMMANDS]],
   ['pair', ['qrcode', 'qr'], []],
   ['surfaces', ['surface'], ['list', 'check', 'show', 'enable', 'disable']],
   ['listener', ['http-listener', 'webhook'], ['test']],
@@ -374,7 +377,7 @@ function postProcess(
   const isInteractiveSshCommand = command === 'tui'
     || (command === 'sessions' && result.commandArgs[0] === 'resume')
     || command === 'open'
-    || (command === 'setup' && result.commandArgs[0] !== 'status');
+    || (command === 'setup' && result.commandArgs.length === 0);
   if (flags.ssh !== undefined) {
     if (flags.ssh.trim().length === 0) {
       errors.push('--ssh requires a target.');

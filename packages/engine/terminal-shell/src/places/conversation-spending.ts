@@ -32,6 +32,7 @@ import { isConversationUsageAvailable } from '@goodvibes/engine/platform/platfor
 import type { AgentEvent, TurnEvent } from '@goodvibes/engine/platform/events';
 import { evaluateSessionMaintenance } from '@goodvibes/engine/platform/platform/runtime/operations';
 import type { SessionMemoryQuery, UiEventFeed, UiReadModel, UiSessionSnapshot } from '@goodvibes/engine/platform/platform/runtime/ui';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import type { PlaceProgramSource } from './place-host.js';
 import type { PlaceDetailLine, PlaceItem } from './place-types.js';
 
@@ -439,13 +440,14 @@ export function conversationSpendItems(tracker: UsageTracker): readonly Conversa
   const planCost = agents.reduce((sum, agent) => sum + agent.cost, 0) + cost.usd;
   for (const agent of agents) {
     const unpriced = agent.inputTokens > 0 && agent.cost === 0 && agent.model === 'unknown';
+    const safeTask = stripAllAnsi(agent.task).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ');
     items.push({
       id: `here:agent:${agent.agentId}`, kind: 'here', state: 'agent',
-      title: `Agent ${agent.agentId.slice(0, 8)}: ${agent.task.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ').slice(0, 60)}`,
+      title: `Agent ${agent.agentId.slice(0, 8)}: ${safeTask.slice(0, 60)}`,
       right: unpriced ? 'not priced' : agent.cost > 0 ? usd(agent.cost) : agent.status === 'running' ? 'running' : '-',
       attention: agent.status === 'failed',
       lines: [
-        { label: 'Task', text: agent.task.replace(/[\x00-\x1f\x7f-\x9f]/g, ' ') },
+        { label: 'Task', text: safeTask },
         { label: 'Model', text: agent.model },
         { label: 'Tokens', text: agent.inputTokens > 0 ? `${count(agent.inputTokens)} in, ${count(agent.outputTokens)} out` : 'none used yet' },
         { label: 'Cost', text: unpriced ? 'not priced' : usd(agent.cost) },

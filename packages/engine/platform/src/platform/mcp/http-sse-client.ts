@@ -23,6 +23,7 @@ import {
 } from '../runtime/network/destination.js';
 import { injectTraceContextHeaders } from '../runtime/telemetry/trace-context.js';
 import { summarizeError } from '../utils/error-display.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
 import { logger } from '../utils/logger.js';
 import { isRecord } from '../utils/record-coerce.js';
 import { commitMcpElicitation, discardMcpElicitation } from './elicitation-autonomous.js';
@@ -398,9 +399,36 @@ function parseJsonRpcError(body: unknown): JsonRpcErrorShape | null {
 }
 
 async function readBoundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
+  if (!response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > MAX_JSON_RESPONSE_BYTES) {
+        await cancelResponseBody(response);
+        throw new Error(`MCP response body exceeds ${MAX_JSON_RESPONSE_BYTES} bytes`);
+      }
+    }
+  }
   const reader = response.body?.getReader();
-  if (!reader) return response.json();
-  const release = () => void reader.cancel().catch(() => undefined);
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > MAX_JSON_RESPONSE_BYTES) {
+      throw new Error(`MCP response body exceeds ${MAX_JSON_RESPONSE_BYTES} bytes`);
+    }
+    return JSON.parse(new TextDecoder().decode(bytes));
+  }
+  let completed = false;
+  let cancelled = false;
+  const release = () => {
+    cancelled = true;
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal.aborted) {
+    cancelled = true;
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+    throw signal.reason ?? new Error('MCP response read aborted');
+  }
   signal.addEventListener('abort', release, { once: true });
   try {
     const decoder = new TextDecoder();
@@ -408,10 +436,15 @@ async function readBoundedJson(response: Response, signal: AbortSignal): Promise
     let size = 0;
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
       size += value.byteLength;
       if (size > MAX_JSON_RESPONSE_BYTES) {
-        void reader.cancel().catch(() => undefined);
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
         throw new Error(`MCP response body exceeds ${MAX_JSON_RESPONSE_BYTES} bytes`);
       }
       text += decoder.decode(value, { stream: true });
@@ -419,6 +452,10 @@ async function readBoundedJson(response: Response, signal: AbortSignal): Promise
     return JSON.parse(text + decoder.decode());
   } finally {
     signal.removeEventListener('abort', release);
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
   }
 }
 
@@ -659,7 +696,10 @@ export class McpHttpSseClient {
         });
       }
       if (!response.ok) {
-        const errorBody = await executePolicyCheck(() => readBoundedJson(response, combinedSignal), combinedSignal).catch(() => null);
+        const errorBody = await executePolicyCheck(() => readBoundedJson(response, combinedSignal), combinedSignal).catch(async () => {
+          await cancelResponseBody(response);
+          return null;
+        });
         const rpcError = parseJsonRpcError(errorBody);
         if (rpcError) throw new McpRpcError(rpcError.code, rpcError.message, rpcError.data);
         throw new Error(`MCP server '${this.options.serverName}': HTTP ${response.status} for '${method}'`);
@@ -667,7 +707,10 @@ export class McpHttpSseClient {
 
       const contentType = response.headers.get('content-type') ?? '';
       if (response.status === 200 && contentType.includes('application/json')) {
-        const parsed = await executePolicyCheck(() => readBoundedJson(response, combinedSignal), combinedSignal).catch(() => null);
+        const parsed = await executePolicyCheck(() => readBoundedJson(response, combinedSignal), combinedSignal).catch(async () => {
+          await cancelResponseBody(response);
+          return null;
+        });
         if (isRecord(parsed) && parsed.id === id && !('method' in parsed)) {
           this.pending.delete(key);
           const rpcError = parseJsonRpcError(parsed);
@@ -675,7 +718,7 @@ export class McpHttpSseClient {
           return parsed.result;
         }
       } else {
-        await response.body?.cancel().catch(() => undefined);
+        await cancelResponseBody(response);
       }
 
       return await replyPromise;

@@ -133,15 +133,46 @@ export function parseCompleteBodyStructure(raw: string): readonly ImapBodyPart[]
  * bare LF, and a raw 8-bit character (the transport already read it as UTF-8)
  * is kept as its UTF-8 bytes. Only a broken `=` escape is unreadable.
  */
+function stripTrailingQpPadding(raw: string): string {
+  if (!raw.includes(' ') && !raw.includes('\t')) return raw;
+  const out: string[] = [];
+  let start = 0;
+  while (start < raw.length) {
+    const nl = raw.indexOf('\n', start);
+    const lineEnd = nl === -1 ? raw.length : nl;
+    const hasCr = lineEnd > start && raw[lineEnd - 1] === '\r';
+    let contentEnd = hasCr ? lineEnd - 1 : lineEnd;
+    while (contentEnd > start && (raw[contentEnd - 1] === ' ' || raw[contentEnd - 1] === '\t')) {
+      contentEnd -= 1;
+    }
+    out.push(raw.slice(start, contentEnd));
+    if (hasCr) out.push('\r');
+    if (nl !== -1) {
+      out.push('\n');
+      start = nl + 1;
+    } else {
+      break;
+    }
+  }
+  return out.join('');
+}
+
 function quotedPrintable(raw: string): Buffer | null {
   if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(raw)) return null;
-  const unpadded = raw.replace(/[\t ]+(?=\r?\n|$)/g, '');
+  const unpadded = stripTrailingQpPadding(raw);
   const bytes: number[] = [];
   for (let i = 0; i < unpadded.length; i += 1) {
     const ch = unpadded.charAt(i);
     if (ch !== '=') {
       const code = unpadded.charCodeAt(i);
-      if (code > 0x7f) { for (const byte of Buffer.from(ch, 'utf8')) bytes.push(byte); continue; }
+      if (code > 0x7f) {
+        const isSurrogatePair = code >= 0xd800 && code <= 0xdbff && i + 1 < unpadded.length
+          && unpadded.charCodeAt(i + 1) >= 0xdc00 && unpadded.charCodeAt(i + 1) <= 0xdfff;
+        const unit = isSurrogatePair ? unpadded.slice(i, i + 2) : ch;
+        if (isSurrogatePair) i += 1;
+        for (const byte of Buffer.from(unit, 'utf8')) bytes.push(byte);
+        continue;
+      }
       bytes.push(code); continue;
     }
     if (unpadded.slice(i + 1, i + 3) === '\r\n') { i += 2; continue; }

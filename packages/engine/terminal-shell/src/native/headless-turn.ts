@@ -225,11 +225,17 @@ export async function executeHeadlessTurn(
     const answers: string[] = [];
     const collectedAgents = new Set<string>();
     for (;;) {
+      if (signal.aborted) break;
       const contracts = runner ? owned().filter((contract) => !collected.has(contract.id)) : [];
       const standalone = ownedAgents().filter((agent) => !agent.contractId && !collectedAgents.has(agent.id));
       if (!contracts.length && !standalone.length) break;
       for (const contract of contracts) {
         if (!runner) break;
+        if (signal.aborted) {
+          state.exitCode = 130;
+          state.stopReason = 'cancelled';
+          break;
+        }
         collected.add(contract.id);
         await new Promise<void>((resolve) => {
           let finished = false;
@@ -250,7 +256,7 @@ export async function executeHeadlessTurn(
           if (signal.aborted || !now || settlesHeadlessWait(now.status)) finish();
         });
         const current = runner.get(contract.id);
-        if (current?.status === 'passed') {
+        if (!signal.aborted && current?.status === 'passed') {
           await runner.join(contract.id);
           if (current.answer) answers.push(current.answer);
         } else {
@@ -260,23 +266,39 @@ export async function executeHeadlessTurn(
           state.stopReason = cancelled ? 'cancelled' : current?.status === 'awaiting-owner' ? 'awaiting-owner' : 'contract-failed';
           state.error = current?.error ?? current?.statusLine ?? 'Delegated work did not complete.';
         }
+        if (signal.aborted) break;
       }
       for (const agent of standalone) {
+        if (signal.aborted) {
+          state.exitCode = 130;
+          state.stopReason = 'cancelled';
+          break;
+        }
         collectedAgents.add(agent.id);
         // Work handed to the daemon that waits on the owner in Work (a question, its plan, a failed step): nobody here
         // can answer it, so the run stops waiting and says where it waits; the work stays on the daemon.
         const waitsInWork = (): string | undefined => agents.getStatus(agent.id)?.delegatedWorkWaiting;
         let stopWatch: (() => void) | undefined;
-        await Promise.race([
-          agents.join(agent.id),
-          new Promise<void>((resolve) => {
-            if (waitsInWork()) { resolve(); return; }
-            stopWatch = ctx.runtimeBus.on('AGENT_PROGRESS', () => { if (waitsInWork()) resolve(); });
-          }),
-        ]);
-        stopWatch?.();
+        let onAbort: (() => void) | undefined;
+        try {
+          await Promise.race([
+            agents.join(agent.id),
+            new Promise<void>((resolve) => {
+              if (waitsInWork()) { resolve(); return; }
+              stopWatch = ctx.runtimeBus.on('AGENT_PROGRESS', () => { if (waitsInWork()) resolve(); });
+            }),
+            new Promise<void>((resolve) => {
+              if (signal.aborted) { resolve(); return; }
+              onAbort = () => resolve();
+              signal.addEventListener('abort', onAbort, { once: true });
+            }),
+          ]);
+        } finally {
+          stopWatch?.();
+          if (onAbort) signal.removeEventListener('abort', onAbort);
+        }
         const waiting = waitsInWork();
-        if (waiting) {
+        if (waiting && !signal.aborted) {
           state.exitCode = 1;
           state.stopReason = 'awaiting-owner';
           state.error = `${waiting}. The work runs on the daemon; its result waits in Work.`;
@@ -284,16 +306,17 @@ export async function executeHeadlessTurn(
           continue;
         }
         const current = agents.getStatus(agent.id);
-        if (current?.status === 'completed' && current.fullOutput?.trim()) answers.push(current.fullOutput);
+        if (!signal.aborted && current?.status === 'completed' && current.fullOutput?.trim()) answers.push(current.fullOutput);
         else {
           const cancelled = signal.aborted || current?.status === 'cancelled';
           state.exitCode = cancelled ? 130 : 1;
           state.stopReason = cancelled ? 'cancelled' : 'agent-failed';
           // Work handed to the daemon runs on there whatever this run does: said so, never as a lost agent.
           state.error = current?.delegatedWorkId && cancelled
-            ? `"${current.task.split('\n')[0]!.trim()}" runs on on the daemon; its result waits in Work.`
+            ? `"${current.task.split('\n')[0]!.trim()}" runs on the daemon; its result waits in Work.`
             : current?.error ?? `Delegated agent ${agent.id} did not return a completed report.`;
         }
+        if (signal.aborted) break;
       }
     }
     if (answers.length) {

@@ -22,6 +22,7 @@ interface Recognition {
   onend: (() => void) | null;
   start(): void;
   stop(): void;
+  abort?(): void;
 }
 
 type RecognitionConstructor = new () => Recognition;
@@ -40,6 +41,8 @@ export function browserSpeechAvailable(): boolean {
 export interface BrowserDictation {
   /** Stop listening; what was heard so far is handed on. */
   readonly stop: () => void;
+  /** Cancel listening immediately without delivering any transcript or end callback. */
+  readonly abort: () => void;
 }
 
 /**
@@ -55,7 +58,9 @@ export function dictateWithBrowser(onText: (text: string) => void, onEnd: (failu
   recognition.continuous = false;
   let heard = '';
   let failure: string | undefined;
+  let aborted = false;
   recognition.onresult = (event) => {
+    if (aborted) return;
     const parts: string[] = [];
     for (let index = 0; index < event.results.length; index += 1) {
       const result = event.results[index];
@@ -64,6 +69,7 @@ export function dictateWithBrowser(onText: (text: string) => void, onEnd: (failu
     heard = parts.join(' ').trim();
   };
   recognition.onerror = (event) => {
+    if (aborted) return;
     failure = event.error === 'not-allowed' || event.error === 'service-not-allowed'
       ? 'Microphone access was blocked. Allow it in your browser settings, then try again.'
       : event.error === 'no-speech' ? 'Nothing was heard. Try again.'
@@ -71,9 +77,38 @@ export function dictateWithBrowser(onText: (text: string) => void, onEnd: (failu
           : `The browser's speech recognition stopped (${event.error}).`;
   };
   recognition.onend = () => {
+    if (aborted) return;
     if (heard) onText(heard);
     onEnd(failure);
   };
-  recognition.start();
-  return { stop: () => recognition.stop() };
+  try {
+    recognition.start();
+  } catch (error) {
+    recognition.onresult = null;
+    recognition.onerror = null;
+    recognition.onend = null;
+    const detail = error instanceof Error && error.message ? error.message : 'could not start speech recognition';
+    onEnd(`The browser's speech recognition could not start (${detail}).`);
+    return undefined;
+  }
+  return {
+    stop: () => {
+      if (aborted) return;
+      recognition.stop();
+    },
+    abort: () => {
+      if (aborted) return;
+      aborted = true;
+      heard = '';
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      try {
+        if (typeof recognition.abort === 'function') recognition.abort();
+        else recognition.stop();
+      } catch {
+        // Ignore errors from stopping an already-ended recognition session.
+      }
+    },
+  };
 }

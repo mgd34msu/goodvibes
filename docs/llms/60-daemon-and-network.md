@@ -35,7 +35,7 @@ The terminal app (`goodvibes`) and Agent (`goodvibes-agent`) connect to the daem
 
 ## Files and directories
 
-Paths below use the defaults: the user's home directory is `~`, the daemon home is `~/.goodvibes/daemon`, and the daemon's working directory is the directory it was started in (or `-C <dir>`).
+Paths below use the defaults: the user's home directory is `~` and the daemon home is `~/.goodvibes/daemon`. The daemon has no working folder and refuses `-C` / `--working-dir` / `--cd`: it serves every project at once, and each program and schedule names its own project.
 
 | Path | What it holds |
 | --- | --- |
@@ -60,8 +60,8 @@ Two switches move these files:
 
 | Switch | Moves | Does not move |
 | --- | --- | --- |
-| `GOODVIBES_HOME=<dir>` (environment) | The whole tree: everything above under `~/.goodvibes`, which becomes `<dir>/.goodvibes`, including the daemon home, the secret stores and `secrets.key`. | The working directory (`-C`) and its `.goodvibes/`. |
-| `--daemon-home <dir>` (or `GOODVIBES_DAEMON_HOME=<dir>`) | Everything this daemon keeps. `<dir>` itself is the daemon home (`settings.json`, the daemon secret store `secrets.enc`, `operator-tokens.json`, `owner-profile.md`, `daemon-settings.json`, the run record `detached-daemon.json`), and, unless `GOODVIBES_HOME` is also set, `<dir>` is the tree root too: sign-in users and the bootstrap file, device tokens, hosted sessions, memory and the owner inbox, knowledge stores, crashes, the client-scoped settings and `secrets.key` live under `<dir>/.goodvibes/`. | The working directory (`-C`). With `GOODVIBES_HOME` also set, the tree stays where that names. |
+| `GOODVIBES_HOME=<dir>` (environment) | The whole tree: everything above under `~/.goodvibes`, which becomes `<dir>/.goodvibes`, including the daemon home, the secret stores and `secrets.key`. | Project directories (`<project>/.goodvibes/`). (`goodvibes-daemon` has no working folder and refuses `-C`.) |
+| `--daemon-home <dir>` (or `GOODVIBES_DAEMON_HOME=<dir>`) | Everything this daemon keeps. `<dir>` itself is the daemon home (`settings.json`, the daemon secret store `secrets.enc`, `operator-tokens.json`, `owner-profile.md`, `daemon-settings.json`, the run record `detached-daemon.json`), and, unless `GOODVIBES_HOME` is also set, `<dir>` is the tree root too: sign-in users and the bootstrap file, device tokens, hosted sessions, memory and the owner inbox, knowledge stores, crashes, the client-scoped settings and `secrets.key` live under `<dir>/.goodvibes/`. | Project directories (`<project>/.goodvibes/`). With `GOODVIBES_HOME` also set, the tree stays where that names. |
 
 So one switch runs a daemon that shares nothing with another: `goodvibes-daemon --daemon-home /tmp/gv-test serve` has its own users, bootstrap password, device tokens and memory. A terminal app or Agent given the same directory as its daemon home (`goodvibes --daemon-home /tmp/gv-test`, `GOODVIBES_DAEMON_HOME=/tmp/gv-test goodvibes-agent`) reads that daemon's operator token and daemon settings from it; the clients' own trees do not move.
 
@@ -90,9 +90,9 @@ goodvibes-daemon
 What it prints on a normal start (the exact host and port follow your settings):
 
 ```text
-goodvibes-daemon 3.6.0 starting: tree-home="/home/alex" daemon-home="/home/alex/.goodvibes/daemon" intended-host="127.0.0.1" intended-port=3421
-goodvibes-daemon 3.6.0 bound: host="127.0.0.1" port=3421
-goodvibes-daemon 3.6.0 host started (ready)
+goodvibes-daemon {{release}} starting: tree-home="/home/alex" daemon-home="/home/alex/.goodvibes/daemon" intended-host="127.0.0.1" intended-port=3421
+goodvibes-daemon {{release}} bound: host="127.0.0.1" port=3421
+goodvibes-daemon {{release}} host started (ready)
 ```
 
 When standard output is an interactive terminal, the daemon also prints the device pairing block once, after `bound`. When standard output is not a terminal (a service, a redirect to a file), it never prints the pairing block, because the block contains a credential. Run `goodvibes-daemon pair` to see it at any time.
@@ -108,7 +108,7 @@ The pairing block is only a link when the daemon serves the web UI (`controlPlan
 After the block it prints `(print this again: goodvibes-daemon pair)`, or `goodvibes-daemon pair --port <n>` when the daemon was started on a port other than the one in its settings. When no other device could open the link (the address is this machine's loopback, or `controlPlane.enabled` is off and `web.publicBaseUrl` does not name the address), the block is the sign-in for a browser on this machine instead, with no QR code:
 
 ```
-GoodVibes daemon 3.5.0
+GoodVibes daemon {{release}}
 This link signs in a browser on this computer. A phone cannot open it: the daemon serves only this machine: http://127.0.0.1:3421 is this machine's own address, which another device cannot open.
   1. done  The daemon serves the web UI at http://127.0.0.1:3421.
   2. next  goodvibes-daemon webui enable --lan
@@ -120,7 +120,7 @@ This link signs in a browser on this computer. A phone cannot open it: the daemo
 (print this again: goodvibes-daemon pair)
 ```
 
-`goodvibes-daemon pair` (local form) decides the same from the daemon's settings and the address it reports it is bound to, with no request on the network. When no other device could open the link, it prints the same sign-in for a browser on this machine (the lines above from `This link signs in ...`, no QR code) and exits `0`. With `--json` that case is `{"ok":true,"data":{"origin":...,"deepLink":...,"forThisMachine":true,"reason":"<why>","fix":"goodvibes-daemon webui enable --lan",...}}`. When one could, the block is led by the numbered steps `Pair a phone` prints (`1. done  The daemon serves the web UI at <origin>, open to other devices.`, `2. next  Scan the code below ...` with `(If the phone cannot open it, it must be on the same network as <host> with no firewall between, or reach it through Tailscale: Settings, Network, Tailscale in the web app on this computer.)` under it, `3. then  In the web app, accept or decline each offer: ...`). Whether a phone can open it is read from the settings, not tested from the phone's network.
+`goodvibes-daemon pair` (local form) decides the same from the daemon's settings and the address it reports it is bound to, with no request on the network. When no other device could open the link, it prints the same sign-in for a browser on this machine (the lines above from `This link signs in ...`, no QR code) and exits `0`. With `--json` that case is `{"ok":true,"data":{"origin":...,"deepLink":...,"forThisMachine":true,"reason":"<why>","fix":"goodvibes-daemon webui enable --lan",...}}`. When one could, the block is led by the numbered steps `Pair a phone` prints (`1. done  The daemon serves the web UI at <origin>, open to other devices.`, `2. next  Scan the code below ...` with `(If the phone cannot open it, it must be on the same network as <host> with no firewall between, or reach it through Tailscale: Settings, Network & Devices, Tailscale in the web app on this computer.)` under it, `3. then  In the web app, accept or decline each offer: ...`). Whether a phone can open it is read from the settings, not tested from the phone's network.
 
 `goodvibes-daemon pair --lan` does both steps a phone needs in one run, on this machine's daemon only. Without `-y` it prints what it will do and changes nothing: `pair --lan: this will serve the web UI to your network (every device on it can reach the sign-in page; only a device with a code signs in), then print the code for the phone.`, `It stays served to your network until you run: goodvibes-daemon webui enable --loopback`, `Nothing has been changed. Re-run with -y (or --yes) to do it.` With `-y` it writes what `goodvibes-daemon webui enable --lan` writes, prints that command's receipt, then the pairing block made from the new settings (a running daemon moves to the new binding within about a second). A daemon with no web UI bundle to serve is refused as `webui enable` refuses it. `--lan` with `--host` naming another machine is refused (`pair --lan serves this machine's web UI to its network, so it takes no --host for another machine`). With `--json` and no `-y` the answer is `{"ok":true,"data":{"confirmed":false,"plan":[...]}}`.
 
@@ -143,15 +143,15 @@ These flags apply only to a bare invocation or `serve`.
 Examples:
 
 ```sh
-# A second daemon for testing that shares nothing with the first: its own tree, port and workspace,
+# A second daemon for testing that shares nothing with the first: its own tree and port,
 # not updating itself and never promoting itself to a service.
-mkdir -p /tmp/gv-test/work
+mkdir -p /tmp/gv-test
 export GOODVIBES_HOME=/tmp/gv-test
 export GOODVIBES_SKIP_WAKE_MODEL_DOWNLOAD=1   # do not download the wake-word model files into the test tree
 goodvibes-daemon config set controlPlane.port 39421
 goodvibes-daemon config set update.auto false
 goodvibes-daemon config set service.enabled false
-goodvibes-daemon -C /tmp/gv-test/work serve
+goodvibes-daemon serve
 
 # Serve on every interface for this run only.
 goodvibes-daemon serve --host 0.0.0.0
@@ -201,13 +201,13 @@ These options are accepted by every command:
 | `-h`, `--help` | Print help and exit `0`. |
 | `-v`, `--version` | Print the version and exit `0`. |
 
-The commands `send`, `cluster`, `webui`, `provision-wake-model` and `check-install-reader` read every word after their name as their own arguments. Give global options before the command word:
+The commands `send`, `cluster`, `listener`, `webui`, `provision-wake-model` and `check-install-reader` read every word after their name as their own arguments. Give global options before the command word:
 
 ```sh
 goodvibes-daemon --daemon-home /srv/gv/daemon cluster status
 ```
 
-`goodvibes-daemon help <command>` prints one command's help. `goodvibes-daemon --help --json` prints a catalog of command names, not of flags: `{"schema":"goodvibes.daemon.cli-catalog","schemaVersion":1,"commands":[...]}`, where each command has only `name`, `subcommands` (for example `["list","kill"]` for `sessions`) and `machineQueries`. The one machine query today is `webui status --json`, whose result has schema `goodvibes.daemon.webui-binding`. It never starts or contacts a daemon. The flags are only in the text help.
+`goodvibes-daemon help <command>` prints one command's help. `goodvibes-daemon --help --json` prints a catalog of command names, not of flags: `{"schema":"goodvibes.daemon.cli-catalog","schemaVersion":1,"commands":[...]}`, where each command has only `name`, `subcommands` (for example `["list","kill"]` for `sessions`) and `machineQueries`. The two machine queries today are `service-status --json` (schema `goodvibes.daemon.service-status`) and `webui status --json` (schema `goodvibes.daemon.webui-binding`). It never starts or contacts a daemon. The flags are only in the text help.
 
 ### Exit codes
 
@@ -219,13 +219,14 @@ goodvibes-daemon --daemon-home /srv/gv/daemon cluster status
 | `3` | `service-status`: installed, but not running. `install-service`, `start-service`, `restart-service`: installed, but not running afterwards. |
 | `4` | `service-status`, `start-service`, `stop-service`, `restart-service`, `uninstall-service`: no service is installed. |
 | `5` | `install-service`, `refresh-service`, `uninstall-service`: a service definition that GoodVibes did not write is already at that path, so nothing was changed. |
-| `130` | `cluster join`: the person answered a prompt with nothing (it prints `cancelled`). Not listed in the help. |
+| `124` | `ps wait --timeout`: the timeout expired before the job reached a terminal state. |
+| `130` | `cluster join`: the person answered a prompt with nothing (it prints `cancelled`). `ps wait` / `ps --watch`: interrupted by signal. Not listed in the help. |
 
-The top-level help (`goodvibes-daemon --help`) lists codes `0` to `5` as in this table, without `130`.
+The top-level help (`goodvibes-daemon --help`) lists codes `0` to `5` as in this table, without `124` or `130`.
 
 ### Talking to a daemon: `--host`, `--port`, `--token`
 
-`status`, `pair`, `sessions`, `mcp serve`, `update` and `cluster` talk to a running daemon over HTTP. With no `--host` they ask:
+`status`, `ps`, `do`, `find`, `pair`, `sessions`, `mcp serve`, `update` and `cluster` talk to a running daemon over HTTP. With no `--host` they ask:
 
 - the daemon named by `daemon.connectedHost.url`, when that key holds an address in the daemon program's own settings (`goodvibes-daemon config get daemon.connectedHost.url`; it is kept in `~/.goodvibes/daemon-host/settings.json`). The scheme and port come from that URL (`https://` without a port means 443). This machine's operator token is never sent there: give `--token`, or the command is refused with `no credential is stored for <origin>; this machine's operator token is never sent to another daemon`;
 - otherwise the daemon on this machine, at the port in its settings, with this machine's operator token.
@@ -251,7 +252,7 @@ Errors these commands print, and what to do:
 
 ### `status`
 
-Ask a running daemon what it is doing: version, uptime, the address it bound, the last update, channel and inbox health, its place in the cluster, and how many sessions it hosts. Exit `0` when the daemon answered, `1` when it could not be reached.
+Ask a running daemon what it is doing: version, uptime, the address it bound, the last update, channel and inbox health, its place in the cluster, how many sessions it hosts, and a one-line summary of running daemon jobs. Exit `0` when the daemon answered, `1` when it could not be reached.
 
 ```sh
 goodvibes-daemon status
@@ -259,7 +260,7 @@ goodvibes-daemon status
 
 ```text
 goodvibes daemon on this machine
-  version:  3.6.0
+  version:  {{release}}
   state:    running
   health:   healthy
   bound:    http://127.0.0.1:3421
@@ -270,9 +271,10 @@ goodvibes daemon on this machine
             Web control plane: unknown
   cluster:  off, this machine handles its own inbound work
   sessions: 0 hosted by this daemon
+  jobs:     0 running
 ```
 
-`--json` prints one document `{ "ok": true, "data": { "target", "isLocal", "identity", "health", ... } }`. The uptime, update and rollback lines come from files on the daemon's own machine, so for a remote daemon they are reported as unavailable.
+When jobs are running, the `jobs:` line prints `N running` with optional `(M hung, K orphaned)` counts and points to `goodvibes-daemon ps`. `--json` prints one document `{ "ok": true, "data": { "target", "isLocal", "identity", "health", ..., "jobs": { "running", "hung", "orphaned", "total" } } }` (`jobs` is present when `fleet.snapshot` succeeds). The uptime, update and rollback lines come from files on the daemon's own machine, so for a remote daemon they are reported as unavailable.
 
 The `bound:` line is the listener the daemon actually holds, with the scheme it speaks (`http` behind a TLS proxy too): `http://0.0.0.0:<port>` for `hostMode` `network`. When it differs from the settings (a rebind the system refused, see the daemon log) a second line says `the settings name <host>:<port>; this listener has not moved to it`; with no listener bound the line ends `(NOT ready)` and says so.
 
@@ -297,6 +299,22 @@ could not reach the daemon on this machine
 
 The service is a systemd user unit on Linux (`goodvibes.service`), a launchd user agent on macOS (`sh.goodvibes.daemon`), and a Scheduled Task on Windows. `service.serviceName` changes the name. On Linux, `install-service` also enables lingering (`loginctl enable-linger <user>`) so the daemon starts at boot without anyone logging in; when that fails it says so and prints the command to run.
 
+### `do`
+
+Run one capability (an id from `goodvibes-daemon find`) with its inputs via the running daemon's `capabilities.run`. Because it is your own typed command carrying the machine's token, it executes at once in every permission mode and never prints secret values. Capabilities that act on an interactive conversation (`clear`, `compact`, `undo`) are refused here. Exits `0` when done, `1` when refused or failed, `2` for bad usage.
+
+```sh
+goodvibes-daemon do <capability id> [--input key=value ...] [--json] [--host <http(s)://name>] [--port <n>] [--token <t>]
+```
+
+### `find`
+
+Ask the running daemon's `capabilities.find` for the three to five capabilities matching a plain-English need, returning their ids, inputs, and risk without executing anything. Exits `0` when found, `1` when failed, `2` for bad usage.
+
+```sh
+goodvibes-daemon find "<what you need>" [--json] [--host <http(s)://name>] [--port <n>] [--token <t>]
+```
+
 ### `pair`
 
 Print the device pairing block: the web origin, the offers a new device can accept, what that device will be able to do in its browser, and a QR code of the deep link that opens the web UI already signed in. Aliases: `qr`, `qrcode`.
@@ -312,7 +330,7 @@ It reprints the existing operator token in the link; it does not mint a new one.
 Example output for a daemon served over plain HTTP on the local network (QR code shortened):
 
 ```text
-GoodVibes daemon 3.5.0: scan to pair a device (opens the web app signed in):
+GoodVibes daemon {{release}}: scan to pair a device (opens the web app signed in):
 
   http://desktop.local:3421
 
@@ -324,9 +342,9 @@ Offers (each declinable in the web app):
   Passkey, Register a passkey on this device to confirm sensitive actions with a tap. Decline and sensitive actions ask another way.
 
 This device will get:
-  Offline app (installable / background sync), needs https: set up a secure address in Settings, General, Secure address (a domain you own, a certificate you made, Tailscale, or GoodVibes' own certificate)
-  Push notifications, needs https: set up a secure address in Settings, General, Secure address (a domain you own, a certificate you made, Tailscale, or GoodVibes' own certificate)
-  Voice input (microphone), needs https: set up a secure address in Settings, General, Secure address (a domain you own, a certificate you made, Tailscale, or GoodVibes' own certificate)
+  Offline app (installable / background sync), needs https: set up a secure address in Settings, Network & Devices, Secure address (a domain you own, a certificate you made, Tailscale, or GoodVibes' own certificate)
+  Push notifications, needs https: set up a secure address in Settings, Network & Devices, Secure address (a domain you own, a certificate you made, Tailscale, or GoodVibes' own certificate)
+  Voice input (microphone), needs https: set up a secure address in Settings, Network & Devices, Secure address (a domain you own, a certificate you made, Tailscale, or GoodVibes' own certificate)
 
 Connection is unencrypted on your LAN. Everything works except browser-gated features; Tailscale gives encrypted access with the full app.
 
@@ -370,7 +388,7 @@ hosted-7f45bf4b-2f52-4c97-a54f-2a93a23c443c  idle
 
 ### `mcp serve`
 
-Speak the Model Context Protocol on standard input and output, so an MCP client (an editor, another agent) can drive GoodVibes. With no flags it serves two tools, `capability_find` and `capability_run`, over the daemon's `capabilities.find` and `capabilities.run`: every GoodVibes capability, each call run at once as your own call: the MCP set-up's credential is you, so nothing is put to a card and nothing waits in Waiting for you in any permission mode (folder trust is not asked: a daemon capability acts on what the daemon keeps). A refusal from a program the daemon ran for the capability comes back in that program's words (`ci.status` with gh not signed in: `GitHub could not be read: ...`), never as a daemon fault. With `--categories`, `--allow-write` or `--allow-destructive` it serves one MCP tool per operator method instead.
+Speak the Model Context Protocol on standard input and output, so an MCP client (an editor, another agent) can drive GoodVibes. With no flags it serves two tools, `capability_find` and `capability_run`, over the daemon's `capabilities.find` and `capabilities.run`: every daemon-owned GoodVibes capability (capabilities that act on a live terminal or Agent conversation run only in that program and are refused with `409` `CAPABILITY_ELSEWHERE`), each call run at once as your own call: the MCP set-up's credential is you, so nothing is put to a card and nothing waits in Waiting for you in any permission mode (folder trust is not asked: a daemon capability acts on what the daemon keeps). A refusal from a program the daemon ran for the capability comes back in that program's words (`ci.status` with gh not signed in: `GitHub could not be read: ...`), never as a daemon fault. With `--categories`, `--allow-write` or `--allow-destructive` it serves one MCP tool per operator method instead.
 
 ```sh
 goodvibes-daemon mcp serve
@@ -413,7 +431,7 @@ goodvibes-daemon config set cluster.peers '["10.0.0.2", "10.0.0.3:61860"]'
 goodvibes-daemon config unset relay.url
 ```
 
-- `set` checks the value against the setting's type and range first. A daemon-owned key is written to `~/.goodvibes/daemon/settings.json`. Any other key (for example `telemetry.otelMode`, `service.*`, `permissions.mode`) is written to the daemon's own surface file, `~/.goodvibes/daemon-host/settings.json`, which the daemon reads and the terminal app and Agent do not; to change such a key for the terminal app or Agent, set it in that app.
+- `set` checks the value against the setting's type and range first. A daemon-owned key (including `service.*`, `permissions.mode`, `provider.model`, and `provider.reasoningEffort`) is written to `~/.goodvibes/daemon/settings.json`. Any client-scoped key (for example `telemetry.otelMode`, `display.*`, `update.intervalMinutes`) is written to the daemon's own surface file, `~/.goodvibes/daemon-host/settings.json`, which the daemon reads and the terminal app and Agent do not; to change such a key for the terminal app or Agent, set it in that app.
 - A credential key (a token, password or API key) is stored in the encrypted secret store; the settings file keeps a reference.
 - `unset` removes the global, daemon and shared value; a project settings value still applies.
 - `list` and `get` print anything that looks like a credential as `<redacted>`.
@@ -451,7 +469,7 @@ goodvibes-daemon update --check
 
 ```text
 goodvibes daemon updates on this machine
-  version:  3.6.0
+  version:  {{release}}
   updates:  off: update.auto is not true, so this daemon will not update itself
   receipts: none written
 ```
@@ -602,7 +620,7 @@ lsof -nP -iTCP:3421 -sTCP:LISTEN         # macOS, also Linux
 
 Binding decides who can connect; `controlPlane.enabled` decides whether a connection from another machine is served. A request from another machine to a daemon with `controlPlane.enabled` `false` gets `403` with code `CONTROL_PLANE_LOCAL_ONLY` and the body `{"error":"This daemon serves only its own machine","code":"CONTROL_PLANE_LOCAL_ONLY","state":"controlPlane.enabled is off, so a request from <address> is not served","next":[...],"status":403}`. Either answer proves the bind; no answer within a few seconds means the address is not bound or a firewall drops it.
 
-`goodvibes-daemon status` prints the listener the daemon holds on its `bound:` line, and a second line when that differs from the settings. Do not use these as proof of the bind: `goodvibes-daemon webui enable` or `webui status` (they print what the settings will give), `goodvibes-daemon pair` (its link comes from the settings) and `detached-daemon.json` (the address of the last start). The line the daemon prints when it starts, `goodvibes-daemon 3.6.0 bound: host="0.0.0.0" port=3421`, is right for that start.
+`goodvibes-daemon status` prints the listener the daemon holds on its `bound:` line, and a second line when that differs from the settings. Do not use these as proof of the bind: `goodvibes-daemon webui enable` or `webui status` (they print what the settings will give), `goodvibes-daemon pair` (its link comes from the settings) and `detached-daemon.json` (the address of the last start). The line the daemon prints when it starts, `goodvibes-daemon {{release}} bound: host="0.0.0.0" port=3421`, is right for that start.
 
 ### How a running daemon moves to a new address
 
@@ -615,7 +633,7 @@ A change of `controlPlane.hostMode`, `controlPlane.host` or `controlPlane.port` 
 
 A daemon started with `--host` or `--port` keeps that binding for its whole run.
 
-Plain HTTP on a private network is a supported posture. The connection is not encrypted on that network, and browsers withhold three features from a page that is not a secure context (HTTPS, or `localhost`): installing the app and its service worker, push notifications, and the microphone. `pairing.posture.get` (see the next part) reports each of these as available or `needs https: set up a secure address in Settings, General, Secure address (...)` (see "The secure address (Settings, General, Secure address)"). The rest of the web app works there; its copy buttons copy without the clipboard API browsers keep from such a page, and when the browser refuses that too they select the text and say `Selected: press Ctrl+C (Cmd+C on a Mac) to copy it.`. A `100.64.0.0/10` address is accepted over HTTP only when a running Tailscale vouches for it or `GOODVIBES_TAILNET_ADDRESSES` lists it, because carrier-grade NAT uses the same range.
+Plain HTTP on a private network is a supported posture. The connection is not encrypted on that network, and browsers withhold three features from a page that is not a secure context (HTTPS, or `localhost`): installing the app and its service worker, push notifications, and the microphone. `pairing.posture.get` (see the next part) reports each of these as available or `needs https: set up a secure address in Settings, Network & Devices, Secure address (...)` (see "The secure address (Settings, Network & Devices, Secure address)"). The rest of the web app works there; its copy buttons copy without the clipboard API browsers keep from such a page, and when the browser refuses that too they select the text and say `Selected: press Ctrl+C (Cmd+C on a Mac) to copy it.`. A `100.64.0.0/10` address is accepted over HTTP only when a running Tailscale vouches for it or `GOODVIBES_TAILNET_ADDRESSES` lists it, because carrier-grade NAT uses the same range.
 
 ### TLS
 
@@ -801,19 +819,24 @@ Old addresses still work: `?view=sessions` and `?view=hosted-sessions` open Work
 
 ### The settings dialog
 
-The settings dialog opens from the account menu, or with `?settings=<section>` in the address. The account menu's "Earlier notices" lists every toast the page has shown, newest first, until the page is closed or another account signs in. It has seven pages; each holds one or more sections:
+The settings dialog opens from the account menu, or with `?settings=<section>` in the address. The account menu's "Earlier notices" lists every toast the page has shown, newest first, until the page is closed or another account signs in. It has twelve pages (the same twelve topics the terminal programs show); each holds one or more sections:
 
 | Page | Sections (`?settings=` id) | What they hold |
 | --- | --- | --- |
-| General | `general` Display, `network` Network, `secure-address` Secure address, `all` Advanced, `about` About | Theme, density, language; Tailscale, Cloudflare, relay and the listeners; the https address for phones (four ways, explained); every other setting (supervised triggers, their runs and the commands they may run are on the Automation screen); daemon status, this browser's connection, local sign-in. |
-| Account | `account` Sign-in, `devices` Devices and pairing, `people` People and channels | Sign-in, operator token, step-up verification, owner profile, mail and calendar accounts; paired devices and their tokens, power, this browser as a phone node, Telegram delegated intake; principals and channel profiles. |
-| Models and providers | `models` Model, `credentials` Credentials, `usage` Usage | The current model, providers, sign-in routes, decision models; the credential store and accounts; usage, budgets, payments (cards, purchase windows, repeat purchases). |
-| Voice | `voice` | Dictation, spoken replies, wake word. |
-| Notifications | `notifications`, `checkins` Check-ins | Push notifications, installing the app, occasion reminders; check-in settings. |
-| Memory | `memory` | Memory provenance and diagnostics. |
-| Permissions | `permissions` | The four modes (Ask me, Jev decides, Just vibes, YOLO) as cards, each with what it does; picking one sets `permissions.mode`. Under the chosen card, when it is not the mode in force, the header chip's own words (`Permissions: asking you, for now · <the choice and when it takes effect>`). Under Advanced: approval rules, the MCP servers and tools screen, the permission evaluator and its simulation, the sandbox, tool policy. |
+| Look & Feel | `look-and-feel` | Theme, GoodVibes Neon, density, language, reduced motion, line numbers, terminal layout, status line, conversation behavior. |
+| Models & Routing | `models`, `decision-models` Decision models | Current model, session harness, providers, sign-in routes, pricing, prompt caching, web search, batching; Jev decision models, backups, deadlines, fallback policy, call-volume alerts. |
+| Safety & Sandbox | `safety`, `credentials` Secrets & credentials | The four permission modes (Ask me, Jev decides, Just vibes, YOLO) as cards, with the header chip's words when the chosen mode is not in force; under Advanced: approval rules, Tool servers (MCP) shortcut, sandbox, egress, policies; credential store, accounts and subscriptions, transcript redaction. |
+| Tools & Agents | `tools` | Tool servers (MCP) shortcut to Tools and extensions, codemode, subagents, orchestration, planning, contracts, worktrees, fetch, browser. |
+| Sessions & History | `sessions` | Session lifecycle, hosted daemon sessions, checkpoints and rewind, compaction, local storage. |
+| Memory & Profile | `memory`, `account` Owner profile & sign-in | Memory provenance chips, consolidation, diagnostics; browser sign-in, sign-in code, step-up verification, owner profile. |
+| Voice & Audio | `voice` | Dictation, browser dictation, spoken replies, wake word. |
+| Channels & Mail | `channels`, `mail` Mail & calendar, `people` People & channels | Chat surfaces (Telegram delegated intake, Telegram cursor recovery, Discord, Slack, integrations, conversation gate); mail and calendar accounts, Google OAuth; principals and channel profiles. |
+| Schedules & Alerts | `schedules`, `checkins` Check-ins, `automation` Automation & watchers | Push notifications, installing the app, occasion reminders; scheduled check-ins and receipts; automation routines, triggers and watchers. |
+| Network & Devices | `network` Network, `secure-address` Secure address, `devices` Devices & cluster | LAN listeners, Tailscale, Cloudflare, relay; the https address for phones (four ways, explained); paired devices and tokens, power, this browser as a phone node, fleet, cluster peers. |
+| Payments & Spend | `payments`, `usage` Provider usage | Payment cards, spending limits, approval windows, repeat purchases, budgets; provider usage. |
+| Daemon & Telemetry | `daemon`, `about` About & status, `all` Other settings | Daemon settings, background service, runtime limits, OTLP telemetry, diagnostics, daemon updates; daemon status, this browser's connection, local sign-in; any setting reported by the daemon outside the known categories. |
 
-Every setting the daemon knows appears in exactly one section; a namespace no section lists appears under Advanced.
+Every setting the daemon knows appears in exactly one section; a namespace no section lists appears under Other settings (in Daemon & Telemetry).
 
 ### Slash command actions in the web UI
 
@@ -821,7 +844,7 @@ The web UI draws the actions of the slash commands the daemon runs from the same
 
 Two sheets have the daemon read what was typed before anything is kept: "Schedule something to run" and "Change a schedule" call `automation.schedules.preview` (a time described in words, such as `every weekday at 9am`, is read once, by the decision model when one is set, else only the fixed forms: an ISO time, a cron pattern, `every 30m`, `in 2h`), and "Watch for something" calls `watchers.triggers.preview`. `Check` shows the reading (`Read as: every weekday at 09:00 (0 9 * * 1-5) [Europe/Vienna]. Next run: 2026-11-23 09:00 Europe/Vienna.`); the button then keeps exactly that, and changing a blank asks for `Check` again. A refusal ("Not kept: ...") is shown in the sheet, which stays open.
 
-Four screens are drawn from one command each. Each sits where it belongs (Schedules in Work, from the Scheduled group and New; MCP servers and tools under Settings > Permissions > Advanced; Repeat purchases under Settings > Models and providers > Usage, with payments; Triggers under Settings > General > Advanced), and the palette also opens each in a side panel (`Schedules`, `MCP servers and tools`, `Repeat purchases`, `Triggers`):
+Four screens are drawn from one command each. Each sits where it belongs (Schedules in the Automation place and in Work, from the Scheduled group and New; Tool servers (MCP) under Settings → Tools & Agents and Settings → Safety & Sandbox → Advanced, opening the Tools and extensions place; Repeat purchases under Settings → Payments & Spend; Triggers in the Automation place and Settings → Schedules & Alerts → Automation & watchers), and the palette also opens them directly (`Automation`, `Tools and extensions`, `Repeat purchases`):
 
 | Screen | Rows | Actions on a row | At the top |
 | --- | --- | --- | --- |
@@ -870,7 +893,7 @@ The offers:
 
 ### Managing paired devices
 
-Paired devices are listed, renamed and revoked in the web UI (Settings, Account, Devices and pairing), where `Pair a new device` also pairs one: after a confirm naming the device it calls `pairing.handoff.create` with every offer, as `goodvibes pair` does, and shows the link and its QR code once, with `Show the sign-in code once` for a device that can only paste a code. When no phone could open a code, the section shows why and the numbered steps, and its form (`Make a sign-in link`) makes the link for a browser on the computer running GoodVibes instead (`forThisMachine`), shown with the sign-in code and no QR code. The same is available through these API methods (all through `POST /api/control-plane/methods/<id>/invoke`, see the next part):
+Paired devices are listed, renamed and revoked in the web UI (Settings, Network & Devices, Devices & cluster), where `Pair a new device` also pairs one: after a confirm naming the device it calls `pairing.handoff.create` with every offer, as `goodvibes pair` does, and shows the link and its QR code once, with `Show the sign-in code once` for a device that can only paste a code. When no phone could open a code, the section shows why and the numbered steps, and its form (`Make a sign-in link`) makes the link for a browser on the computer running GoodVibes instead (`forThisMachine`), shown with the sign-in code and no QR code. The same is available through these API methods (all through `POST /api/control-plane/methods/<id>/invoke`, see the next part):
 
 | Method | Does |
 | --- | --- |
@@ -1042,11 +1065,11 @@ Tailscale gives the daemon an encrypted address and a real `https://` name on th
 
 `tailscale serve` forwards from `localhost`, so the daemon can stay bound to loopback with `controlPlane.enabled` `false`.
 
-The daemon also has three API methods for this (Settings, General, Network in the web UI shows them): `tailscale.get` (read-only: is the binary there, logged in, the MagicDNS name, the serve the daemon started), `tailscale.serve.run` (admin: runs `tailscale serve --bg <port>`, records a receipt, and on success sets `web.publicBaseUrl` to the `https://` address, so the web UI signs in there with nothing else to set) and `tailscale.serve.stop` (admin: runs `tailscale serve --https=443 off` and puts `web.publicBaseUrl` back). `tailscale.serve.run` serves the port the web UI is served on, the control-plane port while the daemon serves the bundle; with no web UI served it is refused with `409` `WEB_UI_NOT_SERVED` and runs nothing (serve the bundle first with `goodvibes-daemon webui enable`). When the tailnet has Serve switched off, Tailscale prints a link to switch it on; the receipt carries it as `enableUrl`. After a serve, `tailscale.serve.run` sends one request to the `https://` address and answers `answers: { ok, detail }`; `web.publicBaseUrl` is set only when that address answered.
+The daemon also has three API methods for this (Settings, Network & Devices, Network in the web UI shows them): `tailscale.get` (read-only: is the binary there, logged in, the MagicDNS name, the serve the daemon started), `tailscale.serve.run` (admin: runs `tailscale serve --bg <port>`, records a receipt, and on success sets `web.publicBaseUrl` to the `https://` address, so the web UI signs in there with nothing else to set) and `tailscale.serve.stop` (admin: runs `tailscale serve --https=443 off` and puts `web.publicBaseUrl` back). `tailscale.serve.run` serves the port the web UI is served on, the control-plane port while the daemon serves the bundle; with no web UI served it is refused with `409` `WEB_UI_NOT_SERVED` and runs nothing (serve the bundle first with `goodvibes-daemon webui enable`). When the tailnet has Serve switched off, Tailscale prints a link to switch it on; the receipt carries it as `enableUrl`. After a serve, `tailscale.serve.run` sends one request to the `https://` address and answers `answers: { ok, detail }`; `web.publicBaseUrl` is set only when that address answered.
 
-### The secure address (Settings, General, Secure address)
+### The secure address (Settings, Network & Devices, Secure address)
 
-A phone on the same network can open the web UI over plain http, but a browser gives the microphone, notifications, "install as an app", the camera and passkeys only to an https page. The Secure address screen (web UI, terminal app and Agent: Settings, General, Secure address; `/settings open secure-address` in the terminal programs) gives the daemon an https address by one of four ways, each with what it does, what it needs from you, what the phone gains and what is sent where. Plain http keeps working exactly as before, whichever you pick.
+A phone on the same network can open the web UI over plain http, but a browser gives the microphone, notifications, "install as an app", the camera and passkeys only to an https page. The Secure address screen (web UI, terminal app and Agent: Settings, Network & Devices, Secure address; `/settings open secure-address` in the terminal programs) gives the daemon an https address by one of four ways, each with what it does, what it needs from you, what the phone gains and what is sent where. Plain http keeps working exactly as before, whichever you pick.
 
 | Way | You give | The phone | Sent |
 | --- | --- | --- | --- |
@@ -1072,7 +1095,7 @@ A 3.5.0 daemon reading a home with these settings ignores the `secureAddress` se
 
 Without a domain or Tailscale, the daemon serves https on the local network with a certificate authority of its own, which each phone installs once.
 
-- `goodvibes-daemon webui enable --lan --https` serves the web UI to the network and turns https on: `controlPlane.lanHttps.enabled` `true`, on `controlPlane.lanHttps.port` (default `3443`), beside the plain listener, which stays as it is. Both settings are off and 3443 by default and appear in every program's settings under Network.
+- `goodvibes-daemon webui enable --lan --https` serves the web UI to the network and turns https on: `controlPlane.lanHttps.enabled` `true`, on `controlPlane.lanHttps.port` (default `3443`), beside the plain listener, which stays as it is. Both settings are off and 3443 by default and appear in every program's settings under Network & Devices (Network and Secure address).
 - At its first https start the daemon makes the certificate authority (ECDSA P-256, three years) and keeps its key in the secret store (`controlPlane.lanHttps.authority`); the key is never printed, logged or answered. The authority is limited by name constraints to this machine's own names (`localhost`, the host name, names under `.local`, `.home.arpa` and `.internal`) and to private, loopback, link-local and tailnet addresses, so it cannot vouch for any public site, and the daemon refuses to issue for any other name.
 - The server certificate is issued again at every start and every rebind, for `localhost`, the host name, `<host>.local` and the machine's private addresses at that moment, valid 397 days; its key lives only in memory.
 - The certificate and its fingerprint are never given over plain http, where anyone on the network path could swap both. Your own screen gives the link for phones: `goodvibes-daemon pair` prints it as its first step, and the Secure address screen shows it (`secureAddress.get` `localAuthority.page`): `https://<host>:<https port>/lan-https#fp=<SHA-256 fingerprint>`. On the phone, open that link (accept the browser's warning for the address this once): the page reads the certificate over that connection, checks its SHA-256 against the fingerprint in the link (kept in the link's fragment, never sent), and offers "Download the certificate" only when they match; on a mismatch it refuses ("This certificate does not match the fingerprint your GoodVibes screen showed, so it is not offered: do not install a certificate from this network."). It says what installing means, the steps for iPhone (install the profile under Settings, General, VPN & Device Management, then switch on full trust under Settings, General, About, Certificate Trust Settings) and Android (Settings, Security, More security settings, Encryption & credentials, Install a certificate, CA certificate) and how to remove it; when the phone shows the certificate's fingerprint, it must be the one on your screen. `http://<host>:<port>/lan-https` says only where to find the link, and `/lan-https/goodvibes-ca.crt` over plain http answers `403` with those words. A browser cannot pin a certificate for a connection: before the phone trusts the authority, someone on the path who also gets you to accept a warning for their own certificate could serve a page that skips the check; the fingerprint on your own screen, compared with the one the phone shows, is what does not depend on that page.
@@ -1087,7 +1110,7 @@ When a pairing code is asked for and the daemon is reachable only from this comp
 
 ### Model lists at every start
 
-At every start of the daemon, the terminal app and the Agent, each provider's model list and the shared model catalog are read again in the background, whatever the age of the stored list. Start-up does not wait. A list that changed is announced (`PROVIDERS_CHANGED`) when it arrives, and the check for a model that stopped being free runs on the fresh catalog. A provider that cannot be reached keeps the list it had, and its row in the model lists says why (`error`, `listedAt`). On a machine with no network, turn `provider.refreshListsAtStart` off ("Read model lists again at every start", default on; read at start): a start then reads a list or the catalog only when its saved copy is missing or a day old. Refreshing a list on request is unchanged.
+At every start of the daemon, the terminal app and the Agent, each provider's model list and the shared model catalog are read again in the background, whatever the age of the stored list. Start-up does not wait. A list that changed is announced (`PROVIDERS_CHANGED`) when it arrives, and the check for a model that stopped being free runs on the fresh catalog. A provider that cannot be reached keeps the list it had, and its row in the model lists says why (`error`, `listedAt`). On a machine with no network, turn `provider.refreshListsAtStart` off ("Refresh models on start", default on; read at start): a start then reads a list or the catalog only when its saved copy is missing or a day old. Refreshing a list on request is unchanged.
 
 The daemon also looks for model servers on its own machine as it starts. Before it listens it loads the custom providers and the model servers found earlier (`.goodvibes/tui/discovered-providers.json` in its home); a custom provider wins over a found server of the same name, and a missing or empty file clears nothing. It then scans this computer's well-known model-server ports once in the background (never another machine), without holding up the listener or changing the chosen model, and saves what it found to the same file. Each new hosted session starts from the providers known at that moment and does not scan on its own.
 
@@ -1126,7 +1149,7 @@ When relay settings apply: `relay.enabled`, the `relay-connect` flag and `relay.
 
 ### Cloudflare
 
-There is no `goodvibes-daemon` command for Cloudflare. The integration is driven by eight admin API methods (also behind Settings, General, Network in the web UI). It was read from the code; a run needs a Cloudflare account and the network, so it was not run for this guide.
+There is no `goodvibes-daemon` command for Cloudflare. The integration is driven by eight admin API methods (also behind Settings, Network & Devices, Network in the web UI). It was read from the code; a run needs a Cloudflare account and the network, so it was not run for this guide.
 
 | Method | Route | Does |
 | --- | --- | --- |
@@ -1173,7 +1196,7 @@ A remote node is another program (a runner on another machine, or a device app) 
 Pairing a remote node:
 
 1. The node calls `pair.request` and receives a `request` and a `challenge`.
-2. The owner approves it: in the web UI's Settings, Devices and pairing ("Waiting to pair", updated as requests arrive), in the Waiting to pair tab of Devices and network in the terminal app or the Agent (approve, with Replace for a device already paired, or reject), or with `POST /api/remote/pair/requests/{requestId}/approve` (admin; rejects with `.../reject`). `GET /api/remote/pair/requests` lists the requests. A request naming a node id that is already paired is refused with `409` `REMOTE_PAIR_REPLACES_PEER` until it is approved again with `confirmReplace: true` (`--replace`).
+2. The owner approves it: in the web UI's Settings, Network & Devices (Devices & cluster) ("Waiting to pair", updated as requests arrive), in the Waiting to pair tab of Devices and network in the terminal app or the Agent (approve, with Replace for a device already paired, or reject), or with `POST /api/remote/pair/requests/{requestId}/approve` (admin; rejects with `.../reject`). `GET /api/remote/pair/requests` lists the requests. A request naming a node id that is already paired is refused with `409` `REMOTE_PAIR_REPLACES_PEER` until it is approved again with `confirmReplace: true` (`--replace`).
 3. The node polls `pair.verify`. It answers `404` while the request is pending, then returns `peer` and a scoped peer `token` (scopes `remote:heartbeat`, `remote:pull`, `remote:complete`). A rejected, expired or already-verified request answers `410` `REMOTE_PAIR_REQUEST_SETTLED`; the node must request again. When another device verified as the same node id after this request was approved, the verify answers `409` `REMOTE_PAIR_REPLACES_PEER` and changes nothing; the node requests again, and the owner is asked to confirm the replace. A verify sent again with the same challenge before the request expires, while the token the first verify issued has never been used, returns a new token and revokes the unused one; this recovers a verify whose answer was lost.
 4. The node sends `peer.heartbeat` about every 30 seconds and `work.pull` about every 2 seconds.
 
@@ -1227,7 +1250,7 @@ Device tokens, sign-in users, the day's payment spend, the group's schedules and
 | Owner questions and the rest of the owner inbox (`owner-inbox.sqlite`) | Per node | A question raised on one node is answered on that node. |
 | Tasks, agents, contracts, the fleet | Per node | |
 | Memory (`memory.sqlite`), knowledge stores, checkpoints | Per node | |
-| Projects: the registered workspaces, a channel's "Project for this channel", the projects made for chats that had none (and the record of which conversation has which), the "Folder for automatic projects" (`storage.automaticProjectsFolder`) | Per node | A project is a folder on one machine's disk, so all of these are things of the machine whose daemon serves the channel or the chat: none is a shared setting, and none crosses. Another machine lists only its own chats, projects and channel choices. When the group moves a channel to another machine (its holder stopped, or the group spread the channels), that channel's conversations work there under that machine's own choice for the channel: its own "Project for this channel", or, with none, a project that machine makes for the conversation at the owner's next message there that needs somewhere to work; the files made on the first machine stay on it. Choose the channel's project on each machine that may serve the channel. |
+| Projects: the registered workspaces, a channel's "Project for this channel", the projects made for chats that had none (and the record of which conversation has which), the "Auto projects folder" (`storage.automaticProjectsFolder`) | Per node | A project is a folder on one machine's disk, so all of these are things of the machine whose daemon serves the channel or the chat: none is a shared setting, and none crosses. Another machine lists only its own chats, projects and channel choices. When the group moves a channel to another machine (its holder stopped, or the group spread the channels), that channel's conversations work there under that machine's own choice for the channel: its own "Project for this channel", or, with none, a project that machine makes for the conversation at the owner's next message there that needs somewhere to work; the files made on the first machine stay on it. Choose the channel's project on each machine that may serve the channel. |
 | Device tokens and their revocations | Replicated (authority record) | A device paired on any machine works on every machine of the group; revoking it on any machine (`pairing.tokens.delete`) refuses it on all of them, survives restarts, and is taken by a machine that was asleep or off as soon as it hears the group (it asks every member for its record when it starts or is re-keyed). Revoking a device revokes what it minted. Unused pairing offers stay on the machine that made them until first use. |
 | Sign-in users (`auth-users.json`), their passwords, roles, scopes and deletion | Replicated (authority record) | A user added on any machine (API or `goodvibes auth add-user`) signs in on every machine. A password change or a deletion on any machine ends that user's sign-ins on all of them. A user the group never changed (such as each machine's own setup `admin`) stays that machine's own; once changed on one machine, that user is the group's. Sign-in sessions themselves stay on the machine that issued them. |
 | Device capability grants ("always allow") and their revocations | Replicated (authority record) | A grant given on any machine is in force on every machine of the group; revoking it on any machine (`devices.grants.revoke`) refuses it on all of them, survives restarts, and is taken by a machine that was asleep or off when it returns. A request still waiting for the phone under a grant that is then revoked is withdrawn and answers `grant-revoked-before-claim`; one the phone had already picked up answers `grant-revoked-after-claim`, saying what took effect (a capture is kept under the capture retention and not returned). Last-used times and the grants ledger stay per node (`devices/device-grants.json`). |
@@ -1359,7 +1382,7 @@ Join failures:
 ```text
 $ goodvibes-daemon cluster groups
 GROUP       ID                  MACHINES  VERSION  SEEN
-home        gG9JJ1P6CHMSME4AK   1         3.6.0    8s ago
+home        gG9JJ1P6CHMSME4AK   1         {{release}}    8s ago
 ```
 
 With nothing heard it prints `no goodvibes groups are advertising themselves on this network`, with advice to check multicast or join by id, and exits `0`.
@@ -1387,7 +1410,7 @@ goodvibes-daemon cluster status --json
 ```text
 this machine is not in a group
 machine: machine 9b16a341 (9b16a341-3555-4d53-b094-4d32f8937dc8)
-version: 3.6.0
+version: {{release}}
 
 sharing inbound work with your other machines is switched off here, turn it on with `config set cluster.enabled true`
 ```
@@ -1398,7 +1421,7 @@ A member's `status`:
 group:    home  [gG9JJ1P6CHMSME4AK]
 machine:  bravo (86462aea-850a-4eea-a537-0b0e1e549cf9)
 members:  3
-version:  3.6.0
+version:  {{release}}
 surfaces: none held by this machine right now
 
 group key: generation 0, rotates every 24h
@@ -1466,7 +1489,7 @@ The removed machine is told. A running one takes the removal with the change its
 ```text
 this machine is not in a group: another member told it the group removed it 2m ago
 machine: charlie (79584424-1e8b-48d1-b084-fb381beb3016)
-version: 3.6.0
+version: {{release}}
 
 this machine was removed from the group "home" [gVSTYHAVRJB7QSPEN] by another member; to put it back, run `cluster key` on a machine in that group, then `cluster join --group gVSTYHAVRJB7QSPEN` here and give it that key
 ```
@@ -1586,7 +1609,7 @@ A procedure, run in this order:
 3. On every node: `goodvibes-daemon cluster status`. Compare `group key: generation`, `version`, the `shared settings` revision, and the `traffic:` line.
 4. If the suspect's `received` count does not grow: check that UDP 61860 is allowed in and out on both machines, that every node has the same `cluster.port` and `cluster.multicastGroup`, and that multicast crosses the network; if it does not, set `cluster.peers` on every node (`goodvibes-daemon config set cluster.peers '["10.0.0.2","10.0.0.3"]'`) and restart them.
 5. If the suspect's key generation is lower than the others' while its `received` count grows, it catches up by itself within about a minute of hearing the group. If it stays lower, its `cluster status` will say whether the group removed it; to put it back, `cluster join --group <id>` on it with the current join key, given when asked or piped in with `--key -` (no `leave` needed).
-6. Read its log for `cluster:` lines: `grep "cluster:" <working dir>/.goodvibes/logs/activity.md | tail -30`. `took authority record changes from the group` followed by `adopted a replacement group key` is a member catching up; `this machine was removed from its group by another member` means it was removed; `dropped a reply to this machine's return that it could not authenticate` means a machine whose own record no longer lists it could not be re-keyed.
+6. Read its log for `cluster:` lines: `grep "cluster:" <daemon home>/records/.goodvibes/logs/activity.md | tail -30` (default `~/.goodvibes/daemon/records/.goodvibes/logs/activity.md`). `took authority record changes from the group` followed by `adopted a replacement group key` is a member catching up; `this machine was removed from its group by another member` means it was removed; `dropped a reply to this machine's return that it could not authenticate` means a machine whose own record no longer lists it could not be re-keyed.
 
 ### Which node holds a channel
 
@@ -1621,7 +1644,7 @@ Ways to create one:
 - inbound channel conversations with `hostedSessions.promoteInboundConversations` `true`;
 - the API method `sessions.hosted.create` (see "Starting a hosted session and sending a turn" in the next part).
 
-The workspace must be the daemon's working directory or a registered workspace, or a folder inside one (`sessions.hosted.workspaces` lists them; `workspaces.registrations.add` adds one). The home directory and the filesystem root cannot be registered.
+The workspace must be a registered workspace, or a folder inside one (`sessions.hosted.workspaces` lists them; `workspaces.registrations.add` adds one). The home directory and the filesystem root cannot be registered.
 
 What happens when clients leave is the detach policy:
 
@@ -1648,14 +1671,42 @@ The web UI shows the fleet in Work, grouped by the work board (the reading in `@
 | --- | --- |
 | `fleet.snapshot` | Every live and finished process as a flat list linked by `parentId`, at most 2000 nodes. Each node carries `serves`: `system` for the platform's own upkeep (the runtime and daemon heartbeats, the CI watch poller, the code index), `you` for everything else; an agent node carries `progress` (`filesRead`, `filesChanged`, counted from its settled read, write and edit calls) and, while a call runs, its activity in the tool's words (`Writing docs/usage.md`); a schedule, trigger or watcher node carries `schedule` (its `cadence`, `lastRunAt`, `lastOutcome`; for a trigger `firedCount`, `lastFiredAt`, `since`). An agent's label is its archetype's display name (`Helper agent` for `general`). |
 | `fleet.list` | The same, filtered by kind and state, with cursor pagination. |
-| `fleet.stop` (admin) | Hard-stop one node; `cascade: true` stops its descendants first. |
-| `fleet.interrupt` (admin) | End an agent's current turn, or pause a trigger or schedule. |
-| `fleet.resume` (admin) | Re-arm a paused trigger or schedule. |
+| `fleet.stop` | Hard-stop one node (`write:fleet`); `cascade: true` stops its descendants first. |
+| `fleet.steer` | Deliver steering instructions (`text`, up to 20,000 characters) directly to a live daemon-managed agent or planner node (`write:fleet`); reports `{ woke }` when an idle worker was woken. |
+| `fleet.clean` | Find and optionally stop orphaned (exited same-host client) and/or hung (stalled) daemon jobs (`write:fleet`); supports `dryRun`, `orphaned`, `hung`, `stalledForMs`, `projectRoot`, `includeDetached`, and `kinds`. Protects standing daemon kinds (`schedule`, `trigger`, `hook-action`, `watcher`, `observed-external`, `code-index`), human-attention waits (`awaiting-approval`, `needsAttention`), and detached/`survive`-policy sessions unless `--include-detached` / `includeDetached: true` is passed. |
+| `fleet.interrupt` | End an agent's current turn, or pause a trigger or schedule (`write:fleet`). |
+| `fleet.resume` | Re-arm a paused trigger or schedule (`write:fleet`). |
 | `fleet.archive`, `fleet.archiveFinished`, `fleet.unarchive`, `fleet.archived.list` | Move finished trees out of the live view and back. |
 | `fleet.attempts.list`, `fleet.attempts.judge`, `fleet.attempts.pick` | Best-of-N attempt groups: list, ask a judge model, pick a winner (`confirm: true` to apply). |
 | `fleet.conflicts.list`, `fleet.conflicts.resolve`, `fleet.conflicts.retry` | Work items whose merge conflicted. |
 | `fleet.graph.get` | `GET /api/fleet/workstreams/{workstreamId}/graph`, one workstream's dependency graph. |
 | `fleet.observed.steer` | Type text into an observed outside coding-agent session; the owner is asked first. |
+
+### Inspecting and cleaning daemon jobs: `ps`
+
+Every program provides a pure Unix-style `ps` command against the running daemon (`goodvibes-daemon ps`, `goodvibes ps`, `goodvibes-agent ps`). Unlike interactive controls, `ps` never auto-starts a stopped daemon and intentionally exposes no `steer` verb — only inspection, stopping, cleanup, and waiting:
+
+```sh
+goodvibes-daemon ps                           # tree view of active jobs with origin provenance
+goodvibes-daemon ps --wide --all              # include MODEL, COST, completed and archived jobs
+goodvibes-daemon ps --orphaned -q | xargs goodvibes-daemon ps stop
+goodvibes-daemon ps --watch 2                 # live refresh every 2s (NDJSON with --watch --json)
+goodvibes-daemon ps inspect <id-or-prefix>    # full report for one job (unique prefix match)
+goodvibes-daemon ps stop <id-or-prefix...> [--no-cascade]
+goodvibes-daemon ps clean --dry-run           # preview orphaned & hung jobs without stopping
+goodvibes-daemon ps clean --hung --stalled-for 5m
+goodvibes-daemon ps wait <id-or-prefix> --timeout 10m
+```
+
+- **Filters & sorting:** `--all`/`-a`, `--flat`, `--wide`/`-w`, `-q`/`--quiet` (IDs only for piping), `--orphaned`, `--hung`/`--stalled`, `--project <dir>`, `--kind <kind>`, `--machine <host>`, `--sort elapsed|cost|state|id`, `--watch [seconds]`, `--json`.
+- **Short ID prefixes:** `ps inspect`, `ps stop`, and `ps wait` accept exact IDs or unique prefixes; an ambiguous prefix exits `1` and lists matching candidates without stopping anything.
+- **Origin provenance:** Every client stamps `x-goodvibes-client-program` (`goodvibes`, `goodvibes-agent`, `goodvibes-daemon`, `webui`, `cli`), `x-goodvibes-client-pid` (Node/Bun clients), `x-goodvibes-client-host`, and `x-goodvibes-client-started-at` on daemon HTTP calls. `fleet.snapshot` returns `daemon: { host, pid, version, startedAt }` and per-node `origin` (`program`, `pid`, `host`, `alive`, `detached`, `device`, `principal`, `sessionId`, `projectRoot`).
+- **Safety rules for `ps clean`:**
+  - **Orphaned:** live jobs whose same-host originating client PID has exited (`origin.alive === false`) and that are not marked `origin.detached`. Remote-host jobs and detached jobs (schedules, channels, intentionally detached work) are never treated as orphaned unless `--include-detached` is passed.
+  - **Hung:** live jobs in `stalled` state (or quiet past `--stalled-for`), excluding jobs waiting on human approval (`awaiting-approval`).
+  - Use `--dry-run` to preview matches before stopping.
+- **Exit codes:** `0` done / completed; `1` failed, refused, unreachable, not found, or ambiguous prefix; `2` bad usage; `124` `ps wait --timeout` expired; `130` interrupted.
+- **`goodvibes-daemon status`** also includes a one-line `jobs:` summary (and `jobs: { running, hung, orphaned, total }` in `--json`) pointing to `goodvibes-daemon ps`.
 
 <!-- generated: settings:fleet -->
 
@@ -1702,7 +1753,7 @@ There is no log level to set: no setting, flag or environment variable changes w
 
 | Where | What |
 | --- | --- |
-| `<working dir>/.goodvibes/logs/activity.md` | Everything, as above. Read it with `tail -f`. |
+| `<daemon home>/records/.goodvibes/logs/activity.md` (default `~/.goodvibes/daemon/records/.goodvibes/logs/activity.md`) | Everything, as above. Read it with `tail -f`. |
 | `journalctl --user -u goodvibes.service` | Start-up lines and fatal start-up errors when the daemon runs as a systemd user service (Linux). |
 | `~/.goodvibes/daemon/service/<platform>.log` (or `service.logPath`) | Output of a daemon started by the service commands when `service.platform` is `manual`. `service-status --json` names it as `logPath`. |
 | `~/.goodvibes/tui/crashes.jsonl` | Crash records, always redacted. |
@@ -1713,7 +1764,7 @@ There is no log level to set: no setting, flag or environment variable changes w
 
 ### Giving the service environment variables (for example OTLP export)
 
-The service definition GoodVibes writes sets only `GOODVIBES_DAEMON_TOKEN`, `GOODVIBES_HTTP_TOKEN` (each only when it was set in the environment of the command that installed the service) and `NODE_ENV`. Other variables, such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, have to be added outside that file, because `refresh-service` (which every upgrade runs) rewrites it.
+The service definition GoodVibes writes sets no environment variables except `GOODVIBES_HOME=<dir>` when the tree root was moved (never tokens such as `GOODVIBES_DAEMON_TOKEN` or `GOODVIBES_HTTP_TOKEN`). Other variables, such as `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, have to be added outside that file, because `refresh-service` (which every upgrade runs) rewrites it.
 
 On Linux (systemd), use a drop-in, which `refresh-service` does not touch:
 
@@ -1749,7 +1800,7 @@ By default no telemetry leaves the machine. The programs contain exactly two tel
 | Setting | What leaves the machine |
 | --- | --- |
 | `telemetry.otelMode` `off` (default) or `in-process` | Nothing. Spans (`in-process`) are kept in the daemon's memory and served only through its own API (`/api/v1/telemetry/...`). |
-| `telemetry.otelMode` `remote-export` with `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, or `OTEL_EXPORTER_OTLP_ENDPOINT` set | Trace spans (when `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT` is set, to `/v1/traces`) and derived `v1/metrics` counters (when `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` or `OTEL_EXPORTER_OTLP_ENDPOINT` is set, to `/v1/metrics`), as OTLP/HTTP JSON `POST`ed in batches of up to 512, with trace headers from `OTEL_EXPORTER_OTLP_TRACES_HEADERS` (else `OTEL_EXPORTER_OTLP_HEADERS`) and metrics headers from `OTEL_EXPORTER_OTLP_METRICS_HEADERS` (else `OTEL_EXPORTER_OTLP_HEADERS`) as `key=value,key=value`. The spans are the telemetry API's safe view, the same projection a read client gets without asking for the raw view: content attributes are withheld (`[REDACTED_TEXT]`), among them tool arguments and output (`tool.args`), agent and task descriptions (`agent.task`, `task.description`), prompts, questions and answers, and credential-shaped text in what remains is masked. They carry, among other attributes: model provider and model, token counts, stop reasons and errors (`llm.*`); the turn id, outcome, token counts and the prompt's length in characters (`turn.*`); the tool name; MCP server ids, plugin ids and paths, transport endpoints, session ids and message counts. With `remote-export` and none of the three endpoint variables set, nothing is sent and the daemon logs `telemetry.otelMode is remote-export with no OTLP endpoint, spans are recorded in-process only`. |
+| `telemetry.otelMode` `remote-export` with `telemetry.otlpEndpoint` or `OTEL_EXPORTER_OTLP_*` endpoint env vars set | Trace spans (to `/v1/traces`), periodic live runtime metrics (to `/v1/metrics`, flushed every `telemetry.otlpMetricsIntervalMs` ms, default `60000`, minimum `5000`), and opt-in redacted structured logs correlated with active `traceId`/`spanId` (to `/v1/logs` when `telemetry.otlpLogsEnabled` is `true` or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` is set), as OTLP/HTTP JSON `POST`ed in batches of up to 512. Endpoint precedence follows OpenTelemetry: signal-specific `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_ENDPOINT` > general `OTEL_EXPORTER_OTLP_ENDPOINT` > user config `telemetry.otlpEndpoint` (empty by default). Per-signal headers come from `OTEL_EXPORTER_OTLP_{TRACES,METRICS,LOGS}_HEADERS` (else `OTEL_EXPORTER_OTLP_HEADERS`) as `key=value,key=value`; the resource `service.name` comes from `OTEL_SERVICE_NAME`, else `telemetry.otlpServiceName` (default `goodvibes`). The spans are the telemetry API's safe view, the same projection a read client gets without asking for the raw view: content attributes are withheld (`[REDACTED_TEXT]`), among them tool arguments and output (`tool.args`), agent and task descriptions (`agent.task`, `task.description`), prompts, questions and answers, and credential-shaped text in what remains is masked. They carry, among other attributes: model provider and model, token counts, stop reasons and errors (`llm.*`); the turn id, outcome, token counts and the prompt's length in characters (`turn.*`); the tool name; MCP server ids, plugin ids and paths, transport endpoints, session ids and message counts. With `remote-export` and no collector endpoint configured, nothing is sent and the daemon logs `[telemetry] telemetry.otelMode is remote-export with no OTLP endpoint, spans are recorded in-process only. Set telemetry.otlpEndpoint or OTEL_EXPORTER_OTLP_ENDPOINT / OTEL_EXPORTER_OTLP_TRACES_ENDPOINT / OTEL_EXPORTER_OTLP_METRICS_ENDPOINT to export to your collector.`. |
 | `telemetry.decisionOtlpEnabled` `true` with `telemetry.decisionOtlpEndpoint` set | One record per permission-gate decision, as an OTLP span (`<endpoint>/v1/traces`), log (`<endpoint>/v1/logs`) or both, per `telemetry.decisionOtlpSignal` (`span`, `log`, `both`; default `span`). Attributes: `decision.id` (a rising number), `tool.name`, `command.class`, `permission.mode`, `decision.layer`, `decision.reason`, `decision.allowed`, `policy.bundle.id` when set, and the resource attribute `service.name`. Tool arguments are not included. The trace id is derived from the session id. |
 | `telemetry.includeRawPrompts` | Nothing; it only allows raw (unredacted) reads through the daemon's own API, which also need `read:telemetry` and admin or `read:telemetry-sensitive`. |
 

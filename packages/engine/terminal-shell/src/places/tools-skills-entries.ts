@@ -15,6 +15,7 @@
  * read the same capabilities. This file holds no terminal code: the web UI
  * draws these lists too (places/browser.ts).
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import type { PlaceAction, PlaceDetailLine, PlaceFollow, PlaceItem, PlaceList } from './place-types.js';
 
 type Review = 'fresh' | 'reviewed' | 'stale';
@@ -76,8 +77,8 @@ const text = (value: unknown): string => typeof value === 'string' ? value : '';
 const record = (value: unknown): Readonly<Record<string, unknown>> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const list = (value: unknown): readonly Readonly<Record<string, unknown>>[] => Array.isArray(value) ? value.map(record) : [];
 const strings = (value: unknown): readonly string[] => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string').map((entry) => plain(entry)) : [];
-/** Text from a skill file or another process, on one line: control characters out. */
-const plain = (value: unknown): string => text(value).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+/** Text from a skill file or another process, on one line: ANSI, control, and bidi characters out. */
+const plain = (value: unknown): string => stripAllAnsi(text(value)).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
 const dataOf = (output: unknown): Readonly<Record<string, unknown>> => record(record(output)['data']);
 const review = (value: unknown): Review => value === 'reviewed' || value === 'stale' ? value : 'fresh';
 const when = (at: number): string => at ? new Date(at).toLocaleString() : 'not said';
@@ -199,7 +200,7 @@ const skillsList: PlaceList<ToolsSkillsItem> = {
       // Who made it: the person, the model, or a file (its provenance says which, and where a copy came from).
       ...(skill.state === 'found' ? [] : [{ label: 'Made by', text: skill.source === 'agent' ? 'the model' : skill.source === 'user' ? 'you' : skill.provenance || 'a skill file' }]),
       ...(skill.provenance.startsWith('Copied from the file ') ? [{ label: 'Copied from', text: skill.provenance.slice('Copied from the file '.length), tone: 'muted' as const }] : []),
-      { label: 'Found in', text: ORIGIN_WORDS[skill.origin] ?? (skill.origin || 'not said'), tone: 'muted' as const },
+      { label: 'Found in', text: Object.hasOwn(ORIGIN_WORDS, skill.origin) ? ORIGIN_WORDS[skill.origin]! : (skill.origin || 'not said'), tone: 'muted' as const },
       { label: 'File', text: skill.path || 'not said', tone: 'muted' as const },
     ];
   },

@@ -141,7 +141,10 @@ export function telegramSurface(botIdOrToken: string): ClusterSurfaceKey {
  * self-hosted server must not stand down for a node reading ntfy.sh.
  */
 export function ntfySurface(baseUrl: string, topic: string): ClusterSurfaceKey {
-  const normalizedBase = String(baseUrl ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  const trimmedBase = String(baseUrl ?? '').trim();
+  let end = trimmedBase.length;
+  while (end > 0 && trimmedBase.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  const normalizedBase = (end === trimmedBase.length ? trimmedBase : trimmedBase.slice(0, end)).toLowerCase();
   return ownedSurfaceKey('ntfy', `${normalizedBase}/${String(topic ?? '').trim()}`);
 }
 

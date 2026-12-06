@@ -147,10 +147,21 @@ const CLASSIC_PROVENANCE = { provenance: 'classic', semanticAssessment: 'not-eva
 /** How long a line whose attribution request failed goes without being asked again. */
 const ATTRIBUTION_RETRY_MS = 10 * 60_000;
 
+interface InFlightAttributionRead {
+  readonly promise: Promise<OccasionSubjectReading>;
+  readonly controller: AbortController;
+  activeCallers: number;
+  settled: boolean;
+}
+
+function abortErrorOf(signal: AbortSignal): unknown {
+  return signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
+}
+
 export class OccasionsService {
   private readonly answerOwners = new Map<string, AbortController>();
-  /** One reading in flight per attribution key, shared by concurrent callers. */
-  private readonly attributionReads = new Map<string, Promise<OccasionSubjectReading>>();
+  /** One reading in flight per attribution key, shared by concurrent callers with ref-counted cancellation. */
+  private readonly attributionReads = new Map<string, InFlightAttributionRead>();
   /**
    * Attribution keys whose last request came back with nothing (a missed
    * deadline, an unreachable model), and when they may be asked again. Until
@@ -258,10 +269,32 @@ export class OccasionsService {
     }
     if (wanted.length === 0) return subjects;
     const readings = await Promise.all(wanted.map(({ occasion, key }) => {
-      const shared = this.attributionReads.get(key)
-        ?? readOccasionSubject(occasion, names, op.signal).finally(() => this.attributionReads.delete(key));
-      this.attributionReads.set(key, shared);
-      return shared;
+      if (op.signal.aborted) {
+        return Promise.reject(abortErrorOf(op.signal));
+      }
+      const existing = this.attributionReads.get(key);
+      if (existing && !existing.controller.signal.aborted) {
+        return this.attachAttributionCaller(existing, op.signal);
+      }
+      // Decouple the shared attribution call from any single caller's AbortSignal:
+      // abort it only once every attached caller has aborted.
+      const controller = new AbortController();
+      const entry: InFlightAttributionRead = {
+        controller,
+        activeCallers: 0,
+        settled: false,
+        promise: Promise.resolve() as unknown as Promise<OccasionSubjectReading>,
+      };
+      const started = readOccasionSubject(occasion, names, controller.signal).finally(() => {
+        entry.settled = true;
+        if (this.attributionReads.get(key) === entry) {
+          this.attributionReads.delete(key);
+        }
+      });
+      started.catch(() => undefined);
+      const inFlight: InFlightAttributionRead = Object.assign(entry, { promise: started });
+      this.attributionReads.set(key, inFlight);
+      return this.attachAttributionCaller(inFlight, op.signal);
     }));
     const records: OccasionAttribution[] = [];
     wanted.forEach(({ occasion, key }, index) => {
@@ -278,6 +311,49 @@ export class OccasionsService {
       logger.warn('occasions: could not store who a date is about', { error: summarizeError(error) });
     }
     return subjects;
+  }
+
+  private attachAttributionCaller(
+    entry: InFlightAttributionRead,
+    signal: AbortSignal,
+  ): Promise<OccasionSubjectReading> {
+    if (signal.aborted) {
+      return Promise.reject(abortErrorOf(signal));
+    }
+    entry.activeCallers += 1;
+    return new Promise<OccasionSubjectReading>((resolve, reject) => {
+      let done = false;
+      const cleanup = (): void => {
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = (): void => {
+        if (done) return;
+        done = true;
+        cleanup();
+        entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+        if (entry.activeCallers === 0 && !entry.settled) {
+          entry.controller.abort(abortErrorOf(signal));
+        }
+        reject(abortErrorOf(signal));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(
+        (reading) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+          resolve(reading);
+        },
+        (error: unknown) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+          reject(error);
+        },
+      );
+    });
   }
 
   // -------------------------------------------------------------------------

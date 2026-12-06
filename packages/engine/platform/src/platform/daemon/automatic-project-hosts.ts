@@ -7,6 +7,7 @@
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { logger } from '../utils/logger.js';
+import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
 import type { ConfigManager } from '../config/manager.js';
 import { resolveGoodVibesDaemonHome } from '../config/goodvibes-home.js';
 import type { ShellPathService } from '../runtime/shell-paths.js';
@@ -94,12 +95,18 @@ export function daemonAutomaticProjects(services: { readonly shellPaths: ShellPa
     // channel's work there was then refused as having no project). The commit is the owner's git identity; with none set
     // on this machine it is made as GoodVibes, which made the folder, so the project works the same on every machine.
     prepare: (folder, name) => {
-      const git = (args: readonly string[]) => spawnSync('git', [...args], { cwd: folder, encoding: 'utf8', env: process.env });
+      const git = (args: readonly string[]) => spawnSync('git', [...args], {
+        cwd: folder,
+        encoding: 'utf8',
+        env: inheritedEnvWithoutCredentials(),
+        timeout: 15_000,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
       const init = git(['init', '-q']);
       if (init.status !== 0) { logger.warn('[projects] a chat\'s new project could not be made a repository', { folder, error: (init.stderr ?? '').trim().slice(0, 300) }); return; }
-      const first = git(['commit', '-q', '--allow-empty', '-m', `Start ${name}`]);
+      const first = git(['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', 'commit', '--no-verify', '-q', '--allow-empty', '-m', `Start ${name}`]);
       if (first.status === 0) return;
-      const asGoodVibes = git(['-c', 'user.name=GoodVibes', '-c', 'user.email=goodvibes@localhost', 'commit', '-q', '--allow-empty', '-m', `Start ${name}`]);
+      const asGoodVibes = git(['-c', 'user.name=GoodVibes', '-c', 'user.email=goodvibes@localhost', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', 'commit', '--no-verify', '-q', '--allow-empty', '-m', `Start ${name}`]);
       if (asGoodVibes.status !== 0) logger.warn('[projects] a chat\'s new project has no first commit', { folder, error: (asGoodVibes.stderr ?? '').trim().slice(0, 300) });
     },
     register: async (folder, label) => { await register.add(folder, { label, origin: 'automatic-project', checkpointEligible: true }); },

@@ -54,7 +54,8 @@ function viewSelectsTarget(surface: string): boolean {
  */
 export function openDeepLink(ctx: CommandContext, surface: string, target?: string): string {
   // A screen a place replaced: its old name in a link opens that place (on the tab that holds what it showed).
-  const place = PLACE_OF_OLD_VIEW[surface.trim().toLowerCase()];
+  const normalizedSurface = surface.trim().toLowerCase();
+  const place = Object.hasOwn(PLACE_OF_OLD_VIEW, normalizedSurface) ? PLACE_OF_OLD_VIEW[normalizedSurface] : undefined;
   if (place && ctx.openPlace) {
     ctx.openPlace(place.id, place.list ? { list: place.list } : undefined);
     return `Opened ${place.title}${target !== undefined ? `; it has no selection, so the target ${target} was not used` : ''}.`;

@@ -27,24 +27,20 @@ export function handleGlobalShortcutToken(state: GlobalShortcutRouteState, token
 }
 
 /** Do what a completed leader sequence names, exactly as its own key would (leader-key.ts). */
-export function runShortcutAction(state: GlobalShortcutRouteState, action: string): boolean {
-  return runGlobalShortcutAction(state, action, SHORTCUT_POLICY);
+export function runShortcutAction(state: GlobalShortcutRouteState, action: string, viewportHeight?: number): boolean {
+  return runGlobalShortcutAction(state, action, SHORTCUT_POLICY, viewportHeight);
 }
 
 const SHORTCUT_POLICY: GlobalShortcutPolicy<GlobalShortcutRouteState> = {
-    rawKey(state, token) {
-      // cycle-permission-mode (Shift+Tab by default; the tokenizer reads the
-      // xterm back-tab CSI Z as tab-with-shift). Only when the composer owns
-      // focus: modal/picker routes run earlier and keep their reverse-tab; the
-      // session row switches with next-session / previous-session instead.
-      if (state.keybindingsManager.lookup(token) === 'cycle-permission-mode') {
-        void cycleMode(state);
-        return true;
-      }
-      return undefined;
-    },
     action(state, action) {
       switch (action) {
+        case 'cycle-permission-mode':
+          // Shift+Tab by default (or a leader sequence bound to it). Only when
+          // the composer owns focus: modal/picker routes run earlier and keep
+          // their reverse-tab; the session row switches with next-session /
+          // previous-session instead.
+          void cycleMode(state);
+          return true;
         case 'command-palette':
           state.commandContext?.openCommandPalette?.();
           state.requestRender();

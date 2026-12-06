@@ -5,7 +5,7 @@ import { listInstalledEcosystemEntries, loadEcosystemCatalog } from '@goodvibes/
 import { discoverTasks } from '@/runtime/index.ts';
 import { DEFAULT_TASK_SUITE_DIR } from './eval.ts';
 import { requireEcosystemCatalogPaths, requireShellPaths } from './runtime-services.ts';
-import { CapabilityRefusal } from '@goodvibes/engine/platform/platform/capabilities';
+import { CapabilityRefusal, unreadableFile } from '@goodvibes/engine/platform/platform/capabilities';
 import { readRemoteRunnersHealth } from '@goodvibes/engine/terminal-shell/health-command';
 import { capabilityBinding } from './capability-binding.ts';
 
@@ -77,8 +77,69 @@ function remoteLine(remote: ReleaseBundle['remote']): string {
     : `  remote runners: ${remote.contracts}, in ${remote.pools} pool${remote.pools === 1 ? '' : 's'}, ${remote.artifacts} handed back`;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function parseReleaseBundle(raw: unknown): ReleaseBundle {
+  if (!isRecord(raw) || raw.version !== 1 || !isFiniteNumber(raw.capturedAt) || !isFiniteNumber(raw.incidentCount)) {
+    throw new Error('Invalid release bundle');
+  }
+  if (!isRecord(raw.runtime) || typeof raw.runtime.provider !== 'string' || typeof raw.runtime.model !== 'string' || typeof raw.runtime.sessionId !== 'string') {
+    throw new Error('Invalid release bundle runtime');
+  }
+  if (!Array.isArray(raw.evalSuites) || !raw.evalSuites.every((entry): entry is string => typeof entry === 'string')) {
+    throw new Error('Invalid release bundle evalSuites');
+  }
+  if (
+    !isRecord(raw.remote)
+    || !isFiniteNumber(raw.remote.pools)
+    || !isFiniteNumber(raw.remote.contracts)
+    || !isFiniteNumber(raw.remote.artifacts)
+    || (raw.remote.unreadable !== undefined && typeof raw.remote.unreadable !== 'string')
+  ) {
+    throw new Error('Invalid release bundle remote');
+  }
+  if (
+    !isRecord(raw.ecosystem)
+    || !isFiniteNumber(raw.ecosystem.pluginCatalog)
+    || !isFiniteNumber(raw.ecosystem.skillCatalog)
+    || !isFiniteNumber(raw.ecosystem.installedPlugins)
+    || !isFiniteNumber(raw.ecosystem.installedSkills)
+  ) {
+    throw new Error('Invalid release bundle ecosystem');
+  }
+  return {
+    version: 1,
+    capturedAt: raw.capturedAt,
+    runtime: {
+      provider: raw.runtime.provider,
+      model: raw.runtime.model,
+      sessionId: raw.runtime.sessionId,
+    },
+    evalSuites: raw.evalSuites,
+    incidentCount: raw.incidentCount,
+    remote: {
+      pools: raw.remote.pools,
+      contracts: raw.remote.contracts,
+      artifacts: raw.remote.artifacts,
+      ...(raw.remote.unreadable !== undefined ? { unreadable: raw.remote.unreadable } : {}),
+    },
+    ecosystem: {
+      pluginCatalog: raw.ecosystem.pluginCatalog,
+      skillCatalog: raw.ecosystem.skillCatalog,
+      installedPlugins: raw.ecosystem.installedPlugins,
+      installedSkills: raw.ecosystem.installedSkills,
+    },
+  };
+}
+
 function inspectReleaseBundle(path: string): string {
-  const parsed = JSON.parse(readFileSync(path, 'utf-8')) as ReleaseBundle;
+  const parsed = parseReleaseBundle(JSON.parse(readFileSync(path, 'utf-8')) as unknown);
   return [
     'Release Bundle Review',
     `  provider/model: ${parsed.runtime.provider || '(unset)'}/${parsed.runtime.model || '(unset)'}`,
@@ -118,10 +179,12 @@ export function releaseOf(ctx: CommandContext): { review(): Promise<string>; sav
       return `Saved the release evidence to ${targetPath}.`;
     },
     read(path) {
+      const targetPath = requireShellPaths(ctx).resolveWorkspacePath(path);
       try {
-        return inspectReleaseBundle(requireShellPaths(ctx).resolveWorkspacePath(path));
+        return inspectReleaseBundle(targetPath);
       } catch (error) {
-        throw new CapabilityRefusal(`Could not read ${path}: ${error instanceof Error ? error.message : String(error)}`);
+        // Never the system's or the parser's words, which can quote the file (capabilities/path-inputs.ts).
+        throw unreadableFile(targetPath, 'release evidence', undefined, error, 'Nothing was read from it.');
       }
     },
   };

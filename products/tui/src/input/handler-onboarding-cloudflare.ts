@@ -167,7 +167,8 @@ function getCloudflareBootstrapTokenFromWizard(handler: InputHandler): string {
   }
   if (setupSource === 'bootstrap-env') {
     const envName = wizard.getStringFieldValue('cloudflare.bootstrap-env-name', 'GOODVIBES_CLOUDFLARE_BOOTSTRAP_TOKEN');
-    return process.env[envName] ?? '';
+    const value = Object.hasOwn(process.env, envName) ? process.env[envName] : undefined;
+    return typeof value === 'string' ? value : '';
   }
   return '';
 }

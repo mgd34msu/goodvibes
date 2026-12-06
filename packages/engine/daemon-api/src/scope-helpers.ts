@@ -8,7 +8,7 @@
  */
 export function scopeMatches(granted: string, required: string): boolean {
   if (granted === '*' || granted === required) return true;
-  if (granted.endsWith(':*')) {
+  if (granted.length > 2 && granted.endsWith(':*')) {
     return required.startsWith(granted.slice(0, -1));
   }
   return false;
@@ -35,4 +35,27 @@ export function hasAnyScope(grantedScopes: readonly string[] | undefined, requir
 export function missingScopes(grantedScopes: readonly string[] | undefined, requiredScopes: readonly string[]): string[] {
   const granted = grantedScopes ?? [];
   return requiredScopes.filter((required) => !granted.some((entry) => scopeMatches(entry, required)));
+}
+
+/**
+ * Intersect two scope lists with wildcard awareness (`*` and `prefix:*`).
+ * Keeps each scope from either list that is covered by at least one scope in
+ * the other list, deduplicated in order.
+ */
+export function intersectScopes(held: readonly string[], fresh: readonly string[]): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const add = (scope: string): void => {
+    if (!seen.has(scope)) {
+      seen.add(scope);
+      result.push(scope);
+    }
+  };
+  for (const scope of fresh) {
+    if (held.some((granted) => scopeMatches(granted, scope))) add(scope);
+  }
+  for (const scope of held) {
+    if (fresh.some((granted) => scopeMatches(granted, scope))) add(scope);
+  }
+  return result;
 }

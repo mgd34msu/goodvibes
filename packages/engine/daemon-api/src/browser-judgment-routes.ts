@@ -30,9 +30,20 @@ function refusal(error: unknown): Response {
 /** The body deadline bounds reads AND cancellation; oversized bodies are never drained without a bound. */
 async function readBody(req: Request): Promise<unknown> {
   if (req.signal.aborted) throw new BrowserJudgmentError('JUDGMENT_ABORTED');
-  const length = req.headers.get('content-length');
-  if (length !== null && (!/^\d+$/.test(length) || Number(length) > LIMIT.bodyBytes)) {
-    void req.body?.cancel().catch(() => {}); throw new BrowserJudgmentError('JUDGMENT_INPUT_TOO_LARGE');
+  if (!req.headers.has('transfer-encoding')) {
+    const rawLength = req.headers.get('content-length');
+    if (rawLength !== null) {
+      const length = rawLength.trim();
+      if (!/^\d+$/.test(length)) {
+        void req.body?.cancel().catch(() => {});
+        throw new BrowserJudgmentError('JUDGMENT_INVALID_INPUT');
+      }
+      const parsedLength = Number(length);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > LIMIT.bodyBytes) {
+        void req.body?.cancel().catch(() => {});
+        throw new BrowserJudgmentError('JUDGMENT_INPUT_TOO_LARGE');
+      }
+    }
   }
   if (!req.body) throw new BrowserJudgmentError('JUDGMENT_INVALID_INPUT');
   const reader = req.body.getReader();

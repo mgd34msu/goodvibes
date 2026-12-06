@@ -140,7 +140,7 @@ export function reconcileCodeIndexVectorBackend(
       }
       db.query('DELETE FROM code_index_meta WHERE key = ?').run(EMBEDDING_PROVIDER_META_KEY);
       setCodeIndexMeta(db, VECTOR_BACKEND_META_KEY, activeBackend);
-    })();
+    }).immediate();
     return { cleared: true, previousBackend: storedBackend, activeBackend };
   }
   if (storedBackend !== activeBackend) {
@@ -200,7 +200,7 @@ export function replaceFileChunks(
     deleteChunksForPath(db, relPath, fallback);
     for (const entry of entries) writeChunk(db, entry.chunk, entry.embedding, fallback);
     if (options.stampProvider !== undefined) setCodeIndexMeta(db, EMBEDDING_PROVIDER_META_KEY, options.stampProvider);
-  })();
+  }).immediate();
 }
 
 export function deleteChunksForPath(db: Database, relPath: string, usePureTsFallback = false): void {

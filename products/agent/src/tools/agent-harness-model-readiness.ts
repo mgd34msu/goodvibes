@@ -129,7 +129,7 @@ const TIER_COST: Readonly<Record<string, number>> = { free: 1, subscription: 0.8
 function factDimensions(model: ModelCandidate): ReadonlyMap<FactDimension, FactScore | null> {
   const tools = capabilityEnabled(model.capabilities, 'toolCalling');
   const vision = capabilityEnabled(model.capabilities, 'multimodal');
-  const cost = model.tier ? TIER_COST[model.tier] : undefined;
+  const cost = model.tier && Object.hasOwn(TIER_COST, model.tier) ? TIER_COST[model.tier] : undefined;
   return new Map<FactDimension, FactScore | null>([
     ['context-window', model.contextWindow != null && model.contextWindow > 0 ? contextWindowScore(model.contextWindow) : null],
     ['tool-support', tools === null ? null : { normalized: tools ? 1 : 0, summary: tools ? 'Tool calling is supported.' : 'Tool calling is not supported.' }],

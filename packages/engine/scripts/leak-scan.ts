@@ -7,9 +7,9 @@
  * handles still live when the run ends and attributes each to the test file
  * that created it. Isolation and the per-test limit are the runner's.
  *
- *   bun scripts/leak-scan.ts                    # every engine default-suite file
- *   bun scripts/leak-scan.ts test/foo.test.ts   # one file
- *   bun scripts/leak-scan.ts --cwd ../../products/tui --preload ./src/test/_helpers/leak-detector.ts [files]
+ *   bun packages/engine/scripts/leak-scan.ts                    # every engine default-suite file
+ *   bun packages/engine/scripts/leak-scan.ts test/foo.test.ts   # one file
+ *   bun packages/engine/scripts/leak-scan.ts --cwd ../../products/tui --preload ./src/test/_helpers/leak-detector.ts [files]
  */
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';

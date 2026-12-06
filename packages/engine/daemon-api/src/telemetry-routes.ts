@@ -1,5 +1,6 @@
 import type { DaemonTelemetryRouteHandlers } from './context.js';
 import { jsonErrorResponse, missingScopeRefusal } from './error-response.js';
+import { parseStrictContentLength } from './content-length.js';
 import type { AuthenticatedPrincipal } from './http-policy.js';
 import { decodeOtlpProtobuf } from './otlp-protobuf.js';
 import type { RuntimeEventDomain } from '@goodvibes/engine/contracts';
@@ -143,6 +144,63 @@ const OTLP_PARTIAL_SUCCESS_KEYS: Record<OtlpIngestKind, string> = {
 };
 const OTLP_INGEST_SCOPES = ['ingest:telemetry', 'write:telemetry'] as const;
 
+async function readOtlpBytesWithinLimit(req: Request, maxBytes: number): Promise<Uint8Array | Response> {
+  const contentLength = parseStrictContentLength(req);
+  if (contentLength !== null && contentLength > maxBytes) {
+    await req.body?.cancel('OTLP ingest payload exceeds limit').catch(() => undefined);
+    return jsonErrorResponse(
+      {
+        error: `OTLP ingest payload too large (Content-Length: ${contentLength} > ${maxBytes} bytes)`,
+        code: 'PAYLOAD_TOO_LARGE',
+        category: DaemonErrorCategory.BAD_REQUEST,
+      },
+      { status: 413 },
+    );
+  }
+  if (!req.body) return new Uint8Array(0);
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        await reader.cancel('OTLP ingest payload exceeds limit').catch(() => undefined);
+        return jsonErrorResponse(
+          {
+            error: `OTLP ingest payload too large (> ${maxBytes} bytes)`,
+            code: 'PAYLOAD_TOO_LARGE',
+            category: DaemonErrorCategory.BAD_REQUEST,
+          },
+          { status: 413 },
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+  const combined = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
+}
+
 /**
  * Validate and parse an OTLP HTTP ingest request body.
  * Returns a parsed JSON Record on success, or a Response (error) on failure.
@@ -170,33 +228,13 @@ async function parseOtlpBody(
     );
   }
 
-  // reject oversized requests before buffering the body into memory.
-  const contentLength = Number(req.headers.get('content-length'));
-  if (!Number.isNaN(contentLength) && contentLength > OTLP_INGEST_MAX_BODY_BYTES) {
-    return jsonErrorResponse(
-      {
-        error: `OTLP ingest payload too large (Content-Length: ${contentLength} > ${OTLP_INGEST_MAX_BODY_BYTES} bytes)`,
-        code: 'PAYLOAD_TOO_LARGE',
-        category: DaemonErrorCategory.BAD_REQUEST,
-      },
-      { status: 413 },
-    );
-  }
-  const raw = await req.arrayBuffer();
-  if (raw.byteLength > OTLP_INGEST_MAX_BODY_BYTES) {
-    return jsonErrorResponse(
-      {
-        error: `OTLP ingest payload too large (${raw.byteLength} > ${OTLP_INGEST_MAX_BODY_BYTES} bytes)`,
-        code: 'PAYLOAD_TOO_LARGE',
-        category: DaemonErrorCategory.BAD_REQUEST,
-      },
-      { status: 413 },
-    );
-  }
+  // Stream with a byte cap so oversized chunked bodies are rejected before buffering in RAM.
+  const raw = await readOtlpBytesWithinLimit(req, OTLP_INGEST_MAX_BODY_BYTES);
+  if (raw instanceof Response) return raw;
 
   if (acceptsProtobuf) {
     try {
-      return decodeOtlpProtobuf(kind, new Uint8Array(raw));
+      return decodeOtlpProtobuf(kind, raw);
     } catch {
       return jsonErrorResponse(
         { error: 'OTLP ingest body is not valid protobuf', code: 'INVALID_PAYLOAD', category: DaemonErrorCategory.BAD_REQUEST },

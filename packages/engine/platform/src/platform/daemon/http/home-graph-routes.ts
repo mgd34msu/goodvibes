@@ -251,7 +251,10 @@ export class HomeGraphRoutes {
 }
 
 function normalizeHomeGraphPath(pathname: string): string {
-  return pathname.length > 1 ? pathname.replace(/\/+$/g, '') : pathname;
+  if (pathname.length <= 1) return pathname;
+  let end = pathname.length;
+  while (end > 0 && pathname[end - 1] === '/') end -= 1;
+  return end === pathname.length ? pathname : pathname.slice(0, end);
 }
 
 type HomeGraphSpaceImportInput = {

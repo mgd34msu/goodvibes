@@ -9,12 +9,12 @@ Every setting key the programs accept, grouped by its first segment. Each entry 
 How to read an entry. "Stored in" names one of three places, decided by the key:
 
 - **The daemon file**: `~/.goodvibes/daemon/settings.json` (`<GOODVIBES_DAEMON_HOME>/settings.json` when that variable is set). There is one value, and the terminal app, Agent and the daemon all read it. `goodvibes-daemon config set <key> <value>` writes it. A change made in an app (`/settings`, `/settings set`) is sent to the running daemon, which writes it; with no daemon running the app writes the file itself.
-- **The shared file**: `~/.goodvibes/shared/settings.json`. Only the five keys `tts.provider`, `tts.voice`, `tts.speed`, `tts.llmProvider` and `tts.llmModel` are read from it. A value there wins over each program's own file, and a change made in any program is written there.
-- **Each program's own file**: every other key. Each program keeps its own value: the terminal app reads `~/.goodvibes/tui/settings.json` (its `/settings` and `/settings set` write it), Agent reads `~/.goodvibes/agent/settings.json` (its `/settings` writes it), and the daemon reads `~/.goodvibes/daemon-host/settings.json` (`goodvibes-daemon config set` writes it). Setting a key in one program does not change it in the others.
+- **The shared file**: `~/.goodvibes/shared/settings.json`. Only the six keys `provider.decisionRouter`, `tts.provider`, `tts.voice`, `tts.speed`, `tts.llmProvider` and `tts.llmModel` are read from it. A value there wins over each program's own file, and a change made in any program is written there.
+- **Each program's own file**: every other key. Each program keeps its own value: the terminal app reads `~/.goodvibes/tui/settings.json` and Agent reads `~/.goodvibes/agent/settings.json` (`/settings` and `/settings set` work identically in both terminal programs to write each program's own file), and the daemon reads `~/.goodvibes/daemon-host/settings.json` (`goodvibes-daemon config set` writes it). Setting a key in one program does not change it in the others.
 
 A few keys exist in one app only; their entries say so.
 
-"A project file may set it" refers to the project's own file: `<project>/.goodvibes/tui/settings.json` for the terminal app, `<project>/.goodvibes/agent/settings.json` for Agent, and `<working directory>/.goodvibes/daemon-host/settings.json` for the daemon. It travels with a repository, so keys that could be abused are refused there or accepted only when stricter. A write to a key the project file already holds goes to the project file. See "Settings: layers, scopes and how to change them" in the overview.
+"A project file may set it" refers to the project's own file: `<project>/.goodvibes/settings.json` (shared by the terminal app, Agent and the daemon when running in that project). It travels with a repository, so keys that could be abused are refused there or accepted only when stricter. A write to a key the project file already holds goes to the project file. See "Settings: layers, scopes and how to change them" in the overview.
 
 A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me"`).
 

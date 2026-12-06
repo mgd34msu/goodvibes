@@ -86,7 +86,7 @@ describe('find bounded regex timeouts and worker resilience', () => {
     const timedOut = await withWedgedWorker(() =>
       findTool.execute({
         queries: [{ id: 'q1', mode: 'content', pattern: 'wedged-pattern' }],
-        timeout_ms: 250,
+        timeout_ms: 500,
       }),
     );
     expect(timedOut.success).toBe(false);
@@ -128,7 +128,7 @@ describe('find bounded regex timeouts and worker resilience', () => {
     const filesRes = await withWedgedWorker(() =>
       findTool.execute({
         queries: [{ id: 'f1', mode: 'files', patterns: ['trap.txt'], has_content: 'needle' }],
-        timeout_ms: 250,
+        timeout_ms: 500,
       }),
     );
     expect(filesRes.success).toBe(false);
@@ -138,7 +138,7 @@ describe('find bounded regex timeouts and worker resilience', () => {
     const symbolsRes = await withWedgedWorker(() =>
       findTool.execute({
         queries: [{ id: 's1', mode: 'symbols', query: 'sampleNeedle' }],
-        timeout_ms: 250,
+        timeout_ms: 500,
       }),
     );
     expect(symbolsRes.success).toBe(false);

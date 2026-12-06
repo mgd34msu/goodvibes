@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../../utils/bounded-response.js';
 import type {
   VoiceDescriptor,
   VoiceProvider,
@@ -10,8 +11,10 @@ import {
   buildStatus,
   estimateConfidenceFromAvgLogprob,
   inferFilename,
+  MAX_VOICE_AUDIO_BYTES,
   mimeTypeForVoiceFormat,
   normalizeBaseUrl,
+  readBoundedResponseBytes,
   readFirstEnv,
   resolveAudioInput,
   trimToUndefined,
@@ -111,7 +114,7 @@ function resolveOpenAIRealtimeAudioFormat(
 
 /** Where a WebRTC client posts its SDP offer with the client secret. */
 function openAIRealtimeCallsUrl(baseUrl: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}/realtime/calls`;
+  return `${baseUrl.replace(/(?<!\/)\/+$/, '')}/realtime/calls`;
 }
 
 function buildOpenAIRealtimeMetadata(params: {
@@ -122,7 +125,7 @@ function buildOpenAIRealtimeMetadata(params: {
   request: VoiceRealtimeSessionRequest;
   sessionPayload: Record<string, unknown>;
 }): Record<string, unknown> {
-  const trimmedBase = params.baseUrl.replace(/\/+$/, '');
+  const trimmedBase = params.baseUrl.replace(/(?<!\/)\/+$/, '');
   const callsUrl = openAIRealtimeCallsUrl(trimmedBase);
   const websocketBase = trimmedBase.replace(/^http/i, 'ws');
   const wsUrl = `${websocketBase}/realtime?model=${encodeURIComponent(params.model)}`;
@@ -219,7 +222,7 @@ export function createOpenAIProvider(): VoiceProvider {
       if (!response.ok) {
         throw await voiceHttpError('OpenAI', 'synthesis', response);
       }
-      const buffer = Buffer.from(await response.arrayBuffer());
+      const buffer = Buffer.from(await readBoundedResponseBytes(response, MAX_VOICE_AUDIO_BYTES, 'OpenAI synthesis audio'));
       return {
         providerId: 'openai',
         audio: {
@@ -267,7 +270,7 @@ export function createOpenAIProvider(): VoiceProvider {
       if (!response.ok) {
         throw await voiceHttpError('OpenAI', 'transcription', response);
       }
-      const payload = await response.json() as OpenAITranscriptionResponse;
+      const payload = await readBoundedResponseJson<OpenAITranscriptionResponse>(response, DEFAULT_MAX_RESPONSE_BYTES, 'OpenAI transcription');
       const text = payload.text?.trim();
       if (!text) throw new Error('OpenAI transcription response missing transcript');
       return {
@@ -350,7 +353,7 @@ export function createOpenAIProvider(): VoiceProvider {
       if (!response.ok) {
         throw await voiceHttpError('OpenAI', 'realtime session', response);
       }
-      const payload = await response.json() as OpenAIRealtimeClientSecretResponse;
+      const payload = await readBoundedResponseJson<OpenAIRealtimeClientSecretResponse>(response, DEFAULT_MAX_RESPONSE_BYTES, 'OpenAI realtime');
       const clientSecret = typeof payload.value === 'string' ? payload.value.trim() : '';
       if (!clientSecret) throw new Error('OpenAI realtime session response missing client secret');
       const expiresAt = typeof payload.expires_at === 'number'

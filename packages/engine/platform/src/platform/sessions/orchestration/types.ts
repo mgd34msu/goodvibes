@@ -111,6 +111,8 @@ export interface CancellationRequest {
   reason?: string | undefined;
   /** Epoch ms when the cancellation was requested. */
   readonly requestedAt: number;
+  /** When true, subtree cancellation stays within `sessionId` and skips cross-session dependents. */
+  readonly sameSessionOnly?: boolean | undefined;
 }
 
 /**

@@ -66,6 +66,21 @@ export interface WorkBoard {
   readonly headline: string;
 }
 
+/** Browser-safe origin provenance carried on a fleet node. */
+export interface WorkBoardProcessOrigin {
+  readonly host?: string | undefined;
+  readonly program?: string | undefined;
+  readonly pid?: number | undefined;
+  readonly startedAt?: number | undefined;
+  readonly processIdentity?: string | undefined;
+  readonly device?: string | undefined;
+  readonly principal?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly projectRoot?: string | undefined;
+  readonly detached?: boolean | undefined;
+  readonly alive?: boolean | undefined;
+}
+
 /** A fleet node as the board reads it: ProcessNode, as `fleet.snapshot` sends it. */
 export interface WorkBoardNode {
   readonly id: string;
@@ -90,6 +105,8 @@ export interface WorkBoardNode {
   readonly capabilities: { readonly interruptible: boolean; readonly killable: boolean; readonly pausable: boolean; readonly resumable: boolean };
   readonly sessionRef?: { readonly sessionId?: string | undefined; readonly agentId?: string | undefined } | undefined;
   readonly needsAttention?: { readonly reason: string; readonly detail?: string | undefined } | undefined;
+  readonly origin?: WorkBoardProcessOrigin | undefined;
+  readonly projectRoot?: string | undefined;
 }
 
 /** An open ask as the board reads it: an inbox item with its presentation (AskPresentation). */

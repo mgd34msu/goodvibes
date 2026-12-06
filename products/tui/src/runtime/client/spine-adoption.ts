@@ -80,7 +80,8 @@ export function createSpineAdoptionSync(
     connect: (baseUrl, authToken) => {
       // Its calls and its event stream with this program's registration: the operator token alone is a script on this
       // machine and reaches none of the owner's sessions (their inputs included).
-      const httpTransport = createDaemonHttpTransport({ baseUrl, authToken, fetchImpl: programFetch(fetch), ...retryHooks });
+      const noRedirectFetch: typeof fetch = ((input, init) => fetch(input, { ...init, redirect: 'error' })) as typeof fetch;
+      const httpTransport = createDaemonHttpTransport({ baseUrl, authToken, fetchImpl: programFetch(noRedirectFetch), ...retryHooks });
       return {
         // The conversation is registered with this program's own registration (the session spine's REST transport sends
         // the call context and the key the daemon issued this program, as the Agent's does): the daemon then knows the

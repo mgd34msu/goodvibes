@@ -4,16 +4,17 @@
  * (init / validate / sign / verify).
  *
  * Backed entirely by the exported library functions in
- * engine/src/platform/runtime/ecosystem/* and runtime/plugins/*, so the CLI
+ * packages/engine/platform/src/platform/runtime/ecosystem/* and
+ * packages/engine/platform/src/platform/runtime/plugins/*, so the CLI
  * is a thin argv front-end and every behavior it exposes is also callable
  * programmatically.
  *
  * Usage:
- *   bun scripts/plugin-bundle.ts init --id my-bundle [--kind plugin] [--out bundle.json]
- *   bun scripts/plugin-bundle.ts validate --manifest bundle.json
- *   bun scripts/plugin-bundle.ts validate --index marketplace.json
- *   bun scripts/plugin-bundle.ts sign --dir <plugin-dir> --key <ed25519-private.pem> [--manifest manifest.json]
- *   bun scripts/plugin-bundle.ts verify --dir <plugin-dir> --pubkey <ed25519-public.pem> [--manifest manifest.json] [--require-code-digests]
+ *   bun packages/engine/scripts/plugin-bundle.ts init --id my-bundle [--kind plugin] [--out bundle.json]
+ *   bun packages/engine/scripts/plugin-bundle.ts validate --manifest bundle.json
+ *   bun packages/engine/scripts/plugin-bundle.ts validate --index marketplace.json
+ *   bun packages/engine/scripts/plugin-bundle.ts sign --dir <plugin-dir> --key <ed25519-private.pem> [--manifest manifest.json]
+ *   bun packages/engine/scripts/plugin-bundle.ts verify --dir <plugin-dir> --pubkey <ed25519-public.pem> [--manifest manifest.json] [--require-code-digests]
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';

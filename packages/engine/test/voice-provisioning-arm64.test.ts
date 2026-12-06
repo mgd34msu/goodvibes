@@ -253,14 +253,16 @@ describe('managed voice provisioning across linux-x64, linux-arm64, and darwin-a
         // Honest unsupported-platform STT on arm64 targets with actionable manual guidance.
         expect(result.stt.state).toBe('unsupported-platform');
         expect(result.stt.reason).toContain(target.id);
-        expect(result.stt.reason).toContain('voice.local.whisperPath');
-        expect(result.stt.reason).toContain('voice.local.whisperModelPath');
+        expect(result.stt.reason).toContain('voice.local.sttEngine');
+        expect(result.stt.reason).toContain('voice.local.sttBinary');
+        expect(result.stt.reason).toContain('voice.local.sttModelPath');
         expect(result.stt.reason).toContain('linux-x64');
 
         const status = localVoiceRuntimeStatus({ managedRoot: root, platform: target.id });
         expect(status.stt.supported).toBe(false);
         expect(status.stt.state).toBe('unsupported-platform');
-        expect(status.stt.reason).toContain('voice.local.whisperPath');
+        expect(status.stt.reason).toContain('voice.local.sttBinary');
+        expect(status.stt.reason).toContain('voice.local.sttModelPath');
       }
     }
   });
@@ -419,9 +421,9 @@ describe('managed voice provisioning across linux-x64, linux-arm64, and darwin-a
       expect(reason).toBeDefined();
       expect(reason).toContain('win32-x64');
       expect(reason).toContain('linux-x64');
-      expect(reason).toContain('voice.local.whisperPath');
-      expect(reason).toContain('voice.local.whisperModelPath');
+      expect(reason).toContain('voice.local.sttEngine');
       expect(reason).toContain('voice.local.sttBinary');
+      expect(reason).toContain('voice.local.sttModelPath');
     }
 
     const darwinX64Provision = await provisionLocalVoiceRuntime({
@@ -434,8 +436,8 @@ describe('managed voice provisioning across linux-x64, linux-arm64, and darwin-a
     expect(darwinX64Provision.tts.reason).toContain('darwin-x64');
     expect(darwinX64Provision.stt.reason).toContain('darwin-x64');
     expect(formatUnsupportedVoicePlatformReason('piper', 'win32-x64')).toContain('voice.local.ttsBinary');
-    expect(formatUnsupportedVoicePlatformReason('whisper-cpp', 'linux-arm64')).toContain('voice.local.whisperPath');
-    expect(formatUnsupportedVoicePlatformReason('whisper-cpp', 'darwin-arm64')).toContain('voice.local.whisperModelPath');
+    expect(formatUnsupportedVoicePlatformReason('whisper-cpp', 'linux-arm64')).toContain('voice.local.sttBinary');
+    expect(formatUnsupportedVoicePlatformReason('whisper-cpp', 'darwin-arm64')).toContain('voice.local.sttModelPath');
   });
 });
 
@@ -522,9 +524,8 @@ describe('Nix flake.lock pinning and offline-safe flake.nix', () => {
     expect(flake).toContain('outputHashAlgo = "sha256"');
     expect(flake).toContain('GOODVIBES_OFFLINE_CACHE');
     expect(flake).toContain('GOODVIBES_ALLOW_RUNTIME_INSTALL');
-    expect(flake).toContain('--offline');
 
-    // Extract launch.sh, verify OFFLINE_CACHE absolute resolution precedes cd "$TMP_DIR", stale-lock recovery exists, and syntax passes bash -n.
+    // Extract launch.sh, verify OFFLINE_CACHE absolute resolution precedes cd "$TMP_DIR", fail-closed offline flags are set, stale-lock recovery exists, and syntax passes bash -n.
     const startMarker = "<<'LAUNCHER'\n";
     const startIdx = flake.indexOf(startMarker);
     expect(startIdx).toBeGreaterThan(0);
@@ -536,6 +537,14 @@ describe('Nix flake.lock pinning and offline-safe flake.nix', () => {
       .replaceAll('@OUT@', '/nix/store/fake-goodvibes')
       .replaceAll('@BUN@', '/nix/store/fake-bun')
       .replaceAll('@VERSION@', pkg.version);
+
+    expect(launchScript).not.toContain('--offline');
+    expect(launchScript).toContain('--cache-dir="$OFFLINE_CACHE"');
+    expect(launchScript).toContain('--registry=http://127.0.0.1:1');
+    expect(launchScript).toContain('HTTP_PROXY="http://127.0.0.1:1"');
+    expect(launchScript).toContain('HTTPS_PROXY="http://127.0.0.1:1"');
+    expect(launchScript).toContain('ALL_PROXY="http://127.0.0.1:1"');
+    expect(launchScript).toContain('NO_PROXY=""');
 
     const resolveIdx = launchScript.indexOf('OFFLINE_CACHE="$(cd "$OFFLINE_CACHE" && pwd)"');
     const cdTmpIdx = launchScript.indexOf('cd "$TMP_DIR"');

@@ -35,7 +35,7 @@
  *    issue or renewal and when the node reports.
  */
 import { X509Certificate } from 'node:crypto';
-import { openSealedEnvelope, sealForMember, type NodeKeyPairMaterial } from '../../cluster/group-crypto.js';
+import { isWrappedKeyEnvelope, openSealedEnvelope, sealForMember, type NodeKeyPairMaterial } from '../../cluster/group-crypto.js';
 import type { GroupTenantHost } from '../../cluster/group-tenants.js';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
@@ -291,8 +291,8 @@ export class SecureAddressGroupShare implements SecureAddressGroupLink {
       const groupId = this.access.groupId();
       if (!lead || lead.nodeId !== from || !agreement || !groupId || body['groupId'] !== groupId) return;
       const sealed = body['sealed'];
-      const opened = sealed && typeof sealed === 'object'
-        ? openSealedEnvelope(agreement, sealed as Parameters<typeof openSealedEnvelope>[1], `${SEAL_CONTEXT}:${groupId}:${this.self()}`)
+      const opened = isWrappedKeyEnvelope(sealed)
+        ? openSealedEnvelope(agreement, sealed, `${SEAL_CONTEXT}:${groupId}:${this.self()}`)
         : null;
       if (!opened) { logger.warn('secure address: a certificate from the lead could not be opened'); return; }
       let pair: { certPem?: unknown; keyPem?: unknown };

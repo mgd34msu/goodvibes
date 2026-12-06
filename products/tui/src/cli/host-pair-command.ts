@@ -1,7 +1,10 @@
 import { GOODVIBES_TUI_SURFACE_ROOT } from '../config/surface.ts';
 import { createInterface } from 'node:readline/promises';
+import { Writable } from 'node:stream';
 import { TuiConfigManager } from '../config/host-settings.ts';
 import { applyRuntimeConfigValue } from '@goodvibes/engine/terminal-shell';
+import { splitCommandOption } from '@goodvibes/engine/terminal-shell/cli-arguments';
+import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { canonicalizePairingHost } from '../runtime/tui-host-credential-store.ts';
 import { formatTuiHostPairing, pairTuiHostWithCode, unpairTuiHost } from '../runtime/tui-host-pairing.ts';
 
@@ -12,6 +15,31 @@ export interface TuiHostPairingTerminal {
   question(text: string, signal: AbortSignal): Promise<string>;
 }
 
+/** Read a secret pairing code from a terminal without echoing it to stdout or scrollback. */
+export async function readHiddenPairingCode(
+  prompt: string,
+  signal: AbortSignal,
+  onInterrupt: () => void,
+  streams: { readonly input?: NodeJS.ReadableStream; readonly promptOutput?: NodeJS.WritableStream } = {},
+): Promise<string> {
+  if (signal.aborted) return '';
+  const input = streams.input ?? process.stdin;
+  const promptOutput = streams.promptOutput ?? process.stderr;
+  promptOutput.write(prompt);
+  const swallow = new Writable({ write: (_chunk, _encoding, done) => done() });
+  const reader = createInterface({ input, output: swallow, terminal: true });
+  reader.on('SIGINT', onInterrupt);
+  reader.on('close', onInterrupt);
+  try {
+    return await reader.question('', { signal });
+  } finally {
+    reader.removeListener('SIGINT', onInterrupt);
+    reader.removeListener('close', onInterrupt);
+    reader.close();
+    promptOutput.write('\n');
+  }
+}
+
 /** This standalone route exits before ordinary startup, onboarding, daemon
  * adoption, generic command dispatch, or any model/tool runtime is created.
  */
@@ -20,43 +48,68 @@ export async function runTuiHostCommand(
   roots: { readonly homeDirectory: string; readonly defaultWorkingDirectory: string },
   terminal?: TuiHostPairingTerminal,
 ): Promise<number> {
-  let reader: ReturnType<typeof createInterface> | undefined;
   const controller = new AbortController(); const interrupt = () => controller.abort();
   const io = terminal ?? {
-    interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    interactive: Boolean(process.stdin.isTTY && (process.stderr.isTTY || process.stdout.isTTY)),
     write: (text: string) => { process.stdout.write(`${text}\n`); },
-    question: (text: string, signal: AbortSignal) => {
-      reader = createInterface({ input: process.stdin, output: process.stdout });
-      reader.on('SIGINT', interrupt); reader.on('close', interrupt);
-      return reader.question(text, { signal });
-    },
+    question: (text: string, signal: AbortSignal) => readHiddenPairingCode(text, signal, interrupt),
   };
   let name = 'GoodVibes TUI'; let url: string | undefined;
   const seen = new Set<string>();
-  if (args.length === 0 || args.length === 1 && (args[0] === '--help' || args[0] === 'help')) { io.write(TUI_HOST_PAIR_HELP); return 0; }
-  if (args[0] === 'unpair') {
-    let unpairUrl: string | undefined;
-    if (args.length === 3 && args[1] === '--url') unpairUrl = args[2];
-    else if (args.length !== 1) { io.write(TUI_HOST_PAIR_HELP); return 2; }
-    if (unpairUrl !== undefined && !canonicalizePairingHost(unpairUrl)) { io.write('Use an exact HTTP(S) origin without a path, user information, query or fragment.'); return 2; }
+  const ddIndex = args.indexOf('--');
+  const optionTokens = ddIndex >= 0 ? args.slice(0, ddIndex) : args;
+  const literalTokens = ddIndex >= 0 ? args.slice(ddIndex + 1) : [];
+  if (
+    args.length === 0
+    || optionTokens.some((arg) => arg === '--help' || arg === '-h')
+    || (optionTokens.length === 1 && literalTokens.length === 0 && optionTokens[0] === 'help')
+  ) {
+    io.write(TUI_HOST_PAIR_HELP);
+    return 0;
+  }
+  let subcommand: 'pair' | 'unpair' | undefined;
+  let hasName = false;
+  for (let index = 0; index < optionTokens.length; index++) {
+    const arg = optionTokens[index]!;
+    if (!arg.startsWith('-')) {
+      if (subcommand === undefined && (arg === 'pair' || arg === 'unpair')) {
+        subcommand = arg;
+        continue;
+      }
+      io.write(TUI_HOST_PAIR_HELP);
+      return 2;
+    }
+    const option = splitCommandOption(arg);
+    if ((option.name === '--url' || option.name === '--name') && !seen.has(option.name)) {
+      seen.add(option.name);
+      if (option.value !== undefined && option.value.trim().length > 0) {
+        const value = option.value.trim();
+        if (option.name === '--url') url = value;
+        else { name = value; hasName = true; }
+        continue;
+      }
+      if (option.value === undefined && optionTokens[index + 1] !== undefined && optionTokens[index + 1]!.trim().length > 0 && !optionTokens[index + 1]!.startsWith('--')) {
+        const value = optionTokens[++index]!.trim();
+        if (option.name === '--url') url = value;
+        else { name = value; hasName = true; }
+        continue;
+      }
+    }
+    io.write(TUI_HOST_PAIR_HELP);
+    return 2;
+  }
+  if (literalTokens.length > 0 || subcommand === undefined) {
+    io.write(TUI_HOST_PAIR_HELP);
+    return 2;
+  }
+  if (subcommand === 'unpair') {
+    if (hasName) { io.write(TUI_HOST_PAIR_HELP); return 2; }
+    if (url !== undefined && !canonicalizePairingHost(url)) { io.write('Use an exact HTTP(S) origin without a path, user information, query or fragment.'); return 2; }
     const configManager = new TuiConfigManager({ workingDir: roots.defaultWorkingDirectory, homeDir: roots.homeDirectory, surfaceRoot: GOODVIBES_TUI_SURFACE_ROOT, readOnly: true });
-    if (unpairUrl !== undefined) applyRuntimeConfigValue(configManager, 'controlPlane.publicBaseUrl', canonicalizePairingHost(unpairUrl)!);
+    if (url !== undefined) applyRuntimeConfigValue(configManager, 'daemon.connectedHost.url', canonicalizePairingHost(url)!);
     const result = await unpairTuiHost({ configManager, homeDirectory: roots.homeDirectory });
     io.write(formatTuiHostPairing(result));
     return result.status === 'cleared' ? 0 : 1;
-  }
-  if (args[0] !== 'pair') { io.write(TUI_HOST_PAIR_HELP); return 2; }
-  for (let index = 1; index < args.length; index++) {
-    const arg = args[index]!;
-    if (arg === '--help' && args.length === 2) { io.write(TUI_HOST_PAIR_HELP); return 0; }
-    if (seen.has(arg)) { io.write(TUI_HOST_PAIR_HELP); return 2; }
-    seen.add(arg);
-    if ((arg === '--url' || arg === '--name') && args[index + 1] && !args[index + 1]!.startsWith('--')) {
-      const value = args[++index]!;
-      if (arg === '--url') url = value; else name = value;
-      continue;
-    }
-    io.write(TUI_HOST_PAIR_HELP); return 2;
   }
   if (url !== undefined && !canonicalizePairingHost(url)) { io.write('Use an exact HTTP(S) origin without a path, user information, query or fragment.'); return 2; }
   // The code is the device's key: it is read from the terminal, never an argument other processes can read.
@@ -64,17 +117,24 @@ export async function runTuiHostCommand(
   process.on('SIGINT', interrupt); process.on('SIGTERM', interrupt);
   try {
     const configManager = new TuiConfigManager({ workingDir: roots.defaultWorkingDirectory, homeDir: roots.homeDirectory, surfaceRoot: GOODVIBES_TUI_SURFACE_ROOT, readOnly: true });
-    if (url !== undefined) applyRuntimeConfigValue(configManager, 'controlPlane.publicBaseUrl', canonicalizePairingHost(url)!);
+    if (url !== undefined) applyRuntimeConfigValue(configManager, 'daemon.connectedHost.url', canonicalizePairingHost(url)!);
     const code = await io.question('In your signed-in web UI: Devices and network, Pair something, then "Show the sign-in code once". Type or paste that code here (Enter alone cancels): ', controller.signal);
+    if (controller.signal.aborted) {
+      io.write('Pairing interrupted. Run goodvibes host pair again to see where it got to.');
+      return 130;
+    }
     if (!code.trim()) { io.write('Pairing cancelled. Nothing was changed.'); return 2; }
     const result = await pairTuiHostWithCode({ configManager, homeDirectory: roots.homeDirectory }, code, name, controller.signal);
     io.write(formatTuiHostPairing(result));
     return controller.signal.aborted ? 130 : result.status === 'paired' ? 0 : result.status === 'cancelled' ? 2 : 1;
-  } catch {
-    io.write('Pairing interrupted. Run goodvibes host pair again to see where it got to.');
-    return controller.signal.aborted ? 130 : 1;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      io.write('Pairing interrupted. Run goodvibes host pair again to see where it got to.');
+      return 130;
+    }
+    io.write(`Pairing failed: ${summarizeError(error)}`);
+    return 1;
   } finally {
-    reader?.removeListener('SIGINT', interrupt); reader?.removeListener('close', interrupt); reader?.close();
     process.removeListener('SIGINT', interrupt); process.removeListener('SIGTERM', interrupt);
   }
 }

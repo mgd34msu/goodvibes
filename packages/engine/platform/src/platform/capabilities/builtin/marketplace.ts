@@ -265,7 +265,8 @@ export const MARKETPLACE_ROLLBACK = change({
     id: 'backup', label: 'Backup', help: 'Its backups, newest first', kind: 'choice', choices: { list: MARKETPLACE_BACKUPS_LIST, dependsOn: 'entry' },
     required: { default: '', defaultMeans: 'the newest one' }, typed: { flag: '--backup' },
   }],
-  sentence: 'The installed {kind} {entry} goes back to an earlier backup until you change it.', risk: 'none', undoneBy: 'update',
+  // Rolling back puts an earlier version's code or policy back where the programs load it by themselves: it loosens a protection, as installing and updating do.
+  sentence: 'The installed {kind} {entry} goes back to an earlier backup until you change it.', risk: 'loosens-a-protection', undoneBy: 'update',
   async run(values, services, caller) {
     const result = rollbackInstalledEcosystemEntry(values.kind as EcosystemEntryKind, values.entry!, { ...scoped(project(services, caller).catalog, values), ...(values.backup ? { backupId: values.backup } : {}) });
     if (!result.ok) notDone(result.error);

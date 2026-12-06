@@ -72,6 +72,7 @@ export class ProcessModal {
       this.refresh();
       this.onRefresh?.();
     }, 1000);
+    (this.refreshTimer as { unref?: (() => void) | undefined }).unref?.();
   }
 
   close(): void {

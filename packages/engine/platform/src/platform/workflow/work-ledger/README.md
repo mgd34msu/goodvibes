@@ -221,66 +221,54 @@ copied reader authority/type contract is introduced.
 
 ## Bounded legacy import
 
-Agent and TUI explicitly invoke the shared native import workflow described in
-[`legacy-ledger-migration.md`](../../../../../../../products/agent/docs/legacy-ledger-migration.md).
-The selected daemon composes the shared recorded Jev admission owner over the
-existing deterministic ledger transaction. This storage-only import never starts
-an attempt, grants runner permission, or retires the active planning interview.
+As described in
+[`legacy-ledger-migration.md`](../../../../../../../products/agent/docs/legacy-ledger-migration.md),
+the legacy planning interview and manual legacy-import operator RPC/HTTP
+endpoints are retired (no gateway method imports legacy planning records).
+Starting in v3.6.0, the daemon host automatically carries a project's old
+planning records into Work once on startup via `carryOldWorkRecords`
+(`carry-old-records.ts`), wired from the daemon service graph.
 
-The selected daemon exposes `workLedger.prepareLegacyImport` and
-`workLedger.importLegacy` at `POST /api/work-ledger/legacy-import/prepare` and
-`POST /api/work-ledger/legacy-import`. Preparation requires current admin authentication, `read:work-ledger` and
-`read:knowledge`. Import requires a live persisted paired-token owner with
-`write:work-ledger-import` and `read:knowledge`, plus the actual workspace scope
-owner. The ledger read scope grants no import permission.
-Preparation accepts `{projectId, sourceIds}` and captures complete persisted
-KnowledgeSourceRecords and their host-generated generation fingerprints. It
-returns the version-1 canonical preparation manifest. Preparation is read-only.
-The gateway captures persisted source images, not uncommitted in-memory edits.
-During an active KnowledgeStore batch it can therefore prepare the earlier
-persisted version. Import admission still refuses active batches or dirty local
-state, then revalidates every source image and generation under the transaction.
-Surfacing the host's pending-edit state during remote preparation remains
-follow-on integration work; this endpoint does not currently expose that state.
-The manifest contains source-qualified fragments, original IDs, links and full
-source records; the engine and products share one preparation implementation.
+At startup, `carryOldWorkRecords` checks the announce-once completion mark
+(`work-records-carried:<projectId>`) and exits early when carry-forward has
+already finished for the project. Otherwise it waits for the knowledge store,
+lists the project's legacy planning sources (`oldPlanningSourceIds`, matching
+connector `goodvibes-project-planning` with `metadata.projectPlanning === true`
+and the project ID), reads each persisted source image and generation through
+`getLegacyImportRecord`, and issues a short-lived host `coordinator` actor
+(revoked in `finally`). For each batch it reads the current ledger snapshot,
+prepares a canonical manifest with `prepareLegacyWorkLedgerMigration`
+(`legacy-import.ts`, bound to the daemon's `hostId`, `projectId`,
+`expectedLedgerRevision`, persisted sources, and `occupiedWorkIds`), and
+executes the internal `{type:'import_legacy', requestId, expectedRevision,
+manifest}` command through `WorkLedgerService.execute`.
 
-The shared product journal durably captures exact command bytes before dispatch.
-Unknown outcomes cannot be re-prepared or assigned another request ID. Explicit
-reconsideration makes a fresh host reading; a previous decision grants nothing.
-Import responses also include `{kind:"decision", decision}` for a recorded
-non-act outcome, which makes no native ledger change. Accepted exact replay is
-looked up before evaluating Jev or checking current source/host preparation.
+If a whole-project batch exceeds the 256 KiB serialized command bound
+(`LEGACY_IMPORT_MAX_BYTES`, without truncation) or hits a conflict because some
+records are already in Work, `carryOldWorkRecords` falls back to carrying one
+source at a time so nothing is dropped; sources whose projected work IDs already
+exist are left untouched. When every record succeeds or is already present, the
+host writes the announce-once completion mark and emits one summary notice to
+the owner. If any record cannot be read or carried, no completion mark is
+written, a one-line notice is emitted, and the daemon retries on the next start.
 
-Submit `{type:'import_legacy', requestId, expectedRevision, manifest}`. The entire
-serialized command is limited to 256 KiB, without truncation. The host supplies
-an instance nonce, project and a private coordinator actor derived from the
-freshly authenticated principal. Clients cannot supply actor authority, choose
-a database, or turn an old executionApproved/verified/reported flag into current
-execution or verification authority. No attempts, ownership claims or evidence
-are created. Missing native criteria require explicit reconciliation; legacy
-records remain intact in the event provenance and the source rows are untouched.
+The internal `import_legacy` transaction remains storage-only and
+non-destructive: it never starts an attempt, grants runner permission, or turns
+legacy `executionApproved`/`verified`/`reported` flags into current execution or
+verification authority. No attempts, ownership claims, or evidence are created,
+and the original knowledge source rows are only read (never modified or
+deleted), so returning to an earlier version still reads them.
 
-One import is one atomic event and receipt. Under the existing durable SQLite
-transaction, admission checks the host binding, aggregate revision, every full
-source image and generation, all target identities and live authorization.
-Cancellation before admission rejects without mutation. A source generation
-string alone cannot authenticate altered source bytes. The dedicated event is
+One import is one atomic event and receipt under the existing durable SQLite
+transaction. Admission requires a `coordinator` actor and checks the host and
+project binding, aggregate revision, every full persisted source image and
+generation (`assertLegacyWorkLedgerSourcesCurrent`), target and entity identity
+uniqueness, and bounded transport limits (256 KiB command, 512 KiB history
+event, and 1,000,000-byte snapshot). The dedicated event is
 `{type:'import_legacy', sequence, actorId, requestId, at, manifest, works}`;
 readers discriminate its type before inspecting ordinary single-work fields.
-The event and resulting snapshot must fit the existing bounded read transport.
-
-A host restart changes its preparation nonce, invalidating new use of old
-preparations. A known durable receipt is checked first, so an exact same-principal
-request replay still reconciles a lost response after restart, source edits or
-later cancellation. Changed request content with the same requestId fails.
-Storage publication ambiguity returns `indeterminate`; retry the identical
-command against the same authoritative store, never a new requestId. Revoked
-credentials cannot replay receipts. Pending unsaved local changes block the
-existing store transaction; no import discards those changes. This transport
-has no automatic runner, provider call, destructive migration or background
-execution side effect. Imports are explicitly bounded; oversized selections
-require an independently reviewed smaller source selection.
+Exact same-principal replay checks the durable receipt first, while a changed
+command with the same `requestId` fails.
 
 Read history uses `WorkLedgerReadEvent`. Without current `read:knowledge`, an
 import keeps its sequence and native work projection but returns `manifest:null`

@@ -1,14 +1,16 @@
 import type { KnowledgeBookmarkSeed } from './types.js';
 
+const HTML_ENTITIES: Readonly<Record<string, string>> = {
+  '&nbsp;': ' ',
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+};
+
 function decodeHtml(value: string): string {
-  return value
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .trim();
+  return value.replace(/&(?:nbsp|amp|lt|gt|quot|#39);/g, (entity) => HTML_ENTITIES[entity] ?? entity).trim();
 }
 
 function normalizeFolderPath(value: string | undefined): string | undefined {
@@ -93,6 +95,59 @@ function parseJsonBookmarks(value: unknown, inheritedFolder?: string): Knowledge
   return [...current, ...nested];
 }
 
+const OPEN_H3_TAG = /<h3(?=[> \t\r\n/])/i;
+const CLOSE_H3_TAG = /<\/h3>/i;
+const OPEN_A_TAG = /<a[ \t\r\n]/i;
+const CLOSE_A_TAG = /<\/a>/i;
+const OPEN_DL_TAG = /<dl/i;
+const CLOSE_DL_TAG = /<\/dl>/i;
+
+function extractFirstHtmlTag(
+  line: string,
+  tagName: 'h3' | 'a',
+  requireSpaceAfterName: boolean,
+): { readonly attrs: string; readonly inner: string } | null {
+  const openPattern = tagName === 'h3' ? OPEN_H3_TAG : OPEN_A_TAG;
+  const closePattern = tagName === 'h3' ? CLOSE_H3_TAG : CLOSE_A_TAG;
+  const openMatch = openPattern.exec(line);
+  if (!openMatch) return null;
+  const afterName = openMatch.index + 1 + tagName.length;
+  const gtIdx = line.indexOf('>', afterName);
+  if (gtIdx === -1) return null;
+  const afterGt = line.slice(gtIdx + 1);
+  const closeOffset = afterGt.search(closePattern);
+  if (closeOffset === -1) return null;
+  return {
+    attrs: requireSpaceAfterName ? line.slice(afterName, gtIdx).trimStart() : line.slice(afterName, gtIdx),
+    inner: afterGt.slice(0, closeOffset),
+  };
+}
+
+function stripHtmlTags(text: string): string {
+  let out = '';
+  let cursor = 0;
+  while (cursor < text.length) {
+    const ltIdx = text.indexOf('<', cursor);
+    if (ltIdx === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    const gtIdx = text.indexOf('>', ltIdx + 1);
+    if (gtIdx === -1) {
+      out += text.slice(cursor);
+      break;
+    }
+    if (gtIdx === ltIdx + 1) {
+      out += text.slice(cursor, ltIdx + 1);
+      cursor = ltIdx + 1;
+      continue;
+    }
+    out += text.slice(cursor, ltIdx);
+    cursor = gtIdx + 1;
+  }
+  return out;
+}
+
 function parseNetscapeBookmarks(content: string): KnowledgeBookmarkSeed[] {
   const entries: KnowledgeBookmarkSeed[] = [];
   const folderStack: string[] = [];
@@ -102,13 +157,13 @@ function parseNetscapeBookmarks(content: string): KnowledgeBookmarkSeed[] {
     const line = rawLine.trim();
     if (!line) continue;
 
-    const folderMatch = line.match(/<H3[^>]*>([\s\S]*?)<\/H3>/i);
-    if (folderMatch?.[1]) {
-      pendingFolder = decodeHtml((folderMatch[1] ?? '').replace(/<[^>]+>/g, ''));
+    const folderTag = extractFirstHtmlTag(line, 'h3', false);
+    if (folderTag && folderTag.inner.length > 0) {
+      pendingFolder = decodeHtml(stripHtmlTags(folderTag.inner));
       continue;
     }
 
-    if (/<DL/i.test(line)) {
+    if (OPEN_DL_TAG.test(line)) {
       if (pendingFolder) {
         folderStack.push(pendingFolder);
         pendingFolder = null;
@@ -116,20 +171,20 @@ function parseNetscapeBookmarks(content: string): KnowledgeBookmarkSeed[] {
       continue;
     }
 
-    if (/<\/DL>/i.test(line)) {
+    if (CLOSE_DL_TAG.test(line)) {
       folderStack.pop();
       continue;
     }
 
-    const linkMatch = line.match(/<A\s+([^>]*?)>([\s\S]*?)<\/A>/i);
-    if (!linkMatch) continue;
+    const linkTag = extractFirstHtmlTag(line, 'a', true);
+    if (!linkTag) continue;
 
-    const attrs = linkMatch[1] ?? '';
+    const attrs = linkTag.attrs;
     const href = attrs.match(/\bHREF=["']([^"']+)["']/i)?.[1];
     if (!href || !/^https?:\/\//i.test(href)) continue;
     const tags = attrs.match(/\bTAGS=["']([^"']+)["']/i)?.[1];
     const addDate = attrs.match(/\bADD_DATE=["']([^"']+)["']/i)?.[1];
-    const title = decodeHtml((linkMatch[2] ?? '').replace(/<[^>]+>/g, ''));
+    const title = decodeHtml(stripHtmlTags(linkTag.inner));
     const folderPath = folderStack.length > 0 ? folderStack.join(' / ') : undefined;
     entries.push({
       url: href,

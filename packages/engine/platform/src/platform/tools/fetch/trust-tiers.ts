@@ -38,7 +38,7 @@ import { sanitizeUrlForLog } from '../../utils/fetch-with-timeout.js';
 import { isIP } from 'node:net';
 import { logger } from '../../utils/logger.js';
 import { hostMatchesGlob, normalizeHost } from './host-utils.js';
-import { classifyResolvedAddress } from '../../runtime/network/destination.js';
+import { classifyResolvedAddress, isCloudMetadataAddress } from '../../runtime/network/destination.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -191,10 +191,12 @@ export function classifyHostTrustTier(
   // address: 10.example.com is a name.
   if (literal !== null) {
     const range = classifyResolvedAddress(literal);
-    if (range === 'metadata' || (range === 'link-local' && isIP(literal) === 4)) {
+    if (range === 'metadata' || isCloudMetadataAddress(literal) || (range === 'link-local' && isIP(literal) === 4)) {
       return {
         tier: 'blocked',
-        reason: `host "${host}" is a cloud metadata endpoint (the 169.254.0.0/16 link-local range), SSRF risk`,
+        reason: range === 'link-local'
+          ? `host "${host}" is a cloud metadata endpoint (the 169.254.0.0/16 link-local range), SSRF risk`
+          : `host "${host}" is a cloud metadata endpoint, SSRF risk`,
         isSsrf: true,
       };
     }
@@ -239,9 +241,16 @@ export function classifyHostTrustTier(
   };
 }
 
-/** A plainly written loopback address: 127.0.0.0/8 or ::1, not a mapped or embedded form. */
+/** A plainly written loopback address: 127.0.0.0/8 or ::1 (in any non-embedded IPv6 spelling), not a mapped or embedded form. */
 function isPlainLoopbackAddress(address: string): boolean {
-  return address === '::1' || (isIP(address) === 4 && address.startsWith('127.'));
+  if (isIP(address) === 4) return address.startsWith('127.');
+  if (isIP(address) !== 6 || address.includes('.')) return false;
+  if (address === '::1') return true;
+  try {
+    return new URL(`http://[${address}]/`).hostname === '[::1]';
+  } catch {
+    return false;
+  }
 }
 
 /** The owner's setting that names private hosts the fetch tool may reach. */

@@ -239,7 +239,10 @@ async function sendAuthed(
         : `Reaching ${PROVIDER_LABEL[provider]} failed: ${error instanceof Error ? error.message : String(error)}`,
     });
   }
-  options.signal?.throwIfAborted();
+  if (options.signal?.aborted) {
+    await res.cancel?.();
+    options.signal.throwIfAborted();
+  }
   if (!res.ok) throw await errorFromResponse(res, provider, input.operation);
   return res;
 }

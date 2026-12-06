@@ -35,6 +35,7 @@ import { Button } from '../ui/Button';
 import { Checkbox } from '../ui/Checkbox';
 import { Dialog } from '../ui/Dialog';
 import { StatusDot, type StatusTone } from '../ui/StatusDot';
+import { getClientLifetime, isClientLifetimeCurrent } from '../../lib/client-lifetime';
 import { client as platformClient } from '../../lib/goodvibes';
 import type {
   PairingHandoffCompleteNotificationsAccept,
@@ -109,6 +110,7 @@ export function PairingHandoffOffers({ offers, onDone, postureNotice }: PairingH
   const gathered = useRef<GatheredAccept>({});
 
   async function submit(kinds: readonly PairingOfferKind[], previous: readonly PairingHandoffOutcome[] | null): Promise<void> {
+    const lifetime = getClientLifetime();
     setPhase('submitting');
     // A plain mutable draft (the public PairingHandoffCompleteInput['accept']
     // shape is readonly, by design, for every OTHER caller), built up here,
@@ -118,9 +120,14 @@ export function PairingHandoffOffers({ offers, onDone, postureNotice }: PairingH
 
     if (kinds.includes('notifications') && accepted.notifications) {
       try {
-        gathered.current.notifications ??= { ...await ensureBrowserPushSubscription(), deviceId: ensureDeviceId() };
+        if (!gathered.current.notifications) {
+          const subscription = await ensureBrowserPushSubscription();
+          if (!isClientLifetimeCurrent(lifetime)) return;
+          gathered.current.notifications = { ...subscription, deviceId: ensureDeviceId() };
+        }
         accept.notifications = gathered.current.notifications;
       } catch (error) {
+        if (!isClientLifetimeCurrent(lifetime)) return;
         localFailures.notifications = describePushSubscribeError(error);
       }
     }
@@ -135,6 +142,7 @@ export function PairingHandoffOffers({ offers, onDone, postureNotice }: PairingH
             userDisplayName: 'GoodVibes operator',
             label: 'Paired device',
           });
+          if (!isClientLifetimeCurrent(lifetime)) return;
           gathered.current.passkey = {
             rpId: ceremony.rpId,
             origin: ceremony.origin,
@@ -144,16 +152,20 @@ export function PairingHandoffOffers({ offers, onDone, postureNotice }: PairingH
         }
         accept.passkey = gathered.current.passkey;
       } catch (error) {
+        if (!isClientLifetimeCurrent(lifetime)) return;
         localFailures.passkey = describeStepUpError(error);
       }
     }
 
+    if (!isClientLifetimeCurrent(lifetime)) return;
     let serverResults: readonly PairingHandoffOutcome[] | null = null;
     let requestErrorMessage: string | null = null;
     try {
       const response = await platformClient.operator.pairing.handoff.complete({ accept });
+      if (!isClientLifetimeCurrent(lifetime)) return;
       serverResults = response.results;
     } catch (error) {
+      if (!isClientLifetimeCurrent(lifetime)) return;
       requestErrorMessage = formatError(error);
     }
 
@@ -209,7 +221,7 @@ export function PairingHandoffOffers({ offers, onDone, postureNotice }: PairingH
           <p className="banner info pairing-handoff-posture-notice" role="status">
             {postureNotice}{' '}
             To unlock PWA install, Web Push, WebAuthn passkeys, camera, and microphone, run{' '}
-            <code>goodvibes-daemon webui enable --lan --https</code> (or <code>--https-tailscale</code>) on the host, or open Settings → Network → Secure address / Tailscale.
+            <code>goodvibes-daemon webui enable --lan --https</code> (or <code>--https-tailscale</code>) on the host, or open Settings → Network & Devices → Secure address / Tailscale.
           </p>
         )}
         {phase === 'done' ? (

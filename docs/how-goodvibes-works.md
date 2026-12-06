@@ -59,9 +59,12 @@ A conversation in the terminal app or the Agent runs in that program's own
 process: the model calls, the tools and the edits to your files happen there,
 with your provider keys on that machine. The daemon supplies what is shared:
 schedules, channels, memory, the sessions other programs can see, and the
-answers to questions waiting for you. The Agent runs the assistant itself, its
-workspace and the Agent Knowledge it keeps for you; the platform capabilities it
-shows you are performed by the daemon it is connected to. A conversation in the
+answers to questions waiting for you. The Agent runs the assistant itself and
+its workspace; the daemon's single shared knowledge store
+(`knowledge-wiki.sqlite`, accessed under `/api/goodvibes-agent/knowledge/*`,
+with any legacy `knowledge-agent.sqlite` carried over once) and the other
+platform capabilities it shows you are performed by the daemon it is connected
+to. A conversation in the
 web UI runs on the daemon.
 
 Helper agents run inside the same process as the conversation that started

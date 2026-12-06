@@ -1,4 +1,4 @@
-import { routeCardInput } from '@goodvibes/engine/terminal-shell/blocking-permission-input';
+import { cardAwaitsTab, routeCardInput } from '@goodvibes/engine/terminal-shell/blocking-permission-input';
 import { handleAskCardKey, type AskCardResolveExtras } from '@goodvibes/engine/terminal-shell/ask-card-input';
 import type { AskCardState } from '@goodvibes/engine/terminal-shell/renderer/ask-card';
 import type { PermissionRequest } from '@goodvibes/engine/platform/platform/permissions';
@@ -77,17 +77,28 @@ export function handleBlockingShellInput(options: BlockingInputHandlerOptions): 
     // A sentence being typed when the card appeared keeps going to the composer:
     // only a key after a pause (or Tab) addresses the card.
     const now = options.now ?? Date.now();
+    const composerEmpty = options.composerEmpty ?? true;
+    const awaitedTab = cardAwaitsTab(pendingPermission, composerEmpty);
     const routed = routeCardInput(
       data,
       // A card with no recorded opening time has no settle time; the burst rule still applies.
       { openedAt: pendingPermission.openedAt ?? 0, lastTypedAt: pendingPermission.lastTypedAt, addressed: pendingPermission.addressed },
       now,
-      options.composerEmpty ?? true,
+      composerEmpty,
     );
     if (!routed.answer) {
       return {
         handled: false,
         pendingPermission: { ...pendingPermission, lastTypedAt: routed.card.lastTypedAt },
+        recoveryPending,
+      };
+    }
+    // When the card awaited Tab over a composer draft, Tab focuses the card only without cycling its default button.
+    if (data === '\t' && awaitedTab && routed.card.addressed) {
+      render();
+      return {
+        handled: true,
+        pendingPermission: { ...pendingPermission, addressed: true },
         recoveryPending,
       };
     }

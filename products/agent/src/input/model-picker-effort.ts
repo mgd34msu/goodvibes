@@ -32,6 +32,6 @@ export function buildEffortPickerItems(effortLevels: readonly string[], details:
   return effortLevels.map((level) => ({
     id: level,
     label: level,
-    detail: details.get(level) ?? EFFORT_DESCRIPTIONS[level as keyof typeof EFFORT_DESCRIPTIONS] ?? '',
+    detail: details.get(level) ?? (Object.hasOwn(EFFORT_DESCRIPTIONS, level) ? EFFORT_DESCRIPTIONS[level as keyof typeof EFFORT_DESCRIPTIONS] : '') ?? '',
   }));
 }

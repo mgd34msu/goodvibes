@@ -181,15 +181,15 @@ const KIND_TAGS: Record<ProcessKind, string> = {
 };
 
 export function fleetStateGlyph(state: ProcessState): string {
-  return STATE_GLYPHS[state] ?? '?';
+  return Object.hasOwn(STATE_GLYPHS, state) ? STATE_GLYPHS[state] : '?';
 }
 
 export function fleetStateTone(state: ProcessState): FleetStateTone {
-  return STATE_TONES[state] ?? 'muted';
+  return Object.hasOwn(STATE_TONES, state) ? STATE_TONES[state] : 'muted';
 }
 
 export function fleetKindTag(kind: ProcessKind): string {
-  return KIND_TAGS[kind] ?? kind;
+  return Object.hasOwn(KIND_TAGS, kind) ? KIND_TAGS[kind] : kind;
 }
 
 export function isTerminalProcessState(state: ProcessState): boolean {

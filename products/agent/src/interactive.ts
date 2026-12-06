@@ -3,6 +3,7 @@ import { envFlag, logger, summarizeError } from '@goodvibes/engine/platform/plat
 import {
   applyConfiguredHitlMode,
   createHerdrSessionReporter,
+  createRenderScheduler,
   installFullScreenTerminalOutputGuard,
   makeFileEditorOpener,
 } from '@goodvibes/engine/terminal-shell';
@@ -148,9 +149,34 @@ async function main(prepared: PreparedShellCliRuntime) {
   applyConfiguredHitlMode(configManager, modeManager);
 
   let renderFrame: () => void = () => {};
-  function render(): void {
-    renderFrame();
-  }
+  let renderTimer: ReturnType<typeof setTimeout> | null = null;
+  let renderDisposed = false;
+  let isRenderReleased: () => boolean = () => renderDisposed;
+  const renderScheduler = createRenderScheduler(
+    () => {
+      renderTimer = null;
+      renderFrame();
+    },
+    (flush) => {
+      if (renderDisposed) return;
+      renderTimer = setTimeout(() => {
+        renderTimer = null;
+        flush();
+      }, 16);
+      renderTimer.unref?.();
+    },
+    () => renderDisposed || isRenderReleased(),
+  );
+  const disposeRenderScheduler = (): void => {
+    renderDisposed = true;
+    if (renderTimer !== null) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
+  };
+  const render = (): void => {
+    renderScheduler.schedule();
+  };
 
   let pendingPermission: PendingPermissionState | null = null;
   const approvalsBinding = bindApprovals({
@@ -236,7 +262,15 @@ async function main(prepared: PreparedShellCliRuntime) {
   };
   const scrollToEnd = (vHeight: number) => transcript.followTail(conversation.history.getLineCount(), vHeight);
 
-  const unsubs: Array<() => void> = [() => shellPassthrough.cancelRunning(), () => sessionViews.dispose()];
+  const unsubs: Array<() => void> = [
+    disposeRenderScheduler,
+    () => shellPassthrough.cancelRunning(),
+    () => sessionViews.dispose(),
+    ctx.services.fleetUnion.subscribe(() => {
+      conversation.workTree.invalidate();
+      render();
+    }),
+  ];
   const ambient = wireAgentAmbientSources({ ctx, configManager, workingDir, automationHost, render: () => render(), unsubs });
 
   const { modeWords, askContext, ownerQuestionCard, unsubs: modeQuestionUnsubs } = wireInteractiveModeAndQuestionCard({
@@ -310,6 +344,7 @@ async function main(prepared: PreparedShellCliRuntime) {
       restoreTerminalAfterFailedStartup = handBack;
     },
   });
+  isRenderReleased = () => lifecycle.isExiting() || externalEditorOpen;
 
   const spokenTurns = wireSpokenTurnRuntime({
     voiceService: ctx.services.voiceService,

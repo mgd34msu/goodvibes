@@ -168,6 +168,8 @@ export interface HttpResponse {
   header(name: string): string | null;
   json(): Promise<unknown>;
   text(): Promise<string>;
+  /** Releases the underlying response body when the caller does not read it. */
+  cancel?(): Promise<void>;
 }
 
 /** A single outbound HTTP request the connector issues. */

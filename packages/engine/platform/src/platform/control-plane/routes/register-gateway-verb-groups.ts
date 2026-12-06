@@ -42,7 +42,7 @@ import { effectivePermissionMode } from '../../gate/presets.js';
 import { registerChannelTestGatewayMethods } from './channel-test.js';
 import { registerWorktreeSetupGatewayMethods } from './worktree-setup.js';
 import { WorktreeRegistry } from '../../runtime/worktree/registry.js';
-import { resolveEffectiveWorktreeSetup } from '../../runtime/worktree/setup.js';
+import { resolveEffectiveWorktreeSetup, type WorktreeSetupCommandAdmission } from '../../runtime/worktree/setup.js';
 import { projectWorktreeSettings } from '../../runtime/worktree/project-setup-settings.js';
 import { registerCostGatewayMethods } from './cost.js';
 import { registerPermissionRulesGatewayMethods } from './permission-rules.js';
@@ -325,6 +325,8 @@ export interface GatewayVerbGroupDeps extends FleetCheckpointsSearchGatewayDeps,
    * cataloged-but-unhandled, a graceful degrade for embeds with no worktree root.
    */
   readonly workingDirectory?: string | undefined;
+  /** Optional command admission check for `worktrees.setup.run` commands. */
+  readonly admitWorktreeSetupCommand?: WorktreeSetupCommandAdmission | undefined;
   /**
    * Optional: receives the CI auto-watch tool-execution observer once the
    * ci-watch service exists, so the composition root can hang it on the shared
@@ -679,6 +681,7 @@ export function registerGatewayVerbGroups(catalog: GatewayMethodCatalog, deps: G
         sourceRoot: project,
         resolveConfig: () => resolveEffectiveWorktreeSetup(settings().get, project),
         commandsNotUsed: () => settings().commandsNotUsed,
+        ...(deps.admitWorktreeSetupCommand ? { admitCommand: deps.admitWorktreeSetupCommand } : {}),
       };
     };
     // The daemon's own folder, named or not, by the same rule.
@@ -688,6 +691,7 @@ export function registerGatewayVerbGroups(catalog: GatewayMethodCatalog, deps: G
       sourceRoot,
       resolveConfig: own.resolveConfig,
       commandsNotUsed: own.commandsNotUsed,
+      ...(deps.admitWorktreeSetupCommand ? { admitCommand: deps.admitWorktreeSetupCommand } : {}),
       forProject,
     });
   }

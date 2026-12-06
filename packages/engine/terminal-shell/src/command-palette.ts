@@ -137,8 +137,8 @@ const NAME_TASKS: Readonly<Record<string, string>> = {
 
 /** The task group a command is listed under: by name when placed so, else its category when that is a task group, else its own group's task. */
 export function commandTaskGroup(category: string, name?: string): string {
-  if (name !== undefined && NAME_TASKS[name]) return NAME_TASKS[name]!;
-  return TASK_ORDER.includes(category) ? category : GROUP_TASKS[category] ?? MORE_COMMANDS;
+  if (name !== undefined && Object.hasOwn(NAME_TASKS, name)) return NAME_TASKS[name]!;
+  return TASK_ORDER.includes(category) ? category : (Object.hasOwn(GROUP_TASKS, category) ? GROUP_TASKS[category]! : MORE_COMMANDS);
 }
 
 /** The Suggested group before there is any usage to learn from. */

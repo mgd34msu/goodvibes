@@ -174,6 +174,8 @@ export class WakeListener {
   #openedBackend: Exclude<WakeRuntimeSettings['capture']['backend'], 'auto'> | null = null;
   /** The newest open still in flight (until it adopts its stream or releases it). */
   #opening: Promise<WakeStartOutcome> | null = null;
+  /** Settles once any retiring capture stream has finished releasing its device slot. */
+  #retiringStream: Promise<void> = Promise.resolve();
   #framesSeen = 0;
   #lastFrameAt: number | null = null;
   /**
@@ -301,9 +303,15 @@ export class WakeListener {
     this.#supervisor.noteStopped();
     let stopError: unknown = null;
     try {
-      if (stream !== null) await stream.stop();
+      if (stream !== null) {
+        const stopping = stream.stop();
+        this.#trackRetirement(stopping);
+        await stopping;
+      }
+      await this.#retiringStream;
     } catch (error) {
       stopError = error;
+      await this.#retiringStream;
     } finally {
       // A rejecting stop() must not leave `#stopping` set (start() would answer
       // already-running forever) or the phase short of `stopped`. A newer stop()
@@ -404,6 +412,8 @@ export class WakeListener {
       onStopped: (reason, error) => { if (current()) this.#onStreamStopped(reason, error); },
     };
     try {
+      await this.#retiringStream;
+      if (!current()) return retired();
       const stream = await this.#openCapture(
         {
           frameSamples: engine.chunkSamples,
@@ -416,7 +426,12 @@ export class WakeListener {
         },
         handlers,
       );
-      if (!current()) { await stream.stop(); return retired(); }
+      if (!current()) {
+        const stopping = stream.stop();
+        this.#trackRetirement(stopping);
+        await stopping;
+        return retired();
+      }
       this.#clearStartWatchdog();
       this.#engine = engine;
       this.#stream = stream;
@@ -686,8 +701,10 @@ export class WakeListener {
     this.#engine = null;
     this.#clearFrameGapWatchdog();
     const rebinding = ++this.#captureGeneration;
+    const stopping = stream.stop();
+    this.#trackRetirement(stopping);
     try {
-      await stream.stop();
+      await stopping;
     } catch (error) {
       // The old stream is retired either way; reopening is still the way back to audio.
       this.#options.warn?.('wake capture did not release cleanly before a device change', {
@@ -935,6 +952,16 @@ export class WakeListener {
     this.#rebindIfDeferred();
   }
 
+  #trackRetirement(stopping: Promise<void>): void {
+    const settled = stopping.catch(() => {});
+    const previous = this.#retiringStream;
+    const next = Promise.all([previous, settled]).then(() => {});
+    this.#retiringStream = next;
+    void next.then(() => {
+      if (this.#retiringStream === next) this.#retiringStream = Promise.resolve();
+    });
+  }
+
   #onStreamStopped(reason: 'requested' | 'stream-ended' | 'failed', error?: AudioCaptureError): void {
     if (this.#stopping || reason === 'requested') return;
     const generation = ++this.#captureGeneration;
@@ -943,8 +970,9 @@ export class WakeListener {
     this.#resetScoring();
     const retiredStream = this.#stream;
     // Retire in-flight diagnostic readings even when a watchdog initiated this
-    // transition. Do not await stop inside the recorder's own onStopped callback.
-    if (retiredStream) void retiredStream.stop().catch(() => {});
+    // transition, and track the retirement so stop() and the next open wait for
+    // the device slot to clear before resolving or reopening.
+    if (retiredStream !== null) this.#trackRetirement(retiredStream.stop());
     this.#clearStartWatchdog();
     // A recording in flight when the device died is still worth transcribing,
     // the user spoke, and the audio up to the cut is what they said.

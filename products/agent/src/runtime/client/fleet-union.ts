@@ -37,6 +37,7 @@ export { DEFAULT_FLEET_REFRESH_MS, mergeFleetNodes };
 /** The narrow local source: whatever already answers this process's own nodes. */
 export interface LocalFleetNodeSource {
   nodes(): readonly ProcessNode[];
+  subscribe?(listener: () => void): () => void;
 }
 
 export interface AgentFleetUnionOptions {
@@ -55,6 +56,8 @@ export interface AgentFleetUnion {
   partial(): { readonly shown: number; readonly total: number } | null;
   /** Re-read the daemon's rows now. Never throws. */
   refresh(): Promise<void>;
+  /** Notify when the daemon poll updates or (when supported) the local source changes. */
+  subscribe(listener: () => void): () => void;
   /** Stop the refresh timer. Idempotent. */
   stop(): void;
 }
@@ -69,6 +72,10 @@ export interface AgentFleetUnion {
  */
 export function createAgentFleetUnion(options: AgentFleetUnionOptions): AgentFleetUnion {
   const poller = createFleetUnionRowsPoller(options);
+  const listeners = new Set<() => void>();
+  const unsubscribePoller = poller.subscribe(() => {
+    for (const listener of listeners) listener();
+  });
 
   return {
     nodes(): readonly ProcessNode[] {
@@ -81,8 +88,21 @@ export function createAgentFleetUnion(options: AgentFleetUnionOptions): AgentFle
       return rows?.truncated && rows.totalCount !== undefined ? { shown: rows.nodes.length, total: rows.totalCount } : null;
     },
     refresh: () => poller.refresh(),
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      const unsubscribeLocal = options.local.subscribe?.(listener);
+      let subscribed = true;
+      return () => {
+        if (!subscribed) return;
+        subscribed = false;
+        listeners.delete(listener);
+        unsubscribeLocal?.();
+      };
+    },
     stop: () => {
       poller.stop();
+      unsubscribePoller();
+      listeners.clear();
     },
   };
 }

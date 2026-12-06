@@ -68,6 +68,10 @@ export interface HostedHarnessApprovalRequest {
   readonly input: Readonly<Record<string, unknown>>;
   readonly cwd: string;
   readonly reason?: string | undefined;
+  /** Authoritative ACP protocol `toolCall.kind` (populated solely by the ACP bridge adapter, never from untrusted tool input). */
+  readonly acpKind?: string | undefined;
+  /** Authoritative ACP protocol `toolCall.locations` (populated solely by the ACP bridge adapter, never shadowed by untrusted tool input). */
+  readonly locations?: readonly unknown[] | undefined;
 }
 
 export interface HostedHarnessApprovalDecision {

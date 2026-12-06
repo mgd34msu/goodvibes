@@ -152,10 +152,16 @@ export interface DaemonRouteTarget {
   readonly method?: GatewayMethodDescriptor | undefined;
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 /** A method's path template's `{param}` values in `pathname`, or undefined when the two do not fit. */
 export function pathParamsOfTemplate(template: string, pathname: string): Record<string, string> | undefined {
-  const want = (template.replace(/\/+$/, '') || '/').split('/');
-  const parts = (pathname.replace(/\/+$/, '') || '/').split('/');
+  const want = (stripTrailingSlashes(template) || '/').split('/');
+  const parts = (stripTrailingSlashes(pathname) || '/').split('/');
   if (want.length !== parts.length) return undefined;
   const params: Record<string, string> = {};
   for (let index = 0; index < want.length; index += 1) {

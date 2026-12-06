@@ -42,6 +42,7 @@ import { SubscriptionManager, captureSubscriptionReadSource } from './subscripti
 import { logger } from '../utils/logger.js';
 import { contentDigest, targetRef, type TargetRef } from '../utils/target-ref.js';
 import { summarizeError } from '../utils/error-display.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
 import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
 
 // ---------------------------------------------------------------------------
@@ -705,18 +706,22 @@ export class ServiceRegistry {
         // The credential goes to the service's own address only, never on to where it redirects.
         redirect: 'manual',
       });
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location');
+      try {
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location');
+          return { ok: false, outcome: 'reached', status: response.status, testedUrl: url,
+            error: `${serviceName} was reached and redirected (HTTP ${response.status})${location ? ` to ${location}` : ''}; nothing was sent there. Set baseUrl or testPath to the final address` };
+        }
+        if (response.status < 400) return { ok: true, outcome: 'connected', status: response.status, testedUrl: url };
+        if (response.status === 401 || response.status === 403) {
+          return { ok: false, outcome: 'credential-refused', status: response.status, testedUrl: url,
+            error: `${serviceName} refused the credential (HTTP ${response.status}); check ${config.tokenKey}` };
+        }
         return { ok: false, outcome: 'reached', status: response.status, testedUrl: url,
-          error: `${serviceName} was reached and redirected (HTTP ${response.status})${location ? ` to ${location}` : ''}; nothing was sent there. Set baseUrl or testPath to the final address` };
+          error: `${serviceName} was reached and answered HTTP ${response.status}${testPath ? '' : '; if its root does not answer, set testPath on the service'}` };
+      } finally {
+        await cancelResponseBody(response);
       }
-      if (response.status < 400) return { ok: true, outcome: 'connected', status: response.status, testedUrl: url };
-      if (response.status === 401 || response.status === 403) {
-        return { ok: false, outcome: 'credential-refused', status: response.status, testedUrl: url,
-          error: `${serviceName} refused the credential (HTTP ${response.status}); check ${config.tokenKey}` };
-      }
-      return { ok: false, outcome: 'reached', status: response.status, testedUrl: url,
-        error: `${serviceName} was reached and answered HTTP ${response.status}${testPath ? '' : '; if its root does not answer, set testPath on the service'}` };
     } catch (error) {
       const message = summarizeError(error);
       logger.debug('ServiceRegistry: service test failed', { serviceName, url, error: message });

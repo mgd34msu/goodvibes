@@ -132,7 +132,9 @@ checkout, so a key in it is used only after you stored it there yourself or
 confirmed it once with "Use a secret from this project's store"; until then the
 Secrets tab marks it "waits for you". The confirmation is kept beside your own store,
 outside every checkout. A reference found in a project's store is followed only
-when it names a key in your store (`goodvibes://secrets/goodvibes/<KEY>`).
+when it names another confirmed key in that same project store
+(`goodvibes://secrets/goodvibes/<KEY>`); a project-store pointer never reaches
+your own store, the daemon store, or the environment.
 
 A value you store is the credential itself, even when its text looks like a
 reference (`op://...`, a JSON reference): it is stored wrapped and handed back

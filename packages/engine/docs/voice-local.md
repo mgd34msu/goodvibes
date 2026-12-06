@@ -102,10 +102,15 @@ wake switch calls `voice.setup`.
 
 ## Managed install
 
-`voice.local.install` installs text-to-speech (piper and a default voice) and
+`voice.local.install` installs text-to-speech (Piper and a default voice) and
 speech-to-text (whisper.cpp and its model) as two independent halves: a failed
 voice download never stops speech-to-text, which the wake word and dictation
-need, and the receipt reports each half's own state. The verb answers at once
+need, and the receipt reports each half's own state. Managed Piper TTS bundles
+are statically SHA-256 pinned for `linux-x64`, `linux-arm64`, and
+`darwin-arm64`; managed whisper.cpp STT bundles are currently statically pinned
+for `linux-x64` (on `linux-arm64` and `darwin-arm64`, STT reports `unsupported`
+until an arm64 bundle is published—set `voice.local.sttBinary` and
+`voice.local.sttModelPath` to use a locally installed whisper binary). The verb answers at once
 with the run it started (or the run already in progress it joined) and the
 install goes on in the daemon: `voice.local.status` carries its progress as
 `installInProgress` while it runs and its receipt as `lastInstall` once it ends,
@@ -142,19 +147,21 @@ script):
   that references it (the manifest `bundle.url`, this doc, the build script's
   printed URL) is updated in the **same commit**. A pinned URL is never left
   dangling.
-- **Reproducible.** `scripts/build-whisper-bundle.ts` produces a byte-reproducible
+- **Reproducible.** `packages/engine/scripts/build-whisper-bundle.ts` produces a byte-reproducible
   tarball (`tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner`,
   `gzip -n`), so a clean rebuild of identical inputs matches the pinned `sha256`.
   A user can therefore build the bundle themselves and drop it at
   `<managedRoot>/engines/whisper.tar.gz`: a file there that matches the pin is
   used as is, with no download.
 
-To build and publish a new bundle, run `scripts/build-whisper-bundle.ts` (it
+To build and publish a new bundle, run `packages/engine/scripts/build-whisper-bundle.ts` (it
 prints the bundle, its `.sha256` sidecar, and the durable hosted URL), or trigger
 the **Voice runtimes** workflow (`.github/workflows/voice-runtimes.yml`), then
-stamp the printed `WHISPER_ENGINES` entry into the manifest. linux-x64 is hosted
-today; other platforms report `unsupported` honestly until their bundle is
-uploaded to the same tag.
+stamp the printed `WHISPER_ENGINES` entry into the manifest. Managed whisper.cpp
+STT bundles are hosted for `linux-x64` today (while managed Piper TTS bundles
+are pinned for `linux-x64`, `linux-arm64`, and `darwin-arm64`); other STT
+platforms report `unsupported` honestly until their bundle is uploaded to the
+same tag.
 
 ## Cost honesty
 

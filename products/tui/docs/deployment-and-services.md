@@ -22,11 +22,11 @@ goodvibes
 
 In this mode you still get the full TUI, tools, providers, knowledge system, artifacts, and local runtime surfaces.
 
-## Adopting or autostarting the daemon, and the in-process HTTP listener
+## Adopting or autostarting the daemon, and the daemon-hosted HTTP listener
 
 The daemon (`goodvibes-daemon`) is a separate product with its own binary and its own service
-unit. This app never constructs one in-process. What `daemon.enabled` (default `true`) actually
-does on this side:
+unit. This app never constructs one in-process. `daemon.enabled` is retired (kept only for 3.5.0
+rollback compatibility; every program uses the daemon). On startup, this app will:
 
 - adopt a compatible daemon already listening at the configured `controlPlane.host`/`controlPlane.port`
 - if none is reachable but a daemon service is installed on this machine and simply stopped, start
@@ -35,9 +35,10 @@ does on this side:
   knowledge system, artifacts, and local runtime surfaces. Cross-surface session visibility and
   daemon-hosted capabilities are simply unavailable until a daemon appears
 
-The HTTP listener is different. It genuinely runs in-process in this app when enabled, controlled by:
+To stop the TUI from dialing any daemon, set `daemon.connectedHost.enabled: false`. To stop the
+daemon service from starting at login, set `service.autostart: false`.
 
-- `danger.httpListener` (default `false`)
+The HTTP listener (`danger.httpListener`, default `false`) is also hosted by `goodvibes-daemon` and is never started in-process by `goodvibes`. The TUI only configures its settings and reports its status.
 
 ## Running the daemon
 
@@ -60,22 +61,26 @@ Two ways to point a TUI instance at a daemon it did not start itself:
 
 **Interactive.** In "A daemon elsewhere" on the Setup tab of System, set "GoodVibes daemon source" to "Connect to an existing running daemon," fill in that daemon's host, port, and token, and select "Connect to this daemon now." This saves the token beside that daemon's address in the terminal's own connected-daemon credentials (`~/.goodvibes/tui/connected-daemons.json`; the local daemon's `operator-tokens.json` is not touched), saves the address as `daemon.connectedHost.url`, and restarts the external-services controller immediately so you see whether the connection succeeded before you save the form. Nothing on this computer is opened to the network, and the local bind and service settings (`controlPlane.*`, `service.*`) are left alone, so saving keeps the connection, and opening the form again starts from it. Choosing "Start a new daemon" clears `daemon.connectedHost.url` and the TUI goes back to the daemon on this machine.
 
-**Non-interactive.** Set the `GOODVIBES_DAEMON_TOKEN` environment variable to run the daemon with a fixed, known token, and point the TUI at the same host/port and token:
+**CLI pairing or one-run auth.** On the remote host, enable the control plane for other machines (prefer `goodvibes-daemon webui enable --lan` with TLS for LAN/remote access, or pass `-c controlPlane.enabled=true` when starting the daemon):
 
 ```sh
-# Start the daemon once, with a fixed, known token:
-GOODVIBES_DAEMON_TOKEN=gv_shared_token goodvibes-daemon --hostname 0.0.0.0 --port 3421
+# On the remote host (prefer `goodvibes-daemon webui enable --lan` with TLS for LAN access):
+goodvibes-daemon -c controlPlane.enabled=true --hostname 0.0.0.0 --port 3421
 
-# Point a TUI at it (any home directory, no shared operator-tokens.json needed):
-GOODVIBES_DAEMON_TOKEN=gv_shared_token goodvibes \
-  --config daemon.connectedHost.url=http://<daemon-host>:3421
+# Persisted pairing from this machine (prompts for a one-time sign-in code from the remote host):
+goodvibes host pair --url https://<daemon-host>:3421
+goodvibes --config daemon.connectedHost.url=https://<daemon-host>:3421
+
+# Or one-run non-interactive auth to daemon.connectedHost.url (writes nothing to disk):
+GOODVIBES_CONNECTED_HOST_TOKEN=<token> goodvibes \
+  --config daemon.connectedHost.url=https://<daemon-host>:3421
 ```
 
-`GOODVIBES_DAEMON_TOKEN` is read by both sides. The daemon uses it as the bearer token every route requires, and the TUI uses it as its token for that run only: nothing is written, so the local daemon and every other app keep their own token, and adoption needs no hand-edited files. To keep the connection across runs, use the interactive step above.
+`goodvibes host pair --url <origin>` saves a per-origin device credential for persisted connections across runs (see [host-pairing.md](host-pairing.md)), while `GOODVIBES_CONNECTED_HOST_TOKEN=<token>` authenticates to `daemon.connectedHost.url` for that run only without writing any files. `GOODVIBES_DAEMON_TOKEN` is local-only (used between a daemon and clients on the same machine) and is never sent to another host.
 
 ## Background service and autostart
 
-The fullscreen `/settings` workspace exposes service settings under `Service`:
+The fullscreen `/settings` workspace exposes service settings under `Daemon & Telemetry`:
 
 | Key | Default | What it does |
 | --- | --- | --- |
@@ -312,7 +317,7 @@ The control-plane method catalog is the canonical typed surface for external cli
 
 ## Service startup behavior inside the TUI
 
-Before adopting or autostarting a daemon, and before starting its own in-process HTTP listener, the TUI probes the configured bind ports first and skips startup cleanly if another instance already owns them. That avoids duplicate local-service hangs while still allowing the TUI to run normally.
+Before adopting or autostarting a daemon, the TUI probes the configured bind ports first and skips startup cleanly if another instance already owns them (and reports the status of the daemon-hosted HTTP listener without ever starting an in-process listener). That avoids duplicate local-service hangs while still allowing the TUI to run normally.
 
 ## Related docs
 

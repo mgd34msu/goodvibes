@@ -10,8 +10,19 @@
  * caller (see LspService.installServer). Never throws.
  */
 
-import { existsSync, mkdirSync, chmodSync, unlinkSync, renameSync } from 'fs';
-import { join } from 'path';
+import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, mkdirSync, chmodSync, openSync, unlinkSync, renameSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
+import { createGunzip } from 'node:zlib';
+import { isLoopbackHost } from '@goodvibes/engine/transport-http/paths';
+import { classifyResolvedAddress } from '../../runtime/network/destination.js';
+import { inheritedEnvWithoutCredentials } from '../../tools/exec/credential-env.js';
+import {
+  cancelResponseBody,
+  readBoundedResponseBytes,
+  readBoundedResponseJson,
+  readBoundedResponseText,
+} from '../../utils/bounded-response.js';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { instrumentedFetch } from '../../utils/fetch-with-timeout.js';
@@ -102,6 +113,129 @@ function failed(reason: string, timedOut = false): BinaryInstallResult {
   return timedOut ? { ok: false, reason, timedOut } : { ok: false, reason };
 }
 
+const MAX_RELEASE_REDIRECTS = 5;
+const RELEASE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_RELEASE_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES = 64 * 1024;
+const MAX_COMPRESSED_BINARY_BYTES = 256 * 1024 * 1024;
+const MAX_DECOMPRESSED_BINARY_BYTES = 512 * 1024 * 1024;
+const MAX_GOPLS_STDERR_CHARS = 64 * 1024;
+const GOPLS_KILL_GRACE_MS = 2_000;
+
+function isAllowedGitHubReleaseHost(bareHost: string): boolean {
+  return bareHost === 'api.github.com'
+    || bareHost === 'github.com'
+    || (bareHost.endsWith('.githubusercontent.com')
+      && bareHost.length > '.githubusercontent.com'.length
+      && !bareHost.startsWith('.'));
+}
+
+function assertSafeGitHubReleaseUrl(targetUrl: string, baseUrl?: string): string {
+  const parsed = baseUrl ? new URL(targetUrl, baseUrl) : new URL(targetUrl);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`release URL must use https (got ${parsed.protocol})`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('release URL must not include credentials');
+  }
+  const bare = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!bare || isLoopbackHost(bare) || classifyResolvedAddress(bare) !== null) {
+    throw new Error(`release URL targets a non-public host (${bare || 'empty'})`);
+  }
+  if (!isAllowedGitHubReleaseHost(bare)) {
+    throw new Error(`release URL host "${bare}" is not an allowed GitHub release host`);
+  }
+  return parsed.toString();
+}
+
+async function fetchGitHubRelease(initialUrl: string, init: RequestInit): Promise<Response> {
+  let currentUrl = assertSafeGitHubReleaseUrl(initialUrl);
+  for (let hop = 0; ; hop += 1) {
+    const res = await instrumentedFetch(currentUrl, { ...init, redirect: 'manual' });
+    if (RELEASE_REDIRECT_STATUSES.has(res.status)) {
+      const location = res.headers.get('location');
+      await cancelResponseBody(res);
+      if (!location) {
+        throw new Error(`HTTP ${res.status} redirect missing Location header`);
+      }
+      if (hop >= MAX_RELEASE_REDIRECTS) {
+        throw new Error(`too many redirects (limit ${MAX_RELEASE_REDIRECTS})`);
+      }
+      currentUrl = assertSafeGitHubReleaseUrl(location, currentUrl);
+      continue;
+    }
+    return res;
+  }
+}
+
+function decompressGzipToFile(compressed: Uint8Array, destPath: string, maxBytes: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const fd = openSync(destPath, 'w', 0o755);
+    let fdClosed = false;
+    const closeFd = (): void => {
+      if (fdClosed) return;
+      fdClosed = true;
+      try { closeSync(fd); } catch { /* already closed */ }
+    };
+    let settled = false;
+    const finish = (err?: Error): void => {
+      if (settled) return;
+      settled = true;
+      closeFd();
+      if (err) reject(err);
+      else resolve();
+    };
+    const gunzip = createGunzip();
+    let totalBytes = 0;
+    gunzip.on('data', (chunk: Buffer) => {
+      if (settled) return;
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        gunzip.destroy(new Error(`decompressed binary exceeds ${maxBytes} bytes`));
+        return;
+      }
+      try {
+        writeSync(fd, chunk);
+      } catch (err) {
+        gunzip.destroy(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+    gunzip.once('error', (err) => {
+      finish(err instanceof Error ? err : new Error(String(err)));
+    });
+    gunzip.once('end', () => {
+      finish();
+    });
+    gunzip.end(compressed);
+  });
+}
+
+async function readBoundedStreamTail(
+  stream: ReadableStream<Uint8Array> | number | null | undefined,
+  maxChars: number,
+): Promise<string> {
+  if (!stream || typeof stream === 'number') return '';
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let tail = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      tail += decoder.decode(value, { stream: true });
+      if (tail.length > maxChars) tail = tail.slice(-maxChars);
+    }
+    tail += decoder.decode();
+    if (tail.length > maxChars) tail = tail.slice(-maxChars);
+    return tail;
+  } catch {
+    return tail;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 /**
  * Download a binary from GitHub releases (latest).
  */
@@ -113,58 +247,77 @@ async function downloadBinary(binaryDir: string, spec: BinarySpec, signal: Abort
 
   const destPath = getBinaryPath(binaryDir, name);
   if (existsSync(destPath)) return { ok: true, path: destPath };
+  if (signal.aborted) return failed(`the ${name} install did not finish in time`, true);
 
   logger.info(`BinaryDownloader: downloading ${name} for ${platformKey}...`);
-  const tmpPath = `${destPath}.tmp`;
+  const tmpPath = `${destPath}.${process.pid}.${randomUUID()}.tmp`;
 
   try {
     const releaseUrl = `https://api.github.com/repos/${spec.repo}/releases/latest`;
-    const releaseRes = await instrumentedFetch(releaseUrl, {
+    const releaseRes = await fetchGitHubRelease(releaseUrl, {
       headers: { 'Accept': 'application/vnd.github.v3+json', 'User-Agent': 'goodvibes-platform' },
       signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
     });
 
     if (!releaseRes.ok) {
+      await cancelResponseBody(releaseRes);
       return failed(releaseRes.status === 403 || releaseRes.status === 429
         ? `GitHub refused the release lookup for ${name} (rate limit); try again later or install it yourself`
         : `GitHub answered ${releaseRes.status} for the latest ${name} release`);
     }
 
-    const release = await releaseRes.json() as { assets?: Array<{ name: string; browser_download_url: string }> };
+    const release = await readBoundedResponseJson<{ assets?: Array<{ name: string; browser_download_url: string }> }>(
+      releaseRes,
+      MAX_RELEASE_JSON_BYTES,
+      `${name} release metadata`,
+    );
     if (!release || !Array.isArray(release.assets)) return failed(`the latest ${name} release could not be read`);
     const asset = release.assets.find(a => a.name === assetName);
-    if (!asset) return failed(`the latest ${name} release has no ${assetName}`);
+    if (!asset || typeof asset.browser_download_url !== 'string') return failed(`the latest ${name} release has no ${assetName}`);
 
     // A publisher checksum is required before installing executable bytes.
     const sha256Asset = release.assets.find(a => a.name === assetName + '.sha256');
-    if (!sha256Asset) return failed(`the latest ${name} release publishes no checksum, so it was not installed`);
-    const sha256Res = await instrumentedFetch(sha256Asset.browser_download_url, {
+    if (!sha256Asset || typeof sha256Asset.browser_download_url !== 'string') {
+      return failed(`the latest ${name} release publishes no checksum, so it was not installed`);
+    }
+    const sha256Res = await fetchGitHubRelease(sha256Asset.browser_download_url, {
       signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
       headers: { 'User-Agent': 'goodvibes-platform' },
     });
-    if (!sha256Res.ok) return failed(`the ${name} checksum could not be fetched, so it was not installed`);
-    const checksum = /^([a-f0-9]{64})(?:[ \t]+\*?([^\r\n]+))?$/i.exec((await sha256Res.text()).trim());
+    if (!sha256Res.ok) {
+      await cancelResponseBody(sha256Res);
+      return failed(`the ${name} checksum could not be fetched, so it was not installed`);
+    }
+    const sha256Text = await readBoundedResponseText(sha256Res, MAX_CHECKSUM_BYTES, `${name} checksum`);
+    const checksum = /^([a-f0-9]{64})(?:[ \t]+\*?([^\r\n]+))?$/i.exec(sha256Text.trim());
     if (!checksum || !checksum[1] || (checksum[2] !== undefined && checksum[2] !== assetName && checksum[2] !== `./${assetName}`)) {
       return failed(`the ${name} checksum is malformed or names another file, so it was not installed`);
     }
     const expectedHash = checksum[1].toLowerCase();
 
-    const downloadRes = await instrumentedFetch(asset.browser_download_url, {
+    const downloadRes = await fetchGitHubRelease(asset.browser_download_url, {
       signal,
       headers: { 'User-Agent': 'goodvibes-platform' },
     });
-    if (!downloadRes.ok) return failed(`the ${name} download failed with ${downloadRes.status}`);
+    if (!downloadRes.ok) {
+      await cancelResponseBody(downloadRes);
+      return failed(`the ${name} download failed with ${downloadRes.status}`);
+    }
 
     // Verify the raw bytes before decompressing anything.
-    const rawBytes = await downloadRes.arrayBuffer();
-    const actualHash = Bun.CryptoHasher.hash('sha256', new Uint8Array(rawBytes), 'hex');
+    const rawBytes = await readBoundedResponseBytes(downloadRes, MAX_COMPRESSED_BINARY_BYTES, `${name} binary`);
+    const actualHash = Bun.CryptoHasher.hash('sha256', rawBytes, 'hex');
     if (actualHash !== expectedHash) {
       logger.error('BinaryDownloader: release checksum mismatch; installation refused', { name });
       return failed(`the downloaded ${name} does not match its published checksum, so it was not installed`);
     }
 
     mkdirSync(binaryDir, { recursive: true });
-    await Bun.write(tmpPath, spec.gzip ? Bun.gunzipSync(new Uint8Array(rawBytes)) : rawBytes);
+    if (spec.gzip) {
+      await decompressGzipToFile(rawBytes, tmpPath, MAX_DECOMPRESSED_BINARY_BYTES);
+    } else {
+      await Bun.write(tmpPath, rawBytes);
+    }
     chmodSync(tmpPath, 0o755);
     renameSync(tmpPath, destPath);
 
@@ -190,26 +343,44 @@ async function downloadBinary(binaryDir: string, spec: BinarySpec, signal: Abort
 async function installGopls(binaryDir: string, signal: AbortSignal): Promise<BinaryInstallResult> {
   const destPath = getBinaryPath(binaryDir, 'gopls');
   if (existsSync(destPath)) return { ok: true, path: destPath };
+  if (signal.aborted) return failed('the gopls install did not finish in time', true);
 
-  const goPath = Bun.which('go');
+  const goPath = Bun.which('go', { PATH: process.env['PATH'] ?? '' });
   if (!goPath) return failed('Go is not on PATH, so gopls cannot be built');
 
   logger.info('BinaryDownloader: installing gopls via go install...');
   try {
     mkdirSync(binaryDir, { recursive: true });
+    if (signal.aborted) return failed('the gopls install did not finish in time', true);
     const proc = Bun.spawn([goPath, 'install', 'golang.org/x/tools/gopls@latest'], {
-      env: { ...process.env, GOBIN: binaryDir },
+      env: { ...inheritedEnvWithoutCredentials(), GOBIN: binaryDir },
       stdin: 'ignore',
       stdout: 'ignore',
       stderr: 'pipe',
     });
-    const kill = (): void => { proc.kill(); };
+    let exited = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    const kill = (): void => {
+      if (exited) return;
+      try { proc.kill('SIGTERM'); } catch { /* already exited */ }
+      killTimer ??= setTimeout(() => {
+        if (exited) return;
+        try { proc.kill('SIGKILL'); } catch { /* already exited */ }
+      }, GOPLS_KILL_GRACE_MS);
+      killTimer.unref?.();
+    };
     signal.addEventListener('abort', kill, { once: true });
+    if (signal.aborted) kill();
     let exitCode: number;
     let stderr: string;
     try {
-      [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+      [stderr, exitCode] = await Promise.all([
+        readBoundedStreamTail(proc.stderr, MAX_GOPLS_STDERR_CHARS),
+        proc.exited,
+      ]);
     } finally {
+      exited = true;
+      if (killTimer !== undefined) clearTimeout(killTimer);
       signal.removeEventListener('abort', kill);
     }
     if (signal.aborted) return failed('the gopls install did not finish in time', true);

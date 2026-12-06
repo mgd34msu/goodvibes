@@ -281,6 +281,7 @@ function readPipe(
  * the run waiting; the result then has a null exit code.
  */
 export async function runContained(spawn: ContainedSpawn): Promise<ContainedResult> {
+  spawn.signal?.throwIfAborted();
   const availability = hostSandboxAvailability();
   const seatbeltTmpDir = availability.available && availability.backend === 'seatbelt' && availability.seatbeltPath
     ? mkdtempSync(join(tmpdir(), 'goodvibes-contained-tmp-'))

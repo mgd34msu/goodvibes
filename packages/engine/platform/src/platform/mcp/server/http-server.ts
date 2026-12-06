@@ -73,11 +73,11 @@ const MAX_POST_STREAMS_PER_SESSION = 32;
 const BASE64_SENTINEL_PREFIX = '=?base64?';
 const BASE64_SENTINEL_SUFFIX = '?=';
 
-const NAMED_MCP_METHODS: Readonly<Record<string, 'name' | 'uri'>> = {
-  'tools/call': 'name',
-  'prompts/get': 'name',
-  'resources/read': 'uri',
-};
+const NAMED_MCP_METHODS: ReadonlyMap<string, 'name' | 'uri'> = new Map([
+  ['tools/call', 'name'],
+  ['prompts/get', 'name'],
+  ['resources/read', 'uri'],
+]);
 
 interface ReplayEventEntry {
   readonly id: string;
@@ -200,6 +200,8 @@ export interface StreamableHttpMcpSessionManagerOptions {
   readonly heartbeatIntervalMs?: number | undefined;
   /** Clock source for deterministic TTL checks. Defaults to `Date.now`. */
   readonly now?: (() => number) | undefined;
+  /** Optional request signal resolver (e.g. composing request abort + principal revocation). Defaults to `req.signal`. */
+  readonly resolveRequestSignal?: ((req: Request) => AbortSignal) | undefined;
 }
 
 export interface StreamableHttpMcpSession {
@@ -230,6 +232,7 @@ export class StreamableHttpMcpSessionManager {
   private readonly maxReplayEvents: number;
   private readonly heartbeatIntervalMs: number;
   private readonly now: () => number;
+  private readonly resolveRequestSignal: (req: Request) => AbortSignal;
   private readonly globalChannel: MonotonicEventChannel;
   private activeStreamCount = 0;
   private nextEphemeralSeq = 1;
@@ -245,6 +248,7 @@ export class StreamableHttpMcpSessionManager {
       : Math.max(DEFAULT_MCP_SSE_QUEUE_HIGH_WATER_MARK, this.maxReplayEvents + 16);
     this.heartbeatIntervalMs = Math.max(0, options.heartbeatIntervalMs ?? DEFAULT_MCP_HEARTBEAT_INTERVAL_MS);
     this.now = options.now ?? Date.now;
+    this.resolveRequestSignal = options.resolveRequestSignal ?? ((req) => req.signal);
     // Never buffer replay entries in the shared global channel so cross-principal replay is impossible.
     this.globalChannel = new MonotonicEventChannel('global', 0);
   }
@@ -419,13 +423,15 @@ export class StreamableHttpMcpSessionManager {
       }
     }
 
+    const signal = this.resolveRequestSignal(req);
+
     if (resumedPostStream !== null && internalSession !== null && lastEventId !== null) {
       const postReplayEntries = resumedPostStream.eventsAfter(lastEventId);
       let closedPost = false;
       const postStream = new ReadableStream<Uint8Array>({
         start(controller) {
           for (const entry of postReplayEntries) {
-            if (closedPost) return;
+            if (closedPost || signal.aborted) break;
             controller.enqueue(encodeSseChunk(entry.frame));
           }
           if (!closedPost) {
@@ -461,6 +467,7 @@ export class StreamableHttpMcpSessionManager {
       start: (controller) => {
         let closed = false;
         let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+        let subscriber: SseStreamSubscriber | null = null;
 
         const cleanup = (): void => {
           if (closed) return;
@@ -470,8 +477,8 @@ export class StreamableHttpMcpSessionManager {
             clearInterval(heartbeatTimer);
             heartbeatTimer = null;
           }
-          req.signal.removeEventListener('abort', cleanup);
-          channel.removeSubscriber(subscriber);
+          signal.removeEventListener('abort', cleanup);
+          if (subscriber !== null) channel.removeSubscriber(subscriber);
           try {
             controller.close();
           } catch {
@@ -479,6 +486,12 @@ export class StreamableHttpMcpSessionManager {
           }
         };
         cleanupRef = cleanup;
+
+        if (signal.aborted) {
+          cleanup();
+          return;
+        }
+        signal.addEventListener('abort', cleanup, { once: true });
 
         const send = (frame: string): boolean => {
           if (closed) return false;
@@ -495,7 +508,7 @@ export class StreamableHttpMcpSessionManager {
           }
         };
 
-        const subscriber: SseStreamSubscriber = { send, close: cleanup };
+        subscriber = { send, close: cleanup };
         channel.addSubscriber(subscriber);
 
         // Emit initial priming SSE `id:` event (single chunk) so clients can immediately record a resume cursor,
@@ -523,12 +536,6 @@ export class StreamableHttpMcpSessionManager {
           if (typeof heartbeatTimer === 'object' && heartbeatTimer !== null && 'unref' in heartbeatTimer) {
             (heartbeatTimer as { unref?: () => void }).unref?.();
           }
-        }
-
-        if (req.signal.aborted) {
-          cleanup();
-        } else {
-          req.signal.addEventListener('abort', cleanup, { once: true });
         }
       },
       cancel() {
@@ -686,10 +693,12 @@ function validateModernRequestHeaders(req: Request, item: JsonRpcRequest): Respo
     );
   }
   if (mcpNameRaw !== null) {
-    const expectedField = NAMED_MCP_METHODS[item.method];
-    const bodyValue = expectedField && isPlainRecord(item.params) ? item.params[expectedField] : undefined;
+    const expectedField = NAMED_MCP_METHODS.get(item.method);
+    const bodyValue = expectedField !== undefined && isPlainRecord(item.params) && Object.hasOwn(item.params, expectedField)
+      ? item.params[expectedField]
+      : undefined;
     const decodedHeader = decodeMcpHeaderValue(mcpNameRaw);
-    if (!expectedField || typeof bodyValue !== 'string' || decodedHeader === null || decodedHeader !== bodyValue) {
+    if (expectedField === undefined || typeof bodyValue !== 'string' || decodedHeader === null || decodedHeader !== bodyValue) {
       return jsonRpcErrorResponse(
         400,
         MCP_ERROR_HEADER_MISMATCH,
@@ -788,6 +797,7 @@ export function createStreamableHttpMcpHandler(
   const maxBatchSize = options.maxBatchSize ?? MAX_HTTP_MCP_BATCH_SIZE;
   const allowedOrigins = options.allowedOrigins;
   const resolveOwnerKey = options.resolveOwnerKey;
+  const resolveRequestSignal = options.resolveRequestSignal ?? ((req: Request) => req.signal);
   const sessionManager = options.sessionManager ?? new StreamableHttpMcpSessionManager({
     ...(options.maxSessions !== undefined ? { maxSessions: options.maxSessions } : {}),
     ...(options.maxStreams !== undefined ? { maxStreams: options.maxStreams } : {}),
@@ -797,6 +807,7 @@ export function createStreamableHttpMcpHandler(
     ...(options.maxReplayEvents !== undefined ? { maxReplayEvents: options.maxReplayEvents } : {}),
     ...(options.heartbeatIntervalMs !== undefined ? { heartbeatIntervalMs: options.heartbeatIntervalMs } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(options.resolveRequestSignal !== undefined ? { resolveRequestSignal: options.resolveRequestSignal } : {}),
   });
 
   const handler = async (req: Request): Promise<Response> => {
@@ -911,6 +922,8 @@ export function createStreamableHttpMcpHandler(
     const acceptsSse = accept.sseQuality > 0;
     const prefersSse = acceptsSse && accept.sseQuality > accept.jsonQuality;
 
+    const signal = resolveRequestSignal(req);
+
     // Live SSE streaming mode for POST when client strictly prefers SSE and no
     // handshake response header (Mcp-Session-Id / negotiated protocolVersion)
     // must be computed before opening the response stream.
@@ -920,17 +933,25 @@ export function createStreamableHttpMcpHandler(
       const postStreamChannel = sessionManager.createPostStreamChannel(sessionId, ownerKey);
 
       let closed = false;
+      let closeStreamRef: (() => void) | null = null;
       const stream = new ReadableStream<Uint8Array>({
         async start(controller) {
           const closeStream = (): void => {
             if (closed) return;
             closed = true;
+            signal.removeEventListener('abort', closeStream);
             try {
               controller.close();
             } catch {
               // Stream may already be closed by peer cancel.
             }
           };
+          closeStreamRef = closeStream;
+          if (signal.aborted) {
+            closeStream();
+            return;
+          }
+          signal.addEventListener('abort', closeStream, { once: true });
 
           const pushFrame = (data: string): void => {
             if (closed) return;
@@ -942,7 +963,7 @@ export function createStreamableHttpMcpHandler(
               const recorded = sessionManager.recordResponseFrame(sessionId, data, ownerKey, postStreamChannel);
               controller.enqueue(encodeSseChunk(recorded.frame));
             } catch {
-              closed = true;
+              closeStream();
             }
           };
 
@@ -952,7 +973,7 @@ export function createStreamableHttpMcpHandler(
 
           try {
             for (const item of items) {
-              if (req.signal.aborted || closed) break;
+              if (signal.aborted || closed) break;
               if (!isJsonRpcObject(item)) {
                 pushFrame(JSON.stringify({
                   jsonrpc: '2.0',
@@ -962,7 +983,7 @@ export function createStreamableHttpMcpHandler(
                 continue;
               }
               const reply = await safeHandleMcpRequest(mcpServer, item, notify);
-              if (reply !== null) {
+              if (reply !== null && !signal.aborted) {
                 pushFrame(JSON.stringify(reply));
               }
             }
@@ -971,6 +992,7 @@ export function createStreamableHttpMcpHandler(
           }
         },
         cancel() {
+          closeStreamRef?.();
           closed = true;
         },
       }, new CountQueuingStrategy({ highWaterMark: sessionManager.sseHighWaterMark }));
@@ -988,6 +1010,7 @@ export function createStreamableHttpMcpHandler(
 
     const streamedNotifications: string[] = [];
     const notify: OperatorMcpNotificationEmitter = (method, params) => {
+      if (signal.aborted) return;
       const json = JSON.stringify(buildNotificationPayload(method, params));
       if (acceptsSse) {
         streamedNotifications.push(json);
@@ -998,7 +1021,7 @@ export function createStreamableHttpMcpHandler(
 
     const responses: JsonRpcResponse[] = [];
     for (const item of items) {
-      if (req.signal.aborted) break;
+      if (signal.aborted) break;
       if (!isJsonRpcObject(item)) {
         responses.push({
           jsonrpc: '2.0',
@@ -1008,7 +1031,7 @@ export function createStreamableHttpMcpHandler(
         continue;
       }
       const reply = await safeHandleMcpRequest(mcpServer, item as JsonRpcRequest, notify);
-      if (reply !== null) responses.push(reply);
+      if (reply !== null && !signal.aborted) responses.push(reply);
     }
 
     const protoVer = negotiatedVersionHeader(req, responses, activeSession?.protocolVersion);
@@ -1106,6 +1129,7 @@ export function createUniversalHttpMcpHandler(
     ...(options.heartbeatIntervalMs !== undefined ? { heartbeatIntervalMs: options.heartbeatIntervalMs } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
     ...(options.resolveOwnerKey !== undefined ? { resolveOwnerKey: options.resolveOwnerKey } : {}),
+    ...(options.resolveRequestSignal !== undefined ? { resolveRequestSignal: options.resolveRequestSignal } : {}),
   };
   const legacySse = createLegacyHttpSseMcpHandler(server, legacyOptions);
 

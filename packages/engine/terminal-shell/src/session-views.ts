@@ -100,7 +100,7 @@ const WAITING_DAEMON_STATES: ReadonlySet<string> = new Set([
 // The input area says only what the input area is; the keys are the status line's.
 const NO_STDIN_REASON = 'No input here: GoodVibes cannot write to this process\'s stdin';
 const DELEGATED_SUMMARY_NO_INPUT_REASON = 'No direct input on contract summary — switch to a running agent tab (ctrl+g n) to steer it.';
-const DELEGATED_WAITING_IN_WORK_REASON = 'Waiting on you in Work — press Ctrl+G w to answer or approve.';
+const DELEGATED_WAITING_IN_WORK_REASON = 'Waiting on you in Work — open Ctrl+G then m → Work and agents to answer or approve.';
 type AgentRecord = NonNullable<ReturnType<AgentManager['getStatus']>>;
 interface ResolvedDaemonChild {
     readonly id: string;
@@ -325,6 +325,8 @@ export class SessionViews implements SessionViewControls {
     private bodyOffset = 0;
     private lastPage = 10;
     private timer: ReturnType<typeof setInterval> | null = null;
+    private readonly pollMs: number;
+    private disposed = false;
     constructor(private readonly deps: SessionViewsDeps, private readonly presentation: SessionViewsPresentation) {
         this.log = new ProcessOutputLog(() => { this.rowsCache = null; if (this.kind === 'process')
             deps.requestRender(); });
@@ -399,25 +401,52 @@ export class SessionViews implements SessionViewControls {
             mainBusy: deps.mainBusy,
             ...(deps.now === undefined ? {} : { now: deps.now }),
         });
-        this.focus.onChange(() => { this.search = null; this.shownBlocks = []; });
-        const pollMs = deps.pollMs ?? 500;
-        if (pollMs > 0) {
-            this.timer = setInterval(() => {
-                const ended = this.noteEnded();
-                // New output repaints the process view; a process ending repaints
-                // wherever you are, since the chips and the status line count it.
-                if ((this.poll() && this.kind === 'process') || ended)
-                    deps.requestRender();
-            }, pollMs);
-            (this.timer as {
-                unref?: (() => void) | undefined;
-            }).unref?.();
-        }
+        this.pollMs = deps.pollMs ?? 500;
+        this.focus.onChange(() => {
+            this.search = null;
+            this.shownBlocks = [];
+            this.armPollTimerIfNeeded();
+        });
+        this.armPollTimerIfNeeded();
     }
-    dispose(): void {
+    private hasActivePollWork(): boolean {
+        if (this.active)
+            return true;
+        if (this.deps.processManager.list().some((p) => this.deps.processManager.getStatus(p.id)?.done === false))
+            return true;
+        if (this.deps.agentManager.list().some((a) => {
+            const contract = this.contractOf(a.id);
+            return contract ? contractIsActive(contract) : a.status === 'running' || a.status === 'pending';
+        }))
+            return true;
+        return this.listLiveDaemonChildren().length > 0;
+    }
+    private disarmPollTimer(): void {
         if (this.timer)
             clearInterval(this.timer);
         this.timer = null;
+    }
+    private armPollTimerIfNeeded(): void {
+        if (this.disposed || this.pollMs <= 0 || this.timer !== null)
+            return;
+        if (!this.hasActivePollWork())
+            return;
+        this.timer = setInterval(() => {
+            const ended = this.noteEnded();
+            // New output repaints the process view; a process ending repaints
+            // wherever you are, since the chips and the status line count it.
+            if ((this.poll() && this.kind === 'process') || ended)
+                this.deps.requestRender();
+            if (!this.hasActivePollWork())
+                this.disarmPollTimer();
+        }, this.pollMs);
+        (this.timer as {
+            unref?: (() => void) | undefined;
+        }).unref?.();
+    }
+    dispose(): void {
+        this.disposed = true;
+        this.disarmPollTimer();
         void this.log.dispose();
         for (const cache of this.agentCaches.values())
             cache.clear();
@@ -743,8 +772,10 @@ export class SessionViews implements SessionViewControls {
     get searchEditing(): boolean { return this.search?.editing === true; }
     open(target: SessionTarget): boolean {
         const ok = this.focus.open(target);
-        if (ok)
+        if (ok) {
+            this.armPollTimerIfNeeded();
             this.deps.requestRender();
+        }
         return ok;
     }
     /** Coordinates come from the frame that is actually on screen. */
@@ -1050,6 +1081,7 @@ export class SessionViews implements SessionViewControls {
     headerRows(): number { return this.chipsVisible() ? 2 : 1; }
     /** The chips row, or null when there is only main. */
     chips(width: number): Line | null {
+        this.armPollTimerIfNeeded();
         const sessions = this.focus.sessions();
         this.chipTargets = [];
         if (sessions.length < 2)
@@ -1089,6 +1121,7 @@ export class SessionViews implements SessionViewControls {
     }
     /** What the frame draws inside a view, or null in main. */
     frame(width: number, version?: string | undefined): SessionViewFrame | null {
+        this.armPollTimerIfNeeded();
         this.lastWidth = width;
         this.headerTargets = [];
         const target = this.focus.current;

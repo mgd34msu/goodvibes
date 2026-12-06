@@ -7,7 +7,7 @@ const INHERITED = new Set([
   'PATH', 'Path', 'PATHEXT', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'COMSPEC',
   'SHELL', 'TERM', 'COLORTERM', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE', 'TZ',
   'CI', 'GITHUB_ACTIONS', 'NO_COLOR', 'FORCE_COLOR', 'TMPDIR', 'TMP', 'TEMP',
-  // Set by scripts/test.ts; fixture children refuse to run outside it.
+  // Set by packages/engine/scripts/test.ts; fixture children refuse to run outside it.
   'GOODVIBES_ENGINE_TEST_RUNNER',
   'GOODVIBES_ENGINE_DEV_ROUNDTRIP_TEST', 'GOODVIBES_UPDATE_GOLDENS',
   // Existing compiled E2E artifact selector; not application config or auth.

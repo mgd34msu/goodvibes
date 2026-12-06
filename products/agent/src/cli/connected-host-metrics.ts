@@ -127,6 +127,7 @@ export async function inspectConnectedHostMetrics(
   try {
     const response = await fetch(`${baseUrl}${route}`, {
       headers: { authorization: `Bearer ${token.token}` },
+      redirect: 'error',
       signal: controller.signal,
     });
     const text = await response.text();

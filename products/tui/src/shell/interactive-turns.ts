@@ -362,7 +362,7 @@ export function wireTuiTurnAndSubmission(deps: {
         }
       },
       openSession: (sessionId) => {
-        void runPickedCommand(commandContext.executeCommand, 'session', ['resume', sessionId], (message) => commandContext.print(message)).finally(
+        void runPickedCommand(commandContext.executeCommand, 'resume', [sessionId], (message) => commandContext.print(message)).finally(
           render,
         );
       },

@@ -76,11 +76,40 @@ export function assertGoogleReadingCurrent(options: JudgmentReadingOptions): voi
     assertSynchronousJudgmentGuard(() => options.assertCurrent?.(), () => new GoogleReadingError());
   } catch { throw new GoogleReadingError(); }
 }
+const GOOGLE_CLIENT_SECRET_RE = /GOCSPX-[\w-]+/;
+const GOOGLE_APP_PASSWORD_RE = /^[A-Za-z]{4}[\s-][A-Za-z]{4}[\s-][A-Za-z]{4}[\s-][A-Za-z]{4}$/;
+
+function containsPrivateIcalUrl(entry: string): boolean {
+  let cursor = 0;
+  let nextPrivate = -1;
+  while (cursor < entry.length) {
+    const icalIdx = entry.indexOf('/calendar/ical/', cursor);
+    if (icalIdx === -1) return false;
+    const afterIcal = icalIdx + '/calendar/ical/'.length;
+    if (nextPrivate < afterIcal) {
+      nextPrivate = entry.indexOf('private-', afterIcal);
+      if (nextPrivate === -1) return false;
+    }
+    const between = entry.slice(afterIcal, nextPrivate);
+    const wsMatch = /\s/.exec(between);
+    if (!wsMatch) return true;
+    cursor = afterIcal + wsMatch.index + 1;
+  }
+  return false;
+}
+
+function containsGoogleCredentialShape(entry: string): boolean {
+  if (GOOGLE_CLIENT_SECRET_RE.test(entry)) return true;
+  if (containsPrivateIcalUrl(entry)) return true;
+  const trimmed = entry.trim();
+  return trimmed.length === 19 && GOOGLE_APP_PASSWORD_RE.test(trimmed);
+}
+
 /** Admit every control descriptor that upstream card-field readings can see. */
 export function admitGoogleControlMetadata(value: unknown): void {
   const captured = captureOwnedJson(value, nodeTypes.isProxy);
   const inspect = (entry: unknown): void => {
-    if (typeof entry === 'string' && /GOCSPX-[\w-]+|\/calendar\/ical\/[^\s]*private-|^\s*[A-Za-z]{4}[\s-][A-Za-z]{4}[\s-][A-Za-z]{4}[\s-][A-Za-z]{4}\s*$/.test(entry)) throw new GoogleReadingError();
+    if (typeof entry === 'string' && containsGoogleCredentialShape(entry)) throw new GoogleReadingError();
     if (entry && typeof entry === 'object') for (const child of Object.values(entry)) inspect(child);
   };
   inspect(captured); snapshotJudgmentInput(captured);

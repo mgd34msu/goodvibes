@@ -174,6 +174,6 @@ export function buildEffortItems(effortLevels: readonly string[], choices?: read
     return effortLevels.map((e) => ({
         id: e,
         label: e,
-        detail: choices?.find((choice) => choice.level === e)?.description ?? EFFORT_DESCRIPTIONS[e] ?? '',
+        detail: choices?.find((choice) => choice.level === e)?.description ?? (Object.hasOwn(EFFORT_DESCRIPTIONS, e) ? EFFORT_DESCRIPTIONS[e]! : ''),
     }));
 }

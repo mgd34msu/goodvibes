@@ -25,6 +25,7 @@
 import { daemonUpdateWords, keepAwakeWords, voiceRuntimeWords } from '@goodvibes/engine/platform/platform/capabilities/system';
 import { NOT_REACHABLE_NOW, registeredWorkspaces, type RegisteredWorkspaceFacts } from '@goodvibes/engine/platform/platform/capabilities/workspaces';
 import type { SystemSessionServices } from '@goodvibes/engine/platform/platform/capabilities';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import type { SetupPlaceHooks, SetupPlaceItem } from '../setup-command.js';
 import type { PlacePrograms } from './place-host.js';
 import { KEYS_PLACE } from './keys-place.js';
@@ -361,8 +362,8 @@ export function systemReleaseSource(read: SystemSessionReader): { read(): Promis
   };
 }
 
-/** Text from outside the program (a notification's title and body) without control characters. */
-const plain = (value: string): string => value.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, '');
+/** Text from outside the program (a notification's title and body) without ANSI, control, or bidi characters. */
+const plain = (value: string): string => stripAllAnsi(value).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '');
 
 /** The Notices list's program source: every notice and notification this program collected, newest first, followed as they arrive. */
 export function systemNoticesSource(read: SystemSessionReader): { read(): unknown; subscribe(onChange: () => void): () => void; shown(): void } {

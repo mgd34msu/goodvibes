@@ -200,7 +200,20 @@ export function createOrchestratorPromptCacheWarmer(
         const current = registry.getCurrentModel();
         const pricing = registry.resolveModelPricing(current.id, current.provider);
         if (pricing.status === 'subscription') return 0;
-        if (pricing.status !== 'priced') return undefined;
+        if (pricing.status !== 'priced') {
+          const provider = registry.getForModel(current.registryKey, current.provider) as
+            | { readonly cacheCapability?: ProviderCacheCapability | undefined }
+            | undefined;
+          const cap = provider?.cacheCapability ?? getCacheCapability(current.provider);
+          if (cap.type === 'explicit' && cap.readDiscount > 0 && cap.readDiscount < 1) {
+            const writeMult = Math.max(1, cap.ttlOptions[0]?.writeCostMultiplier ?? 1);
+            const avoidedRatio = (writeMult - cap.readDiscount) / cap.readDiscount;
+            if (Number.isFinite(avoidedRatio) && avoidedRatio > 0) {
+              return 0.005 * avoidedRatio;
+            }
+          }
+          return undefined;
+        }
         const contextTokens = estimateContextTokens();
         const mult = cacheRateMultipliers(registry.cacheRatios(current.provider));
         const cacheReadPerMTok = pricing.rates.cacheReadPerMTok ?? (pricing.rates.inputPerMTok * mult.read);
@@ -231,7 +244,14 @@ export function createOrchestratorPromptCacheWarmer(
       const adapterKind =
         (provider as { readonly adapterKind?: ProviderAdapterKind | undefined }).adapterKind
         ?? providerAdapterKind(current.provider);
-      const isAnthropicWire = speaksAnthropicMessages(adapterKind) || current.provider.toLowerCase() === 'anthropic';
+      const providerId = current.provider.toLowerCase();
+      const isCopilotAnthropicWire =
+        (providerId === 'github-copilot' || providerId === 'copilot')
+        && /^(?:anthropic\/)?claude-/i.test(current.id.trim());
+      const isAnthropicWire =
+        speaksAnthropicMessages(adapterKind)
+        || providerId === 'anthropic'
+        || isCopilotAnthropicWire;
       if (isAnthropicWire) {
         const configuredEffort = services.configManager?.get('provider.reasoningEffort');
         const reasoning = resolveTurnReasoning(

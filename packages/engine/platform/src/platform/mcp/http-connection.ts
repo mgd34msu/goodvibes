@@ -17,6 +17,7 @@ import { snapshotJudgmentInput } from '../gate/judgment-input.js';
  */
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
 import { isRecord } from '../utils/record-coerce.js';
 import { buildStandardRequestHeaders } from './http-headers.js';
 import { injectTraceContextHeaders } from '../runtime/telemetry/trace-context.js';
@@ -140,31 +141,65 @@ const STANDALONE_SSE_MAX_RECONNECTS_IN_WINDOW = 10;
 const STANDALONE_SSE_STABLE_OPEN_MS = 30_000;
 
 async function readBoundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
+  if (!response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > MAX_JSON_RESPONSE_BYTES) {
+        await cancelResponseBody(response);
+        throw new Error(`MCP response body exceeds ${MAX_JSON_RESPONSE_BYTES} bytes`);
+      }
+    }
+  }
   const reader = response.body?.getReader();
-  if (!reader) return response.json();
-  // A stalled body keeps its read pending; cancelling on abort is what releases the stream.
-  const release = () => void reader.cancel().catch(() => undefined);
-  signal.addEventListener('abort', release, { once: true });
-  try {
-    return await readJsonText(reader);
-  } finally { signal.removeEventListener('abort', release); }
-}
-
-async function readJsonText(reader: ReadableStreamDefaultReader<Uint8Array>): Promise<unknown> {
-  const decoder = new TextDecoder();
-  let text = '';
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.byteLength;
-    if (size > MAX_JSON_RESPONSE_BYTES) {
-      void reader.cancel().catch(() => undefined);
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > MAX_JSON_RESPONSE_BYTES) {
       throw new Error(`MCP response body exceeds ${MAX_JSON_RESPONSE_BYTES} bytes`);
     }
-    text += decoder.decode(value, { stream: true });
+    return JSON.parse(new TextDecoder().decode(bytes));
   }
-  return JSON.parse(text + decoder.decode());
+  let completed = false;
+  let cancelled = false;
+  // A stalled body keeps its read pending; cancelling on abort is what releases the stream.
+  const release = () => {
+    cancelled = true;
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal.aborted) {
+    cancelled = true;
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+    throw signal.reason ?? new Error('MCP response read aborted');
+  }
+  signal.addEventListener('abort', release, { once: true });
+  try {
+    const decoder = new TextDecoder();
+    let text = '';
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      size += value.byteLength;
+      if (size > MAX_JSON_RESPONSE_BYTES) {
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`MCP response body exceeds ${MAX_JSON_RESPONSE_BYTES} bytes`);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return JSON.parse(text + decoder.decode());
+  } finally {
+    signal.removeEventListener('abort', release);
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
 }
 
 interface JsonRpcErrorShape {
@@ -1080,7 +1115,8 @@ export class McpHttpConnection {
     }
     try {
       assertCurrent();
-      await this.post(body, { era, version, method, params, beforeSend() { assertCurrent(); commitMcpElicitation(outcome); } });
+      const response = await this.post(body, { era, version, method, params, beforeSend() { assertCurrent(); commitMcpElicitation(outcome); } });
+      await cancelResponseBody(response);
     } catch (err) {
       logger.warn('McpHttpConnection: failed to answer server request', {
         server: this.options.serverName,

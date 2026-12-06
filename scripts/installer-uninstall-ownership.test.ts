@@ -2,7 +2,7 @@
 // Red when: Uninstall removes ~/.goodvibes data or any directory in the install directory (browser driver, WebUI versions, owner-made directories), or leaves the programs or a claim behind.
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 let root: string, install: string;
@@ -38,4 +38,67 @@ test('program removal retains custom browser, WebUI, rollback and failed publica
   }
   expect(readFileSync(join(root, '.goodvibes', 'owner-memory'), 'utf8')).toBe('Retained user memory');
   expect(readdirSync(install).some(name => name.endsWith('.update-transaction'))).toBe(false);
+});
+
+test('uninstall.sh rejects path/query/fragment injection in GOODVIBES_VERSION and only accepts exact vX.Y.Z tags', () => {
+  const standalone = join(root, 'standalone-uninstall.sh');
+  const fakeBin = join(root, 'fake-bin');
+  const curlLog = join(root, 'curl-urls.log');
+  mkdirSync(fakeBin, { recursive: true });
+  copyFileSync(resolve(import.meta.dir, 'uninstall.sh'), standalone);
+  writeFileSync(join(fakeBin, 'curl'), `#!/bin/sh
+set -eu
+out=""
+url=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) out=$2; shift 2 ;;
+    https://*) url=$1; shift ;;
+    *) shift ;;
+  esac
+done
+printf '%s\\n' "$url" >> "$CURL_LOG"
+printf '#!/bin/sh\\nexit 0\\n' > "$out"
+`);
+  chmodSync(join(fakeBin, 'curl'), 0o755);
+
+  const envBase = {
+    ...process.env,
+    HOME: root,
+    PATH: `${fakeBin}:${process.env['PATH'] ?? '/usr/bin:/bin'}`,
+    CURL_LOG: curlLog,
+  };
+
+  const rejected = [
+    'v3.2.0/../../attacker/repo',
+    'v3.2.0?foo=bar',
+    'v3.2.0#frag',
+    'v3.2.0..1',
+    'v3.2.0.1',
+    'v3.2.',
+    'v.2.0',
+    'v3..0',
+    '3.2.0',
+    'v3.2.0-rc1',
+    'v3.2.0\nevil',
+  ];
+  for (const version of rejected) {
+    const res = spawnSync('sh', [standalone], {
+      encoding: 'utf8',
+      timeout: 10_000,
+      env: { ...envBase, GOODVIBES_VERSION: version },
+    });
+    expect(res.status, `version=${JSON.stringify(version)}`).toBe(1);
+    expect(res.stderr).toContain('GOODVIBES_VERSION must look like v3.2.0');
+  }
+  expect(existsSync(curlLog)).toBe(false);
+
+  // Control: exact vX.Y.Z tag is accepted and fetches the pinned release installer URL.
+  const ok = spawnSync('sh', [standalone], {
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: { ...envBase, GOODVIBES_VERSION: 'v3.2.0' },
+  });
+  expect(ok.status, ok.stderr).toBe(0);
+  expect(readFileSync(curlLog, 'utf8').trim()).toBe('https://raw.githubusercontent.com/mgd34msu/goodvibes/v3.2.0/scripts/install.sh');
 });

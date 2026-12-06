@@ -20,7 +20,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
 import type { Database } from 'bun:sqlite';
@@ -139,13 +139,18 @@ function openBunSqlite(path: string): Database {
 
 /** Normalize a search query so trivial casing, spacing, and trailing punctuation map to the same exact key. */
 export function normalizeSearchQuery(query: string): string {
-  return query
+  const collapsed = query
     .normalize('NFKC')
     .trim()
     .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .replace(/[?!.]+$/g, '')
-    .trim();
+    .replace(/\s+/g, ' ');
+  let end = collapsed.length;
+  while (end > 0) {
+    const ch = collapsed[end - 1];
+    if (ch !== '?' && ch !== '!' && ch !== '.') break;
+    end -= 1;
+  }
+  return collapsed.slice(0, end).trim();
 }
 
 /** Build the canonical filter tuple that governs whether a cached search can satisfy another request. */
@@ -282,6 +287,9 @@ export class WebSearchCache implements RegisteredCache {
     try {
       if (dbPath !== ':memory:') {
         mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
+        if (!existsSync(dbPath)) {
+          closeSync(openSync(dbPath, 'a', 0o600));
+        }
       }
       const db = openBunSqlite(dbPath);
       db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;');

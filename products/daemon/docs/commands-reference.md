@@ -1,12 +1,9 @@
 # Command reference
 
 This reference is reconciled against the current [CLI catalog](../src/cli/command-catalog.ts),
-[dispatcher](../src/cli/run.ts), and command adapters. The product is a partial
-migration: a parsed command is not proof its configured runtime is deployable.
-The shipped launcher admits unconfigured Slack/Discord/email membership, but
-configured accounts need explicit trusted local source/screening ownership.
-Service activation additionally needs an explicitly composed installed executable.
-See [deployment boundaries](../README.md) and validation.
+[dispatcher](../src/cli/run.ts), and command adapters. Configured Slack/Discord/email accounts
+require explicit trusted local source/screening ownership, and service activation requires an
+installed native executable. See the [daemon overview](../README.md) and [configuration](configuration.md).
 
 Unknown commands and unsupported flags exit 2 instead of starting a daemon.
 `goodvibes-daemon --help --json` is the read-only machine catalog; it does not
@@ -32,6 +29,11 @@ The same numbers mean different things in the other programs; see [Exit codes](.
 | `0` | the command did what it says |
 | `1` | it ran and failed, the reason is printed |
 | `2` | the command line was wrong: an unknown command, an unknown flag, a flag this command does not take, or a missing value |
+| `3` | service commands: installed, but not running (`service-status`; `install-service`, `start-service`, `restart-service` when the service is not running afterwards) |
+| `4` | service commands: not installed (`service-status`, `uninstall-service`, `start-service`, `stop-service`, `restart-service`) |
+| `5` | `install-service`, `refresh-service`, `uninstall-service`: the service definition at that path was not written by GoodVibes, so nothing was changed |
+| `124` | `ps wait --timeout`: the timeout expired before the job reached a terminal state |
+| `130` | `ps wait` / `ps --watch` interrupted by signal, or `cluster join` prompt cancelled |
 
 With `--json`, every failure (a parse error, a refusal, a command that throws, a
 failed or refused service verb) is one `{"ok": false, "code", "error", "fix"}` document
@@ -41,14 +43,11 @@ on stdout instead of prose, with the same exit code. Codes: `PARSE_ERROR`,
 `WEBUI_REFUSED` and `WEBUI_FAILED`. Every `--json` document is indented by two spaces,
 one key per line, except the single-line `webui status --json`, `--help --json` and
 `check-install-reader`.
-| `3` | service commands: installed, but not running (`service-status`; `install-service`, `start-service`, `restart-service` when the service is not running afterwards) |
-| `4` | service commands: not installed (`service-status`, `uninstall-service`, `start-service`, `stop-service`, `restart-service`) |
-| `5` | `install-service`, `refresh-service`, `uninstall-service`: the service definition at that path was not written by GoodVibes, so nothing was changed |
 
 ## The remote-target convention
 
-Every command that talks to an already-running daemon (`status`, `update`, `pair`,
-`sessions`) accepts the same three flags, all optional:
+Every command that talks to an already-running daemon (`status`, `ps`, `do`, `find`,
+`update`, `pair`, `sessions`, `mcp serve`, `cluster`) accepts the same three flags, all optional:
 
 | Flag | Default |
 | --- | --- |
@@ -97,8 +96,8 @@ Flags (beyond the global ones):
 | `--enable <feature>` | Switch a capability on for this run through its real settings key. Repeatable |
 | `--disable <feature>` | Switch a capability off for this run. Repeatable |
 
-For a qualified embedding launcher, `goodvibes-daemon install-service` requests service installation.
-The shipped partial launcher refuses activation without its required installed executable.
+For an installed native daemon, `goodvibes-daemon install-service` registers and starts
+the platform service (source runs and relocated copies are refused before any service file is touched).
 Foreground shutdown handles SIGINT/SIGTERM, fences new work and awaits owned drainage;
 the default shutdown deadline is 15 seconds. Startup/cleanup failure or deadline expiry
 exits 1, rather than reporting a successful drain.
@@ -232,14 +231,48 @@ report, since a daemon with a broken channel is still up. The lines:
 | `channels` | how many channels are switched on out of how many exist, plus a line for each switched-on channel that is not healthy. Disabled channels are not listed as problems |
 | `cluster` | this machine's role and group, or that sharing is off, or that it is in no group yet |
 | `sessions` | how many hosted sessions this daemon is running |
+| `jobs` | how many daemon jobs are running (with hung and orphaned counts when nonzero), pointing to `goodvibes-daemon ps` |
 
 With no flags it asks the daemon on this machine. Exit 0 when the daemon answered,
 1 when it could not be reached.
 
+### `ps`
+
+```
+goodvibes-daemon ps [OPTIONS]
+goodvibes-daemon ps inspect <id-or-prefix> [--json]
+goodvibes-daemon ps stop <id-or-prefix...> [--no-cascade] [--json]
+goodvibes-daemon ps clean [--dry-run] [--orphaned] [--hung|--stalled] [--stalled-for <dur>] [--project <dir>] [--kind <kind>] [--include-detached] [--json]
+goodvibes-daemon ps wait <id-or-prefix> [--timeout <dur>] [--json]
+```
+
+List, inspect, stop, clean, or wait for jobs on a running daemon (same CLI engine as `goodvibes ps` and `goodvibes-agent ps`; never auto-starts a stopped daemon). Uses the [remote-target convention](#the-remote-target-convention) (`--host`, `--port`, `--token`) and `--json` for scripting.
+
+- Listing filters and views: `--all`/`-a` (include completed/archived), `--flat` (disable tree view), `--wide`/`-w` (`MODEL`, `COST`), `-q`/`--quiet` (IDs only for piping), `--orphaned`, `--hung`/`--stalled`, `--project <dir>`, `--kind <kind>`, `--machine <host>`, `--sort elapsed|cost|state|id`, `--watch [seconds]` (in-place TTY refresh, or NDJSON with `--json`).
+- `ps inspect`, `ps stop`, and `ps wait` accept full IDs or unique short prefixes (an ambiguous prefix exits `1` and lists candidates without acting).
+- `ps clean` stops orphaned same-host jobs (origin client PID exited and not detached) and/or hung jobs (stalled past `--stalled-for`, excluding `awaiting-approval`); detached jobs and standing daemon kinds (`schedule`, `trigger`, `hook-action`, `watcher`, `observed-external`, `code-index`) stay protected unless `--include-detached` is passed. Preview first with `--dry-run`.
+- Exit codes: `0` done/completed, `1` failed/refused/not found/ambiguous, `2` bad usage, `124` `ps wait --timeout` expired, `130` interrupted.
+
+### `do`
+
+```
+goodvibes-daemon do <capability id> [--input key=value ...] [--json] [--host <http(s)://name>] [--port <n>] [--token <t>]
+```
+
+Run one capability (an id from `goodvibes-daemon find`) with its inputs via the running daemon's `capabilities.run`. Because it is your own typed command carrying the machine's token, it executes at once in every permission mode and never prints secret values. Capabilities that act on an interactive conversation (`clear`, `compact`, `undo`) are refused here. Exits `0` when done, `1` when refused or failed, `2` for bad usage.
+
+### `find`
+
+```
+goodvibes-daemon find "<what you need>" [--json] [--host <http(s)://name>] [--port <n>] [--token <t>]
+```
+
+Ask the running daemon's `capabilities.find` for the three to five capabilities matching a plain-English need, returning their ids, inputs, and risk without executing anything. Exits `0` when found, `1` when failed, `2` for bad usage.
+
 ### `pair`
 
 ```
-goodvibes-daemon pair [--json] [--host <http(s)://name>] [--port <n>] [--token <t>] [-y]
+goodvibes-daemon pair [--json] [--lan] [--host <http(s)://name>] [--port <n>] [--token <t>] [-y]
 ```
 
 `qr` and `qrcode` are accepted spellings of the same command. Two forms.
@@ -262,6 +295,12 @@ this computer. A phone cannot open it: <why>.`, a numbered list (the web UI addr
 the sign-in code to paste on the web UI's sign-in page. The daemon's start-up block says
 the same. When one could, the block is led by the same numbered list of what is done and
 what is next, and the QR code.
+
+With `--lan` (local form only), `pair` does both steps a phone needs in one run: it
+serves the web UI to your network (as `goodvibes-daemon webui enable --lan` does), then
+prints the pairing block for the phone. Serving to the network is stated first and
+requires `-y`/`--yes`/`--non-interactive`; without it nothing is changed. Undo it with
+`goodvibes-daemon webui enable --loopback`.
 
 With `--host` naming a different machine, `pair` runs remotely: it asks that daemon to
 mint a brand-new per-device pairing token over `pairing.handoff.create` and prints the
@@ -302,26 +341,37 @@ everything."
 goodvibes-daemon mcp serve [--categories <list|all>] [--allow-write] [--allow-destructive] [--host <http(s)://name>] [--port <n>] [--token <t>]
 ```
 
-Serves the operator surface of a running daemon to a Model Context Protocol client over
-stdio, so an editor or another agent can drive GoodVibes sessions through tools: one tool
-per operator method, session lifecycle first. It lives on this binary because it is a
+Serves a running daemon to a Model Context Protocol client over stdio, so an editor or
+another agent can drive GoodVibes through tools. It lives on this binary because it is a
 client of the daemon's operator API and connects by the [remote-target
-convention](#the-remote-target-convention) (no flags: the daemon on this machine, with
-this machine's operator token). The tool set is generated from the operator contract, so
-a tool call is exactly the operator call of the same name.
+convention](#the-remote-target-convention) (no flags: the daemon on this machine).
 
-By default it serves the agent slice: the `sessions`, `tasks`, `contracts` and `approvals`
-methods that read, plus creating a session, sending it a message and steering it (about
-20 tools). `--categories` picks other operator families (comma separated or repeated;
+By default (with no `--categories`, `--allow-write`, or `--allow-destructive`), it serves
+two discovery and execution tools: `capability_find` (find matching GoodVibes capabilities
+with their inputs and risk) and `capability_run` (run one by id), reaching every
+daemon-owned capability of GoodVibes (session-owned capabilities that act on a live
+terminal or Agent conversation refuse with `409 CAPABILITY_ELSEWHERE`). Passing `--categories`, `--allow-write`, or `--allow-destructive`
+switches to one-tool-per-method mode generated from the operator contract: by default the
+agent slice of `sessions`, `tasks`, `contracts`, and `approvals` reads plus session
+lifecycle; `--categories` picks other operator families (comma separated or repeated;
 `all` for every family), `--allow-write` adds the methods that change state, and
 `--allow-destructive` adds the methods the contract marks dangerous. The number of tools
 served is printed on stderr at start. A client that cancels a tool call
 (`notifications/cancelled`) stops the request to the daemon.
 
+Unless `--token` passes a credential by hand (such as a paired device token for a remote
+daemon), `mcp serve` uses its own paired-device credential rather than sending this
+machine's shared operator token on every request: on first use it asks the daemon
+(`pairing.outsideAgent.issue`, using this machine's operator token) to issue a credential
+named `Outside agent (goodvibes-daemon mcp serve)` with full operator authority, stores
+it per daemon identity in `<daemon home>/mcp-serve-credentials.json` (readable only by
+your account), and reuses it thereafter. That credential appears among the daemon's paired
+devices where it can be revoked; a revoked credential is not replaced automatically.
+
 Stdout carries only protocol frames; every message for a person goes to stderr. The daemon
-is checked before the first frame: when it is not running, or no operator token exists, or
-the token is refused, the command prints one line naming that prerequisite on stderr and
-exits `1`. It exits `0` when the client closes stdin, and `2` for anything other than
+is checked before the first frame: when it is not running, or no credential exists, or
+the credential is refused, the command prints one line naming that prerequisite on stderr
+and exits `1`. It exits `0` when the client closes stdin, and `2` for anything other than
 `mcp serve`.
 
 MCP client configuration:
@@ -344,7 +394,7 @@ goodvibes-daemon config list|get <key>|set <key> <value>|unset <key> [--json]
 | `config list` | schema settings with redacted effective values; JSON includes the surface settings-file path, not per-key origins |
 | `config get <key>` | one setting |
 | `config set <key> <value>` | write one setting to disk (checked against the schema first). A credential key is never written as plain text: the value goes to the secret store and the settings file keeps a `goodvibes://secrets/` reference. A credential key with no secret-store route refuses a literal and accepts a reference |
-| `config unset <key>` | remove the global, daemon and shared value of one setting. A project settings value is untouched; when one still applies, the receipt says so instead of claiming the shipped default |
+| `config unset <key>` | remove the global, daemon, and shared value of one setting (returning `goodvibes-daemon`'s own setting to its schema default; per-project `<project>/.goodvibes/settings.json` files apply only inside terminal/Agent sessions and daemon-hosted project turns and are untouched) |
 
 Values are read and written on this machine's settings files directly, so every verb
 works whether or not a daemon is running. A running daemon picks up most changes live,
@@ -446,7 +496,7 @@ the same way, so a malformed setting cannot echo a credential to the terminal.
 ### `cluster`
 
 ```
-goodvibes-daemon cluster status|create|join|key|nodes|forget|rotate|leave|rename|groups
+goodvibes-daemon cluster status|create|join|key|nodes|forget|rotate|leave|rename|groups|publish|accept
 ```
 
 | Subcommand | Effect |
@@ -461,6 +511,8 @@ goodvibes-daemon cluster status|create|join|key|nodes|forget|rotate|leave|rename
 | `rotate [--now]` | change the shared key |
 | `rename <name>` | rename the group |
 | `leave` | leave the group |
+| `publish <setting>` | send this machine's value of a shared setting to the group (`user:<name>` publishes this machine's account of that name) |
+| `accept <setting>` | take the group's value of a shared setting here (`user:<name>` replaces this machine's account of that name with the group's) |
 
 Talks to a running daemon over the same `--host`/`--port`/`--token` convention
 `status` uses; `--json` gives a scriptable answer.
@@ -484,11 +536,13 @@ only: it creates no token and contacts no daemon. `--json` prints `listenerEnabl
 ### `webui`
 
 ```
-goodvibes-daemon webui enable|disable|status [--bundle-dir <dir>] [--lan|--loopback] [--json]
+goodvibes-daemon webui enable|disable|status|https [--bundle-dir <dir>] [--lan|--loopback] [--https [--certificate local-authority|own-files|lets-encrypt] [--domain <name>] [--cert-file <path> --key-file <path>]] [--https-tailscale] [--json]
 ```
 
-`--bundle-dir`, `--lan` and `--loopback` apply to `enable` only; `disable` and `status` refuse them.
-`--json` applies to `status` and `enable`.
+`--bundle-dir`, `--lan`, `--loopback`, `--https`, `--https-tailscale`, `--certificate`,
+`--domain`, `--cert-file`, and `--key-file` apply to `enable` only (`--forget-certificate`
+applies to `https off` only); `disable` and `status` refuse them. `--json` applies to
+`status`, `enable`, and `https`.
 
 The web UI is a built bundle of static files served by the daemon's own control-plane
 listener, on the same origin as the API. The URL to open is the control-plane
@@ -501,6 +555,8 @@ origin, not the declared `web.port`.
 | `disable` | stop serving it; the bundle stays on disk |
 | `status` | configured serving path and exposure, not a live listener probe |
 | `status --json` | read-only versioned configured `web.*` binding for development clients, with `serve` (`controlPlane.webui.serve`) and `bundleDir` (`controlPlane.webui.bundleDir`); not the daemon listener or proof it is running |
+| `https status` | show the current LAN HTTPS / secure-address certificate configuration |
+| `https off [--forget-certificate]` | turn off the LAN HTTPS listener; `--forget-certificate` also removes GoodVibes' own local certificate authority |
 
 The release installer reads `status --json` first: when a bundle directory is configured
 and serving is off, it only points `controlPlane.webui.bundleDir` at the new release's bundle
@@ -510,6 +566,13 @@ and says the web UI was left off; otherwise it runs `enable --json`.
 serving to this machine only. `--lan` binds every interface and turns
 `controlPlane.enabled` on, since the listener answers other devices only with that
 setting on; `--loopback` takes the binding back. Both are stated in the receipt.
+To serve HTTPS on your network, pass `enable --lan --https` with
+`--certificate local-authority` (GoodVibes' own local CA, installed once on each phone
+from `/lan-https`), `--certificate own-files --cert-file <path> --key-file <path>` (your
+own PEM certificate chain and unencrypted private key, checked before anything is
+written), or `--certificate lets-encrypt --domain <name>` (automatic ACME certificate
+using the daemon's configured Cloudflare token), or use `enable --lan --https-tailscale`
+to publish over Tailscale Serve using Tailscale's own HTTPS certificate.
 The bundle, the binding and the serving switches are checked together, against
 every value and any managed-policy lock, and written in one save: a refused lock
 changes nothing, so the web UI is never opened to the network before a narrowing
@@ -552,7 +615,7 @@ goodvibes-daemon completion fish > ~/.config/fish/completions/goodvibes-daemon.f
 ### `help`
 
 ```
-goodvibes-daemon help [command]
+goodvibes-daemon help [command] [--json]
 goodvibes-daemon --help --json
 ```
 
@@ -579,7 +642,7 @@ The daemon manifest and compiled fallback use the repository root version.
 
 ## Passthrough commands
 
-`send`, `cluster`, `webui`, `provision-wake-model`, and the internal `check-install-reader` are dispatched with their own trailing-token vocabulary **before** any runtime is composed.
+`send`, `cluster`, `listener`, `webui`, `provision-wake-model`, and the internal `check-install-reader` are dispatched with their own trailing-token vocabulary **before** any runtime is composed.
 The top-level parser recognizes the command but leaves its trailing arguments to its adapter. Every token
 after the command word belongs to that command's own vocabulary rather than to the
 daemon parser (a `send` message may itself start with a dash, or contain `--port`).
@@ -603,3 +666,4 @@ message naming what it means and where it works:
 | `--no-alt-screen` | terminal screen handling |
 | `--session`, `-s` | selecting a conversation |
 | `--strict` | the terminal app's doctor strict mode. Inside `provision-wake-model` this flag is that command's own and is accepted |
+| `--working-dir`, `--cd`, `-C` | selecting a working folder. The daemon has no working folder; each program and each schedule names its own project |

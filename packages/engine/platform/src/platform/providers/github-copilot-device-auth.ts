@@ -1,5 +1,6 @@
 import { isIP } from 'node:net';
 import { fetchWithTimeout } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson, readBoundedResponseText } from '../utils/bounded-response.js';
 import { classifyHostTrustTier } from '../tools/fetch/trust-tiers.js';
 import { resolveCheckedAddresses } from '../tools/fetch/pinned-request.js';
 import { pinnedFetch, type ResolvedAddress } from '../runtime/network/destination.js';
@@ -59,7 +60,7 @@ export function normalizeGitHubDomain(raw?: string): string {
     .trim()
     .replace(/^https?:\/\//i, '')
     .replace(/\/.*$/, '')
-    .replace(/\.+$/, '')
+    .replace(/(?<!\.)\.+$/, '')
     .toLowerCase();
   const bare = stripped.startsWith('[') && stripped.endsWith(']') ? stripped.slice(1, -1) : stripped;
   const invalid = (detail?: string): never => {
@@ -156,7 +157,10 @@ export async function startCopilotDeviceFlow(
   );
 
   if (!res.ok) {
-    const body = await res.text().catch(() => '');
+    const body = await readBoundedResponseText(res, 64 * 1024, 'GitHub device-code').catch(async () => {
+      await cancelResponseBody(res);
+      return '';
+    });
     throw new ProviderError(`GitHub device-code request failed (${res.status}): ${body.slice(0, 200)}`, {
       statusCode: res.status,
       provider: 'github-copilot',
@@ -165,7 +169,7 @@ export async function startCopilotDeviceFlow(
     });
   }
 
-  const data = (await res.json()) as Record<string, unknown>;
+  const data = await readBoundedResponseJson<Record<string, unknown>>(res, DEFAULT_MAX_RESPONSE_BYTES, 'GitHub device-code');
   const deviceCode = typeof data['device_code'] === 'string' ? data['device_code'] : '';
   const userCode = typeof data['user_code'] === 'string' ? data['user_code'] : '';
   const verificationUri = typeof data['verification_uri'] === 'string'
@@ -261,6 +265,7 @@ export async function pollCopilotDeviceToken(
     );
 
     if (!res.ok) {
+      await cancelResponseBody(res);
       throw new ProviderError(`GitHub device-token poll failed (${res.status}).`, {
         statusCode: res.status,
         provider: 'github-copilot',
@@ -269,7 +274,7 @@ export async function pollCopilotDeviceToken(
       });
     }
 
-    const data = (await res.json()) as Record<string, unknown>;
+    const data = await readBoundedResponseJson<Record<string, unknown>>(res, DEFAULT_MAX_RESPONSE_BYTES, 'GitHub device-token');
     if (typeof data['access_token'] === 'string' && data['access_token'].length > 0) {
       return {
         accessToken: data['access_token'],

@@ -1,4 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { VERSION } from '../version.js';
 import { captureJudgmentBackendSettings } from '@goodvibes/judgment';
 import {
   collectPlatformBatteryAccuracyFloors,
@@ -24,7 +26,7 @@ import { watchProgramSettingsFiles } from '@goodvibes/engine/platform/platform/r
 import { createWorkstreamDraftService } from '@goodvibes/engine/platform/platform/orchestration';
 import { prepareGatewayScopePolicyOwner, registerNativeAutomationGatewayMethods, registerWorkLedgerGatewayMethods, registerNativeWorkExecutionGatewayMethods, registerNativeWorkSubmissionGatewayMethods, registerNativeConversationIntakeGatewayMethods, registerWorkGatewayMethods } from '@goodvibes/engine/platform/platform/control-plane';
 import { openWorkspaceRegistrationStore, projectIdentityOf, registeredWorkspaceRoots, sharedWorkspaceRegisterPath, whyNeverAProject } from '@goodvibes/engine/platform/platform/workspace';
-import { ApprovalRelay, GatewayMethodCatalog, createOwnerInbox, ownerInboxStorePath, terminalSessionPresence, type DaemonBrowserGatewayService } from '@goodvibes/engine/platform/platform/control-plane';
+import { ApprovalRelay, GatewayMethodCatalog, createOwnerInbox, isDetachedSurviveHostedSession, ownerInboxStorePath, terminalSessionPresence, type DaemonBrowserGatewayService } from '@goodvibes/engine/platform/platform/control-plane';
 import { resolvePairingWebOrigin } from '@goodvibes/engine/platform/platform/pairing';
 import { describeModeInForceWords, hostApprovalPresentation, hostItemPresenter, noteDaemonFolderRules } from '@goodvibes/engine/platform/platform/permissions';
 import { daemonReceiptStoreAt, daemonReceiptsPath } from '@goodvibes/engine/platform/platform/daemon/receipts';
@@ -156,6 +158,7 @@ interface ProjectWork {
   close(): Promise<void>;
 }
 export async function createRuntimeBaseServices(options: RuntimeServicesOptions): Promise<{ services: Omit<RuntimeServices, 'daemonHandlers'>; handlerOptions: Omit<DaemonHandlerCompositionOptions, 'distributedRuntimeReady'>; closeWorkLedger: () => Promise<void>; closeBrowserJudgment: () => Promise<void>; closeAutonomousPermissions: () => void; retireContinuationScope: () => void }> {
+  const daemonStartedAt = Date.now();
   // The daemon's own owners, drained before the composed graph they borrow from.
   const disposalScope = createRuntimeAcquisitionScope('DaemonRuntimeServices');
   let base: ComposedRuntimeServices | undefined;
@@ -507,6 +510,8 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
       // is what let these stores write to the unscoped orphan directory.
       surfaceRoot: GOODVIBES_DAEMON_SURFACE_ROOT,
       homeDirectory, emailServiceDeps, describeEmailConfigProblem, processRegistry: graph.processRegistry,
+      daemonInfo: () => ({ host: hostname(), pid: process.pid, version: VERSION, startedAt: daemonStartedAt }),
+      isDetachedSurviveSession: (sessionId: string) => isDetachedSurviveHostedSession(gatewayMethods, sessionId),
       onBrowserCheckout: browserCheckoutSeam.set,
       onBrowserGateway: (service) => { browserGateway = service; },
       // The registration-gated surface, not the raw manager: an explicit create in

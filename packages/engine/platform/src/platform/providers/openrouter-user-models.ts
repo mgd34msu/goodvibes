@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { writeJsonFileAtomic } from '../utils/atomic-json-store.js';
 import { fetchWithTimeout, instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, readBoundedResponseJson } from '../utils/bounded-response.js';
 import { readChatModelIds } from '../routing/model-limit-readings.js';
 import { TTL_24H_MS, isTtlCacheStale } from './json-ttl-cache.js';
 import { listingHttpError } from './live-model-discovery.js';
@@ -159,7 +160,7 @@ export async function fetchOpenRouterUserModelIds(
     return { modelIds: cached.modelIds, source: 'cache' };
   }
 
-  const base = (options.baseURL ?? 'https://openrouter.ai/api/v1').replace(/\/+$/, '');
+  const base = (options.baseURL ?? 'https://openrouter.ai/api/v1').replace(/(?<!\/)\/+$/, '');
   const doFetch = options.fetchImpl ?? instrumentedFetch;
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (apiKey.trim()) headers['Authorization'] = `Bearer ${apiKey.trim()}`;
@@ -170,18 +171,19 @@ export async function fetchOpenRouterUserModelIds(
     try {
       const res = await fetchWithTimeout(
         `${base}/models/user`,
-        { headers, ...(options.signal ? { signal: options.signal } : {}) },
+        { headers, redirect: 'manual', ...(options.signal ? { signal: options.signal } : {}) },
         15_000,
         doFetch,
       );
       if (res.ok) {
-        const ids = await parseOpenRouterModelIds(await res.json());
+        const ids = await parseOpenRouterModelIds(await readBoundedResponseJson(res, 16 * 1024 * 1024, 'OpenRouter /models/user'));
         if (ids.length > 0) {
           writeCache(options.cachePath, ids, keyFingerprint);
           return { modelIds: ids, source: 'user-endpoint' };
         }
         lastError = new Error('OpenRouter /models/user returned no chat models');
       } else {
+        await cancelResponseBody(res);
         lastError = listingHttpError(
           `OpenRouter model listing (${base}/models/user) returned ${res.status} ${res.statusText}`,
           res.status,
@@ -196,18 +198,19 @@ export async function fetchOpenRouterUserModelIds(
   try {
     const res = await fetchWithTimeout(
       `${base}/models`,
-      { headers, ...(options.signal ? { signal: options.signal } : {}) },
+      { headers, redirect: 'manual', ...(options.signal ? { signal: options.signal } : {}) },
       15_000,
       doFetch,
     );
     if (res.ok) {
-      const ids = await parseOpenRouterModelIds(await res.json());
+      const ids = await parseOpenRouterModelIds(await readBoundedResponseJson(res, 16 * 1024 * 1024, 'OpenRouter /models'));
       if (ids.length > 0) {
         writeCache(options.cachePath, ids, keyFingerprint);
         return { modelIds: ids, source: 'public-fallback' };
       }
       lastError = new Error('OpenRouter /models returned no chat models');
     } else {
+      await cancelResponseBody(res);
       lastError = listingHttpError(
         `OpenRouter model listing (${base}/models) returned ${res.status} ${res.statusText}`,
         res.status,

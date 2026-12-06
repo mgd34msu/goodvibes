@@ -59,7 +59,18 @@ export function toJsonValue(value: unknown, depth = 0): TriggerValue {
   if (Array.isArray(value)) return value.map((entry: unknown) => toJsonValue(entry, depth + 1));
   const result: Record<string, TriggerValue> = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (entry !== undefined) result[key] = toJsonValue(entry, depth + 1);
+    if (entry === undefined) continue;
+    const converted = toJsonValue(entry, depth + 1);
+    if (key === '__proto__') {
+      Object.defineProperty(result, key, {
+        value: converted,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      result[key] = converted;
+    }
   }
   return result;
 }
@@ -172,12 +183,16 @@ function applySteps(input: TriggerValue, steps: readonly PathStep[]): TriggerVal
     }
     if (step.kind === 'index') {
       if (!Array.isArray(current)) return null;
-      const entry = current[step.index ?? 0];
+      const index = step.index ?? 0;
+      if (!Number.isInteger(index) || index < 0 || index >= current.length) return null;
+      const entry = current[index];
       current = entry === undefined ? null : entry;
       continue;
     }
     if (typeof current !== 'object' || Array.isArray(current)) return null;
-    const entry = (current as Record<string, TriggerValue>)[step.key ?? ''];
+    const key = step.key ?? '';
+    if (!Object.hasOwn(current, key)) return null;
+    const entry = (current as Record<string, TriggerValue>)[key];
     current = entry === undefined ? null : entry;
   }
   return current;
@@ -262,6 +277,7 @@ export function runExtract(extract: TriggerExtract, input: TriggerValue): Trigge
       const match = regex.exec(source);
       if (!match) return null;
       const group = extract.group ?? 0;
+      if (!Number.isInteger(group) || group < 0) return null;
       return match[group] ?? null;
     }
     default:

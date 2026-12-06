@@ -1,5 +1,5 @@
 import { createContext, isValidElement, memo, ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown, { type Components } from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform, type Components, type UrlTransform } from 'react-markdown';
 import remarkBreaks from 'remark-breaks';
 import remarkGfm from 'remark-gfm';
 import { Check, Copy, TextWrap } from 'lucide-react';
@@ -141,8 +141,28 @@ function CodeBlock({ children }: { children: ReactNode }) {
   );
 }
 
+const SAFE_DATA_IMAGE_URL = /^data:image\/(png|jpe?g|gif|webp|avif|bmp);/i;
+const BLOB_URL = /^blob:/i;
+
+function isSafeInlineImageUrl(url: string): boolean {
+  return SAFE_DATA_IMAGE_URL.test(url) || BLOB_URL.test(url);
+}
+
 /**
- * The image a message may show inline: a `data:` or `blob:` image, or an
+ * Custom URL sanitizer for ReactMarkdown: delegates to `defaultUrlTransform` for everything
+ * except `img[src]` with a safe raster `data:image/*` or `blob:` URL (strictly blocking
+ * `data:image/svg+xml` and keeping `a[href]` on `defaultUrlTransform`).
+ */
+export const markdownUrlTransform: UrlTransform = (url, key, node) => {
+  if (key === 'src' && node.tagName === 'img') {
+    const trimmed = url.trim();
+    if (isSafeInlineImageUrl(trimmed)) return trimmed;
+  }
+  return defaultUrlTransform(url);
+};
+
+/**
+ * The image a message may show inline: a safe raster `data:` or `blob:` image, or an
  * artifact this daemon serves (same origin, under /api/artifacts/). Any other
  * image URL in model or data-block text is never fetched on render: it would
  * send a request (and whatever its URL carries) to a server the text chose.
@@ -150,7 +170,7 @@ function CodeBlock({ children }: { children: ReactNode }) {
 function inlineImageSource(src: unknown): string | null {
   if (typeof src !== 'string' || src.trim() === '') return null;
   const value = src.trim();
-  if (/^data:image\//i.test(value) || /^blob:/i.test(value)) return value;
+  if (isSafeInlineImageUrl(value)) return value;
   try {
     const url = new URL(value, window.location.href);
     if (url.origin === window.location.origin && url.pathname.startsWith('/api/artifacts/')) return url.toString();
@@ -203,7 +223,7 @@ export const MarkdownMessage = memo(function MarkdownMessage({ content, lineNumb
       <LineNumbersContext.Provider value={showLineNumbers}>
         <LiveContext.Provider value={live}>
           <WrapContext.Provider value={codeBlockWrapFor(preferences, narrow)}>
-            <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS}>
+            <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={COMPONENTS} urlTransform={markdownUrlTransform}>
               {content}
             </ReactMarkdown>
           </WrapContext.Provider>

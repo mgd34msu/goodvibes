@@ -1,3 +1,4 @@
+import { isValidProcessOrigin } from '../control-plane/origin-liveness.js';
 import { isGatePresetName } from '../gate/presets.js';
 import { HOSTED_HARNESS_SELECTION_IDS } from '../harnesses/index.js';
 import { StoreWriteQueue } from '../state/store-write-queue.js';
@@ -126,6 +127,7 @@ export function describeInvalidPersistedHostedSession(value: unknown): string | 
     return 'invalid session harness selection';
   }
   if (record['nativeConversation'] !== undefined && record['nativeConversation'] !== true) return 'invalid native conversation classification';
+  if (record['clientOrigin'] !== undefined && !isValidProcessOrigin(record['clientOrigin'])) return 'invalid client origin provenance';
   const id = record['id'];
   if (typeof id !== 'string' || !SAFE_ID.test(id)) return 'the session id is missing or not a safe file name';
   if (typeof record['workspaceRoot'] !== 'string' || record['workspaceRoot'].length === 0) {

@@ -43,6 +43,7 @@ import {
 import type { Contract, ContractUnit, Criterion, CriterionReading, Escalation } from '../contract/types.js';
 import { OPERATION_KEY_SCHEMA } from '@goodvibes/engine/errors';
 import { BOOLEAN_SCHEMA, JSON_VALUE_SCHEMA, NUMBER_SCHEMA, STRING_SCHEMA, arraySchema, objectSchema } from './method-catalog-shared.js';
+import { PROCESS_ORIGIN_SCHEMA } from './operator-contract-schemas-fleet.js';
 import { STRING_LIST_SCHEMA, enumSchema, recordSchema } from './operator-contract-schemas-shared.js';
 import {
   CONTRACT_COMPLETION_REPORT_SCHEMA,
@@ -336,6 +337,7 @@ export const CONTRACT_VIEW_SCHEMA = objectSchema({
   schemaVersion: NUMBER_SCHEMA,
   sessionId: STRING_SCHEMA,
   origin: enumSchema(CONTRACT_ORIGINS),
+  clientOrigin: PROCESS_ORIGIN_SCHEMA,
   ownerPrincipalId: STRING_SCHEMA,
   sessionCreatedForDispatch: BOOLEAN_SCHEMA,
   ask: STRING_SCHEMA,

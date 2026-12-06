@@ -436,9 +436,9 @@ function dedupeById<T extends { readonly id: string }>(records: readonly T[]): r
 }
 
 function sourceCounts(entries: readonly CollectedRecord[]): Readonly<Record<string, number>> {
-  const counts: Record<string, number> = {};
-  for (const entry of entries) counts[entry.path] = (counts[entry.path] ?? 0) + 1;
-  return counts;
+  const counts = new Map<string, number>();
+  for (const entry of entries) counts.set(entry.path, (counts.get(entry.path) ?? 0) + 1);
+  return Object.fromEntries(counts);
 }
 
 function runnerSources(context: object, guards: (() => void)[]): readonly SourceCandidate[] {

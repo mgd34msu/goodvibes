@@ -3,7 +3,7 @@
  * matching the current @goodvibes/engine/platform version before release.
  *
  * Usage:
- *   bun scripts/check-changelog.ts
+ *   bun packages/engine/scripts/check-changelog.ts
  *
  * Exit 0 when the section is present. Exit 1 with a clear error when missing.
  */

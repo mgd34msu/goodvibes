@@ -283,8 +283,15 @@ export interface CompletionCommandResult {
  * refusal (exit 2, on stderr) naming the shells that exist: a bash script
  * installed for another shell silently never fires.
  */
-export function runCompletionCommand(args: readonly string[], table: CompletionTable): CompletionCommandResult {
-  const positional = args.filter((token) => !token.startsWith('-'));
+export function runCompletionCommand(
+  args: readonly string[],
+  table: CompletionTable,
+  literalArgs: readonly string[] = [],
+): CompletionCommandResult {
+  const dd = args.indexOf('--');
+  const optionTokens = dd >= 0 ? args.slice(0, dd) : args;
+  const inlineLiterals = dd >= 0 ? args.slice(dd + 1) : [];
+  const positional = [...optionTokens.filter((token) => !token.startsWith('-')), ...inlineLiterals, ...literalArgs];
   const usage = `  ${table.binary} completion ${COMPLETION_SHELLS.join('|')}`;
   const shell = positional[0]?.toLowerCase();
   if (shell === undefined) return { exitCode: 2, stderr: ['completion: name the shell. Supported: bash, zsh, fish.', usage].join('\n') };

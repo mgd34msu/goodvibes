@@ -1,6 +1,12 @@
-import { Dispatch, SetStateAction, useCallback, useEffect, useRef, useState, RefObject } from 'react';
+import { Dispatch, SetStateAction, useCallback, useEffect, useRef, useState, useSyncExternalStore, RefObject } from 'react';
 import { client as platformClient, DEFAULT_SSE_RECONNECT } from '../../lib/goodvibes';
-import { getClientLifetime, isClientLifetimeCurrent } from '../../lib/client-lifetime';
+import { getActiveRoute, subscribeActiveRoute } from '../../lib/active-route';
+import {
+  getClientLifetime,
+  hasSignInSync,
+  isRouteAndLifetimeCurrent,
+  subscribeClientLifetime,
+} from '../../lib/client-lifetime';
 import { asRecord, firstString } from '../../lib/object';
 import { RefusalError } from '@goodvibes/engine/errors';
 import { readStreamGapDropped } from '@goodvibes/engine/transport-core/errors';
@@ -162,6 +168,8 @@ export function useChatStream({
   // leaves this connection inert, so the next turn would never be streamed.
   const stoppedLocallyRef = useRef(false);
   const connectionOwner = useRef<object | null>(null);
+  // Reconnect the chat SSE stream whenever the active transport route flips (direct <-> relay).
+  const route = useSyncExternalStore(subscribeActiveRoute, getActiveRoute, getActiveRoute);
   // Bumped by retryStream() to force a fresh connect after the platform's own
   // reconnect loop gives up (it never retries again on its own past onEnd).
   const [retryNonce, setRetryNonce] = useState(0);
@@ -226,14 +234,15 @@ export function useChatStream({
     if (!activeSessionId) return;
     const owner = connectionOwner.current;
     const lifetime = getClientLifetime();
+    const startRoute = getActiveRoute();
     turnStateRef.current = 'stopping';
     setTurnState('stopping');
     void platformClient.chat.turns.cancel(activeSessionId).then((result) => {
-      if (!owner || connectionOwner.current !== owner || !isClientLifetimeCurrent(lifetime)) return;
+      if (!owner || connectionOwner.current !== owner || !isRouteAndLifetimeCurrent(lifetime, startRoute)) return;
       // The stop landed before the turn started: no turn ran, so no terminal event follows.
       if (result.stoppedBeforeStart === true) setTurnState((current) => (current === 'stopping' ? 'idle' : current));
     }, (error: unknown) => {
-      if (!owner || connectionOwner.current !== owner || !isClientLifetimeCurrent(lifetime)) return;
+      if (!owner || connectionOwner.current !== owner || !isRouteAndLifetimeCurrent(lifetime, startRoute)) return;
       if (isNoActiveTurnError(error)) {
         // Benign: the turn finished before the stop landed. The terminal
         // turn.completed already (or will) settle the state; just don't get
@@ -284,24 +293,26 @@ export function useChatStream({
   }, [turnState]);
 
   useEffect(() => {
-    if (!activeSessionId) {
-      // A new chat has no stream yet; an older chat's paused stream says nothing here.
+    if (!activeSessionId || !hasSignInSync()) {
+      // A new chat or signed-out tab has no stream yet; an older chat's paused stream says nothing here.
       setStreamHealth('connecting');
       return undefined;
     }
+    const startLifetime = getClientLifetime();
+    const startRoute = getActiveRoute();
+    const streamController = new AbortController();
     // Per-effect cancellation flag, the "epoch" of THIS connection instance. Set to
-    // true by this effect's own cleanup and nothing else; a superseding effect (a
-    // session switch, a retryStream(), or unmount) runs this cleanup FIRST, so the
-    // outgoing effect's `cancelled` is already true before the incoming effect touches
-    // any shared ref. Every callback below, plus the stream-open .then/.catch, closes
-    // over ITS OWN `cancelled`. That is what makes a late callback from the OLD stream
-    // inert: it reads its own `cancelled` (true), never the shared stoppedRef the new
-    // effect just reset to false. Without this, a platform stream() whose disconnect handle
-    // only resolves AFTER the switch would (a) let the old stream's onReconnect/onEvent
-    // clobber the new session's state, and (b) store the OLD handle into the shared
-    // disconnectRef, orphaning the new stream. See the "session switch mid-handshake"
-    // tests.
+    // true by this effect's own cleanup or a synchronous lifetime/route transition; a
+    // superseding effect (a session switch, a retryStream(), or unmount) runs this cleanup
+    // FIRST, so the outgoing effect's `cancelled` is already true before the incoming effect
+    // touches any shared ref. Every callback below, plus the stream-open .then/.catch, closes
+    // over ITS OWN `cancelled` and verifies `isRouteAndLifetimeCurrent(startLifetime, startRoute)`.
     let cancelled = false;
+    const isCurrent = (): boolean =>
+      !cancelled
+      && !stoppedRef.current
+      && !streamController.signal.aborted
+      && isRouteAndLifetimeCurrent(startLifetime, startRoute);
     const owner = {};
     connectionOwner.current = owner;
     stoppedRef.current = false;
@@ -320,6 +331,16 @@ export function useChatStream({
       streamWasDownRef.current = false;
     }
     setStreamHealth('connecting');
+
+    const abortForContextChange = (): void => {
+      cancelled = true;
+      if (connectionOwner.current === owner) connectionOwner.current = null;
+      streamController.abort();
+      disconnectRef.current?.();
+      disconnectRef.current = undefined;
+    };
+    const unsubscribeLifetime = subscribeClientLifetime(abortForContextChange);
+    const unsubscribeRoute = subscribeActiveRoute(abortForContextChange);
 
     // Guards the auth-expiry handoff to fire exactly once per connection instance,
     // idempotent either way, but avoids redundant invalidateQueries churn if the dead
@@ -341,7 +362,7 @@ export function useChatStream({
 
     void platformClient.chat.events.stream(activeSessionId, {
       onReady: () => {
-        if (cancelled || stoppedRef.current) return;
+        if (!isCurrent()) return;
         setStreamHealth('live');
         if (streamWasDownRef.current) {
           streamWasDownRef.current = false;
@@ -364,7 +385,7 @@ export function useChatStream({
       // honest notice and resync this session's chat state: the missed frames may include turn
       // deltas, so a refetch of the authoritative message list restores the true transcript.
       onGap: (gap) => {
-        if (cancelled || stoppedRef.current) return;
+        if (!isCurrent()) return;
         noteRelayOverflow(gap.dropped);
         // The dropped frames may include deltas: the live text has a hole, so it
         // is cleared and the refetched transcript (or the frames still to come) replaces it.
@@ -373,7 +394,7 @@ export function useChatStream({
         void invalidateChatState(activeSessionId);
       },
       onEvent: ({ name: eventName, payload }) => {
-        if (cancelled || stoppedRef.current) return;
+        if (!isCurrent()) return;
         if (!eventName.startsWith('companion-chat.')) return;
         if (firstString(payload, ['sessionId']) !== activeSessionId) return;
         const type = companionEventType(eventName, payload);
@@ -555,7 +576,7 @@ export function useChatStream({
       // A drop the built-in reconnect is about to retry. The turn is untouched:
       // the daemon keeps working, only this tab's channel is down.
       onReconnect: ({ error }) => {
-        if (cancelled || stoppedRef.current) return;
+        if (!isCurrent()) return;
         if (isSessionNotFoundError(error)) {
           onSessionMissing(activeSessionId);
           return;
@@ -571,7 +592,7 @@ export function useChatStream({
       // The stream ended for good (the built-in reconnect gave up, or the daemon ended it).
       // ChatView then refreshes the transcript slowly until retryStream() re-opens the stream.
       onEnd: (end) => {
-        if (cancelled || stoppedRef.current || end.kind === 'closed') return;
+        if (!isCurrent() || end.kind === 'closed') return;
         if (end.kind === 'failed') {
           const error = new RefusalError(end.refusal);
           if (isSessionNotFoundError(error)) {
@@ -583,19 +604,17 @@ export function useChatStream({
         streamWasDownRef.current = true;
         setStreamHealth('paused');
       },
-    }, { reconnect: DEFAULT_SSE_RECONNECT }).then((nextDisconnect) => {
+    }, { signal: streamController.signal, reconnect: DEFAULT_SSE_RECONNECT }).then((nextDisconnect) => {
       // The platform only yields the disconnect handle AFTER the handshake. If this effect
-      // was superseded (cancelled) or the turn was stopped while that promise was still
-      // pending, the handle is already orphaned: disconnect it immediately and never
-      // store it, storing a stale handle here is exactly what used to clobber the new
-      // session's live disconnectRef.
-      if (cancelled || stoppedRef.current) {
+      // was superseded (cancelled), stopped, or the identity/route moved while that promise
+      // was pending, disconnect it immediately and never store it.
+      if (!isCurrent()) {
         nextDisconnect();
         return;
       }
       disconnectRef.current = nextDisconnect;
     }).catch((err: unknown) => {
-      if (!cancelled && !stoppedRef.current) {
+      if (isCurrent()) {
         if (isSessionNotFoundError(err)) {
           onSessionMissing(activeSessionId);
           return;
@@ -611,9 +630,12 @@ export function useChatStream({
       // promise read this same closure variable and go inert; the incoming effect
       // (which has already run its predecessor's cleanup by the time it executes)
       // starts with a fresh `cancelled = false` of its own.
+      unsubscribeLifetime();
+      unsubscribeRoute();
       cancelled = true;
       if (connectionOwner.current === owner) connectionOwner.current = null;
       stoppedRef.current = true;
+      streamController.abort();
       disconnectRef.current?.();
       disconnectRef.current = undefined;
     };
@@ -629,6 +651,7 @@ export function useChatStream({
     setLocalMessages,
     setPendingUserMessageId,
     retryNonce,
+    route,
   ]);
 
   const isStreaming = ACTIVE_TURN_STATES.includes(turnState ?? 'idle');
@@ -639,8 +662,10 @@ export function useChatStream({
   // matching turn.tool_result (or a terminal turn event) arrives above.
   const cancelToolCall = useCallback(
     async (callId: string): Promise<{ cancelled: boolean }> => {
+      const startLifetime = getClientLifetime();
+      const startRoute = getActiveRoute();
       const result = await platformClient.operator.sessions.toolCalls.cancel(activeSessionId, callId);
-      if (result.cancelled) {
+      if (result.cancelled && isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
         setActiveToolCalls((current) => current.map((c) => (c.toolCallId === callId ? { ...c, cancelled: true } : c)));
       }
       return result;

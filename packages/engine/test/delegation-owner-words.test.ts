@@ -84,7 +84,7 @@ async function compose(root: string, decisionEndpoint: string) {
   const dispose = async () => {
     for (const agent of services.agentManager.list()) { try { services.agentManager.cancel(agent.id); } catch { /* already ended */ } }
     await tools.dispose();
-    await (services as unknown as { dispose?: () => Promise<void> }).dispose?.();
+    await services.close();
   };
   return { services, toolRegistry, runtimeBus, workingDir, dispose };
 }

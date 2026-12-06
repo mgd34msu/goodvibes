@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { getActiveRoute, subscribeActiveRoute } from '../lib/active-route';
+import { getClientLifetime, isRouteAndLifetimeCurrent, subscribeClientLifetime } from '../lib/client-lifetime';
 import { client as platformClient, type DaemonReceipt } from '../lib/goodvibes';
 
 /**
@@ -38,6 +40,19 @@ export function useDaemonReceipts(connected: boolean, signedIn: boolean): Daemon
   // Latches true once we've consumed for the current connect; a drop resets it
   // so the next reconnect is a fresh attach edge.
   const consumedForConnectRef = useRef(false);
+  const route = useSyncExternalStore(subscribeActiveRoute, getActiveRoute, getActiveRoute);
+  const lifetimeRevision = useSyncExternalStore(
+    subscribeClientLifetime,
+    () => getClientLifetime().revision,
+    () => getClientLifetime().revision,
+  );
+
+  // Switching route or identity retires prior daemon's receipts and re-arms the attach edge.
+  useEffect(() => {
+    setReceipts([]);
+    seenIdsRef.current.clear();
+    consumedForConnectRef.current = false;
+  }, [route, lifetimeRevision]);
 
   useEffect(() => {
     const attached = connected && signedIn;
@@ -51,13 +66,18 @@ export function useDaemonReceipts(connected: boolean, signedIn: boolean): Daemon
     // Deliberately NOT gated behind an effect-cleanup "cancelled" flag: the ack
     // marks the receipts delivered daemon-side, so discarding the resolved result
     // (e.g. on StrictMode's double-invoke cleanup, or a transient prop toggle)
-    // would lose them for good. The seenIds set makes surfacing idempotent, and a
-    // setState on an unmounted component is a no-op in React 18+.
+    // would lose them for good. Gated on ClientLifetime + activeRoute instead so
+    // StrictMode still completes while sign-out, account switch, or route flip
+    // never acks or displays another daemon's receipts.
+    const lifetime = getClientLifetime();
+    const startRoute = getActiveRoute();
+    const isCurrent = () => isRouteAndLifetimeCurrent(lifetime, startRoute);
     void (async () => {
       try {
         // peek leaves the receipts with the daemon until the ack, so a response
         // lost in transit offers them again on the next attach.
         const result = await platformClient.operator.control.status({ receipts: 'peek' });
+        if (!isCurrent()) return;
         const raw = (result as { receipts?: unknown }).receipts;
         const incoming = Array.isArray(raw) ? raw.filter(isDaemonReceipt) : [];
         const fresh = incoming.filter((receipt) => !seenIdsRef.current.has(receipt.id));
@@ -68,16 +88,17 @@ export function useDaemonReceipts(connected: boolean, signedIn: boolean): Daemon
         const ids = incoming.map((receipt) => receipt.id);
         try {
           for (let index = 0; index < ids.length; index += 100) {
+            if (!isCurrent()) break;
             await platformClient.operator.control.status({ receipts: 'ack', ids: ids.slice(index, index + 100).join(',') });
           }
         } catch { /* offered again on the next attach */ }
       } catch {
         // Nothing was marked delivered on a thrown call; allow the next attach
         // edge to retry rather than silently dropping the queue.
-        consumedForConnectRef.current = false;
+        if (isCurrent()) consumedForConnectRef.current = false;
       }
     })();
-  }, [connected, signedIn]);
+  }, [connected, signedIn, route, lifetimeRevision]);
 
   const dismiss = useCallback((id: string) => {
     setReceipts((current) => current.filter((receipt) => receipt.id !== id));

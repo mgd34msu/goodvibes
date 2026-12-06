@@ -4,6 +4,7 @@
  * chooses from. Only the terminal programs import it (places/index.ts), so the place's declaration stays data a
  * browser loads (places/browser.ts).
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import type { SessionCapabilityServices } from '../agent-turn/capability-tools.js';
 import { SANDBOX_SESSIONS_LIST } from '@goodvibes/engine/platform/platform/capabilities';
 import type { SandboxSessionRegistry } from '@goodvibes/engine/platform/platform/runtime/sandbox';
@@ -29,8 +30,8 @@ defineList<CommandActionContext>({
   operator: { terminalOnly: 'Sandbox sessions belong to the terminal app that started them.' },
 });
 
-/** Text from another process or a file, with control characters taken out before it is drawn. */
-const plain = (value: unknown): string => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim() : '';
+/** Text from another process or a file, with ANSI, control, and bidi characters taken out before it is drawn. */
+const plain = (value: unknown): string => typeof value === 'string' ? stripAllAnsi(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').trim() : '';
 
 /** The two program sources this place reads: this conversation, and the sandbox sessions this program started. */
 export function safetyPlaceSources(services: (() => SessionCapabilityServices | undefined) | undefined): Readonly<Record<string, PlaceProgramSource>> {
@@ -42,13 +43,13 @@ export function safetyPlaceSources(services: (() => SessionCapabilityServices | 
       if (here) {
         const words = here.modeWords();
         items.push({
-          id: 'conversation-permission-mode', state: 'mode', fill: '', title: 'When GoodVibes asks',
+          id: 'conversation-permission-mode', state: 'mode', fill: '', title: 'Approval mode',
           right: words.inForce ? words.inForce : words.chosen, mark: words.inForce ? 'attention' : 'ok',
           lines: [
             { label: 'Chosen', text: words.chosen },
             ...(words.inForce ? [{ label: 'In force now', text: words.inForce, tone: 'warning' as const }, ...(words.because ? [{ label: 'Because', text: words.because }] : [])] : []),
             { text: words.sentence },
-            { text: 'Change it in Settings, When GoodVibes asks.', tone: 'muted' },
+            { text: 'Change it in Settings, Approval mode.', tone: 'muted' },
           ],
         });
       }

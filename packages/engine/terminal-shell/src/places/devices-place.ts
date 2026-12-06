@@ -14,6 +14,7 @@
  * its own screen (the QR code and the other ways to sign in), and the Secure
  * address screen in Settings opens from here as it is.
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { definePlace, type PlaceItem } from './place-types.js';
 
 const text = (value: unknown): string => typeof value === 'string' ? value : '';
@@ -22,7 +23,7 @@ const list = (value: unknown): readonly Record<string, unknown>[] => Array.isArr
 const strings = (value: unknown): readonly string[] => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 /** Names and reasons another device or machine chose, without control characters. */
-const plain = (value: unknown): string => text(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').trim();
+const plain = (value: unknown): string => stripAllAnsi(text(value)).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ').trim();
 const when = (at: number | undefined): string => at ? new Date(at).toISOString().slice(0, 16).replace('T', ' ') : 'never';
 /** The group key in plain words: how often it changed and when it last did (each change is one generation). */
 function keyChangedWords(generation: number, changedAt: number | undefined): string {
@@ -105,7 +106,7 @@ function settingsOf(match: (key: string) => boolean, said?: string) {
     // Only the one domain the tab is named for is left out: two domains' "host" or "enabled" must stay told apart.
     id: key, state: 'setting',
     label: said && key.startsWith(said) ? key.slice(said.length)
-      : ADDRESS_WORDS[key] ?? (LISTENER_WORDS[key.split('.')[0]!] && ADDRESS_KEYS.test(key) ? `${LISTENER_WORDS[key.split('.')[0]!]} ${key.slice(key.indexOf('.') + 1)}` : key),
+      : (Object.hasOwn(ADDRESS_WORDS, key) ? ADDRESS_WORDS[key]! : (Object.hasOwn(LISTENER_WORDS, key.split('.')[0]!) && ADDRESS_KEYS.test(key) ? `${LISTENER_WORDS[key.split('.')[0]!]} ${key.slice(key.indexOf('.') + 1)}` : key)),
     value: value === undefined || value === null || value === '' ? 'not set' : typeof value === 'string' ? plain(value) : plain(JSON.stringify(value)),
   }));
 }
@@ -136,7 +137,7 @@ const OWNER_WORDS: Readonly<Record<string, string>> = { daemon: 'the daemon\'s',
 
 function settingsSync(output: unknown): readonly SyncItem[] {
   const conflicts = list(dataOf(output).conflicts).filter((conflict) => text(conflict.key)).map((conflict): SyncItem => ({
-    id: text(conflict.key), state: 'conflict', name: plain(conflict.key), owner: OWNER_WORDS[text(conflict.owner)] ?? plain(conflict.owner), from: plain(conflict.path),
+    id: text(conflict.key), state: 'conflict', name: plain(conflict.key), owner: Object.hasOwn(OWNER_WORDS, text(conflict.owner)) ? OWNER_WORDS[text(conflict.owner)]! : plain(conflict.owner), from: plain(conflict.path),
   }));
   return [{ id: 'your-settings', state: 'settings', name: 'Your settings', owner: '', from: '' }, ...conflicts];
 }
@@ -289,7 +290,7 @@ function cloudflare(output: unknown): readonly CloudflareItem[] {
     state: data.enabled === true ? 'on' : 'off',
     ready: data.ready === true,
     // Only the parts Cloudflare holds count as deployed: a token the daemon stores (workerToken, ...) is not a part.
-    deployed: Object.entries(configured).filter(([part, on]) => on === true && PART_WORDS[part] !== undefined).map(([part]) => PART_WORDS[part]!),
+    deployed: Object.entries(configured).filter(([part, on]) => on === true && Object.hasOwn(PART_WORDS, part)).map(([part]) => PART_WORDS[part]!),
     warnings: strings(data.warnings).map(plain),
   }];
 }

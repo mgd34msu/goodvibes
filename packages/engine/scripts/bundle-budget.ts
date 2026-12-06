@@ -6,7 +6,7 @@
  *
  * Usage:
  *   bun run bundle:check
- *   bun scripts/bundle-budget.ts
+ *   bun packages/engine/scripts/bundle-budget.ts
  *
  * Behaviour:
  *   1. Builds the engine if dist/ is missing. Warns (but does NOT rebuild) if dist/

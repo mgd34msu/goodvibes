@@ -13,21 +13,64 @@ import {
   pollCopilotDeviceToken,
   startCopilotDeviceFlow,
 } from '@goodvibes/engine/platform/platform/providers';
-import { hasCommandFlag } from './cli-arguments.js';
+import { hasCommandFlag, readOptionValue, splitCommandOption } from './cli-arguments.js';
 import { openBrowser } from './cli-environment.js';
+import { optionArgsOf } from './cli-parser-engine.js';
 
-function readCommandFlagValue(args: readonly string[], flag: string): string | undefined {
-  for (let i = 0; i < args.length; i++) {
-    const token = args[i]!;
-    if (token === flag) return args[i + 1];
-    if (token.startsWith(`${flag}=`)) return token.slice(flag.length + 1);
+const SUBSCRIPTION_BOOLEAN_FLAGS = new Set(['--no-wait', '--open']);
+const SUBSCRIPTION_VALUED_FLAGS = new Set(['--domain']);
+const SUBSCRIPTION_COPILOT_FLAGS = new Set(['--domain', '--no-wait', '--open']);
+const SUBSCRIPTION_OPEN_ONLY_FLAGS = new Set(['--open']);
+
+function parseSubscriptionOptions(optionArgs: readonly string[]): {
+  readonly positionals: readonly string[];
+  readonly usedFlags: ReadonlySet<string>;
+  readonly invalidFlag: string | null;
+} {
+  const positionals: string[] = [];
+  const usedFlags = new Set<string>();
+  for (let i = 0; i < optionArgs.length; i += 1) {
+    const token = optionArgs[i]!;
+    if (!token.startsWith('--')) {
+      positionals.push(token);
+      continue;
+    }
+    const { name, value } = splitCommandOption(token);
+    if (SUBSCRIPTION_BOOLEAN_FLAGS.has(name)) {
+      if (value !== undefined) return { positionals, usedFlags, invalidFlag: token };
+      usedFlags.add(name);
+      continue;
+    }
+    if (SUBSCRIPTION_VALUED_FLAGS.has(name)) {
+      if (value !== undefined) {
+        if (value.trim().length === 0) return { positionals, usedFlags, invalidFlag: token };
+        usedFlags.add(name);
+        continue;
+      }
+      const next = optionArgs[i + 1];
+      if (next === undefined || next.startsWith('--') || next.trim().length === 0) {
+        return { positionals, usedFlags, invalidFlag: token };
+      }
+      usedFlags.add(name);
+      i += 1;
+      continue;
+    }
+    return { positionals, usedFlags, invalidFlag: token };
   }
-  return undefined;
+  return { positionals, usedFlags, invalidFlag: null };
+}
+
+function hasDisallowedSubscriptionFlag(usedFlags: ReadonlySet<string>, allowedFlags: ReadonlySet<string>): boolean {
+  for (const flag of usedFlags) {
+    if (!allowedFlags.has(flag)) return true;
+  }
+  return false;
 }
 
 interface SubscriptionRuntime {
   readonly cli: {
     readonly commandArgs: readonly string[];
+    readonly literalArgs?: readonly string[] | undefined;
     readonly flags: { readonly outputFormat?: string | undefined; readonly open?: boolean | undefined };
   };
 }
@@ -84,7 +127,7 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
     state: 'state',
     open: 'open',
   };
-  const field = (key: string, value: string): string => '  ' + (policy.inline ? key : (labels[key] ?? key)) + separator + value;
+  const field = (key: string, value: string): string => '  ' + (policy.inline ? key : (Object.hasOwn(labels, key) ? labels[key]! : key)) + separator + value;
   const oauthForSurface = (config: OAuthProviderConfig): OAuthProviderConfig =>
     policy.manualOnly && config.manualRedirectUri ? { ...config, redirectUri: config.manualRedirectUri } : config;
   const storedReceipt = (provider: string, record: NonNullable<ReturnType<SubscriptionManager['get']>>): string =>
@@ -104,8 +147,71 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
     const usage = (text: string): CliCommandOutput => cliCommandRefusal(runtime.cli, 'usage', text);
     const noProvider = (provider: string): CliCommandOutput => cliCommandRefusal(runtime.cli, 'subscription_provider_not_found',
       `No subscription provider found${separator}${provider}`, [`${policy.binary(runtime)} subscription providers`]);
+    const optionArgs = optionArgsOf(runtime.cli);
+    const literalArgs = runtime.cli.literalArgs ?? [];
+    const topUsage = `Usage: ${policy.binary(runtime)} subscription [list|providers|inspect <provider>|login <provider> start|finish <code-or-url>|refresh <provider>|logout <provider>]`;
+    const parsedOptions = parseSubscriptionOptions(optionArgs);
+    if (parsedOptions.invalidFlag !== null) {
+      return usage(topUsage);
+    }
+    const usedFlags = new Set(parsedOptions.usedFlags);
+    if (runtime.cli.flags.open) usedFlags.add('--open');
+    const preLiteralPositionals = parsedOptions.positionals;
+    if (preLiteralPositionals.length === 0 && (literalArgs.length > 0 || usedFlags.size > 0)) {
+      return usage(topUsage);
+    }
+    const [sub = 'list', ...restBeforeLiteral] = preLiteralPositionals;
+    const rest = [...restBeforeLiteral, ...literalArgs];
+
+    if (sub === 'providers') {
+      if (usedFlags.size > 0 || rest.length > 0) return usage(`Usage: ${policy.binary(runtime)} subscription providers`);
+    } else if (sub === 'inspect' || sub === 'show') {
+      if (usedFlags.size > 0 || rest.length !== 1 || !rest[0]!.trim()) return usage(`Usage: ${policy.binary(runtime)} subscription inspect <provider>`);
+    } else if (sub === 'refresh') {
+      if (usedFlags.size > 0 || rest.length !== 1 || !rest[0]!.trim()) return usage(`Usage: ${policy.binary(runtime)} subscription refresh <provider>`);
+    } else if (sub === 'logout' || sub === 'remove') {
+      if (usedFlags.size > 0 || rest.length !== 1 || !rest[0]!.trim()) return usage(`Usage: ${policy.binary(runtime)} subscription logout <provider>`);
+    } else if (sub === 'list' || sub === 'status' || sub === 'review') {
+      if (usedFlags.size > 0 || rest.length > 0) return usage(`Usage: ${policy.binary(runtime)} subscription list`);
+    } else if (sub === 'finish' || (sub === 'login' && rest[1]?.toLowerCase() === 'finish')) {
+      if (hasDisallowedSubscriptionFlag(usedFlags, SUBSCRIPTION_OPEN_ONLY_FLAGS)) {
+        return usage(`Usage: ${policy.binary(runtime)} subscription login <provider> finish <code-or-url>`);
+      }
+      const normalizedFinishProvider = rest[0]?.toLowerCase() ?? '';
+      const isCopilotFinish = normalizedFinishProvider === 'github-copilot' || normalizedFinishProvider === 'copilot';
+      const expectedLength = sub === 'finish' ? 2 : 3;
+      if (!isCopilotFinish && rest.length !== expectedLength) {
+        return usage(`Usage: ${policy.binary(runtime)} subscription login <provider> finish <code-or-url>`);
+      }
+      if (isCopilotFinish && rest.length > expectedLength) {
+        return usage(`Usage: ${policy.binary(runtime)} subscription login <provider> finish <code-or-url>`);
+      }
+    } else if (sub === 'login' || sub === 'start') {
+      const normalizedProvider = rest[0]?.toLowerCase() ?? '';
+      const isCopilot = normalizedProvider === 'github-copilot' || normalizedProvider === 'copilot';
+      if (isCopilot) {
+        if (hasDisallowedSubscriptionFlag(usedFlags, SUBSCRIPTION_COPILOT_FLAGS)) {
+          return usage(`Usage: ${policy.binary(runtime)} subscription login github-copilot [--domain <host>] [--open]`);
+        }
+        const validCopilotArity = rest.length === 1 || (sub === 'login' && rest.length === 2 && rest[1]?.toLowerCase() === 'start');
+        if (!validCopilotArity) {
+          return usage(`Usage: ${policy.binary(runtime)} subscription login github-copilot [--domain <host>] [--open]`);
+        }
+      } else {
+        if (hasDisallowedSubscriptionFlag(usedFlags, SUBSCRIPTION_OPEN_ONLY_FLAGS)) {
+          return usage(`Usage: ${policy.binary(runtime)} subscription login <provider> start [--open]`);
+        }
+        const validOAuthStartArity = sub === 'start'
+          ? rest.length === 1
+          : rest.length === 2 && rest[1]?.toLowerCase() === 'start';
+        if (!rest[0] || !validOAuthStartArity) {
+          return usage(`Usage: ${policy.binary(runtime)} subscription login <provider> start [--open]`);
+        }
+      }
+    } else {
+      return usage(topUsage);
+    }
     return await withRuntimeServices(runtime, async (services): Promise<CliCommandOutput> => {
-      const [sub = 'list', ...rest] = runtime.cli.commandArgs;
       const subscriptions = services.subscriptionManager.list();
       const pending = services.subscriptionManager.listPending();
       const available = listAvailableSubscriptionProviders(services.serviceRegistry.getAll());
@@ -175,8 +281,8 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
         const provider = rest[0];
         const normalizedProvider = provider?.toLowerCase() ?? '';
         if (normalizedProvider === 'github-copilot' || normalizedProvider === 'copilot') {
-          const domain = readCommandFlagValue(rest, '--domain');
-          if (hasCommandFlag(rest, '--no-wait')) {
+          const domain = readOptionValue(optionArgs, '--domain');
+          if (hasCommandFlag(optionArgs, '--no-wait')) {
             const domainFlag = domain ? ` --domain ${domain}` : '';
             return cliCommandRefusal(
               runtime.cli,
@@ -202,7 +308,7 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
               `Refusing to open or use GitHub Copilot verification URL "${challenge.verificationUri}" because its origin does not match https://${challenge.domain}.`,
             );
           }
-          const openResult = runtime.cli.flags.open || hasCommandFlag(rest, '--open') ? openBrowser(challenge.verificationUri) : null;
+          const openResult = runtime.cli.flags.open || hasCommandFlag(optionArgs, '--open') ? openBrowser(challenge.verificationUri) : null;
           // Print the device-code prompt immediately to stderr so interactive terminals show it before polling finishes.
           process.stderr.write(
             `Open ${challenge.verificationUri} and enter code: ${challenge.userCode}\nWaiting for GitHub authorization (${challenge.domain})…\n`,
@@ -216,6 +322,8 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
           await services.secretsManager.set('COPILOT_GITHUB_TOKEN', persistedCredential);
           return cliCommandDone(formatJsonOrText(runtime.cli)(
             {
+              ok: true,
+              action: 'login',
               provider: 'github-copilot',
               domain: token.domain,
               tokenType: token.tokenType,
@@ -236,18 +344,30 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
         const resolved = getSubscriptionProviderConfig(provider, services.serviceRegistry.get(provider));
         if (!resolved) return noProvider(provider);
         const started = await services.subscriptionManager.beginOAuthLogin(provider, oauthForSurface(resolved.oauth));
-        const openResult = runtime.cli.flags.open || hasCommandFlag(rest, '--open') ? openBrowser(started.authorizationUrl) : null;
-        return cliCommandDone([
-          `Subscription OAuth started${separator}${provider}`,
-          field('source', policy.source(resolved.source)),
-          field('state', String(started.pending.state)),
-          field('redirectUri', String(started.pending.redirectUri)),
-          ...(openResult ? [field('open', String(openResult))] : []),
-          ...(policy.manualOnly ? ['  completion paste the callback code or redirect URL into the finish command'] : []),
-          `  next${separator}${policy.binary(runtime)} subscription login ${provider} finish <code-or-url>`,
-          policy.inline ? '  authorizationUrl:' : '  authorization URL',
-          `  ${started.authorizationUrl}`,
-        ].join('\n'));
+        const openResult = runtime.cli.flags.open || hasCommandFlag(optionArgs, '--open') ? openBrowser(started.authorizationUrl) : null;
+        return cliCommandDone(formatJsonOrText(runtime.cli)(
+          {
+            ok: true,
+            action: 'start',
+            provider,
+            source: resolved.source,
+            state: started.pending.state,
+            redirectUri: started.pending.redirectUri,
+            authorizationUrl: started.authorizationUrl,
+            ...(openResult ? { open: openResult } : {}),
+          },
+          [
+            `Subscription OAuth started${separator}${provider}`,
+            field('source', policy.source(resolved.source)),
+            field('state', String(started.pending.state)),
+            field('redirectUri', String(started.pending.redirectUri)),
+            ...(openResult ? [field('open', String(openResult))] : []),
+            ...(policy.manualOnly ? ['  completion paste the callback code or redirect URL into the finish command'] : []),
+            `  next${separator}${policy.binary(runtime)} subscription login ${provider} finish <code-or-url>`,
+            policy.inline ? '  authorizationUrl:' : '  authorization URL',
+            `  ${started.authorizationUrl}`,
+          ].join('\n'),
+        ));
       }
       if (sub === 'finish' || (sub === 'login' && rest[1]?.toLowerCase() === 'finish')) {
         const provider = sub === 'finish' ? rest[0] : rest[0];
@@ -273,21 +393,36 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
         const record = await services.subscriptionManager.completeOAuthLogin(provider, oauthForSurface(resolved.oauth), code, {
           ...(authorization.iss !== undefined ? { callbackIss: authorization.iss } : {}),
         });
-        return cliCommandDone(storedReceipt(provider, record));
+        return cliCommandDone(formatJsonOrText(runtime.cli)(
+          {
+            ok: true,
+            action: 'finish',
+            provider,
+            tokenType: record.tokenType,
+            expiresAt: record.expiresAt ?? null,
+          },
+          storedReceipt(provider, record),
+        ));
       }
       if (sub === 'refresh') {
-        const provider = rest[0];
-        if (!provider) return usage(`Usage: ${policy.binary(runtime)} subscription refresh <provider>`);
+        const provider = rest[0]!;
         const resolved = getSubscriptionProviderConfig(provider, services.serviceRegistry.get(provider));
         if (!resolved) return noProvider(provider);
         const record = await services.subscriptionManager.refreshOAuthToken(provider, resolved.oauth);
-        return cliCommandDone(policy.inline
-          ? `Subscription refreshed: ${provider} expires=${record.expiresAt ? policy.time(record.expiresAt) : 'n/a'}`
-          : ['Subscription refreshed ' + provider, field('expiresAt', record.expiresAt ? policy.time(record.expiresAt) : 'n/a')].join('\n'));
+        return cliCommandDone(formatJsonOrText(runtime.cli)(
+          {
+            ok: true,
+            action: 'refresh',
+            provider,
+            expiresAt: record.expiresAt ?? null,
+          },
+          policy.inline
+            ? `Subscription refreshed: ${provider} expires=${record.expiresAt ? policy.time(record.expiresAt) : 'n/a'}`
+            : ['Subscription refreshed ' + provider, field('expiresAt', record.expiresAt ? policy.time(record.expiresAt) : 'n/a')].join('\n'),
+        ));
       }
       if (sub === 'logout' || sub === 'remove') {
-        const provider = rest[0];
-        if (!provider) return usage(`Usage: ${policy.binary(runtime)} subscription logout <provider>`);
+        const provider = rest[0]!;
         const normalizedLogoutProvider = provider.toLowerCase();
         if (normalizedLogoutProvider === 'github-copilot' || normalizedLogoutProvider === 'copilot') {
           let removedSecret = false;
@@ -305,7 +440,10 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
           }
           const removedSub = await services.subscriptionManager.logout('github-copilot');
           return removedSecret || removedSub
-            ? cliCommandDone(`Subscription removed${separator}github-copilot`)
+            ? cliCommandDone(formatJsonOrText(runtime.cli)(
+              { ok: true, action: 'logout', provider: 'github-copilot', removed: true },
+              `Subscription removed${separator}github-copilot`,
+            ))
             : cliCommandRefusal(
               runtime.cli,
               'subscription_not_stored',
@@ -315,7 +453,10 @@ export function createCliSubscriptionView<Runtime extends SubscriptionRuntime, S
         }
         const removed = await services.subscriptionManager.logout(provider);
         return removed
-          ? cliCommandDone(`Subscription removed${separator}${provider}`)
+          ? cliCommandDone(formatJsonOrText(runtime.cli)(
+            { ok: true, action: 'logout', provider, removed: true },
+            `Subscription removed${separator}${provider}`,
+          ))
           : cliCommandRefusal(runtime.cli, 'subscription_not_stored', `No stored subscription session existed for ${provider}.`,
             [`${policy.binary(runtime)} subscription list`]);
       }

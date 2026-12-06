@@ -23,14 +23,16 @@
  * Every choice here is code over ids and recorded statuses; nothing is judged.
  */
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { canonicalProspectivePath } from '../utils/path-safety.js';
 import { OwnerReplyRefusedError, type OwnerReplyOutcome } from './escalation.js';
 import type { ContractExternalWorkAdapter } from './external.js';
 import { liveContractStatusLine } from './live-progress.js';
 import type { ContractRunner, UnitRetryOutcome } from './runner.js';
 import type { ContractHold } from './resume.js';
 import type { BudgetCeiling } from '../orchestration/types.js';
+import type { ProcessOrigin } from '../runtime/fleet/types.js';
+import { withInvocationClientOrigin } from '../control-plane/origin-liveness.js';
 import { isTerminalContractStatus, type ContractOrigin, type ContractOwnership, type ContractView, type NativeContractSource, type StartContractInput } from './types.js';
 
 /** The session a contract started over the operator surface without a session belongs to. */
@@ -90,6 +92,8 @@ export interface OperatorStartInput {
    * so the session ends with it, also after a restart).
    */
   readonly dispatch?: { readonly sessionCreated: boolean } | undefined;
+  /** Originating client provenance resolved from the gateway invocation, when known. */
+  readonly clientOrigin?: ProcessOrigin | undefined;
 }
 
 export interface OperatorStartedContract {
@@ -109,6 +113,8 @@ export interface OperatorDispatchInput {
   readonly workspaceRoot?: string | undefined;
   /** The caller's retry key: the same caller and key return the first dispatch's contract while it runs. */
   readonly idempotencyKey?: string | undefined;
+  /** Originating client provenance resolved from the gateway invocation, when known. */
+  readonly clientOrigin?: ProcessOrigin | undefined;
 }
 
 /**
@@ -343,18 +349,14 @@ function summarized(contract: ContractView): ContractView {
   return contract.inputSnapshot === undefined ? contract : { ...contract, inputSnapshot: undefined };
 }
 
-function realOrResolved(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
-  }
-}
-
-/** Whether `candidate` is the root or inside it, after following links. */
+/** Whether `candidate` is the root or inside it, after following links (including non-existent leaves under symlinks). */
 function isWithin(root: string, candidate: string): boolean {
-  const from = relative(realOrResolved(root), realOrResolved(candidate));
-  return from === '' || (!from.startsWith('..') && !isAbsolute(from));
+  try {
+    const from = relative(canonicalProspectivePath(resolve(root)), canonicalProspectivePath(resolve(candidate)));
+    return from === '' || (from !== '..' && !from.startsWith(`..${sep}`) && !isAbsolute(from));
+  } catch {
+    return false;
+  }
 }
 
 function notRunning(contractId: string, status: string): ContractOperatorError {
@@ -477,6 +479,7 @@ export function createContractOperatorService(deps: ContractOperatorServiceDeps)
       ...(input.principalId === undefined ? {} : { ownerPrincipalId: input.principalId }),
       ...(input.isolation === undefined ? {} : { isolation: input.isolation }),
       ...(input.dispatch?.sessionCreated === true ? { sessionCreatedForDispatch: true as const } : {}),
+      ...(input.clientOrigin === undefined ? {} : { clientOrigin: input.clientOrigin }),
     };
     if (input.idempotencyKey !== undefined && runner.startIdempotent !== undefined) {
       const keyed = await runner.startIdempotent(startInput, { principalId: input.principalId ?? '', key: input.idempotencyKey,
@@ -493,19 +496,40 @@ export function createContractOperatorService(deps: ContractOperatorServiceDeps)
 
   /** Every contract the caller may see across the runners, newest first, without the captured input. */
   function visibleContracts(filter: { readonly sessionId?: string | undefined; readonly includeTerminal?: boolean | undefined }, caller: OperatorCaller | undefined): ContractView[] {
-    const seen = new Set<string>();
-    const contracts: ContractView[] = [];
+    const byId = new Map<string, { readonly contract: ContractView; readonly fromNative: boolean }>();
+    const admit = caller === undefined ? undefined : (owner: ContractOwnership): boolean => visibleTo(owner, caller);
     for (const runner of runners()) {
-      const admit = caller === undefined ? undefined : (owner: ContractOwnership): boolean => visibleTo(owner, caller);
+      const fromNative = nativeRunners.has(runner);
       for (const contract of runner.list({ ...filter, includeInputSnapshot: false, ...(admit === undefined ? {} : { admit }) })) {
-        if (seen.has(contract.id)) continue;
-        seen.add(contract.id);
         // A runner that does not apply `admit` (a custom one) is filtered here.
         if (!visibleTo(contract, caller)) continue;
-        contracts.push(contract);
+        const existing = byId.get(contract.id);
+        if (existing === undefined) {
+          byId.set(contract.id, { contract, fromNative });
+          continue;
+        }
+        // Native Work (durable native admission) is run live by its native runner; its view
+        // supersedes any stale disk copy returned by `deps.runner` (matching `runnersFor()`).
+        if (fromNative && !existing.fromNative && (contract.durableAdmission !== undefined || existing.contract.durableAdmission !== undefined)) {
+          byId.set(contract.id, { contract, fromNative: true });
+        }
       }
     }
-    return contracts.sort((a, b) => b.createdAt - a.createdAt);
+    // If a durable contract was returned only by a non-native runner (e.g. a stale disk copy still
+    // marked running after the live native runner moved it terminal), reconcile against the native runner.
+    for (const [id, entry] of byId) {
+      if (entry.fromNative || entry.contract.durableAdmission === undefined) continue;
+      const live = nativeHolding(id)?.get(id);
+      if (live === null || live === undefined) continue;
+      if ((filter.includeTerminal !== true && isTerminalContractStatus(live.status))
+        || (filter.sessionId !== undefined && live.sessionId !== filter.sessionId)
+        || !visibleTo(live, caller)) {
+        byId.delete(id);
+      } else {
+        byId.set(id, { contract: { ...live, inputSnapshot: undefined }, fromNative: true });
+      }
+    }
+    return [...byId.values()].map((entry) => entry.contract).sort((a, b) => b.createdAt - a.createdAt);
   }
 
   return {
@@ -642,7 +666,7 @@ export function createContractOperatorService(deps: ContractOperatorServiceDeps)
       // workspaceRoot is admitted where the session is created: the hosted
       // session manager's rule (the daemon's working directory and registered
       // workspaces), refused there as INVALID_ARGUMENT.
-      const handle = await dispatcher.dispatch({
+      const handle = await withInvocationClientOrigin(input.clientOrigin, () => dispatcher!.dispatch({
         task: input.ask,
         metadata: {
           ...(input.workspaceRoot === undefined ? {} : { workspaceRoot: input.workspaceRoot }),
@@ -652,7 +676,7 @@ export function createContractOperatorService(deps: ContractOperatorServiceDeps)
           // another caller's key never returns this caller's work.
           ...(input.idempotencyKey === undefined ? {} : { idempotencyKey: input.idempotencyKey }),
         },
-      });
+      }));
       const contract = holder(handle.externalTaskId).contract;
       return { contract: projectContractOperatorView(contract), ownerAgentId: contract.ownerAgentId };
     },

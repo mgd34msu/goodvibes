@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { chmodSync, lstatSync, mkdtempSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createConnection, createServer, type Socket } from 'node:net';
 import { basename, isAbsolute, join } from 'node:path';
+import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
 import type { ServiceHandoverOutcome } from './service-handover.js';
 
 export interface LaunchdHandoverReservation {
@@ -65,7 +66,11 @@ function managerCommand(args: readonly string[], timeoutMs: number, signal?: Abo
   const abort = (): void => { record(signal?.reason); kill(); };
   const timer = setTimeout(() => { record(fail()); kill(); }, timeoutMs);
   try {
-    child = spawn('/bin/launchctl', [...args], { stdio: ['ignore', output ? 'pipe' : 'ignore', 'ignore'], detached: true });
+    child = spawn('/bin/launchctl', [...args], {
+      stdio: ['ignore', output ? 'pipe' : 'ignore', 'ignore'],
+      detached: true,
+      env: inheritedEnvWithoutCredentials(),
+    });
     if (output && child.stdout) { child.stdout.setEncoding('utf8'); child.stdout.on('data', output); child.stdout.once('error', record); }
     child.once('error', record);
     child.once('close', code => {

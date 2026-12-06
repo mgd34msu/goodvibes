@@ -92,7 +92,10 @@ export function TelegramDelegatedIntake() {
   const [bot, setBot] = useState('');
   const [configurationId, setConfigurationId] = useState('');
   const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -129,6 +132,7 @@ export function TelegramDelegatedIntake() {
         again();
       },
       onReady: (resumed) => { if (resumed) again(); },
+      onGap: again,
     });
     return () => {
       window.removeEventListener('focus', again);

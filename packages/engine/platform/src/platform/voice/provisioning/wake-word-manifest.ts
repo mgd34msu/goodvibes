@@ -212,38 +212,40 @@ export interface WakeWordModelManifest {
  * added for a new retrain and existing entries are never edited or removed,
  * because the hosted assets they point at are never re-uploaded or renamed.
  */
-export const WAKE_WORD_MODELS: Readonly<Record<string, WakeWordModelManifest>> = {
-  '1.0.0': {
-    phrase: 'hey goodvibes',
-    version: '1.0.0',
-    license: 'Apache-2.0',
-    notice: {
-      ...voiceRuntimesAsset('goodvibes-wakeword-hey-goodvibes-1.0.0.NOTICE.txt'),
-      bytes: 5574,
-      sha256: '7d85d7b37ac37dbe3753cabaae3ace8d8d35052ea6902cc9b27ec0051e594ab0',
+export const WAKE_WORD_MODELS: Readonly<Record<string, WakeWordModelManifest>> = Object.freeze(
+  Object.assign(Object.create(null) as Record<string, WakeWordModelManifest>, {
+    '1.0.0': {
+      phrase: 'hey goodvibes',
+      version: '1.0.0',
+      license: 'Apache-2.0',
+      notice: {
+        ...voiceRuntimesAsset('goodvibes-wakeword-hey-goodvibes-1.0.0.NOTICE.txt'),
+        bytes: 5574,
+        sha256: '7d85d7b37ac37dbe3753cabaae3ace8d8d35052ea6902cc9b27ec0051e594ab0',
+      },
+      onnx: {
+        ...voiceRuntimesAsset('goodvibes-wakeword-hey-goodvibes-1.0.0.onnx'),
+        bytes: 2367644,
+        sha256: '89a0b7b565d433cb73e3dd24476274fdbec2c71925a63185973303861c0467d9',
+      },
+      tflite: {
+        ...voiceRuntimesAsset('goodvibes-wakeword-hey-goodvibes-1.0.0.tflite'),
+        bytes: 2369264,
+        sha256: '05da156c040e497d7e71f1892e4f773e46d8f9a3ef24ba1c2572d30241647c8a',
+      },
+      recommendedThreshold: 0.9,
+      measurements: {
+        threshold: 0.9,
+        recall: 0.968,
+        minimalPairFalseAcceptRate: 0.247,
+        falseAcceptsPerHourRealSpeech: 0.13,
+        recallIsSyntheticOnly: true,
+      },
+      provenance:
+        'Trained on synthetic speech from a LibriTTS-R VITS model, with negative and background audio from LibriSpeech, MUSAN music/rfm and noise, and openSLR SLR26/28 simulated room impulse responses. Every training corpus is attribution-only or public domain; none is NonCommercial, ShareAlike, or NoDerivatives.',
     },
-    onnx: {
-      ...voiceRuntimesAsset('goodvibes-wakeword-hey-goodvibes-1.0.0.onnx'),
-      bytes: 2367644,
-      sha256: '89a0b7b565d433cb73e3dd24476274fdbec2c71925a63185973303861c0467d9',
-    },
-    tflite: {
-      ...voiceRuntimesAsset('goodvibes-wakeword-hey-goodvibes-1.0.0.tflite'),
-      bytes: 2369264,
-      sha256: '05da156c040e497d7e71f1892e4f773e46d8f9a3ef24ba1c2572d30241647c8a',
-    },
-    recommendedThreshold: 0.9,
-    measurements: {
-      threshold: 0.9,
-      recall: 0.968,
-      minimalPairFalseAcceptRate: 0.247,
-      falseAcceptsPerHourRealSpeech: 0.13,
-      recallIsSyntheticOnly: true,
-    },
-    provenance:
-      'Trained on synthetic speech from a LibriTTS-R VITS model, with negative and background audio from LibriSpeech, MUSAN music/rfm and noise, and openSLR SLR26/28 simulated room impulse responses. Every training corpus is attribution-only or public domain; none is NonCommercial, ShareAlike, or NoDerivatives.',
-  },
-};
+  }),
+);
 
 /** One measured operating point of the speech gate, on held-out frames. */
 export interface WakeVadThresholdRow {
@@ -423,7 +425,7 @@ export const DEFAULT_WAKE_WORD_MODEL_VERSION = '1.0.0';
 export function resolveWakeWordModel(
   version: string = DEFAULT_WAKE_WORD_MODEL_VERSION,
 ): WakeWordModelManifest | null {
-  return WAKE_WORD_MODELS[version] ?? null;
+  return Object.hasOwn(WAKE_WORD_MODELS, version) ? (WAKE_WORD_MODELS[version] ?? null) : null;
 }
 
 /** Total download size of a wake-word model's artifacts (bytes), for an offer. */

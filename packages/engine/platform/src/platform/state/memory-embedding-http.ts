@@ -1,5 +1,6 @@
 import { MEMORY_VECTOR_DIMS as DEFAULT_MEMORY_EMBEDDING_DIMS } from './embedding-dims.js';
 import { WELL_KNOWN_LOCAL_ENDPOINTS } from '../providers/well-known-endpoints.js';
+import { cancelResponseBody, readBoundedResponseText } from '../utils/bounded-response.js';
 import { summarizeError } from '../utils/error-display.js';
 import type {
   BatchMemoryEmbeddingProvider,
@@ -49,7 +50,7 @@ interface CreateProviderContext {
 
 type EmbeddingFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-/** Longest one embedding request may take when the caller gave no signal of its own. */
+/** Longest one embedding request may take. */
 const EMBEDDING_REQUEST_TIMEOUT_MS = 30_000;
 /** Attempts per request when the provider answers 429 (rate limited); other failures are not retried. */
 const RATE_LIMIT_ATTEMPTS = 4;
@@ -160,8 +161,8 @@ function createHttpEmbeddingProvider(definition: ProviderDefinition, context: Cr
  * 1, 2, 4 s without one), up to RATE_LIMIT_ATTEMPTS attempts, and the caller's
  * signal ends the wait. `beforeAttempt` runs immediately before every attempt.
  * Redirects are never followed (an Authorization or API-key header would go
- * with them), and without a caller signal one attempt is bounded by
- * EMBEDDING_REQUEST_TIMEOUT_MS.
+ * with them), and every attempt is bounded by EMBEDDING_REQUEST_TIMEOUT_MS even
+ * when the caller also supplies an AbortSignal.
  */
 async function postEmbeddingRequest(
   fetchImpl: EmbeddingFetchLike,
@@ -174,13 +175,14 @@ async function postEmbeddingRequest(
     const check = request.beforeAttempt?.();
     if (check !== undefined) await check;
     request.signal?.throwIfAborted();
-    const signal = request.signal ?? AbortSignal.timeout(EMBEDDING_REQUEST_TIMEOUT_MS);
+    const timeout = AbortSignal.timeout(EMBEDDING_REQUEST_TIMEOUT_MS);
+    const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
     let response: Response;
     try {
       response = await fetchImpl(url, { ...init, signal, redirect: 'error' });
     } catch (error) {
       // Our own deadline, not the caller's: name the provider and the limit instead of a bare abort.
-      if (request.signal === undefined && signal.aborted) {
+      if (timeout.aborted && !request.signal?.aborted) {
         throw new Error(`Embedding provider ${definition.id} did not answer within ${EMBEDDING_REQUEST_TIMEOUT_MS / 1_000} s (${url}); nothing was embedded. Check that the provider is reachable, then retry.`, { cause: error });
       }
       throw error;
@@ -193,7 +195,14 @@ async function postEmbeddingRequest(
         continue;
       }
     }
-    return readJsonResponse(response, url, definition.id);
+    try {
+      return await readJsonResponse(response, url, definition.id);
+    } catch (error) {
+      if (timeout.aborted && !request.signal?.aborted) {
+        throw new Error(`Embedding provider ${definition.id} did not answer within ${EMBEDDING_REQUEST_TIMEOUT_MS / 1_000} s (${url}); nothing was embedded. Check that the provider is reachable, then retry.`, { cause: error });
+      }
+      throw error;
+    }
   }
 }
 
@@ -743,17 +752,24 @@ function assertResponseLength(vector: readonly number[], request: MemoryEmbeddin
 function joinUrl(baseUrl: string, suffix: string): string {
   // A host written without a scheme (OLLAMA_HOST=127.0.0.1:11434) is plain http.
   const trimmed = baseUrl.trim();
-  const base = (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`).replace(/\/+$/, '');
+  const rawBase = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  let baseEnd = rawBase.length;
+  while (baseEnd > 0 && rawBase.charCodeAt(baseEnd - 1) === 47 /* '/' */) baseEnd -= 1;
+  const base = baseEnd === rawBase.length ? rawBase : rawBase.slice(0, baseEnd);
   const tail = suffix.trim().replace(/^\/+/, '');
   return `${base}/${tail}`;
 }
 
 async function readJsonResponse(response: Response, endpoint: string, providerId: string): Promise<unknown> {
-  const text = await response.text();
   if (!response.ok) {
+    const text = await readBoundedResponseText(response, 64 * 1024, `${providerId} embeddings`).catch(async () => {
+      await cancelResponseBody(response);
+      return '';
+    });
     const excerpt = text.slice(0, 500).trim();
     throw new Error(`${providerId} embeddings request to ${endpoint} failed with ${response.status} ${response.statusText}${excerpt ? `: ${excerpt}` : ''}`);
   }
+  const text = await readBoundedResponseText(response, 16 * 1024 * 1024, `${providerId} embeddings`);
 
   if (!text.trim()) {
     throw new Error(`${providerId} embeddings request to ${endpoint} returned an empty response`);

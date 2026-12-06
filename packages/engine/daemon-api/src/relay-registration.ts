@@ -67,13 +67,24 @@ export function isRelayTunneledRequest(req: Request): boolean {
 
 /**
  * Build the tunneled request headers with the relay marker owned by the
- * daemon: any marker the remote client sent is dropped first, because a
- * duplicate header would combine into "<value>, 1" and defeat the check.
+ * daemon: any marker, `transfer-encoding`, or `content-length` the remote
+ * client sent is stripped first, and `content-length` is recomputed strictly
+ * from the local buffered body length when a body is attached.
  */
-function markRelayTunneledHeaders(clientHeaders: ReadonlyArray<readonly [string, string]>): Array<[string, string]> {
+function markRelayTunneledHeaders(
+  clientHeaders: ReadonlyArray<readonly [string, string]>,
+  bodyByteLength?: number,
+): Array<[string, string]> {
   const kept: Array<[string, string]> = [];
   for (const [name, value] of clientHeaders) {
-    if (name.toLowerCase() !== RELAY_VIA_HEADER) kept.push([name, value]);
+    const lower = name.toLowerCase();
+    if (lower === RELAY_VIA_HEADER || lower === 'content-length' || lower === 'transfer-encoding') {
+      continue;
+    }
+    kept.push([name, value]);
+  }
+  if (bodyByteLength !== undefined) {
+    kept.push(['content-length', String(bodyByteLength)]);
   }
   kept.push([RELAY_VIA_HEADER, '1']);
   return kept;
@@ -744,10 +755,11 @@ export function createRelayDaemonRegistration(options: RelayDaemonRegistrationOp
     // request tears down on request.signal abort; without a signal its
     // producer would run (and buffer) forever.
     const abort = new AbortController();
+    const hasBody = body.byteLength > 0 && header.method !== 'GET' && header.method !== 'HEAD';
     const request = new Request(new URL(header.path, options.localBaseUrl), {
       method: header.method,
-      headers: markRelayTunneledHeaders(header.headers),
-      ...(body.length > 0 ? { body } : {}),
+      headers: markRelayTunneledHeaders(header.headers, hasBody ? body.byteLength : undefined),
+      ...(hasBody ? { body } : {}),
       signal: abort.signal,
     });
     // The in-flight count covers the FULL request lifetime, dispatch AND
@@ -847,10 +859,11 @@ export function createRelayDaemonRegistration(options: RelayDaemonRegistrationOp
     streams.set(header.id, record);
 
     try {
+      const hasBody = body.byteLength > 0 && header.method !== 'GET' && header.method !== 'HEAD';
       const request = new Request(new URL(header.path, options.localBaseUrl), {
         method: header.method,
-        headers: markRelayTunneledHeaders(header.headers),
-        ...(body.length > 0 && header.method !== 'GET' && header.method !== 'HEAD' ? { body } : {}),
+        headers: markRelayTunneledHeaders(header.headers, hasBody ? body.byteLength : undefined),
+        ...(hasBody ? { body } : {}),
         signal: abort.signal,
       });
       if (!isCurrent()) return;
@@ -886,16 +899,22 @@ export function createRelayDaemonRegistration(options: RelayDaemonRegistrationOp
         await pump.close('source-ended');
         return;
       }
-      if (!response || !source) {
+      if (!response) {
         await pump.close('no-stream');
         return;
       }
       // The answer's own status and headers go first, so the caller reads the
-      // real content type (an audio stream, a chat completion) before its bytes.
+      // real content type (an audio stream, a chat completion) before its bytes,
+      // and a valid null-body response (204, 205, 304) still delivers its
+      // response frame cleanly before ending the stream.
       const answerHeaders: Array<[string, string]> = [];
       response.headers.forEach((value, key) => answerHeaders.push([key, value]));
       await sendFrame(encodeTunnelFrame({ id: header.id, kind: 'response', status: response.status, headers: answerHeaders }, new Uint8Array(0)),
         channel, pipeIdBytes, ws, isCurrent);
+      if (!source) {
+        await pump.close('source-ended');
+        return;
+      }
       const reader = source.getReader();
       record.reader = reader;
       if (!isCurrent()) {

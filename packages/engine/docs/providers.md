@@ -164,6 +164,33 @@ price" vs "catalog price, as of <date>". Cost actuals (`costUsdCents` +
 `costSource` on `LLM_RESPONSE_RECEIVED`), the cost-attribution verbs, and
 orchestration dollar budgets all compute from this same resolver.
 
+## Subagent model pool cost caps and prompt-cache warming
+
+- **Model pool cost caps (`agents.modelPool`):** `agents.modelPool` accepts
+  optional `maxCostUsdPerMTok` (input) and `maxOutputCostUsdPerMTok` (output)
+  ceilings on the pool and on individual entries. Both fail closed on unknown or
+  non-finite pricing until rates are provided (for example via
+  `pricing.modelPrices`).
+- **EV-gated prompt-cache warming (`provider.promptCacheWarming.*`):** disabled
+  by default (`provider.promptCacheWarming.enabled: false`). When enabled, sends
+  minimal 1-token keepalive pings using the byte-identical static system prompt
+  only when expected cache savings exceed keepalive cost, bounded by
+  `provider.promptCacheWarming.intervalMinutes` (default `4`, 1–15 min),
+  `provider.promptCacheWarming.maxIdleWindowMinutes` (default `15`, hard max
+  `30` min), `behavior.budgetAlertUsd`, consecutive miss-streak auto-disable,
+  and Anthropic `budget_tokens` replayability checks.
+
+## Native CLI harness hosting (`provider.harness`)
+
+Interactive sessions default to `provider.harness = 'native'` (GoodVibes's
+built-in orchestrator), or can host locally installed CLI harnesses using the
+user's own sign-in: `claude-code` (`@anthropic-ai/claude-agent-sdk`), `codex`
+(`codex app-server`), `opencode` (managed loopback `opencode serve` with
+`opencode acp` fallback), `antigravity` (`agy` via ACP), and generic `acp`
+CLIs. Harness adapters never harvest vendor credentials or MITM traffic, expose
+`harnesses.list` and `harnesses.select` on the daemon, and bridge approvals into
+GoodVibes's `PermissionManager` / `ApprovalBroker`.
+
 ## Which model answered (response identity)
 
 A chat response may carry `responseIdentity`, which says what was asked for and

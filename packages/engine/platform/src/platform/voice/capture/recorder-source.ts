@@ -155,12 +155,14 @@ function startRecorderStream(
   let processClosed = false;
   let stopped = false;
   let stopRequested = false;
+  let pendingByte: number | null = null;
   const exited: Array<() => void> = [];
   const child = options.spawn(resolved.command, resolved.args);
 
   const finish = (reason: 'requested' | 'stream-ended' | 'failed', error?: AudioCaptureError): void => {
     if (stopped) return;
     stopped = true;
+    pendingByte = null;
     // Drain shutdown before invoking a possibly reentrant consumer.
     for (const resolve of exited.splice(0)) resolve();
     if (error !== undefined) onStopped(reason, error);
@@ -168,8 +170,24 @@ function startRecorderStream(
   };
 
   child.stdout?.on('data', (chunk: Uint8Array) => {
-    if (stopped || processClosed || stopRequested) return;
-    for (const frame of slicer.push(pcm16ToFloatSamples(chunk))) onFrame(frame);
+    if (stopped || processClosed || stopRequested || chunk.length === 0) return;
+    let bytes: Uint8Array;
+    if (pendingByte !== null) {
+      bytes = new Uint8Array(chunk.length + 1);
+      bytes[0] = pendingByte;
+      bytes.set(chunk, 1);
+      pendingByte = null;
+    } else {
+      bytes = chunk;
+    }
+    let evenLength = bytes.length;
+    if ((evenLength & 1) === 1) {
+      pendingByte = bytes[evenLength - 1]!;
+      evenLength -= 1;
+    }
+    if (evenLength === 0) return;
+    const aligned = evenLength === bytes.length ? bytes : bytes.subarray(0, evenLength);
+    for (const frame of slicer.push(pcm16ToFloatSamples(aligned))) onFrame(frame);
   });
   const appendStderr = (text: string): void => {
     stderrText += text;
@@ -187,6 +205,7 @@ function startRecorderStream(
   child.on('close', (code: number | null, signal: string | null) => {
     if (stopped || processClosed) return;
     processClosed = true;
+    pendingByte = null;
     for (const resolve of exited.splice(0)) resolve();
     if (stopRequested) { finish('requested'); return; }
     appendStderr(decoder.decode());
@@ -209,6 +228,7 @@ function startRecorderStream(
   let stopTask: Promise<void> | undefined;
   const stopRecorder = async (): Promise<void> => {
     stopRequested = true;
+    pendingByte = null;
     if (stopped) return;
     if (processClosed) { finish('requested'); return; }
     try { child.kill('SIGTERM'); } catch { /* Escalation below still has a bounded deadline. */ }

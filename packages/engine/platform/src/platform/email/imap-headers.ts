@@ -55,6 +55,21 @@ interface HeaderField {
 
 /** Defensive bound on a single unfolded header value. */
 const MAX_HEADER_VALUE_CHARS = 2_000;
+/**
+ * Higher unfolding bound for `Authentication-Results` headers, which can
+ * legitimately exceed 2 KB when an MTA records multiple DKIM signatures, ARC
+ * seals, SPF comments, and DMARC policy details. Anything beyond this bound
+ * still sets `complete: false` so `extractAuthenticationResults` fails closed.
+ */
+const MAX_AUTH_RESULTS_HEADER_CHARS = 16_384;
+
+function headerValueLimit(firstLine: string): number {
+  const colon = firstLine.indexOf(':');
+  if (colon > 0 && firstLine.slice(0, colon).trim().toLowerCase() === 'authentication-results') {
+    return MAX_AUTH_RESULTS_HEADER_CHARS;
+  }
+  return MAX_HEADER_VALUE_CHARS;
+}
 
 /**
  * Split a raw header block into ordered, unfolded fields.
@@ -72,7 +87,7 @@ function parseHeaderFields(rawHeaders: string): HeaderField[] {
   const fields: HeaderField[] = [];
   if (typeof rawHeaders !== 'string' || rawHeaders.length === 0) return fields;
 
-  const unfolded: { text: string; complete: boolean }[] = [];
+  const unfolded: { text: string; complete: boolean; limit: number }[] = [];
   for (const line of rawHeaders.split(/\r\n|\n|\r/)) {
     if (line.length === 0) {
       // Leading blank lines are tolerated; a blank line after real headers
@@ -85,12 +100,17 @@ function parseHeaderFields(rawHeaders: string): HeaderField[] {
       const owner = unfolded.length - 1;
       if (owner < 0) continue; // continuation with no owner, malformed, drop
       const previous = unfolded[owner]!;
+      if (!previous.complete) continue;
       const merged = `${previous.text} ${line.trim()}`;
-      unfolded[owner] = { text: merged.slice(0, MAX_HEADER_VALUE_CHARS),
-        complete: previous.complete && merged.length <= MAX_HEADER_VALUE_CHARS };
+      unfolded[owner] = {
+        text: merged.slice(0, previous.limit),
+        complete: merged.length <= previous.limit,
+        limit: previous.limit,
+      };
       continue;
     }
-    unfolded.push({ text: line.slice(0, MAX_HEADER_VALUE_CHARS), complete: line.length <= MAX_HEADER_VALUE_CHARS });
+    const limit = headerValueLimit(line);
+    unfolded.push({ text: line.slice(0, limit), complete: line.length <= limit, limit });
   }
 
   for (const unfoldedField of unfolded) {
@@ -270,6 +290,9 @@ export function extractDeliveryEvidence(rawHeaders: string): DeliveryEvidence[] 
   for (const field of parseHeaderFields(rawHeaders)) {
     const source = DELIVERY_HEADER_NAMES.find((name) => name === field.name);
     if (source === undefined) continue;
+    // Fail closed if the top-most delivery header was truncated rather than
+    // trusting a partial value or falling through to a lower sender-supplied line.
+    if (!field.complete) return [];
     const address = normalizeDeliveryAddress(field.value);
     // The top-most delivery header is the only candidate; if it does not
     // normalize to an address we report no evidence rather than looking lower.
@@ -286,10 +309,14 @@ export function extractDeliveryEvidence(rawHeaders: string): DeliveryEvidence[] 
  * Same reasoning as `extractDeliveryEvidence`: a sender can embed their own
  * copy, and it lands below the receiving server's. Only the first is returned,
  * and a message with none yields an empty list rather than a default verdict.
+ * If the top-most header exceeded the unfolding bound (`!field.complete`), fail
+ * closed (`[]`) so trailing `spf=fail`/`dmarc=fail` clauses can never be clipped
+ * off to promote a spoofed message on an earlier `dkim=pass`.
  */
 export function extractAuthenticationResults(rawHeaders: string): string[] {
   for (const field of parseHeaderFields(rawHeaders)) {
     if (field.name === 'authentication-results') {
+      if (!field.complete) return [];
       return field.value.trim().length > 0 ? [field.value] : [];
     }
   }

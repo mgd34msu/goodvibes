@@ -42,6 +42,7 @@ import {
 } from './renderer/work-board.js';
 import type { SurfaceModal, SurfaceModalHost } from './surface-modal-host.js';
 import { formatUsd } from './format.js';
+import { formatProcessOrigin } from './ps-cli.js';
 
 /** What the board is read from, each time the panel draws or takes a key. */
 export interface WorkBoardListSources {
@@ -260,7 +261,7 @@ export class WorkBoardList {
   private serviceRows(): Array<{ label: string; state: string }> {
     return this.read().nodes
       .filter((node) => node.serves === 'system' && node.state !== 'stalled' && node.state !== 'failed' && node.state !== 'killed' && node.state !== 'interrupted')
-      .map((node) => ({ label: node.label, state: node.state === 'idle' && node.kind !== 'watcher' ? 'idle' : SERVICE_STATE_WORDS[node.state] ?? node.state }));
+      .map((node) => ({ label: node.label, state: node.state === 'idle' && node.kind !== 'watcher' ? 'idle' : (Object.hasOwn(SERVICE_STATE_WORDS, node.state) ? SERVICE_STATE_WORDS[node.state]! : node.state) }));
   }
 
   /** Text typed while filtering. Returns true when it was taken. */
@@ -399,11 +400,20 @@ export function boardAskDetail(row: BoardRow, ask: WorkBoardAsk): PanelDetail {
  */
 export function boardNodeDetail(row: BoardRow, node: Partial<ProcessNode> | undefined): PanelDetail {
   const lines: PanelText[] = [];
-  const fact = (label: string, value: string): void => { lines.push({ text: `${label}  ${value}`, tone: 'muted' }); };
+  const fact = (label: string, value: string, tone: PanelText['tone'] = 'muted'): void => { lines.push({ text: `${label}  ${value}`, tone }); };
   if (node?.model) fact('model', node.model);
   // The row's own time (one clock reading per frame, one rounding) so the row and its detail never disagree.
   const time = row.right || (node?.elapsedMs !== undefined && node.elapsedMs > 0 ? formatBeadTime(node.elapsedMs).replace(/\.\ds$/, 's') : '');
   if (time) fact('time', time);
+  if (node?.origin) {
+    const from = formatProcessOrigin(node.origin);
+    if (from !== '-') {
+      const originTone: PanelText['tone'] = node.origin.alive === false && node.origin.detached !== true ? 'warning' : 'muted';
+      fact('from', from, originTone);
+    }
+  }
+  const project = node?.projectRoot ?? node?.origin?.projectRoot;
+  if (project) fact('project', project);
   if (node?.progress && (node.progress.filesRead > 0 || node.progress.filesChanged > 0)) fact('files', `${node.progress.filesRead} read · ${node.progress.filesChanged} changed`);
   const usage = node?.usage;
   const tokens = usage ? usage.inputTokens + usage.outputTokens + usage.cacheReadTokens + usage.cacheWriteTokens : 0;
@@ -454,7 +464,10 @@ export class WorkBoardModal implements SurfaceModal {
     deps.spawn?.reportTo((message) => { this.say(message, 'faint'); this.list.invalidate(); });
     if (deps.subscribe) this.unsubs.push(deps.subscribe(() => { if (this.closed) return; this.list.invalidate(); deps.requestRender(); }));
     const tickMs = deps.tickMs ?? 1_000;
-    if (tickMs > 0) this.tickTimer = setInterval(() => { this.list.invalidate(); deps.requestRender(); }, tickMs);
+    if (tickMs > 0) {
+      this.tickTimer = setInterval(() => { this.list.invalidate(); deps.requestRender(); }, tickMs);
+      (this.tickTimer as { unref?: (() => void) | undefined }).unref?.();
+    }
   }
 
   onClose(): void {

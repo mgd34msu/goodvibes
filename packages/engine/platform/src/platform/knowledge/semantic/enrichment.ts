@@ -627,9 +627,20 @@ function quoteText(value: string): string {
  * text with an ellipsis; every part of eight or more characters must be found.
  * A fact with no quote, or only short parts, is not decided here.
  */
+function trimQuoteEdges(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && (value[start] === '"' || value[start] === "'" || /\s/.test(value[start]!))) start += 1;
+  while (end > start && (value[end - 1] === '"' || value[end - 1] === "'" || /\s/.test(value[end - 1]!))) end -= 1;
+  return value.slice(start, end);
+}
+
 function quoteFound(evidence: unknown, quotable: string): boolean {
   if (typeof evidence !== 'string') return true;
-  const parts = quoteText(evidence).replace(/^["'\s]+|["'\s]+$/g, '').split(/\s*(?:\.\.\.|\u2026)\s*/).filter((part) => part.length >= 8);
+  const parts = trimQuoteEdges(quoteText(evidence))
+    .split(/\.\.\.|\u2026/)
+    .map((part) => part.trim())
+    .filter((part) => part.length >= 8);
   return parts.length === 0 || parts.every((part) => quotable.includes(part));
 }
 

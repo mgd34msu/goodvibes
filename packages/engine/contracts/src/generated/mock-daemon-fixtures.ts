@@ -8708,6 +8708,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "schemaVersion": 0,
         "sessionId": "sample",
         "origin": "turn",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "ownerPrincipalId": "sample",
         "sessionCreatedForDispatch": false,
         "ask": "sample",
@@ -9976,6 +9989,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
       "schemaVersion": 0,
       "sessionId": "sample",
       "origin": "turn",
+      "clientOrigin": {
+        "host": "sample",
+        "program": "sample",
+        "pid": 0,
+        "startedAt": 0,
+        "processIdentity": "sample",
+        "device": "sample",
+        "principal": "sample",
+        "sessionId": "sample",
+        "projectRoot": "sample",
+        "detached": false,
+        "alive": false
+      },
       "ownerPrincipalId": "sample",
       "sessionCreatedForDispatch": false,
       "ask": "sample",
@@ -11243,6 +11269,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "schemaVersion": 0,
           "sessionId": "sample",
           "origin": "turn",
+          "clientOrigin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
           "ownerPrincipalId": "sample",
           "sessionCreatedForDispatch": false,
           "ask": "sample",
@@ -12543,6 +12582,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "schemaVersion": 0,
         "sessionId": "sample",
         "origin": "turn",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "ownerPrincipalId": "sample",
         "sessionCreatedForDispatch": false,
         "ask": "sample",
@@ -15164,7 +15216,21 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
               "reason": "sample"
             },
             "steerDrillInOnly": false
-          }
+          },
+          "origin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
+          "projectRoot": "sample"
         }
       ]
     }
@@ -15351,6 +15417,52 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "scoredBy": "model"
         }
       }
+    }
+  },
+  "fleet.clean": {
+    "methodId": "fleet.clean",
+    "http": null,
+    "status": 200,
+    "body": {
+      "dryRun": false,
+      "daemonHost": "sample",
+      "daemon": {
+        "host": "sample",
+        "pid": 0,
+        "version": "sample",
+        "startedAt": 0
+      },
+      "inspected": 0,
+      "matched": [
+        {
+          "id": "sample",
+          "kind": "agent",
+          "label": "sample",
+          "state": "thinking",
+          "reason": "orphaned",
+          "detail": "sample",
+          "projectRoot": "sample",
+          "origin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
+          "stopped": false
+        }
+      ],
+      "stopped": 0,
+      "affected": [
+        "sample"
+      ],
+      "skipped": 0
     }
   },
   "fleet.conflicts.list": {
@@ -15550,12 +15662,32 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
               "reason": "sample"
             },
             "steerDrillInOnly": false
-          }
+          },
+          "origin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
+          "projectRoot": "sample"
         }
       ],
       "nextCursor": "sample",
       "hasMore": false,
-      "capturedAt": 0
+      "capturedAt": 0,
+      "daemon": {
+        "host": "sample",
+        "pid": 0,
+        "version": "sample",
+        "startedAt": 0
+      }
     }
   },
   "fleet.observed.steer": {
@@ -15687,11 +15819,31 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
               "reason": "sample"
             },
             "steerDrillInOnly": false
-          }
+          },
+          "origin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
+          "projectRoot": "sample"
         }
       ],
       "truncated": false,
-      "totalCount": 0
+      "totalCount": 0,
+      "daemon": {
+        "host": "sample",
+        "pid": 0,
+        "version": "sample",
+        "startedAt": 0
+      }
     }
   },
   "fleet.steer": {
@@ -29297,6 +29449,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -29353,6 +29518,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -29392,6 +29570,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -29431,6 +29622,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -29486,6 +29690,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -29526,6 +29743,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
           "terminatedReason": "sample",
           "restoredFromDisk": false,
           "originSurface": "sample",
+          "clientOrigin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
           "owners": [
             "sample"
           ],
@@ -29566,6 +29796,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -29609,6 +29852,19 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],

@@ -12,7 +12,9 @@ import {
   buildStatus,
   estimateConfidenceFromAvgLogprob,
   inferFilename,
+  MAX_VOICE_AUDIO_BYTES,
   normalizeBaseUrl,
+  readBoundedResponseBytes,
   readFirstEnv,
   resolveAudioInput,
   trimToUndefined,
@@ -22,8 +24,11 @@ import {
   voiceHttpError,
 } from './shared.js';
 
+import { DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../../utils/bounded-response.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { logger } from '../../utils/logger.js';
+import { encodeSafePathSegment } from '../../utils/path-segment.js';
+import { checkDestination, DestinationRefusedError, type CheckedDestination } from '../../runtime/network/destination.js';
 
 const DEFAULT_ELEVENLABS_STT_MODEL = 'scribe_v2';
 const DEFAULT_ELEVENLABS_REALTIME_MODEL = 'scribe_v2_realtime';
@@ -52,15 +57,6 @@ type ElevenLabsTranscriptionResponse = {
 type ElevenLabsSingleUseTokenResponse = {
   readonly token?: string | undefined;
 };
-
-/**
- * A voice id as one URL path segment. `/`, `?`, `#` and `%` are escaped; `.`
- * and `..` are refused, since a URL resolves them as path steps even escaped.
- */
-function voicePathSegment(voiceId: string): string {
-  if (voiceId === '.' || voiceId === '..') throw new Error(`ElevenLabs voice id '${voiceId}' is not a voice id`);
-  return encodeURIComponent(voiceId);
-}
 
 function normalizeBooleanString(value: unknown): string | undefined {
   return typeof value === 'boolean' ? String(value) : undefined;
@@ -126,10 +122,14 @@ async function* streamResponseAudioChunks(
     readonly mimeType: string;
     readonly format: string;
     readonly metadata: Record<string, unknown>;
+    readonly onDone?: (() => void) | undefined;
   },
 ): AsyncIterable<VoiceAudioChunk> {
   const reader = response.body?.getReader();
-  if (!reader) throw new Error('ElevenLabs streaming synthesis returned no response body');
+  if (!reader) {
+    input.onDone?.();
+    throw new Error('ElevenLabs streaming synthesis returned no response body');
+  }
   let sequence = 0;
   let completed = false;
   try {
@@ -158,6 +158,7 @@ async function* streamResponseAudioChunks(
       }
     }
     reader.releaseLock();
+    input.onDone?.();
   }
 }
 
@@ -248,9 +249,9 @@ export function createElevenLabsProvider(): VoiceProvider {
         headers: { 'xi-api-key': apiKey },
       });
       if (!response.ok) throw await voiceHttpError('ElevenLabs', 'voice list', response);
-      const payload = await response.json() as {
+      const payload = await readBoundedResponseJson<{
         voices?: Array<{ voice_id?: string; name?: string; category?: string; description?: string }> | undefined;
-      };
+      }>(response, DEFAULT_MAX_RESPONSE_BYTES, 'ElevenLabs voice list');
       return (payload.voices ?? [])
         .map((voice) => ({
           id: voice.voice_id?.trim() ?? '',
@@ -267,7 +268,7 @@ export function createElevenLabsProvider(): VoiceProvider {
       if (!apiKey) throw new Error('ElevenLabs API key missing');
       const baseUrl = normalizeBaseUrl(readFirstEnv(baseUrlEnvVars), 'https://api.elevenlabs.io');
       const voiceId = request.voiceId?.trim() || DEFAULT_ELEVENLABS_VOICE;
-      const response = await voiceFetch(`${baseUrl}/v1/text-to-speech/${voicePathSegment(voiceId)}`, {
+      const response = await voiceFetch(`${baseUrl}/v1/text-to-speech/${encodeSafePathSegment(voiceId, 'ElevenLabs voice id')}`, {
         ...signalInit(request.signal),
         method: 'POST',
         headers: {
@@ -289,7 +290,8 @@ export function createElevenLabsProvider(): VoiceProvider {
       });
       if (!response.ok) throw await voiceHttpError('ElevenLabs', 'synthesis', response);
       const mimeType = response.headers.get('content-type')?.trim() || 'audio/mpeg';
-      const dataBase64 = Buffer.from(await response.arrayBuffer()).toString('base64');
+      const audioBytes = await readBoundedResponseBytes(response, MAX_VOICE_AUDIO_BYTES, 'ElevenLabs synthesis audio');
+      const dataBase64 = Buffer.from(audioBytes).toString('base64');
       return {
         providerId: 'elevenlabs',
         audio: {
@@ -311,7 +313,7 @@ export function createElevenLabsProvider(): VoiceProvider {
       const outputFormat = resolveElevenLabsOutputFormat(request.format);
       const mimeType = mimeTypeForElevenLabsOutputFormat(outputFormat);
       const format = artifactFormatForElevenLabsOutputFormat(outputFormat);
-      const url = new URL(`${baseUrl}/v1/text-to-speech/${voicePathSegment(voiceId)}/stream`);
+      const url = new URL(`${baseUrl}/v1/text-to-speech/${encodeSafePathSegment(voiceId, 'ElevenLabs voice id')}/stream`);
       url.searchParams.set('output_format', outputFormat);
       if (metadata?.['enableLogging'] === false) {
         url.searchParams.set('enable_logging', 'false');
@@ -329,7 +331,7 @@ export function createElevenLabsProvider(): VoiceProvider {
         },
         ...(languageCode ? { language_code: languageCode } : {}),
       };
-      const response = await voiceStreamFetch(url, {
+      const { response, release } = await voiceStreamFetch(url, {
         method: 'POST',
         headers: {
           'xi-api-key': apiKey,
@@ -338,7 +340,13 @@ export function createElevenLabsProvider(): VoiceProvider {
         },
         body: JSON.stringify(body),
       }, request.signal);
-      if (!response.ok) throw await voiceHttpError('ElevenLabs', 'streaming synthesis', response);
+      if (!response.ok) {
+        try {
+          throw await voiceHttpError('ElevenLabs', 'streaming synthesis', response);
+        } finally {
+          release();
+        }
+      }
       const resultMetadata = {
         baseUrl,
         voiceId,
@@ -353,6 +361,7 @@ export function createElevenLabsProvider(): VoiceProvider {
           mimeType,
           format,
           metadata: resultMetadata,
+          onDone: release,
         }),
         metadata: resultMetadata,
       };
@@ -372,7 +381,16 @@ export function createElevenLabsProvider(): VoiceProvider {
       const uri = trimToUndefined(request.audio.uri);
       const canUseSourceUrl = !request.audio.dataBase64 && uri && /^https?:\/\//i.test(uri);
       if (canUseSourceUrl) {
-        form.append('source_url', uri);
+        let checked: CheckedDestination;
+        try {
+          checked = await checkDestination(uri, 'voice-audio', request.signal ? { signal: request.signal } : {});
+        } catch (error) {
+          if (error instanceof DestinationRefusedError) {
+            throw new Error(`Voice audio uri was not fetched: ${error.message.replace(/^Request blocked: /, '')}. ${error.next} Or send the audio as dataBase64.`);
+          }
+          throw error;
+        }
+        form.append('source_url', checked.url.href);
       } else {
         const { buffer, mimeType } = await resolveAudioInput(request.audio, request.signal);
         form.append(
@@ -455,7 +473,7 @@ export function createElevenLabsProvider(): VoiceProvider {
         body: form,
       });
       if (!response.ok) throw await voiceHttpError('ElevenLabs', 'transcription', response);
-      const payload = await response.json() as ElevenLabsTranscriptionResponse;
+      const payload = await readBoundedResponseJson<ElevenLabsTranscriptionResponse>(response, DEFAULT_MAX_RESPONSE_BYTES, 'ElevenLabs transcription');
       const parsed = parseElevenLabsTranscript(payload);
       return {
         providerId: 'elevenlabs',
@@ -476,7 +494,7 @@ export function createElevenLabsProvider(): VoiceProvider {
       const baseUrl = normalizeBaseUrl(readFirstEnv(baseUrlEnvVars), 'https://api.elevenlabs.io');
       const metadata = asRecord(request.metadata);
       const model = request.modelId?.trim() || DEFAULT_ELEVENLABS_REALTIME_MODEL;
-      const websocketBase = baseUrl.replace(/^http/i, 'ws').replace(/\/+$/, '');
+      const websocketBase = baseUrl.replace(/^http/i, 'ws').replace(/(?<!\/)\/+$/, '');
       const websocketUrl = new URL(`${websocketBase}/v1/speech-to-text/realtime`);
       websocketUrl.searchParams.set('model_id', model);
       if (metadata?.['includeTimestamps'] !== undefined) {
@@ -542,7 +560,7 @@ export function createElevenLabsProvider(): VoiceProvider {
       if (!tokenResponse.ok) {
         throw await voiceHttpError('ElevenLabs', 'realtime token', tokenResponse);
       }
-      const tokenPayload = await tokenResponse.json() as ElevenLabsSingleUseTokenResponse;
+      const tokenPayload = await readBoundedResponseJson<ElevenLabsSingleUseTokenResponse>(tokenResponse, DEFAULT_MAX_RESPONSE_BYTES, 'ElevenLabs token');
       const token = trimToUndefined(tokenPayload.token);
       if (!token) throw new Error('ElevenLabs realtime token response missing token');
       websocketUrl.searchParams.set('token', token);

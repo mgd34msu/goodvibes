@@ -100,13 +100,30 @@ async function answersWithin(answers: () => Promise<boolean>, withinMs: number):
 }
 
 export async function runSupportBundleCli(input: SupportBundleCliInput): Promise<number> {
-  const [sub = 'inspect', ...rest] = input.args;
   const base = `${input.binary} ${input.command}`;
   const usage = (line: string): number => {
     if (input.json) input.stdout(JSON.stringify({ ok: false, code: 'PARSE_ERROR', error: `Usage: ${line}` }));
     else input.stderr(`Usage: ${line}`);
     return 2;
   };
+  const ddIndex = input.args.indexOf('--');
+  const optionTokens = ddIndex >= 0 ? input.args.slice(0, ddIndex) : input.args;
+  const literalTokens = ddIndex >= 0 ? input.args.slice(ddIndex + 1) : [];
+  const subIndex = optionTokens.findIndex((token) => !token.startsWith('-'));
+  if (subIndex < 0 && (optionTokens.length > 0 || literalTokens.length > 0)) {
+    return usage(`${base} export [path]|inspect <path>|import <path> [--include-security] [--yes]`);
+  }
+  const sub = subIndex >= 0 ? optionTokens[subIndex]! : 'inspect';
+  const restOptionTokens = subIndex >= 0
+    ? [...optionTokens.slice(0, subIndex), ...optionTokens.slice(subIndex + 1)]
+    : [];
+  const flags: string[] = [];
+  const preLiteralPositionals: string[] = [];
+  for (const token of restOptionTokens) {
+    if (token.startsWith('-') && token !== '-') flags.push(token);
+    else preLiteralPositionals.push(token);
+  }
+  const positionals = [...preLiteralPositionals, ...literalTokens];
   const invoke = daemonStartingInvoke(input.invoke, input);
   const run = (id: string, inputs: Record<string, string>, out: (text: string) => void = input.stdout): Promise<number> => runCapabilityCli({
     program: input.binary, verb: 'do', json: input.json, invoke, workingDirectory: input.workingDirectory, caller: input.caller, said: base,
@@ -114,29 +131,36 @@ export async function runSupportBundleCli(input: SupportBundleCliInput): Promise
     stdout: out, stderr: input.stderr,
   });
   if (sub === 'inspect') {
-    const path = rest[0];
-    if (!path) return usage(`${base} inspect <path>`);
-    return run('bundle.inspect', { path });
+    if (flags.length > 0 || positionals.length !== 1) return usage(`${base} inspect <path>`);
+    return run('bundle.inspect', { path: positionals[0]! });
   }
   if (sub === 'export') {
+    if (flags.length > 0 || positionals.length > 1) return usage(`${base} export [path]`);
+    const exportPath = positionals[0];
     // The command typed is the request: a file already at that place is replaced, as this command always did (asked
     // for only when one is there, so a first export does not say it replaced something).
-    const target = resolve(input.workingDirectory, rest[0] ?? (input.caller === 'agent' ? 'goodvibes-agent-bundle.json' : 'goodvibes-bundle.json'));
-    return run('bundle.export', { ...(rest[0] ? { path: rest[0] } : {}), ...(existsSync(target) ? { existing: 'replace' } : {}) });
+    const target = resolve(input.workingDirectory, exportPath ?? (input.caller === 'agent' ? 'goodvibes-agent-bundle.json' : 'goodvibes-bundle.json'));
+    return run('bundle.export', { ...(exportPath ? { path: exportPath } : {}), ...(existsSync(target) ? { existing: 'replace' } : {}) });
   }
   if (sub === 'import') {
-    const apply = input.yes || rest.includes('--yes');
-    const includeSecurity = rest.includes('--include-security');
-    const path = rest.find((token) => token !== '--yes' && token !== '--include-security');
-    if (!path) return usage(`${base} import <path> [--include-security] [--yes]`);
+    const unknownFlag = flags.find((flag) => flag !== '--yes' && flag !== '--include-security');
+    if (unknownFlag !== undefined || positionals.length !== 1) {
+      return usage(`${base} import <path> [--include-security] [--yes]`);
+    }
+    const apply = input.yes || flags.includes('--yes');
+    const includeSecurity = flags.includes('--include-security');
+    const path = positionals[0]!;
     if (apply) return run('bundle.import', { path, security: includeSecurity ? 'yes' : 'no' });
     // Without --yes: what loading would change, and nothing changed.
-    const again = `${base} import ${path}${includeSecurity ? ' --include-security' : ''} --yes`;
+    const again = path.startsWith('-')
+      ? `${base} import${includeSecurity ? ' --include-security' : ''} --yes -- ${path}`
+      : `${base} import ${path}${includeSecurity ? ' --include-security' : ''} --yes`;
     let printed = '';
     const code = await run('bundle.inspect', { path }, (text) => { printed += text; });
-    if (code !== 0) { input.stdout(printed); return code; }
+    if (code !== 0) { if (printed) input.stdout(printed); return code; }
     if (input.json) {
-      const parsed = JSON.parse(printed) as Record<string, unknown>;
+      const raw: unknown = JSON.parse(printed);
+      const parsed = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
       input.stdout(JSON.stringify({ ...parsed, ok: false, code: 'CONFIRMATION_REQUIRED', fix: `Load it: ${again}` }));
     } else {
       input.stdout(`${printed}\nNothing was loaded. To load it: ${again}`);

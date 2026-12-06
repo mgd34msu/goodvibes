@@ -21,6 +21,7 @@ import { adoptedDaemonScheme, DAEMON_SOURCE_FIELD_ID, getDaemonSource } from './
 import { applyFeatureUnitOperations, dropUnchangedConfigOperations } from './onboarding-feature-units.ts';
 import { adoptedDaemonUrl, buildGoodVibesSecretKey, buildGoodVibesSecretRef, isSecretReferenceValue } from './onboarding-wizard-helpers.ts';
 import { deriveProviderKeyCaptureTargets, providerKeyFieldId } from '../../runtime/onboarding/provider-key-capture.ts';
+import { defaultOnboardingPermissionMode } from './onboarding-wizard-steps.ts';
 import type { OnboardingWizardControllerLike } from './onboarding-wizard-types.ts';
 
 export function buildOnboardingApplyRequest(controller: OnboardingWizardControllerLike): OnboardingApplyRequest {
@@ -112,7 +113,7 @@ export function buildOnboardingApplyRequest(controller: OnboardingWizardControll
     // carries the enablement, no separate gating write exists.
     if (shows('experience.hitl')) setConfig('behavior.hitlMode', controller.getStringFieldValue('experience.hitl', controller.runtimeSnapshot?.runtimeDefaults.behavior.hitlMode ?? 'balanced'));
     if (shows('experience.guidance')) setConfig('behavior.guidanceMode', controller.getStringFieldValue('experience.guidance', controller.runtimeSnapshot?.runtimeDefaults.behavior.guidanceMode ?? 'minimal'));
-    if (shows('experience.permissions')) setConfig('permissions.mode', normalizePermissionMode(controller.getStringFieldValue('experience.permissions', controller.runtimeSnapshot?.runtimeDefaults.permissionsMode ?? 'jev-decides')));
+    if (shows('experience.permissions')) setConfig('permissions.mode', normalizePermissionMode(controller.getStringFieldValue('experience.permissions', defaultOnboardingPermissionMode(controller))));
     if (shows('external-services.secret-policy')) setConfig('storage.secretPolicy', controller.getStringFieldValue('external-services.secret-policy', controller.runtimeSnapshot?.runtimeDefaults.secretStoragePolicy ?? 'preferred_secure'));
 
     // Provider-agnostic key capture: store each entered key under the provider's

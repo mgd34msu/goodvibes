@@ -1,7 +1,7 @@
 /**
  * build-whisper-bundle.ts, reproducibly build the goodvibes whisper.cpp
  * engine bundle whose pin lives in
- * engine/src/platform/voice/provisioning/manifest.ts (WHISPER_ENGINES).
+ * packages/engine/platform/src/platform/voice/provisioning/manifest.ts (WHISPER_ENGINES).
  *
  * whisper.cpp publishes no official prebuilt binaries, so goodvibes builds
  * them: pinned source tag, static ggml (BUILD_SHARED_LIBS=OFF), portable
@@ -9,7 +9,7 @@
  * goodvibes-whisper-cpp-<version>-<platform>.tar.gz containing
  * `whisper/whisper-cli`.
  *
- * Usage:  bun scripts/build-whisper-bundle.ts [--version 1.8.2] [--out DIR] [--tag voice-runtimes-v1] [--source-sha256 HEX]
+ * Usage:  bun packages/engine/scripts/build-whisper-bundle.ts [--version 1.8.2] [--out DIR] [--tag voice-runtimes-v1] [--source-sha256 HEX]
  *
  * Hosting convention: ALL voice engine assets live at ONE append-only GitHub
  * release tag (default `voice-runtimes-v1`), each with a `<asset>.sha256`
@@ -80,12 +80,31 @@ const tag = arg('tag', 'voice-runtimes-v1');
 const releaseRepo = arg('repo', new URL(DAEMON_RELEASES_LATEST_URL).pathname.split('/').slice(1, 3).join('/'));
 const platform = platformKey();
 
-for (const tool of ['cmake', 'tar', 'curl', 'gzip']) {
+function isGnuTar(bin: string): boolean {
+  const probe = Bun.spawnSync([bin, '--version'], { stdout: 'pipe', stderr: 'pipe' });
+  if (probe.exitCode !== 0) return false;
+  return probe.stdout.toString().includes('GNU tar') || probe.stderr.toString().includes('GNU tar');
+}
+
+function resolveGnuTar(): string {
+  const candidates = process.platform === 'darwin' ? ['gtar', 'tar'] : ['tar', 'gtar'];
+  for (const candidate of candidates) {
+    if (Bun.which(candidate) && isGnuTar(candidate)) return candidate;
+  }
+  const hint = process.platform === 'darwin'
+    ? ' Install GNU tar on macOS with `brew install gnu-tar` (provides `gtar`).'
+    : ' Install GNU tar (which supports --sort=name, --mtime, --owner, --group, --numeric-owner).';
+  console.error(`[build-whisper-bundle] GNU tar is required for reproducible archives, but none was found on PATH.${hint}`);
+  process.exit(1);
+}
+
+for (const tool of ['cmake', 'curl', 'gzip']) {
   if (!Bun.which(tool)) {
     console.error(`[build-whisper-bundle] '${tool}' is required but not on PATH.`);
     process.exit(1);
   }
 }
+const gnuTar = resolveGnuTar();
 
 // Not a test (no `afterAll`, not part of the automated suite, this runs
 // standalone in the voice-runtime build workflow), but its own `mkdtempSync`
@@ -93,7 +112,7 @@ for (const tool of ['cmake', 'tar', 'curl', 'gzip']) {
 // on a signal kill (a CI job timeout, someone Ctrl-C'ing a stuck cmake build),
 // so a previous run's directory is orphaned under the real `os.tmpdir()`
 // forever. Sweep stale ones from a prior killed run before creating this
-// run's own, same mechanism as scripts/test.ts (age-gated, prefix-scoped,
+// run's own, same mechanism as packages/engine/scripts/test.ts (age-gated, prefix-scoped,
 // never touches a run still actually in flight). Four hours is generous: a
 // whisper.cpp build from source is normally minutes, but this threshold only
 // needs to exceed the slowest realistic build, not the typical one.
@@ -106,7 +125,7 @@ try {
   // -f makes an HTTP error (a mistyped --version) fail here instead of saving an error page for tar to choke on.
   await run(['curl', '-fsSL', '-o', srcTar, `https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v${version}.tar.gz`]);
   verifySourceArchive(srcTar, `whisper.cpp v${version}`, arg('source-sha256', SOURCE_SHA256[version] ?? ''));
-  await run(['tar', '-xzf', srcTar, '-C', work]);
+  await run([gnuTar, '-xzf', srcTar, '-C', work]);
   const srcDir = join(work, `whisper.cpp-${version}`);
   if (!existsSync(srcDir)) throw new Error(`source directory missing after extract: ${srcDir}`);
 
@@ -139,7 +158,7 @@ try {
   // un-followable. Normalize entry order, mtimes, and ownership in tar, then
   // gzip with -n (no name/timestamp), a clean rebuild of identical bytes now
   // reproduces the exact same archive sha256.
-  await run(['tar', '--sort=name', '--mtime=@0', '--owner=0', '--group=0', '--numeric-owner',
+  await run([gnuTar, '--sort=name', '--mtime=@0', '--owner=0', '--group=0', '--numeric-owner',
     '-cf', tarPath, '-C', join(work, 'stage'), 'whisper']);
   await run(['gzip', '-n', '-f', tarPath]); // writes tarPath + '.gz' === bundlePath
 

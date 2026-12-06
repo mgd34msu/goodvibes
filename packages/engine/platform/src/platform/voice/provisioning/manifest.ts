@@ -126,7 +126,7 @@ export function formatUnsupportedVoicePlatformReason(
     return `Managed piper TTS provisioning is not supported on "${label}". Supported managed piper targets: ${supported}. To use local TTS on this host, install piper manually and configure voice.local.ttsEngine, voice.local.ttsBinary, and voice.local.ttsModelPath (voice.local.*).`;
   }
   const supported = SUPPORTED_WHISPER_VOICE_PLATFORMS.join(', ');
-  return `Managed whisper.cpp STT provisioning is not supported on "${label}". Supported managed whisper.cpp targets: ${supported} (pinned arm64 bundles are not yet published). To use local STT on this host, install whisper.cpp manually and configure voice.local.whisperPath / voice.local.whisperModelPath (voice.local.sttEngine, voice.local.sttBinary, voice.local.sttModelPath).`;
+  return `Managed whisper.cpp STT provisioning is not supported on "${label}". Supported managed whisper.cpp targets: ${supported} (pinned arm64 bundles are not yet published). To use local STT on this host, install whisper.cpp manually and configure voice.local.sttEngine, voice.local.sttBinary, and voice.local.sttModelPath (voice.local.*).`;
 }
 
 /** The piper engine archive for a platform (tarball with binary + libs + espeak-ng-data). */

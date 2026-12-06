@@ -23,13 +23,13 @@ const PREFIX_DAEMON_TO_CLIENT = new Uint8Array([0x64, 0x32, 0x63, 0x00]); // "d2
 // Guard against counter exhaustion far below the 2^64 ceiling. In practice a
 // channel is torn down long before this; hitting it is a hard error, never a
 // silent wrap (which would reuse a nonce).
-const MAX_COUNTER = 0xffff_ffff_ffff_ff00;
+const MAX_COUNTER = 0xffff_ffff_ffff_ff00n;
 
-function nonceFor(prefix: Uint8Array<ArrayBuffer>, counter: number): Uint8Array<ArrayBuffer> {
+function nonceFor(prefix: Uint8Array<ArrayBuffer>, counter: bigint): Uint8Array<ArrayBuffer> {
   const nonce = new Uint8Array(RELAY_NONCE_BYTES);
   nonce.set(prefix, 0);
   const view = new DataView(nonce.buffer);
-  view.setBigUint64(DIRECTION_PREFIX_BYTES, BigInt(counter), false);
+  view.setBigUint64(DIRECTION_PREFIX_BYTES, counter, false);
   return nonce;
 }
 
@@ -44,8 +44,8 @@ export class RelaySecureChannel {
   private readonly sendPrefix: Uint8Array<ArrayBuffer>;
   private readonly recvPrefix: Uint8Array<ArrayBuffer>;
   private readonly aad: Uint8Array<ArrayBuffer>;
-  private sendCounter = 0;
-  private lastRecvCounter = -1;
+  private sendCounter = 0n;
+  private lastRecvCounter = -1n;
 
   constructor(keys: RelayHandshakeKeys, role: 'client' | 'daemon') {
     if (role === 'client') {
@@ -73,11 +73,11 @@ export class RelaySecureChannel {
       });
     }
     const counter = this.sendCounter;
-    this.sendCounter += 1;
+    this.sendCounter += 1n;
     const nonce = nonceFor(this.sendPrefix, counter);
     const ciphertext = await aeadSeal(this.sendKey, nonce, plaintext, this.aad);
     const frame = new Uint8Array(COUNTER_BYTES + ciphertext.length);
-    new DataView(frame.buffer).setBigUint64(0, BigInt(counter), false);
+    new DataView(frame.buffer).setBigUint64(0, counter, false);
     frame.set(ciphertext, COUNTER_BYTES);
     return frame;
   }
@@ -87,7 +87,7 @@ export class RelaySecureChannel {
     if (frame.length <= COUNTER_BYTES) {
       throw new GoodVibesError('Truncated relay channel frame.', { category: 'protocol', source: 'transport', recoverable: false });
     }
-    const counter = Number(new DataView(frame.buffer, frame.byteOffset, COUNTER_BYTES).getBigUint64(0, false));
+    const counter = new DataView(frame.buffer, frame.byteOffset, COUNTER_BYTES).getBigUint64(0, false);
     if (counter <= this.lastRecvCounter) {
       throw new GoodVibesError('Relay channel frame replay or reorder detected.', {
         category: 'protocol',

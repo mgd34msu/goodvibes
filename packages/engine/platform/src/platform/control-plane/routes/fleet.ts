@@ -23,15 +23,18 @@
  * below attaches the handler at RuntimeServices construction time
  * (../../runtime/services.ts, right after `processRegistry` exists).
  */
+import { hostname } from 'node:os';
 import type { GatewayMethodCatalog } from '../method-catalog.js';
 import type { GatewayMethodHandler } from '../method-catalog-shared.js';
 import type {
+  FleetDaemonInfo,
   FleetQueryFilter,
   ProcessKind,
   ProcessNode,
   ProcessRegistry,
   ProcessState,
 } from '../../runtime/fleet/types.js';
+import { isDetachedSurviveHostedSession, withEvaluatedOriginAlive } from '../origin-liveness.js';
 import type { FleetArchiveView } from '../../runtime/fleet/archive.js';
 import { FLEET_NODE_KINDS, FLEET_NODE_STATES } from '../../../events/fleet.js';
 import { contractRawForWire } from '../../runtime/fleet/contract-wire.js';
@@ -117,8 +120,48 @@ export type FleetQueryOnlyRegistry = Pick<ProcessRegistry, 'query'>;
 const CONTRACT_RAW_KINDS: ReadonlySet<ProcessKind> = new Set<ProcessKind>(['contract', 'contract-group', 'contract-unit']);
 const AGENT_WIRE_RAW_KEYS = ['contractRole', 'contractId', 'contractUnitId', 'template'] as const;
 
-function toWireNode(node: ProcessNode): ProcessNode {
-  const { raw, ...wire } = node;
+function isSurvivePolicyHostedNode(
+  node: ProcessNode,
+  isDetachedSurviveSession?: (sessionId: string) => boolean,
+): boolean {
+  if (isDetachedSurviveSession) {
+    const refSessionId = node.sessionRef?.sessionId;
+    const originSessionId = node.origin?.sessionId;
+    if (refSessionId !== undefined && isDetachedSurviveSession(refSessionId)) return true;
+    if (originSessionId !== undefined && originSessionId !== refSessionId && isDetachedSurviveSession(originSessionId)) {
+      return true;
+    }
+  }
+  const raw = node.raw;
+  if (typeof raw === 'object' && raw !== null && (raw as { readonly effectiveDetachPolicy?: unknown }).effectiveDetachPolicy === 'survive') {
+    return true;
+  }
+  return false;
+}
+
+function toWireNode(
+  node: ProcessNode,
+  daemonHost?: string,
+  originCache?: Map<string, boolean | undefined>,
+  isDetachedSurviveSession?: (sessionId: string) => boolean,
+): ProcessNode {
+  const { raw, ...base } = node;
+  let evaluatedOrigin = daemonHost && base.origin
+    ? withEvaluatedOriginAlive(base.origin, daemonHost, originCache)
+    : base.origin;
+  if (isSurvivePolicyHostedNode(node, isDetachedSurviveSession)) {
+    if (evaluatedOrigin) {
+      if (evaluatedOrigin.detached !== true) {
+        evaluatedOrigin = { ...evaluatedOrigin, detached: true as const };
+      }
+    } else {
+      evaluatedOrigin = {
+        detached: true as const,
+        ...(base.sessionRef?.sessionId ? { sessionId: base.sessionRef.sessionId } : {}),
+      };
+    }
+  }
+  const wire = evaluatedOrigin !== base.origin ? { ...base, ...(evaluatedOrigin ? { origin: evaluatedOrigin } : {}) } : base;
   if (CONTRACT_RAW_KINDS.has(node.kind) && raw !== undefined) {
     const wireRaw = contractRawForWire(node);
     return wireRaw === undefined ? wire : { ...wire, raw: wireRaw };
@@ -140,7 +183,7 @@ function toWireNode(node: ProcessNode): ProcessNode {
  * made: an agent as its task, a schedule and a trigger as themselves. Every other node (a contract, a watcher, a
  * background process, an outside agent, the code index) holds no project the daemon can tell apart: the owner's only.
  */
-function reachableNodes(nodes: readonly ProcessNode[]): readonly ProcessNode[] {
+export function reachableNodes(nodes: readonly ProcessNode[]): readonly ProcessNode[] {
   const reach = currentRecordReach();
   if (!reach) return nodes;
   return nodes.filter((node) => node.kind === 'agent' ? reach('task', node.id)
@@ -149,25 +192,37 @@ function reachableNodes(nodes: readonly ProcessNode[]): readonly ProcessNode[] {
         : false);
 }
 
-export function createFleetSnapshotHandler(registry: FleetQueryOnlyRegistry): GatewayMethodHandler {
+export function createFleetSnapshotHandler(
+  registry: FleetQueryOnlyRegistry,
+  daemonInfo?: () => FleetDaemonInfo,
+  isDetachedSurviveSession?: (sessionId: string) => boolean,
+): GatewayMethodHandler {
   return (invocation) => {
     const filter = readFleetQueryFilter(readInvocationParams(invocation));
     const queried = registry.query(filter);
     const snapshot = { ...queried, nodes: reachableNodes(queried.nodes) };
+    const daemon = daemonInfo?.();
+    const daemonHost = daemon?.host ?? hostname();
+    const originCache = new Map<string, boolean | undefined>();
     const truncated = snapshot.nodes.length > FLEET_SNAPSHOT_NODE_CAP;
     const nodes = (truncated
       ? snapshot.nodes.slice(0, FLEET_SNAPSHOT_NODE_CAP)
-      : snapshot.nodes).map(toWireNode);
+      : snapshot.nodes).map((node) => toWireNode(node, daemonHost, originCache, isDetachedSurviveSession));
     return {
       capturedAt: snapshot.capturedAt,
       nodes,
       truncated,
       totalCount: snapshot.nodes.length,
+      ...(daemon !== undefined ? { daemon } : {}),
     };
   };
 }
 
-export function createFleetListHandler(registry: FleetQueryOnlyRegistry): GatewayMethodHandler {
+export function createFleetListHandler(
+  registry: FleetQueryOnlyRegistry,
+  daemonInfo?: () => FleetDaemonInfo,
+  isDetachedSurviveSession?: (sessionId: string) => boolean,
+): GatewayMethodHandler {
   return (invocation) => {
     const params = readInvocationParams(invocation);
     const filter = readFleetQueryFilter(params);
@@ -200,11 +255,15 @@ export function createFleetListHandler(registry: FleetQueryOnlyRegistry): Gatewa
     if ('error' in page) {
       throw new GatewayVerbError(page.error, 'INVALID_CURSOR', 400);
     }
+    const daemon = daemonInfo?.();
+    const daemonHost = daemon?.host ?? hostname();
+    const originCache = new Map<string, boolean | undefined>();
     return {
-      items: page.items.map(toWireNode),
+      items: page.items.map((node) => toWireNode(node, daemonHost, originCache, isDetachedSurviveSession)),
       nextCursor: page.nextCursor,
       hasMore: page.hasMore,
       capturedAt: snapshot.capturedAt,
+      ...(daemon !== undefined ? { daemon } : {}),
     };
   };
 }
@@ -365,13 +424,66 @@ export function createFleetUnarchiveHandler(registry: FleetArchiveCapableRegistr
 }
 
 export function createFleetArchiveFinishedHandler(registry: FleetArchiveCapableRegistry): GatewayMethodHandler {
-  return () => ({ archivedCount: requireArchive(registry, 'archiveFinished')() });
+  return (invocation) => {
+    const archiveFinished = requireArchive(registry, 'archiveFinished');
+    const reach = currentRecordReach();
+    const isRestrictedNonAdmin = invocation.context.admin === false;
+    if (!reach && !isRestrictedNonAdmin) {
+      return { archivedCount: archiveFinished() };
+    }
+    const archive = requireArchive(registry, 'archive');
+    const nodes = registry.query().nodes;
+    const callerPrincipal = invocation.context.principalId?.trim() || undefined;
+    const allowedIds = new Set(
+      reachableNodes(nodes)
+        .filter((node) => !isRestrictedNonAdmin || (callerPrincipal !== undefined && node.origin?.principal === callerPrincipal))
+        .map((node) => node.id),
+    );
+    const present = new Set(nodes.map((node) => node.id));
+    const childrenByParent = new Map<string, ProcessNode[]>();
+    for (const node of nodes) {
+      if (!node.parentId) continue;
+      const siblings = childrenByParent.get(node.parentId);
+      if (siblings) siblings.push(node);
+      else childrenByParent.set(node.parentId, [node]);
+    }
+    const subtreeAllAllowed = (rootId: string): boolean => {
+      const stack = [rootId];
+      const seen = new Set<string>();
+      while (stack.length > 0) {
+        const id = stack.pop()!;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        if (!allowedIds.has(id)) return false;
+        for (const child of childrenByParent.get(id) ?? []) stack.push(child.id);
+      }
+      return true;
+    };
+    let archivedCount = 0;
+    for (const node of nodes) {
+      const isRoot = node.parentId === undefined || !present.has(node.parentId);
+      if (!isRoot || !subtreeAllAllowed(node.id)) continue;
+      const result = archive(node.id);
+      if (result.archived) archivedCount += result.count;
+    }
+    return { archivedCount };
+  };
 }
 
-export function createFleetArchivedListHandler(registry: FleetArchiveCapableRegistry): GatewayMethodHandler {
+export function createFleetArchivedListHandler(
+  registry: FleetArchiveCapableRegistry,
+  daemonInfo?: () => FleetDaemonInfo,
+  isDetachedSurviveSession?: (sessionId: string) => boolean,
+): GatewayMethodHandler {
   return () => {
     const snapshot = requireArchive(registry, 'listArchived')();
-    return { capturedAt: snapshot.capturedAt, nodes: snapshot.nodes.map(toWireNode) };
+    const daemon = daemonInfo?.();
+    const daemonHost = daemon?.host ?? hostname();
+    const originCache = new Map<string, boolean | undefined>();
+    return {
+      capturedAt: snapshot.capturedAt,
+      nodes: reachableNodes(snapshot.nodes).map((node) => toWireNode(node, daemonHost, originCache, isDetachedSurviveSession)),
+    };
   };
 }
 
@@ -404,8 +516,24 @@ function attemptGatewayError(error: unknown): never {
   throw error;
 }
 
+/** Contracts and workstream worktrees hold no project isolation filter for non-owner/reach-restricted callers. */
+function isUnrestrictedFleetCaller(invocation: Parameters<GatewayMethodHandler>[0]): boolean {
+  return currentRecordReach() === undefined && invocation.context.admin !== false;
+}
+
+function requireUnrestrictedFleetCaller(invocation: Parameters<GatewayMethodHandler>[0]): void {
+  if (!isUnrestrictedFleetCaller(invocation)) {
+    throw new GatewayVerbError(
+      'Contract workstreams and worktree controls are only reachable by the daemon owner.',
+      'RECORD_NOT_YOURS',
+      403,
+    );
+  }
+}
+
 export function createFleetAttemptsListHandler(controller: FleetAttemptsController): GatewayMethodHandler {
   return async (invocation) => {
+    if (!isUnrestrictedFleetCaller(invocation)) return { groups: [] };
     const params = readInvocationParams(invocation);
     const workstreamId = typeof params.workstreamId === 'string' && params.workstreamId.length > 0 ? params.workstreamId : undefined;
     return { groups: await controller.listHeldMergeGroups(workstreamId) };
@@ -414,6 +542,7 @@ export function createFleetAttemptsListHandler(controller: FleetAttemptsControll
 
 export function createFleetAttemptsPickHandler(controller: FleetAttemptsController): GatewayMethodHandler {
   return async (invocation) => {
+    requireUnrestrictedFleetCaller(invocation);
     const params = readInvocationParams(invocation);
     const groupId = typeof params.groupId === 'string' ? params.groupId.trim() : '';
     const winnerItemId = typeof params.winnerItemId === 'string' ? params.winnerItemId.trim() : '';
@@ -515,6 +644,7 @@ function collectConflicts(deps: FleetConflictsDeps, workstreamId?: string): Arra
 
 export function createFleetConflictsListHandler(deps: FleetConflictsDeps): GatewayMethodHandler {
   return async (invocation) => {
+    if (!isUnrestrictedFleetCaller(invocation)) return { conflicts: [] };
     const params = readInvocationParams(invocation);
     const workstreamId = typeof params.workstreamId === 'string' && params.workstreamId.length > 0 ? params.workstreamId : undefined;
     return { conflicts: collectConflicts(deps, workstreamId) };
@@ -526,6 +656,7 @@ export function createFleetConflictsResolveHandler(deps: FleetConflictsDeps): Ga
   // cannot start a second agent in the same worktree before the first is stamped.
   const inFlight = deps.resolutionClaims ?? new Set<string>();
   return async (invocation) => {
+    requireUnrestrictedFleetCaller(invocation);
     const params = readInvocationParams(invocation);
     const itemId = typeof params.itemId === 'string' ? params.itemId.trim() : '';
     if (!itemId) throw new GatewayVerbError('itemId is required', 'INVALID_ARGUMENT', 400, 'itemId');
@@ -594,6 +725,7 @@ export function createFleetConflictsRetryHandler(
 ): GatewayMethodHandler {
   const claims = deps.resolutionClaims ?? new Set<string>();
   return async (invocation) => {
+    requireUnrestrictedFleetCaller(invocation);
     const itemId = requireString(readInvocationParams(invocation), 'itemId');
     // The resolver's claim: a session being started for the item (or another retry) owns its tree right now.
     if (claims.has(itemId)) {
@@ -630,6 +762,7 @@ export function createFleetConflictsRetryHandler(
 
 export function createFleetAttemptsJudgeHandler(controller: FleetAttemptsController): GatewayMethodHandler {
   return async (invocation) => {
+    requireUnrestrictedFleetCaller(invocation);
     const params = readInvocationParams(invocation);
     const groupId = typeof params.groupId === 'string' ? params.groupId.trim() : '';
     if (!groupId) throw new GatewayVerbError('groupId is required', 'INVALID_ARGUMENT', 400, 'groupId');
@@ -653,6 +786,7 @@ export function createFleetAttemptsJudgeHandler(controller: FleetAttemptsControl
 /** fleet.graph.get, the surface-facing task graph of one workstream. */
 export function createFleetGraphGetHandler(controller: FleetAttemptsController): GatewayMethodHandler {
   return (invocation) => {
+    requireUnrestrictedFleetCaller(invocation);
     const params = readInvocationParams(invocation);
     const workstreamId = typeof params.workstreamId === 'string' ? params.workstreamId.trim() : '';
     if (!workstreamId) {
@@ -671,15 +805,19 @@ export function registerFleetGatewayMethods(
   registry: FleetArchiveCapableRegistry & FleetSteerCapableRegistry,
   attempts?: FleetAttemptsController,
   steerApprovals?: FleetSteerApprovals,
+  daemonInfo?: () => FleetDaemonInfo,
+  isDetachedSurviveSession?: (sessionId: string) => boolean,
 ): void {
   const attach = (id: string, handler: GatewayMethodHandler): void => { attachHandler(catalog, id, handler); };
-  attach('fleet.snapshot', createFleetSnapshotHandler(registry));
-  attach('fleet.list', createFleetListHandler(registry));
+  const checkDetachedSurviveSession = (sessionId: string): boolean =>
+    isDetachedSurviveSession?.(sessionId) === true || isDetachedSurviveHostedSession(catalog, sessionId);
+  attach('fleet.snapshot', createFleetSnapshotHandler(registry, daemonInfo, checkDetachedSurviveSession));
+  attach('fleet.list', createFleetListHandler(registry, daemonInfo, checkDetachedSurviveSession));
   attach('fleet.observed.steer', createFleetObservedSteerHandler(registry, steerApprovals));
   attach('fleet.archive', createFleetArchiveHandler(registry));
   attach('fleet.unarchive', createFleetUnarchiveHandler(registry));
   attach('fleet.archiveFinished', createFleetArchiveFinishedHandler(registry));
-  attach('fleet.archived.list', createFleetArchivedListHandler(registry));
+  attach('fleet.archived.list', createFleetArchivedListHandler(registry, daemonInfo, checkDetachedSurviveSession));
   // fleet.attempts.* (best-of-N held-merge), registered only when an
   // orchestration engine is wired; absent, the verbs stay cataloged-but-
   // unhandled rather than a facade (graceful degrade, like the archive verbs).

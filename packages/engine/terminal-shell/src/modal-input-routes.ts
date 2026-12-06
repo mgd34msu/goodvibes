@@ -1,5 +1,5 @@
 /** Shared keyboard mechanics over host-owned picker/control ports. */
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from 'node:fs';
 import type { InputToken } from '@goodvibes/engine/platform/platform/core';
 import type { SelectionResult, SelectionAction } from './selection-modal.js';
 import { isTextBackspace } from './delete-key-policy.js';
@@ -308,10 +308,23 @@ export function handleFilePickerToken(state: FilePickerRouteState, token: InputT
                             throw new Error('working directory is unavailable');
                         }
                         const resolvedPath = resolveAndValidatePath(selected, projectRoot);
-                        if (statSync(resolvedPath).size > MAX_IMAGE_ATTACH_BYTES) {
-                            throw new ImageTooLargeError(`image is larger than ${MAX_IMAGE_ATTACH_BYTES} bytes`);
+                        let data: Buffer;
+                        let fd: number | undefined;
+                        try {
+                            fd = openSync(resolvedPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+                            const st = fstatSync(fd);
+                            if (!st.isFile()) {
+                                throw new Error('selected image is not a regular file');
+                            }
+                            if (st.size > MAX_IMAGE_ATTACH_BYTES) {
+                                throw new ImageTooLargeError(`image is larger than ${MAX_IMAGE_ATTACH_BYTES} bytes`);
+                            }
+                            data = readFileSync(fd);
+                        } finally {
+                            if (fd !== undefined) {
+                                try { closeSync(fd); } catch { /* ignore */ }
+                            }
                         }
-                        const data = readFileSync(resolvedPath);
                         const base64 = data.toString('base64');
                         const mediaType = state.mediaTypeFromExt(ext);
                         const filename = selected.split('/').pop() ?? selected;

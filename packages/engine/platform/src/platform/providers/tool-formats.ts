@@ -494,33 +494,66 @@ export function extractTextToolCalls(content: string): {
     return { toolCalls: [], cleanedContent: content };
   }
 
-  // Match both delimiter variants using optional underscores.
-  // The `.*?` lazy match with /s is safe here: backtracking is bounded by
-  // the end delimiter, which appears within kilobytes of the argument-begin
-  // delimiter, the span of a single tool call's JSON args.
+  // Linear O(N) scan over both delimiter variants (with optional underscores).
   // kimi is the known model that emits these delimiter formats.
-  const pattern =
-    /<\|tool_?call_?begin\|>functions\.([^:]+):\d+<\|tool_?call_?argument_?begin\|>(.*?)<\|tool_?call_?end\|>/gs;
+  const beginRe = /<\|tool_?call_?begin\|>/g;
+  const argBeginRe = /<\|tool_?call_?argument_?begin\|>/g;
+  const endRe = /<\|tool_?call_?end\|>/g;
+
+  const nextMatch = (re: RegExp, from: number): { readonly index: number; readonly end: number } | null => {
+    re.lastIndex = from;
+    const m = re.exec(content);
+    return m ? { index: m.index, end: m.index + m[0].length } : null;
+  };
 
   const toolCalls: ToolCall[] = [];
   // Ids must be unique across responses: the ledger and the conversation
   // reducer key records on the call id, and a bare index restarts at 0 every turn.
   const responseTag = crypto.randomUUID().slice(0, 8);
-  // Build cleaned content in a single pass by collecting match spans,
-  // avoiding a second regex execution over the same string.
+  // Build cleaned content in a single pass by collecting match spans.
   const segments: string[] = [];
   let lastEnd = 0;
   let index = 0;
+  let cursor = 0;
+  let cachedArgBegin: { readonly index: number; readonly end: number } | null = null;
+  let cachedEnd: { readonly index: number; readonly end: number } | null = null;
 
-  for (const match of content.matchAll(pattern)) {
-    const matchStart = match.index!;
-    const matchEnd = matchStart + match[0].length;
-    // Collect the text before this match
+  while (cursor < content.length) {
+    const begin = nextMatch(beginRe, cursor);
+    if (!begin) break;
+    const afterBegin = begin.end;
+    if (!content.startsWith('functions.', afterBegin)) {
+      cursor = afterBegin;
+      continue;
+    }
+    const fnStart = afterBegin + 'functions.'.length;
+    if (!cachedArgBegin || cachedArgBegin.index < fnStart) {
+      cachedArgBegin = nextMatch(argBeginRe, fnStart);
+      if (!cachedArgBegin) break;
+    }
+    const followingBegin = nextMatch(beginRe, afterBegin);
+    if (followingBegin && followingBegin.index < cachedArgBegin.index) {
+      cursor = followingBegin.index;
+      continue;
+    }
+    const header = content.slice(fnStart, cachedArgBegin.index);
+    const colonIdx = header.indexOf(':');
+    if (colonIdx <= 0 || !/^\d+$/.test(header.slice(colonIdx + 1))) {
+      cursor = afterBegin;
+      continue;
+    }
+    if (!cachedEnd || cachedEnd.index < cachedArgBegin.end) {
+      cachedEnd = nextMatch(endRe, cachedArgBegin.end);
+      if (!cachedEnd) break;
+    }
+
+    const matchStart = begin.index;
+    const matchEnd = cachedEnd.end;
     segments.push(content.slice(lastEnd, matchStart));
     lastEnd = matchEnd;
 
-    const toolName = match[1]!;
-    const rawArgs = match[2]!;
+    const toolName = header.slice(0, colonIdx);
+    const rawArgs = content.slice(cachedArgBegin.end, cachedEnd.index);
     const callId = `text-call-${responseTag}-${index}`;
     toolCalls.push({
       id: callId,
@@ -528,6 +561,7 @@ export function extractTextToolCalls(content: string): {
       ...toolCallArgumentFields(rawArgs, { toolName, callId }),
     });
     index++;
+    cursor = matchEnd;
   }
   // Append any trailing text after the last match
   segments.push(content.slice(lastEnd));

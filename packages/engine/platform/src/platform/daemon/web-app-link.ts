@@ -43,6 +43,12 @@ function webAppPath(target: WebAppLinkTarget): string {
  * daemon) a path on this daemon is returned when the daemon serves the web app
  * itself.
  */
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 export function webAppLink(
   config: Pick<ConfigManager, 'get'>,
   target: WebAppLinkTarget,
@@ -53,12 +59,12 @@ export function webAppLink(
   if (config.get('controlPlane.webui.serve') === true) {
     if (!offHost) return path;
     const base = resolveReachableBaseUrl(config, 'off-host');
-    return base ? `${base.replace(/\/+$/, '')}${path}` : undefined;
+    return base ? `${stripTrailingSlashes(base)}${path}` : undefined;
   }
   // Not served by this daemon: a web app is known only at a user-set public URL.
   const resolved = resolvePairingWebOrigin(config);
   if (resolved === null) return undefined;
-  const origin = resolved.origin.replace(/\/+$/, '');
+  const origin = stripTrailingSlashes(resolved.origin);
   if (offHost) {
     let host: string;
     try { host = new URL(origin).hostname; } catch { return undefined; }

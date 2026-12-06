@@ -5,6 +5,7 @@ import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { TTL_24H_MS, isTtlCacheStale, validateTtlCacheEnvelope } from './json-ttl-cache.js';
 import { instrumentedFetch, fetchWithTimeout } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, readBoundedResponseJson } from '../utils/bounded-response.js';
 import { knownFallbackContextWindow } from './context-window-fallback.js';
 
 interface OpenRouterModelData {
@@ -107,12 +108,14 @@ function isCacheStale(cache: ModelLimitsCache): boolean {
 async function fetchOpenRouterModels(): Promise<Map<string, OpenRouterModelData>> {
   const response = await fetchWithTimeout(OPENROUTER_MODELS_URL, {
     headers: { Accept: 'application/json' },
+    redirect: 'manual',
   }, FETCH_TIMEOUT_MS, instrumentedFetch);
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new Error(`OpenRouter API returned ${response.status}`);
   }
 
-  const json = await response.json() as Partial<OpenRouterResponse> | null;
+  const json = await readBoundedResponseJson<Partial<OpenRouterResponse> | null>(response, 16 * 1024 * 1024, 'OpenRouter models');
   if (!json || !Array.isArray(json.data)) {
     throw new Error('OpenRouter /models answered without a model list');
   }

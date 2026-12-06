@@ -65,6 +65,7 @@ interface SettingsSessionAuthorityRecord {
   readonly username: string;
   readonly passwordHash: string;
   readonly roles: readonly string[];
+  readonly scopes: readonly string[] | undefined;
   readonly expiresAt: number;
 }
 
@@ -646,6 +647,13 @@ export class UserAuthManager {
     return () => { this.#adminWithdrawnListeners.delete(listener); };
   }
 
+  #commitUsersMap(next: Map<string, AuthUser>): void {
+    const previous = this.users;
+    this.users = next;
+    this.#revision++;
+    this.#noticeAdminWithdrawn(previous, next);
+  }
+
   #noticeAdminWithdrawn(before: ReadonlyMap<string, AuthUser>, after: ReadonlyMap<string, AuthUser>): void {
     const holdsAdmin = (user: AuthUser | undefined): boolean =>
       user?.roles?.includes('admin') === true && (user.scopes === undefined || user.scopes.includes('*'));
@@ -725,9 +733,8 @@ export class UserAuthManager {
     if (!onDisk) return;
     const next = this.#overlay(new Map(onDisk.map(user => [user.username, user])));
     for (const username of this.foreignlyChangedUsers(next)) this.revokeSessionsForUser(username);
-    this.users = next;
-    this.#revision++;
     this.rememberStore(onDisk);
+    this.#commitUsersMap(next);
   }
 
   /** Run `write` holding the user store's writer lock, which the kernel releases if this process dies. */
@@ -1107,14 +1114,25 @@ export class UserAuthManager {
   captureSettingsAuthority(token: string): SettingsSessionAuthority | null {
     if (this.settingsFaulted || this.persistFaulted) return null;
     const session = this.sessions.get(token);
-    if (!session || session.token !== token || !Number.isFinite(session.expiresAt) || this.nowFn() >= session.expiresAt) return null;
+    const now = this.nowFn();
+    if (!session || session.token !== token || !Number.isFinite(session.expiresAt) || now >= session.expiresAt) return null;
+    if (session.viaBootstrapCredential === true && this.bootstrapCredentialUsername(now, true) !== session.username) {
+      this.sessions.delete(token);
+      this.#revision++;
+      return null;
+    }
     const user = this.users.get(session.username);
     if (!user || user.username !== session.username || (user.roles !== undefined
       && (!Array.isArray(user.roles) || user.roles.some(role => typeof role !== 'string')))) return null;
+    if (user.scopes !== undefined
+      && (!Array.isArray(user.scopes) || user.scopes.some(scope => typeof scope !== 'string') || !user.scopes.includes('*'))) {
+      return null;
+    }
     const roles = Object.freeze([...(user.roles ?? [])]);
+    const scopes = user.scopes === undefined ? undefined : Object.freeze([...user.scopes]);
     const handle = Object.freeze({ kind: 'session' as const, roles }) as SettingsSessionAuthority;
     this.settingsAuthorities.set(handle, { token, session, user, username: user.username,
-      passwordHash: user.passwordHash, roles, expiresAt: session.expiresAt });
+      passwordHash: user.passwordHash, roles, scopes, expiresAt: session.expiresAt });
     return handle;
   }
 
@@ -1125,12 +1143,30 @@ export class UserAuthManager {
     const session = this.sessions.get(expected.token);
     const user = this.users.get(expected.username);
     const roles = user?.roles ?? [];
+    const now = this.nowFn();
     // The session's end may have moved ahead by use since the capture; it must still be ahead now.
     if (session !== expected.session || user !== expected.user
       || session.token !== expected.token || session.username !== expected.username
-      || this.nowFn() >= session.expiresAt
+      || now >= session.expiresAt
       || user.username !== expected.username || user.passwordHash !== expected.passwordHash
       || roles.length !== expected.roles.length || roles.some((role, index) => role !== expected.roles[index])) {
+      throw new SettingsAuthorityUnavailableError();
+    }
+    if (session.viaBootstrapCredential === true && this.bootstrapCredentialUsername(now, true) !== session.username) {
+      this.sessions.delete(expected.token);
+      this.#revision++;
+      throw new SettingsAuthorityUnavailableError();
+    }
+    const scopesChanged = expected.scopes === undefined
+      ? user.scopes !== undefined
+      : !Array.isArray(user.scopes)
+        || user.scopes.length !== expected.scopes.length
+        || user.scopes.some((scope, index) => scope !== expected.scopes![index]);
+    if (scopesChanged) {
+      throw new SettingsAuthorityUnavailableError();
+    }
+    if (user.scopes !== undefined
+      && (!Array.isArray(user.scopes) || user.scopes.some(scope => typeof scope !== 'string') || !user.scopes.includes('*'))) {
       throw new SettingsAuthorityUnavailableError();
     }
   }
@@ -1245,12 +1281,22 @@ export class UserAuthManager {
     const normalized = username.trim();
     const existing = this.users.get(normalized);
     if (!existing) throw new Error(`Unknown local auth user: ${normalized}`);
+    const normalizedScopes = scopes === null ? null : normalizeScopeList(scopes);
+    const narrows = normalizedScopes !== null && !normalizedScopes.includes('*');
+    if (narrows) {
+      if (existing.owner === true) {
+        throw new Error(`Cannot narrow scopes for ${normalized}: it is the owner account.`);
+      }
+      const isFullAdmin = (user: AuthUser): boolean =>
+        user.roles?.includes('admin') === true && (user.scopes === undefined || user.scopes.includes('*'));
+      if (isFullAdmin(existing) && ![...this.users.values()].some(user => user.username !== normalized && isFullAdmin(user))) {
+        throw new Error(`Cannot narrow scopes for ${normalized}: it is the last full admin local auth user. Give another user the admin role with full scopes first.`);
+      }
+    }
     const { scopes: _previous, ...rest } = existing;
-    const next: AuthUser = scopes === null ? rest : { ...rest, scopes: normalizeScopeList(scopes) };
-    const previous = this.users;
+    const next: AuthUser = normalizedScopes === null ? rest : { ...rest, scopes: normalizedScopes };
     this.persist(new Map(this.users).set(normalized, next));
     this.#publish(normalized, 'upsert', true);
-    this.#noticeAdminWithdrawn(previous, this.users);
     noteListChanged({ list: 'safety', change: 'changed', id: normalized });
     return userRecord(next);
   }
@@ -1259,15 +1305,22 @@ export class UserAuthManager {
     const normalized = username.trim();
     const existing = this.users.get(normalized);
     if (!existing) return false;
+    if (existing.owner === true) {
+      throw new Error(`Cannot delete ${normalized}: it is the owner account.`);
+    }
     if (this.users.size <= 1) {
       throw new Error('Cannot delete the last local auth user.');
     }
-    // No session without the admin role can pass the admin check, so the last admin is protected too.
+    // No session without the admin role and full scopes can administer every setting, so the last full admin is protected too.
     const isAdmin = (user: AuthUser): boolean => user.roles?.includes('admin') === true;
+    const isFullAdmin = (user: AuthUser): boolean =>
+      isAdmin(user) && (user.scopes === undefined || user.scopes.includes('*'));
+    if (isFullAdmin(existing) && ![...this.users.values()].some(user => user.username !== normalized && isFullAdmin(user))) {
+      throw new Error(`Cannot delete ${normalized}: it is the last full admin local auth user. Give another user the admin role with full scopes first.`);
+    }
     if (isAdmin(existing) && ![...this.users.values()].some(user => user.username !== normalized && isAdmin(user))) {
       throw new Error(`Cannot delete ${normalized}: it is the last local auth user with the admin role. Give another user the admin role first.`);
     }
-    const previous = this.users;
     const next = new Map(this.users);
     next.delete(normalized);
     this.persist(next);
@@ -1280,7 +1333,6 @@ export class UserAuthManager {
         catch (error) { logger.warn('Local auth revocation listener failed', { error: String(error) }); }
       }
     }
-    this.#noticeAdminWithdrawn(previous, this.users);
     noteListChanged({ list: 'safety', change: 'deleted', id: normalized });
     return true;
   }
@@ -1333,15 +1385,15 @@ export class UserAuthManager {
    * file and has already put it back, so this does not write it.
    */
   restoreState(state: UserAuthState): void {
-    this.users = new Map(state.users.map(user => [user.username, { ...user, ...(user.roles ? { roles: [...user.roles] } : {}), ...(user.scopes ? { scopes: [...user.scopes] } : {}) }]));
+    const next = new Map(state.users.map(user => [user.username, { ...user, ...(user.roles ? { roles: [...user.roles] } : {}), ...(user.scopes ? { scopes: [...user.scopes] } : {}) }]));
     this.sessions = new Map(state.sessions.map(session => [session.token, { ...session }]));
     // A write that failed after the snapshot left disk and memory disagreeing; with the file put back they agree again.
     if (state.faults) {
       this.persistFaulted = state.faults.persist;
       this.settingsFaulted = state.faults.settings;
     }
-    if (this.persistUsers) this.rememberStore(this.users.values());
-    this.#revision++;
+    if (this.persistUsers) this.rememberStore(next.values());
+    this.#commitUsersMap(next);
   }
 
   inspect(): LocalAuthSnapshot {
@@ -1395,9 +1447,9 @@ export class UserAuthManager {
   /** The bootstrap file's last reading: the user it names (null: no usable file), read at most once a second. */
   private bootstrapCredentialSeen: { readonly at: number; readonly username: string | null } | null = null;
 
-  private bootstrapCredentialUsername(now: number): string | null {
+  private bootstrapCredentialUsername(now: number, forceFresh = false): string | null {
     const seen = this.bootstrapCredentialSeen;
-    if (seen !== null && now - seen.at < DISK_CHECK_INTERVAL_MS) return seen.username;
+    if (!forceFresh && seen !== null && now - seen.at < DISK_CHECK_INTERVAL_MS) return seen.username;
     const username = readBootstrapCredentialFile(this.bootstrapCredentialPath)?.username ?? null;
     this.bootstrapCredentialSeen = { at: now, username };
     return username;
@@ -1449,8 +1501,7 @@ export class UserAuthManager {
       next = written;
       this.persistFaulted = false;
     }
-    this.users = next;
-    this.#revision++;
+    this.#commitUsersMap(next);
     return true;
   }
 }

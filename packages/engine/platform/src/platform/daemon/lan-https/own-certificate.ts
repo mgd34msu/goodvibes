@@ -11,7 +11,7 @@
  * refusing it), at each daemon heartbeat. No file watcher.
  */
 import { createHash, createPrivateKey, createPublicKey, X509Certificate } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs';
 
 export interface OwnCertificateFiles {
   readonly certFile: string;
@@ -70,6 +70,61 @@ export function nameCovered(name: string, names: readonly string[]): boolean {
 }
 
 const DAY_MS = 86_400_000;
+const MAX_OWN_CERTIFICATE_FILE_BYTES = 1 * 1024 * 1024;
+const BEGIN_CERT_PEM = '-----BEGIN CERTIFICATE-----';
+const END_CERT_PEM = '-----END CERTIFICATE-----';
+
+function extractCertificatePemBlocks(certText: string): string[] {
+  const blocks: string[] = [];
+  let cursor = 0;
+  while (cursor < certText.length) {
+    const start = certText.indexOf(BEGIN_CERT_PEM, cursor);
+    if (start === -1) break;
+    const bodyStart = start + BEGIN_CERT_PEM.length;
+    const end = certText.indexOf(END_CERT_PEM, bodyStart);
+    if (end === -1) break;
+    if (end > bodyStart) {
+      blocks.push(certText.slice(start, end + END_CERT_PEM.length));
+    }
+    cursor = end + END_CERT_PEM.length;
+  }
+  return blocks;
+}
+
+function readBoundedPemFile(filePath: string, label: string): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly problem: string } {
+  let fd: number;
+  try {
+    fd = openSync(filePath, 'r');
+  } catch (error) {
+    return { ok: false, problem: `The ${label} file ${filePath} could not be read (${(error as NodeJS.ErrnoException).code ?? 'error'}).` };
+  }
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      return { ok: false, problem: `The ${label} file ${filePath} is not a regular file.` };
+    }
+    if (stat.size > MAX_OWN_CERTIFICATE_FILE_BYTES) {
+      return { ok: false, problem: `The ${label} file ${filePath} is larger than ${MAX_OWN_CERTIFICATE_FILE_BYTES} bytes.` };
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const scratch = Buffer.alloc(16_384);
+    for (;;) {
+      const read = readSync(fd, scratch, 0, scratch.length, null);
+      if (read === 0) break;
+      total += read;
+      if (total > MAX_OWN_CERTIFICATE_FILE_BYTES) {
+        return { ok: false, problem: `The ${label} file ${filePath} is larger than ${MAX_OWN_CERTIFICATE_FILE_BYTES} bytes.` };
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, read)));
+    }
+    return { ok: true, text: Buffer.concat(chunks, total).toString('utf8') };
+  } catch (error) {
+    return { ok: false, problem: `The ${label} file ${filePath} could not be read (${(error as NodeJS.ErrnoException).code ?? 'error'}).` };
+  } finally {
+    try { closeSync(fd); } catch { /* already closed */ }
+  }
+}
 
 function when(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
@@ -82,7 +137,7 @@ function when(ms: number): string {
  */
 export function checkCertificatePair(certText: string, keyText: string, stamp: string, now = Date.now()): OwnCertificate {
   const blank = { ok: false, names: [] as string[], stamp, certPem: '', keyPem: '' };
-  const blocks = certText.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? [];
+  const blocks = extractCertificatePemBlocks(certText);
   if (blocks.length === 0) return { ...blank, problem: 'The certificate file holds no certificate (a PEM block beginning "-----BEGIN CERTIFICATE-----").' };
   let leaf: X509Certificate;
   try { leaf = new X509Certificate(blocks[0]!); } catch { return { ...blank, problem: 'The certificate file could not be read as a certificate.' }; }
@@ -112,11 +167,11 @@ export function readOwnCertificate(files: OwnCertificateFiles, now = Date.now())
   const stamp = ownCertificateStamp(files);
   const blank = { ok: false, names: [] as string[], stamp, certPem: '', keyPem: '' };
   if (!files.certFile || !files.keyFile) return { ...blank, problem: 'Give both files: the certificate (with its chain) and its private key.' };
-  let certText: string;
-  let keyText: string;
-  try { certText = readFileSync(files.certFile, 'utf8'); } catch (error) { return { ...blank, problem: `The certificate file ${files.certFile} could not be read (${(error as NodeJS.ErrnoException).code ?? 'error'}).` }; }
-  try { keyText = readFileSync(files.keyFile, 'utf8'); } catch (error) { return { ...blank, problem: `The key file ${files.keyFile} could not be read (${(error as NodeJS.ErrnoException).code ?? 'error'}).` }; }
-  return checkCertificatePair(certText, keyText, stamp, now);
+  const certRead = readBoundedPemFile(files.certFile, 'certificate');
+  if (!certRead.ok) return { ...blank, problem: certRead.problem };
+  const keyRead = readBoundedPemFile(files.keyFile, 'key');
+  if (!keyRead.ok) return { ...blank, problem: keyRead.problem };
+  return checkCertificatePair(certRead.text, keyRead.text, stamp, now);
 }
 
 /** The check without the key text: what a status answer may carry. */

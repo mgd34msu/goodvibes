@@ -86,7 +86,8 @@ const METHODS: Readonly<Record<string, { readonly inputs?: Readonly<Record<strin
   // Schedules, their runs, and triggers.
   // A paged listing repeats its page under `items` (daemon-api listingEnvelope): both are the caller's.
   'automation.jobs.list': { lists: [{ at: 'jobs', kind: 'schedule' }, { at: 'items', kind: 'schedule' }] },
-  'automation.schedules.list': { lists: [{ at: 'jobs', kind: 'schedule' }, { at: 'items', kind: 'schedule' }] },
+  'automation.schedules.list': { lists: [{ at: 'jobs', kind: 'schedule' }, { at: 'items', kind: 'schedule' }, { at: 'runs', kind: 'schedule-run' }] },
+  'automation.heartbeat.list': { lists: [{ at: 'pending', kind: 'schedule', id: 'jobId' }] },
   'automation.runs.list': { lists: [{ at: 'runs', kind: 'schedule-run' }, { at: 'items', kind: 'schedule-run' }] },
   'automation.jobs.create': { inputs: { id: NEW_ID } },
   'automation.jobs.update': { inputs: { jobId: 'schedule' } },

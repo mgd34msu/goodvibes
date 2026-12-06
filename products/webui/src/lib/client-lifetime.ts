@@ -1,4 +1,6 @@
 import type { GoodVibesExpiringTokenStore } from '@goodvibes/engine/platform/auth';
+import { getActiveRoute, subscribeActiveRoute, type ConnectionRoute } from './active-route';
+import { randomUuid } from './uuid';
 
 /**
  * Who this page is signed in as, and the generation every cache, reply and in-flight
@@ -35,24 +37,25 @@ function readMarker(): string {
   return '';
 }
 
-/** The relay-route bearer, in memory only; `id` names this hold without naming the token. */
-let held: { readonly token: string; readonly expiresAt?: number; readonly id: number } | null = null;
-let heldSequence = 0;
+/** The relay-route bearer, in memory only; `id` is a per-sign-in random nonce that names this hold without naming the token. */
+let held: { readonly token: string; readonly expiresAt?: number; readonly id: string } | null = null;
 /** Moves each time the relay pairing changes (relay-pairing.ts), so a pairing change is an identity change. */
-let relayGeneration = 0;
+let relayGeneration = randomUuid();
 let observedMarker = readMarker();
+let observedRoute: ConnectionRoute = getActiveRoute();
 
 export function invalidateClientLifetime(): void {
   lifetime = Object.freeze({ revision: lifetime.revision + 1 });
   observedMarker = readMarker();
-  for (const listener of listeners) {
+  observedRoute = getActiveRoute();
+  for (const listener of [...listeners]) {
     try { listener(); } catch { /* An observer cannot prevent other requests from being invalidated. */ }
   }
 }
 
-/** Reconciles a sign-in or sign-out this tab or another tab made (the marker cookie moved). One cookie read, no request. */
+/** Reconciles a sign-in, sign-out, or route transition (marker cookie or active route moved). */
 export function getClientLifetime(): ClientLifetime {
-  if (readMarker() !== observedMarker) invalidateClientLifetime();
+  if (readMarker() !== observedMarker || getActiveRoute() !== observedRoute) invalidateClientLifetime();
   return lifetime;
 }
 
@@ -60,17 +63,29 @@ export function isClientLifetimeCurrent(snapshot: ClientLifetime): boolean {
   return getClientLifetime() === snapshot;
 }
 
+/** True only when both the client lifetime generation AND the active connection route still match. */
+export function isRouteAndLifetimeCurrent(snapshot: ClientLifetime, route: ConnectionRoute): boolean {
+  return isClientLifetimeCurrent(snapshot) && getActiveRoute() === route;
+}
+
+subscribeActiveRoute(() => {
+  if (getActiveRoute() !== observedRoute) invalidateClientLifetime();
+});
+
 export function subscribeClientLifetime(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
 
-/** True while this page holds a sign-in: the direct-route marker, or a relay-route bearer in memory. Never a verdict on it. */
+/** True while this page holds a sign-in for the active route: the relay-route bearer on relay, or the direct-route marker on direct. Never a verdict on it. */
 export function hasSignInSync(): boolean {
-  return readMarker() !== '' || held !== null;
+  return getActiveRoute() === 'relay' ? held !== null : readMarker() !== '';
 }
 
-/** The relay-route bearer held in memory, for a page-teardown request that cannot wait for the async store; null on the direct route. */
+/**
+ * The raw relay-route bearer held in memory, regardless of active route; for internal
+ * relay-state readers (account-storage, push-client, signOut) and never for direct-route HTTP headers.
+ */
 export function heldBearerSync(): string | null {
   return held?.token ?? null;
 }
@@ -90,17 +105,35 @@ export function readSignedInIdentity(): { readonly generation: string; readonly 
 }
 
 /**
- * Names the sign-in this page holds without containing any credential: the marker's
- * generation, the memory hold's number and the relay pairing's generation. Held input is
- * kept per this key, so another account never sees it.
+ * Names the sign-in this page holds for `route` without containing any credential:
+ * on `'relay'`, the memory hold's nonce and the relay pairing's generation; on `'direct'`,
+ * the direct-route marker cookie. Scoped by route so drafts, attachments, and held input
+ * never cross between direct and relay daemons or accounts.
  */
-export function currentIdentityKey(): string {
-  return `${readMarker()}|${held?.id ?? ''}|${relayGeneration}`;
+export function currentIdentityKey(route: ConnectionRoute = getActiveRoute()): string {
+  if (route === 'relay') return `relay|${held?.id ?? ''}|${relayGeneration}`;
+  return `direct|${readMarker()}`;
 }
 
-/** relay-pairing.ts: the pairing changed, which is a change of identity. */
-export function noteRelayPairingChanged(): void {
-  relayGeneration += 1;
+/**
+ * relay-pairing.ts: the pairing changed, which is a change of identity.
+ * When `clearBearer` is true, any in-memory relay-route bearer is dropped BEFORE
+ * the relay generation rotates and lifetime listeners run, so no listener or remount
+ * can observe the old daemon's bearer on a new pairing or the direct route.
+ */
+export function noteRelayPairingChanged(options?: { readonly clearBearer?: boolean }): void {
+  if (options?.clearBearer) held = null;
+  relayGeneration = randomUuid();
+  invalidateClientLifetime();
+}
+
+/**
+ * Synchronously drop any in-memory relay-route bearer (never touching the direct-route
+ * HttpOnly cookie), invalidating client lifetime when a bearer was held.
+ */
+export function clearHeldBearerSync(): void {
+  if (held === null) return;
+  held = null;
   invalidateClientLifetime();
 }
 
@@ -108,21 +141,25 @@ function hold(token: string | null | undefined, expiresAt?: number): void {
   const normalized = token?.trim() || null;
   if (normalized === held?.token && (normalized === null || expiresAt === held?.expiresAt)) return;
   const changed = normalized !== (held?.token ?? null);
-  // The same token with a new end is the same sign-in: it keeps its number and generation.
-  const id = changed || held === null ? ++heldSequence : held.id;
+  // The same token with a new end is the same sign-in: it keeps its nonce and generation.
+  const id = changed || held === null ? randomUuid() : held.id;
   held = normalized === null ? null : { token: normalized, ...(expiresAt === undefined ? {} : { expiresAt }), id };
   if (changed) invalidateClientLifetime();
 }
 
 /**
- * The platform client's token store: the relay-route bearer in memory, or none. With
- * none, a direct-route request carries the HttpOnly cookie the browser adds by itself.
+ * The platform client's token store: the relay-route bearer in memory while the active
+ * route is `'relay'`, or none on `'direct'` so a relay bearer is never sent over an
+ * un-tunnelled direct request (direct requests carry the HttpOnly cookie instead).
  */
 export const tokenStore: GoodVibesExpiringTokenStore = {
-  async getToken() { return held?.token ?? null; },
+  async getToken() { return getActiveRoute() === 'relay' ? (held?.token ?? null) : null; },
   async setToken(token) { hold(token); },
   async clearToken() { hold(null); },
-  async getTokenEntry() { return held === null ? { token: null } : held.expiresAt === undefined ? { token: held.token } : { token: held.token, expiresAt: held.expiresAt }; },
+  async getTokenEntry() {
+    if (getActiveRoute() !== 'relay' || held === null) return { token: null };
+    return held.expiresAt === undefined ? { token: held.token } : { token: held.token, expiresAt: held.expiresAt };
+  },
   async setTokenEntry(token, expiresAt) { hold(token, expiresAt); },
 };
 

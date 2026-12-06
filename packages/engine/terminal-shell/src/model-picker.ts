@@ -781,7 +781,7 @@ export class ModelPickerModal {
       return this.effortLevels.map((level) => ({
         id: level,
         label: level,
-        detail: this.effortDetails.get(level) ?? EFFORT_DESCRIPTIONS[level as keyof typeof EFFORT_DESCRIPTIONS] ?? '',
+        detail: this.effortDetails.get(level) ?? (Object.hasOwn(EFFORT_DESCRIPTIONS, level) ? EFFORT_DESCRIPTIONS[level as keyof typeof EFFORT_DESCRIPTIONS] : '') ?? '',
       }));
     return buildEffortItems(this.effortLevels, this.effortPresentation?.choices);
   }

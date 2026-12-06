@@ -26,7 +26,7 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, rmSync, statSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
 
-import { AMBIENT_DECLARATIONS } from './engine-package-lists.ts';
+import { AMBIENT_DECLARATIONS, RUNTIME_ASSETS } from './engine-package-lists.ts';
 import { engineSourcesBuild, REPO_ROOT, runTscUnlocked } from './tsc-run.ts';
 import { typecheckFailures } from './typecheck-output-rule.ts';
 import { withWorkspaceLock } from './workspace-lock.ts';
@@ -123,10 +123,10 @@ function pruneOrphanedDistFiles(emitted: ReadonlySet<string>): void {
     // there, and deleting those just to have them rewritten seconds later
     // reintroduces, in miniature, the very gap this rewrite removed.
     if (!TSC_OUTPUT_SUFFIXES.some((suffix) => file.endsWith(suffix))) continue;
-    // Ambient declarations are hand-written .d.ts inputs that prepare:engine copies
-    // into dist so consumers can reference them. They carry a tsc output suffix
+    // Ambient declarations and runtime assets are hand-written files (.d.ts,
+    // .mjs) that prepare:engine copies into dist. They carry a tsc output suffix
     // without being tsc output, so they need naming rather than filtering.
-    if (PREPARED_DECLARATION_PATHS.has(relative(ENGINE_ROOT, file))) continue;
+    if (PREPARED_ASSET_PATHS.has(relative(ENGINE_ROOT, file))) continue;
     // Nor anything written since this build started, for the same reason.
     try {
       if (statSync(file).mtimeMs > buildStartedAt) continue;
@@ -143,8 +143,10 @@ function pruneOrphanedDistFiles(emitted: ReadonlySet<string>): void {
 /** What `tsc` emits, and therefore the only thing the orphan sweep may delete. */
 const TSC_OUTPUT_SUFFIXES = ['.js', '.mjs', '.cjs', '.d.ts', '.d.mts', '.d.cts', '.js.map', '.d.ts.map'];
 
-/** Hand-written declarations `prepare:engine` places in dist, named by their dist path. */
-const PREPARED_DECLARATION_PATHS = new Set<string>(AMBIENT_DECLARATIONS.map((asset) => `platform/dist/${asset}`));
+/** Hand-written declarations and runtime assets `prepare:engine` places in dist, named by their dist path. */
+const PREPARED_ASSET_PATHS = new Set<string>(
+  [...AMBIENT_DECLARATIONS, ...RUNTIME_ASSETS].map((asset) => `platform/dist/${asset}`),
+);
 
 let buildStartedAt = 0;
 

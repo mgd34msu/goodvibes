@@ -70,7 +70,7 @@ export function MemoryCopiesPanel() {
       {copies.data && copies.data.length > 0 && (
         <ul className="lib-copies__list">
           {copies.data.map((copy) => {
-            const label = REASON_LABEL[copy.reason] ?? copy.reason;
+            const label = (Object.hasOwn(REASON_LABEL, copy.reason) ? REASON_LABEL[copy.reason] : undefined) ?? copy.reason;
             return (
               <li key={copy.name} className="lib-copies__item">
                 <span className="lib-copies__when">{new Date(copy.createdAt).toLocaleString()}</span>

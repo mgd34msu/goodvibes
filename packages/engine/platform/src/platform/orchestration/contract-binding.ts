@@ -5,6 +5,7 @@
  */
 import type { AgentInput } from '../tools/agent/schema.js';
 import type { ContractUnitBinding } from '../tools/agent/manager.js';
+import type { ProcessOrigin } from '../runtime/fleet/types.js';
 import type { WorkItem, WorkItemContractFields } from './types.js';
 
 /** The contract fields a spec sets, copied (arrays and route included) so the item never aliases the spec. */
@@ -30,7 +31,10 @@ export function isContractUnitItem(item: WorkItemContractFields): item is WorkIt
  * model, provider, fallbacks, routing and effort; the item's tool contract and
  * template. Null for an item that is not a contract unit.
  */
-export function contractUnitSpawn(item: WorkItem): { readonly input: Partial<AgentInput>; readonly binding: ContractUnitBinding } | null {
+export function contractUnitSpawn(
+  item: WorkItem,
+  clientOrigin?: ProcessOrigin | undefined,
+): { readonly input: Partial<AgentInput>; readonly binding: ContractUnitBinding } | null {
   if (!isContractUnitItem(item)) return null;
   const route = item.route;
   return {
@@ -47,6 +51,7 @@ export function contractUnitSpawn(item: WorkItem): { readonly input: Partial<Age
       contractId: item.contractId,
       contractUnitId: item.contractUnitId,
       ...(route ? { routeReason: route.reason } : {}),
+      ...(clientOrigin !== undefined ? { clientOrigin } : {}),
     },
   };
 }

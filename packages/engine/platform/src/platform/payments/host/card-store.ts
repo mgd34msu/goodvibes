@@ -244,7 +244,7 @@ function readCardsFile(filePath: string): CardsReadResult {
 }
 
 function writeCardsFile(filePath: string, cards: readonly CardMetadata[]): void {
-  mkdirSync(dirname(filePath), { recursive: true });
+  mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const contents: CardsFile = { version: CARDS_FILE_VERSION, cards };
   atomicWriteFileSync(filePath, `${JSON.stringify(contents, null, 2)}\n`, { mode: 0o600 });
 }

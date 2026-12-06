@@ -133,6 +133,7 @@ export class LspService {
   private configs: Map<string, LspServerConfig> = new Map();
   private clients: Map<string, LspClient> = new Map();
   private starting: Map<string, Promise<LspClientResolution>> = new Map();
+  private readonly installing = new Map<string, Promise<LanguageServerInstallOutcome>>();
   private readonly idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** Start failures, so a server that cannot start is not spawned again on every lookup (see {@link START_RETRY_AFTER_MS}). */
   private readonly startFailures = new Map<string, StartFailure>();
@@ -319,6 +320,23 @@ export class LspService {
     if (!config) {
       return { langId, command: '', status: 'not-configured', reason: `No language server is configured for ${langId}`, at: Date.now() };
     }
+    const command = config.command;
+    const prior = this.installing.get(command) ?? Promise.resolve();
+    const run = prior
+      .catch(() => undefined)
+      .then(() => this._installServerSerialized(langId, config, options));
+    const tracked = run.finally(() => {
+      if (this.installing.get(command) === tracked) this.installing.delete(command);
+    });
+    this.installing.set(command, tracked);
+    return tracked;
+  }
+
+  private async _installServerSerialized(
+    langId: string,
+    config: LspServerConfig,
+    options: { readonly signal?: AbortSignal | undefined; readonly timeoutMs?: number | undefined },
+  ): Promise<LanguageServerInstallOutcome> {
     const command = config.command;
     const located = locateCommand(command, this.userBinaryDir());
     let outcome: LanguageServerInstallOutcome;

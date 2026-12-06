@@ -15,9 +15,11 @@ import { DecisionModelsDisabledError } from '@goodvibes/engine/platform/browser/
 import {
   getClientLifetime,
   isClientLifetimeCurrent,
+  isRouteAndLifetimeCurrent,
+  subscribeClientLifetime,
   tokenStore,
 } from '../client-lifetime';
-import { routedFetch } from '../relay-connection';
+import { getActiveRoute, routedFetch, subscribeActiveRoute } from '../relay-connection';
 import { acceptOwnerApprovalAnswer, type AppliedAnswer } from '../owner-approval';
 import { errorCode, isDefiniteRefusal } from '../errors';
 import { browserDecisionPolicy } from '../decision-policy';
@@ -134,7 +136,7 @@ const BROWSER_COVERED_METHOD_IDS: ReadonlySet<string> = new Set<string>([
 ]);
 
 function buildExtraMethodRoutes(): Record<string, RouteDefinition | undefined> {
-  const table: Record<string, RouteDefinition> = {};
+  const table: Record<string, RouteDefinition> = Object.create(null);
   for (const [methodId, def] of Object.entries(WEBUI_METHOD_ROUTES)) {
     if (BROWSER_COVERED_METHOD_IDS.has(methodId)) continue;
     table[methodId] = { method: def.method, path: def.path };
@@ -239,6 +241,13 @@ export function setChatCallProject(project: string | undefined, open = false): v
   chatWithoutProject = open && chatProject === undefined;
 }
 
+const clearChatCallProject = (): void => {
+  chatProject = undefined;
+  chatWithoutProject = false;
+};
+subscribeClientLifetime(clearChatCallProject);
+subscribeActiveRoute(clearChatCallProject);
+
 /** The open chat's project, if a chat is open. */
 export function chatCallProject(): string | undefined {
   return chatProject;
@@ -249,17 +258,42 @@ function effectiveCallProject(): string | undefined {
   return chatProject ?? (chatWithoutProject ? undefined : callProject);
 }
 
-function callContextHeaders(): Record<string, string> {
-  const project = effectiveCallProject();
-  return project ? { 'x-goodvibes-project': encodeURIComponent(project) } : {};
+const WEBUI_STARTED_AT = String(Date.now());
+const SAFE_WEBUI_HOST_RE = /^[A-Za-z0-9:][A-Za-z0-9._:-]{0,252}$/;
+
+/** Normalize a browser location hostname (stripping IPv6 `[...]` brackets) for the client-host header. */
+export function normalizeWebuiClientHost(rawHostname: string | undefined): string | undefined {
+  if (typeof rawHostname !== 'string') return undefined;
+  const trimmed = rawHostname.trim();
+  const unwrapped = trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1).trim() : trimmed;
+  return unwrapped && SAFE_WEBUI_HOST_RE.test(unwrapped) ? unwrapped : undefined;
 }
 
-/** routedFetch with the call context's project added (the SDK's every operator call goes through it). */
-const projectRoutedFetch: typeof fetch = Object.assign((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+function webuiOriginHeaders(): Record<string, string> {
+  const host = normalizeWebuiClientHost(typeof window !== 'undefined' ? window.location?.hostname : undefined);
+  return {
+    'x-goodvibes-client-program': 'webui',
+    ...(host ? { 'x-goodvibes-client-host': host } : {}),
+    'x-goodvibes-client-started-at': WEBUI_STARTED_AT,
+  };
+}
+
+function callContextHeaders(): Record<string, string> {
   const project = effectiveCallProject();
-  if (!project) return routedFetch(input, init);
+  return {
+    ...webuiOriginHeaders(),
+    ...(project ? { 'x-goodvibes-project': encodeURIComponent(project) } : {}),
+  };
+}
+
+/** routedFetch with client-origin headers and the call context's project added (the SDK's every operator call goes through it). */
+const projectRoutedFetch: typeof fetch = Object.assign((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
   const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-  if (!headers.has('x-goodvibes-project')) headers.set('x-goodvibes-project', encodeURIComponent(project));
+  for (const [name, value] of Object.entries(webuiOriginHeaders())) {
+    if (!headers.has(name)) headers.set(name, value);
+  }
+  const project = effectiveCallProject();
+  if (project && !headers.has('x-goodvibes-project')) headers.set('x-goodvibes-project', encodeURIComponent(project));
   return routedFetch(input, { ...(init ?? {}), headers });
 }, { preconnect: routedFetch.preconnect });
 
@@ -298,6 +332,7 @@ export type RawStreamHandlers = Parameters<typeof scopedPlatform.streams.open>[1
 export type RawStreamOptions = Parameters<typeof scopedPlatform.streams.open>[2];
 
 export async function requestJson<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
+  const startRoute = getActiveRoute();
   const failureLifetime = getClientLifetime();
   const lifetime = options.signal ? getClientLifetime() : undefined;
   const check = () => {
@@ -314,6 +349,7 @@ export async function requestJson<T = unknown>(path: string, options: RequestOpt
   };
   const url = buildUrl(path, options.query);
   check();
+  if (getActiveRoute() !== startRoute) throw new DOMException('Connection route changed', 'AbortError');
   // routedFetch (not the bare global fetch) so REST-routed methods traverse the relay when
   // the active route is relay, otherwise a mutating call (permission respond, session
   // control) would hit an unreachable direct URL over relay and never reach the daemon's
@@ -330,8 +366,10 @@ export async function requestJson<T = unknown>(path: string, options: RequestOpt
   // client-build floor (see client-compatibility.ts), recorded here rather than only
   // on one dedicated probe, since this is the one HTTP helper nearly every operator
   // call passes through.
-  recordObservedClientCompatibilityFloor(readClientCompatibilityFloor(response.headers));
-  if (options.authenticated !== false && isClientLifetimeCurrent(failureLifetime)) browserDecisionPolicy.observe(response.headers);
+  if (isRouteAndLifetimeCurrent(failureLifetime, startRoute)) {
+    recordObservedClientCompatibilityFloor(readClientCompatibilityFloor(response.headers));
+    if (options.authenticated !== false) browserDecisionPolicy.observe(response.headers);
+  }
   const body = await readJson(response);
   check();
   if (!response.ok) {
@@ -356,31 +394,59 @@ export async function requestJson<T = unknown>(path: string, options: RequestOpt
  * works identically on both paths.
  */
 export async function requestStream(path: string, body: unknown, signal?: AbortSignal): Promise<Response> {
+  const startRoute = getActiveRoute();
+  const startLifetime = getClientLifetime();
+  signal?.throwIfAborted();
   // Accept names audio so a relay-routed request opens a streamed answer and playback
   // starts with the first bytes, rather than after the whole clip is buffered.
-  const headers: HeadersInit = { ...(await authHeaders()), 'Content-Type': 'application/json', Accept: 'audio/*, application/json' };
+  const headers: HeadersInit = { ...(await authHeaders()), ...webuiOriginHeaders(), 'Content-Type': 'application/json', Accept: 'audio/*, application/json' };
+  signal?.throwIfAborted();
+  if (!isRouteAndLifetimeCurrent(startLifetime, startRoute)) throw new DOMException('Request identity or route changed', 'AbortError');
   const url = buildUrl(path);
-  // routedFetch so this streamed POST also traverses the relay when routed (see requestJson).
-  const response = await routedFetch(url, {
-    method: 'POST',
-    credentials: 'include',
-    headers,
-    body: JSON.stringify(body),
-    signal,
-  });
-  recordObservedClientCompatibilityFloor(readClientCompatibilityFloor(response.headers));
-  if (!response.ok) {
-    const errBody = await readJson(response).catch(() => null);
-    const method: HttpMethod = 'POST';
-    throw Object.assign(new Error(`POST ${path} failed: ${response.status} ${response.statusText}`.trim()), {
-      status: response.status,
-      url,
-      method,
-      body: errBody,
-      ...daemonErrorFields(response.status, errBody),
+  const contextController = new AbortController();
+  const onContextChange = () => {
+    if (!isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
+      contextController.abort(new DOMException('Request identity or route changed', 'AbortError'));
+    }
+  };
+  const unsubLifetime = signal ? subscribeClientLifetime(onContextChange) : undefined;
+  const unsubRoute = signal ? subscribeActiveRoute(onContextChange) : undefined;
+  const fetchSignal = signal
+    ? (typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, contextController.signal]) : signal)
+    : undefined;
+  try {
+    if (signal) onContextChange();
+    // routedFetch so this streamed POST also traverses the relay when routed (see requestJson).
+    const response = await routedFetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(body),
+      ...(fetchSignal === undefined ? {} : { signal: fetchSignal }),
     });
+    if (signal && !isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
+      void response.body?.cancel().catch(() => undefined);
+      throw new DOMException('Request identity or route changed', 'AbortError');
+    }
+    if (isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
+      recordObservedClientCompatibilityFloor(readClientCompatibilityFloor(response.headers));
+    }
+    if (!response.ok) {
+      const errBody = await readJson(response).catch(() => null);
+      const method: HttpMethod = 'POST';
+      throw Object.assign(new Error(`POST ${path} failed: ${response.status} ${response.statusText}`.trim()), {
+        status: response.status,
+        url,
+        method,
+        body: errBody,
+        ...daemonErrorFields(response.status, errBody),
+      });
+    }
+    return response;
+  } finally {
+    unsubLifetime?.();
+    unsubRoute?.();
   }
-  return response;
 }
 
 export function interpolateRoute(route: RouteDefinition, input: unknown): { path: string; rest: JsonRecord } {
@@ -404,7 +470,7 @@ export function interpolateRoute(route: RouteDefinition, input: unknown): { path
  * reopen must still be table-routed (true).
  */
 export function isExtraRoutedMethod(methodId: string): boolean {
-  return Boolean(EXTRA_METHOD_ROUTES[methodId]);
+  return Object.hasOwn(EXTRA_METHOD_ROUTES, methodId) && Boolean(EXTRA_METHOD_ROUTES[methodId]);
 }
 
 /**
@@ -414,7 +480,7 @@ export function isExtraRoutedMethod(methodId: string): boolean {
  * hand-written row shadows or diverges from a generated one.
  */
 export function webuiRouteFor(methodId: string): RouteDefinition | undefined {
-  return EXTRA_METHOD_ROUTES[methodId];
+  return Object.hasOwn(EXTRA_METHOD_ROUTES, methodId) ? EXTRA_METHOD_ROUTES[methodId] : undefined;
 }
 
 /** The writes the daemon can put to the owner instead of applying (see lib/owner-approval.ts). */
@@ -460,7 +526,7 @@ export async function invokeGatewayMethod<TMethodId extends OperatorMethodId, TO
 
 async function invokeOperatorOnce(methodId: string, input?: unknown, signal?: AbortSignal, idempotencyKey?: string): Promise<unknown> {
   const keyed = idempotencyKey ? { idempotencyKey } : {};
-  const route = EXTRA_METHOD_ROUTES[methodId];
+  const route = Object.hasOwn(EXTRA_METHOD_ROUTES, methodId) ? EXTRA_METHOD_ROUTES[methodId] : undefined;
   if (!route) {
     // A method with no REST binding that the browser platform does not route either
     // (inbox.list, inbox.answer, update.status, update.check) is reachable only through
@@ -498,10 +564,18 @@ export async function invokeOperator<
   TOutput = AppliedAnswer<OperatorMethodOutput<TMethodId>>,
 >(methodId: TMethodId, input?: OperatorMethodInput<TMethodId>, signal?: AbortSignal, idempotencyKey?: string): Promise<TOutput>;
 export async function invokeOperator(methodId: string, input?: unknown, signal?: AbortSignal, idempotencyKey?: string): Promise<unknown> {
+  const startLifetime = getClientLifetime();
+  const startRoute = getActiveRoute();
   const answer = await invokeOperatorOnce(methodId, input, signal, idempotencyKey);
   // A loosening change asked from a token minted for automation is put to the
   // owner (202 OWNER_APPROVAL_PENDING): it is shown as waiting for them, never as saved.
-  return OWNER_APPROVAL_WRITES.has(methodId) ? acceptOwnerApprovalAnswer(answer) : answer;
+  if (OWNER_APPROVAL_WRITES.has(methodId)) {
+    if (!isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
+      throw new DOMException('Request identity or route changed', 'AbortError');
+    }
+    return acceptOwnerApprovalAnswer(answer);
+  }
+  return answer;
 }
 
 /**
@@ -514,7 +588,7 @@ export async function invokeOperator(methodId: string, input?: unknown, signal?:
  * there; none of those reads the claim.
  */
 export async function invokeOwnerMethod(methodId: string, input: Readonly<Record<string, unknown>>, signal?: AbortSignal): Promise<unknown> {
-  const route = EXTRA_METHOD_ROUTES[methodId];
+  const route = Object.hasOwn(EXTRA_METHOD_ROUTES, methodId) ? EXTRA_METHOD_ROUTES[methodId] : undefined;
   if (route) {
     const { path, rest } = interpolateRoute(route, input);
     if (route.method === 'GET') return requestJson(path, { method: route.method, query: rest, signal });
@@ -588,10 +662,15 @@ export const MAY_HAVE_BEEN_DONE = 'The answer did not arrive, so this may have b
 /** Direct authenticated, cancellable call to the generated judgment route. */
 export async function readBrowserDecisionPolicy(signal: AbortSignal) {
   signal.throwIfAborted();
+  const startLifetime = getClientLifetime();
+  const startRoute = getActiveRoute();
   if (!browserDecisionPolicy.snapshot()) {
     const status = WEBUI_METHOD_ROUTES['control.status'];
     await requestJson(status.path, { signal });
     signal.throwIfAborted();
+    if (!isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
+      throw new DOMException('Connection changed while reading decision-model policy', 'AbortError');
+    }
   }
   const state = browserDecisionPolicy.snapshot();
   if (!state) throw new Error('The daemon did not report its decision-model policy.');
@@ -627,6 +706,7 @@ export const realtimeClient = {
     readonly onError?: ((error: unknown) => void) | undefined;
   }) => {
     const lifetime = getClientLifetime();
+    const startRoute = getActiveRoute();
     const callerSignal = options?.signal;
     const onError = options?.onError;
     return createBrowserKnowledgePlatform({
@@ -636,7 +716,7 @@ export const realtimeClient = {
       realtime: {
         sseReconnect: DEFAULT_SSE_RECONNECT,
         onError: (error) => {
-          if (!callerSignal?.aborted && isClientLifetimeCurrent(lifetime)) onError?.(error);
+          if (!callerSignal?.aborted && isRouteAndLifetimeCurrent(lifetime, startRoute)) onError?.(error);
         },
       },
     }).realtime.viaSse({ signal: callerSignal });

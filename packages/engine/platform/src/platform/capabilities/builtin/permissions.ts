@@ -48,7 +48,7 @@ export function permissionModeWords(words: ModeInForceWords): string {
   return [
     `Permissions: ${modeInForceLine(words)}. ${words.sentence}`,
     ...(cause ? [cause] : []),
-    'Change it in Settings, When GoodVibes asks: /settings open permissions.mode.',
+    'Change it in Settings, Approval mode: /settings open permissions.mode.',
   ].join('\n');
 }
 

@@ -194,15 +194,17 @@ export interface SharedRegexTester extends AsyncDisposable {
 }
 
 /**
- * One isolated worker that tests any number of patterns, started on first use
- * and kept for the holder's life. A pattern that runs past `timeoutMs` or a
- * worker failure stops the worker and refuses every test in flight; the next
- * test starts a fresh one. Each distinct source and flag set is
- * compiled once on this thread (grammar, flags and `maxPatternChars` only)
- * before it is sent. A cancelled
- * test is refused alone; the worker keeps serving the other tests. The idle
- * worker never keeps the process alive: only a test in flight does, through
- * its deadline timer.
+ * One isolated worker that tests any number of patterns serially, started on
+ * first use and kept for the holder's life. Only one test runs inside the
+ * worker at a time; queued tests wait in order. A pattern that runs past
+ * `timeoutMs` or is cancelled while active recycles the worker so a spinning
+ * regex cannot keep burning CPU, rejects that test alone, and runs remaining
+ * queued tests on a fresh worker; a worker crash or unexpected exit rejects
+ * pending tests and starts a fresh worker on the next call. Each distinct
+ * source and flag set is grammar-checked once on this thread (cached up to
+ * 4096 entries) before it is sent. The idle worker detaches (`unref`) so it
+ * never keeps the process alive; an active test attaches (`ref`) it while in
+ * flight.
  */
 export function createSharedRegexTester(options: {
   readonly operation: string; readonly timeoutMs?: number | undefined; readonly maxPatternChars?: number | undefined;
@@ -210,31 +212,53 @@ export function createSharedRegexTester(options: {
   const operation = options.operation;
   const timeoutMs = limit(options.timeoutMs, 0, Number.MAX_SAFE_INTEGER);
   const maxPatternChars = options.maxPatternChars;
+  const MAX_CHECKED_PATTERNS = 4096;
   const checked = new Set<string>();
   let disposed = false, sequence = 0;
+  let activeId: number | undefined;
+  let generation = 0;
+  let pumpingGeneration: number | undefined;
   let worker: Promise<WorkerPort> | undefined;
-  const pending = new Map<number, { resolve(value: boolean): void; reject(error: Error): void; timer?: ReturnType<typeof setTimeout> | undefined }>();
-  const reset = (reason: string) => {
+  let resolvedWorker: WorkerPort | undefined;
+  interface PendingSharedTest {
+    readonly request: {
+      readonly id: number;
+      readonly source: string;
+      readonly flags: string;
+      readonly operation: 'test';
+      readonly input: string;
+      readonly lastIndex: number;
+      readonly replacement: string;
+    };
+    resolve(value: boolean): void;
+    reject(error: Error): void;
+    timer?: ReturnType<typeof setTimeout> | undefined;
+  }
+  const pending = new Map<number, PendingSharedTest>();
+  const recycleWorker = () => {
+    generation += 1;
+    pumpingGeneration = undefined;
     const current = worker;
+    const currentResolved = resolvedWorker;
     worker = undefined;
-    void current?.then(port => { port.detach(); port.stop(); }, () => {});
+    resolvedWorker = undefined;
+    if (currentResolved) {
+      currentResolved.detach();
+      currentResolved.stop();
+    } else {
+      void current?.then(port => { port.detach(); port.stop(); }, () => {});
+    }
+  };
+  const reset = (reason: string) => {
+    activeId = undefined;
+    recycleWorker();
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new RegexAdmissionError(operation, reason)); }
     pending.clear();
   };
   const detachIfIdle = () => {
-    const current = worker;
-    if (pending.size === 0 && current) {
-      void current.then(started => { if (pending.size === 0 && worker === current) started.detach(); }, () => {});
+    if (pending.size === 0 && activeId === undefined && resolvedWorker) {
+      resolvedWorker.detach();
     }
-  };
-  const receive = (value: unknown) => {
-    const response = value as { id?: number; result?: unknown; error?: boolean } | null;
-    const item = response && typeof response.id === 'number' ? pending.get(response.id) : undefined;
-    if (!item) return;
-    pending.delete(response!.id!); clearTimeout(item.timer);
-    detachIfIdle();
-    if (response!.error) item.reject(new RegexAdmissionError(operation, 'the pattern could not run'));
-    else item.resolve(response!.result === true);
   };
   // A failure or exit counts only from the worker that is current: a stopped or
   // replaced worker's late 'exit' must not stop its successor's tests.
@@ -244,58 +268,120 @@ export function createSharedRegexTester(options: {
     created = createWorker(receive, () => { if (worker === created) reset('isolated worker stopped'); })
       .then(started => {
         if (worker !== created) { started.stop(); throw new Error('isolated worker stopped'); }
+        resolvedWorker = started;
         started.detach();
         return started;
       });
     worker = created;
     return created;
   };
+  const pump = () => {
+    if (disposed || activeId !== undefined || pumpingGeneration === generation) return;
+    const next = pending.entries().next();
+    if (next.done) {
+      detachIfIdle();
+      return;
+    }
+    const [id, item] = next.value;
+    const dispatch = (started: WorkerPort, gen: number) => {
+      if (disposed || gen !== generation) return;
+      if (activeId !== id || !pending.has(id)) {
+        if (activeId === undefined) pump();
+        return;
+      }
+      if (timeoutMs > 0) {
+        item.timer = setTimeout(() => {
+          if (activeId !== id || gen !== generation) return;
+          pending.delete(id);
+          activeId = undefined;
+          recycleWorker();
+          item.reject(new RegexAdmissionError(operation, `exceeded its ${timeoutMs} ms deadline`));
+          pump();
+        }, timeoutMs);
+      }
+      try {
+        started.attach();
+        started.post(item.request);
+      } catch {
+        if (activeId !== id || gen !== generation) return;
+        pending.delete(id);
+        clearTimeout(item.timer);
+        activeId = undefined;
+        recycleWorker();
+        item.reject(new RegexAdmissionError(operation, 'isolated worker stopped'));
+        pump();
+      }
+    };
+    activeId = id;
+    const gen = generation;
+    if (resolvedWorker) {
+      dispatch(resolvedWorker, gen);
+      return;
+    }
+    pumpingGeneration = gen;
+    const currentWorker = port();
+    void currentWorker.then(
+      started => {
+        if (pumpingGeneration === gen) pumpingGeneration = undefined;
+        dispatch(started, gen);
+      },
+      () => {
+        if (pumpingGeneration === gen) pumpingGeneration = undefined;
+        if (gen !== generation) return;
+        if (worker === currentWorker) worker = undefined;
+        activeId = undefined;
+        reset('isolated worker startup is unavailable');
+      },
+    );
+  };
+  const receive = (value: unknown) => {
+    const response = value as { id?: number; result?: unknown; error?: boolean } | null;
+    if (!response || typeof response.id !== 'number' || response.id !== activeId) return;
+    const item = pending.get(response.id);
+    if (!item) return;
+    pending.delete(response.id);
+    clearTimeout(item.timer);
+    activeId = undefined;
+    if (response.error) item.reject(new RegexAdmissionError(operation, 'the pattern could not run'));
+    else item.resolve(response.result === true);
+    pump();
+  };
   return Object.freeze({
     async test(source: string, input: string, signal?: AbortSignal, flags = ''): Promise<boolean> {
       if (disposed) throw new RegexAdmissionError(operation, 'executor is closed');
       signal?.throwIfAborted();
       const key = `${flags}/${source}`;
-      if (!checked.has(key)) { syntax(source, flags, { operation, maxPatternChars }); checked.add(key); }
-      const currentWorker = port();
-      let started: WorkerPort;
-      try { started = await currentWorker; } catch {
-        if (worker === currentWorker) worker = undefined;
-        throw new RegexAdmissionError(operation, 'isolated worker startup is unavailable');
+      if (!checked.has(key)) {
+        syntax(source, flags, { operation, maxPatternChars });
+        if (checked.size >= MAX_CHECKED_PATTERNS) checked.clear();
+        checked.add(key);
       }
-      if (disposed) throw new RegexAdmissionError(operation, 'executor is closed');
-      signal?.throwIfAborted();
-      if (worker !== currentWorker) throw new RegexAdmissionError(operation, 'isolated worker stopped');
       const id = ++sequence;
       return new Promise<boolean>((resolve, reject) => {
-        // A cancelled test is refused on its own; the worker keeps serving the others.
         const onAbort = () => {
           const item = pending.get(id);
           if (!item) return;
+          const wasActive = activeId === id;
           pending.delete(id);
           clearTimeout(item.timer);
-          detachIfIdle();
-          item.reject(new RegexAdmissionError(operation, 'cancelled'));
-        };
-        const settle = { resolve: (value: boolean) => { signal?.removeEventListener('abort', onAbort); resolve(value); },
-          reject: (error: Error) => { signal?.removeEventListener('abort', onAbort); reject(error); },
-          timer: timeoutMs > 0 ? setTimeout(() => reset(`exceeded its ${timeoutMs} ms deadline`), timeoutMs) : undefined };
-        pending.set(id, settle);
-        signal?.addEventListener('abort', onAbort, { once: true });
-        try {
-          started.attach();
-          started.post({ id, source, flags, operation: 'test', input, lastIndex: 0, replacement: '' });
-        } catch {
-          if (worker === currentWorker) reset('isolated worker stopped');
-          else {
-            const item = pending.get(id);
-            if (item) {
-              pending.delete(id);
-              clearTimeout(item.timer);
-              detachIfIdle();
-              item.reject(new RegexAdmissionError(operation, 'isolated worker stopped'));
-            }
+          if (wasActive) {
+            activeId = undefined;
+            // Recycling the worker guarantees an active spinning regex cannot keep burning CPU after abort.
+            recycleWorker();
+          } else {
+            detachIfIdle();
           }
-        }
+          item.reject(new RegexAdmissionError(operation, 'cancelled'));
+          if (wasActive) pump();
+        };
+        const entry: PendingSharedTest = {
+          request: { id, source, flags, operation: 'test', input, lastIndex: 0, replacement: '' },
+          resolve: (value: boolean) => { signal?.removeEventListener('abort', onAbort); resolve(value); },
+          reject: (error: Error) => { signal?.removeEventListener('abort', onAbort); reject(error); },
+        };
+        pending.set(id, entry);
+        signal?.addEventListener('abort', onAbort, { once: true });
+        pump();
       });
     },
     async [Symbol.asyncDispose]() { disposed = true; reset('executor closed'); },
@@ -352,10 +438,21 @@ export async function admitRegex(source: string, flags: string, options: RegexAd
         activeId = undefined; pump();
       } catch { stop(); }
     }, stop);
+  } catch (error) {
+    stop();
+    if (owner.signal.aborted) throw owner.signal.reason;
+    if (error instanceof RegexAdmissionError) throw error;
+    throw new RegexAdmissionError(operation, 'isolated worker startup is unavailable');
+  }
+  try {
     worker.detach();
     owner.assertCurrent();
-    if (retired) { worker.stop(); throw new RegexAdmissionError(operation, 'executor retired'); }
-  } catch { worker?.stop(); stop(); throw new RegexAdmissionError(operation, 'isolated worker startup is unavailable'); }
+    if (retired) throw new RegexAdmissionError(operation, 'executor retired');
+  } catch (error) {
+    worker.stop();
+    stop();
+    throw error;
+  }
   let yieldAt = performance.now() + 4;
   const call = async <T>(kind: string, input: string, lastIndex = 0, replacement = '', inputLimit = maximum): Promise<T> => {
     // A bad argument is that call's own mistake: it is refused here, before the

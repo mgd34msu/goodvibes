@@ -247,7 +247,7 @@ export class SettingsScreen implements SurfaceModal, HelpState, SettingsScreenLa
     const values = this.values.kind === 'read' ? this.values.values : undefined;
     return this.topicRows.filter((row) => {
       if (row.kind !== 'setting') return true;
-      const mode = NETWORK_HOST_MODES[row.entry.setting.key];
+      const mode = Object.hasOwn(NETWORK_HOST_MODES, row.entry.setting.key) ? NETWORK_HOST_MODES[row.entry.setting.key] : undefined;
       return mode === undefined || values?.get(mode)?.value === 'custom';
     });
   }

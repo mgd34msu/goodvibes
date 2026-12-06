@@ -11,7 +11,7 @@ function namesAFileThatRunsByItself(entry: { readonly inputs: readonly InputDesc
   if (entry.touches === 'reads') return false;
   // A path the capability says it only reads (`file: 'read'`, stated) puts nothing there; one that states nothing counts.
   return entry.inputs.some((input) => input.kind === 'path' && input.file !== 'read'
-    && (values[input.id] ?? '').split(',').some((path) => path.trim() !== '' && pathRunsByItself(path.trim())));
+    && (values[input.id] ?? '').split(/[\r\n,]/).some((path) => path.trim() !== '' && pathRunsByItself(path.trim())));
 }
 
 /**
@@ -24,6 +24,10 @@ function namesAFileThatRunsByItself(entry: { readonly inputs: readonly InputDesc
  * the action's own risk (a moved setup brought in with its security settings
  * also replaces files): loosening outranks the rest.
  */
+function isRepeatableInput(input: InputDescription): boolean {
+  return input.typed !== undefined && 'repeats' in input.typed && input.typed.repeats === true;
+}
+
 export function effectiveRisk(entry: {
   readonly risk: ActionRisk; readonly inputs: readonly InputDescription[];
   readonly loosensIf?: ((values: Readonly<Record<string, string>>) => boolean) | undefined;
@@ -34,14 +38,25 @@ export function effectiveRisk(entry: {
   const raised: ActionRisk[] = [];
   for (const input of entry.inputs) {
     if (!Array.isArray(input.choices)) continue;
-    const chosen = (input.choices as readonly FixedChoice[]).find((choice) => choice.value === values[input.id]);
-    if (chosen?.risk && chosen.risk !== 'none') raised.push(chosen.risk);
+    const raw = values[input.id];
+    if (raw === undefined) continue;
+    const choices = input.choices as readonly FixedChoice[];
+    const parts = isRepeatableInput(input) ? raw.split('\n') : [raw];
+    for (const part of parts) {
+      const chosen = choices.find((choice) => choice.value === part);
+      if (chosen?.risk && chosen.risk !== 'none') raised.push(chosen.risk);
+    }
   }
   if (entry.risk === 'loosens-a-protection' || raised.includes('loosens-a-protection') || entry.loosensIf?.(values) === true
     || namesAFileThatRunsByItself(entry, values)) return 'loosens-a-protection';
   if (entry.risk !== 'none') return entry.risk;
   // A chosen value with which the run cannot be undone (a credential's reset removes the stored secret).
   const irreversible = entry.irreversibleWhen;
-  if (irreversible && irreversible.values.includes((values[irreversible.input] ?? '').trim())) return 'cannot-be-undone';
+  if (irreversible) {
+    const irInput = entry.inputs.find((input) => input.id === irreversible.input);
+    const raw = values[irreversible.input] ?? '';
+    const parts = irInput && isRepeatableInput(irInput) ? raw.split('\n') : [raw];
+    if (parts.some((part) => irreversible.values.includes(part.trim()))) return 'cannot-be-undone';
+  }
   return raised[0] ?? 'none';
 }

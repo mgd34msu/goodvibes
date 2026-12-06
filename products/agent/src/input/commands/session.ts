@@ -91,7 +91,9 @@ const commands = createSessionCommands<CommandContext>({
     },
   },
   look: {
-    async find(ctx, words, kind) {
+    async find(ctx, words, kind, options) {
+      // The in-place search opens only for the person's press; a model's blank search reads the conversation instead.
+      if (!words.trim() && options?.opensScreen !== false && ctx.openConversationSearch) { ctx.openConversationSearch(); return; }
       await conversationReading.find(ctx, words, kind);
     },
     async jump(ctx, direction, kind) {
@@ -115,7 +117,7 @@ const commands = createSessionCommands<CommandContext>({
       if (!snapshot) {
         throw commandRefusal(
           `No pre-compaction snapshot matched "${ref}".`,
-          'Run /session compactions to list available snapshots.',
+          'Open This conversation → Controls or the command palette (Ctrl+P → See what compaction removed / Restore conversation before a compaction) to list available snapshots.',
         );
       }
       const conversation = ctx.session.conversationManager;

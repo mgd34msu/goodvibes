@@ -26,7 +26,7 @@ needed. A fresh Agent home opens first run. After that, a launch opens
 a fresh conversation, with a notice about your last session when one exists so you can choose to resume it.
 
 Agent needs a connected daemon, accepted credentials and the scopes required
-by each route. The checkout installer pairs the TUI (the release installer does not), while Agent's native
+by each route. Neither installer pairs the local TUI (the local TUI and Agent connect with the machine's operator token; when a service is installed, the checkout installer registers `--workspace` and verifies daemon intake readiness with rollback on failure), while Agent's native
 conversation and work routes require their own [native readiness](setup-explicit-pairing.md#native-intake-setup-readiness)
 and [explicit pairing](setup-explicit-pairing.md). An onboarding marker does not
 grant authority. Configure the conversation provider separately from Jev.
@@ -177,11 +177,11 @@ Use the places first (the menu, `Ctrl+G` then `m`):
 - Memory and knowledge, Routines (and Automation, Routines): make, start now, review, switch on or off, or put a routine on a schedule.
 - Work and agents: new work, its plan, and the checklist.
 
-Starting a routine records local usage and prints its steps in the main conversation. Promotion to a connected schedule or automation job is separate, explicit, confirmation-gated, visible in the autonomy queue, and keeps Agent Knowledge isolated. When the user asks for recurring autonomous work directly, use `schedule action:"create"` to create one connected schedule only with explicit task, cadence, success criteria, confirmation, and user request provenance; use `schedule action:"remind"` for reminders and `schedule action:"pause|resume|run|delete"` for exact-id lifecycle controls. Confirmed schedule creation, routine promotion, reminders, edits, and lifecycle actions return next routes for schedule list, autonomy queue inspection, run, edit, pause, resume, and delete when applicable.
+Starting a routine records local usage and prints its steps in the main conversation. Promotion to a connected schedule or automation job is separate, explicit, confirmation-gated, visible in the autonomy queue, and keeps Agent's dedicated `/api/goodvibes-agent/knowledge/*` route boundary intact (backed by the daemon's single shared `knowledge-wiki.sqlite` store, with any legacy `knowledge-agent.sqlite` carried over once). When the user asks for recurring autonomous work directly, use `schedule action:"create"` to create one connected schedule only with explicit task, cadence, success criteria, confirmation, and user request provenance; use `schedule action:"remind"` for reminders and `schedule action:"pause|resume|run|delete"` for exact-id lifecycle controls. Confirmed schedule creation, routine promotion, reminders, edits, and lifecycle actions return next routes for schedule list, autonomy queue inspection, run, edit, pause, resume, and delete when applicable.
 
 ## Knowledge and artifacts
 
-Use Memory and knowledge (Sources, Entries, Issues, Connectors) for source-backed Agent Knowledge. The valid connected-host route family is:
+Use Memory and knowledge (Sources, Entries, Issues, Connectors) for source-backed knowledge stored in the daemon's single shared `knowledge-wiki.sqlite` store (with any legacy `knowledge-agent.sqlite` carried over once). The valid connected-host route family for Agent is:
 
 ```text
 /api/goodvibes-agent/knowledge/*

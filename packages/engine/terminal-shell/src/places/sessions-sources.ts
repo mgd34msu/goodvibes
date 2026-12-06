@@ -64,18 +64,18 @@ function assertReadable(dir: string | undefined): void {
 
 /** A session's title by its id, for the task graph's rows (the open one and the saved ones this program knows). */
 function sessionTitles(host: SessionsPlaceHost): Record<string, string> {
-  const titles: Record<string, string> = {};
+  const titles = new Map<string, string>();
   try {
     for (const info of host.sessionManager()?.list() ?? []) {
       const meta = info as { readonly name?: unknown; readonly title?: unknown };
-      if (typeof meta.name === 'string' && typeof meta.title === 'string' && meta.title) titles[meta.name] = meta.title;
+      if (typeof meta.name === 'string' && typeof meta.title === 'string' && meta.title) titles.set(meta.name, meta.title);
     }
   } catch {
     // Titles are a courtesy: a task row names its session by id when they cannot be read.
   }
   const current = host.current();
-  titles[current.id] = current.title && current.title !== '(untitled)' ? `${current.title} (open here)` : 'this conversation';
-  return titles;
+  titles.set(current.id, current.title && current.title !== '(untitled)' ? `${current.title} (open here)` : 'this conversation');
+  return Object.fromEntries(titles);
 }
 
 /**

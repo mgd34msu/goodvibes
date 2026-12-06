@@ -150,7 +150,9 @@ export function buildOtlpMetricsDocumentFromSpans(
     const attrs = span.attributes as Readonly<Record<string, unknown>>;
     const startNs = msToUnixNanoString(span.startTimeMs);
     const endNs = msToUnixNanoString(span.endTimeMs);
-    const durationMs = Math.max(0, span.endTimeMs - span.startTimeMs);
+    const durationMs = Number.isFinite(span.startTimeMs) && Number.isFinite(span.endTimeMs)
+      ? Math.max(0, span.endTimeMs - span.startTimeMs)
+      : Number.NaN;
 
     const isTurnSpan = span.name.startsWith('turn');
     const turnId = stringAttr(attrs, 'turn.id');
@@ -249,7 +251,7 @@ export function buildOtlpMetricsDocumentFromSpans(
       }
     }
 
-    if (isTurnSpan || span.name.startsWith('llm')) {
+    if ((isTurnSpan || span.name.startsWith('llm')) && Number.isFinite(durationMs)) {
       durationPoints.push({
         attributes: [{ key: 'span.name', value: { stringValue: span.name } }, ...baseLlmAttrs],
         startTimeUnixNano: startNs,
@@ -526,6 +528,7 @@ export class OtlpExporter implements SpanExporter {
               ...this._config.headers,
             },
             body,
+            redirect: 'manual',
             signal: controller.signal,
           }),
         );
@@ -574,6 +577,7 @@ export class OtlpExporter implements SpanExporter {
             ...this._config.metricsHeaders,
           },
           body: JSON.stringify(metricsDoc),
+          redirect: 'manual',
           signal: metricsController.signal,
         }),
       );
@@ -652,6 +656,7 @@ export class OtlpMetricsExporter {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...this.headers },
           body: JSON.stringify(doc),
+          redirect: 'manual',
           signal: controller.signal,
         }),
       );

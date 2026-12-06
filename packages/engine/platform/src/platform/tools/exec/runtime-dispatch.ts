@@ -170,7 +170,10 @@ async function runAdmittedCommand(
     }));
   }
 
-  const useProgress = cmdInput.progress === true || (cmdInput.progress !== false && (timeoutMs === 0 || timeoutMs > PROGRESS_AUTO_THRESHOLD_MS));
+  const useProgress = !turnWritesNoFile() && (
+    cmdInput.progress === true
+    || (cmdInput.progress !== false && (timeoutMs === 0 || timeoutMs > PROGRESS_AUTO_THRESHOLD_MS))
+  );
   if (useProgress) {
     // An automatic progress file only serves a caller polling a long run: it
     // is created once the run passes the threshold and removed when it ends.

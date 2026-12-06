@@ -186,12 +186,14 @@ export type TurnFailover = ((error: unknown) => boolean) & {
 
 export function createTurnFailover(options: TurnFailoverOptions): TurnFailover {
   const visited = new Set<string>();
+  let originalRegistryKey: string | undefined;
   const available = (): boolean => chooseFailover({
     registry: options.registry, current: options.current(), visited, fallbackOrder: options.fallbackOrder(),
   }).kind === 'switch';
   return Object.assign((error: unknown): boolean => {
     if (!(error instanceof ProviderError)) return false;
     const failed = options.current();
+    originalRegistryKey ??= failed.registryKey;
     visited.add(failed.registryKey);
     const reason = summarizeError(error);
     const why = reason.length > 200 ? `${reason.slice(0, 199)}…` : reason;
@@ -210,7 +212,7 @@ export function createTurnFailover(options: TurnFailoverOptions): TurnFailover {
       }
       const cost = options.describeCost?.(failed, choice) ?? '';
       options.notify(
-        `[Failover] ${failed.registryKey} -> ${choice.registryKey}, ${choice.because} (${why})${cost}. ${choice.displayName} answers the rest of this turn; the next turn starts on ${failed.registryKey} again.`,
+        `[Failover] ${failed.registryKey} -> ${choice.registryKey}, ${choice.because} (${why})${cost}. ${choice.displayName} answers the rest of this turn; the next turn starts on ${originalRegistryKey} again.`,
         'warning',
       );
       return true;

@@ -118,7 +118,7 @@ const commands = createSessionCommands<CommandContext>({
       if (!snapshot) {
         throw commandRefusal(
           `No pre-compaction snapshot matched "${ref}".`,
-          'Run /session compactions to list available snapshots.',
+          'Open This conversation → Controls or the command palette (Ctrl+P → See what compaction removed / Restore conversation before a compaction) to list available snapshots.',
         );
       }
       const conversation = ctx.session.conversationManager;

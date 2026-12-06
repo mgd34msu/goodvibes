@@ -68,7 +68,7 @@ const SHORT_WORDS: Readonly<Record<string, string>> = {
 
 /** The words an action has on the strip. */
 export function leaderWords(action: string, description: string): string {
-  return SHORT_WORDS[action] ?? description.split(/[:(]/)[0]!.trim().toLowerCase();
+  return Object.hasOwn(SHORT_WORDS, action) ? SHORT_WORDS[action]! : description.split(/[:(]/)[0]!.trim().toLowerCase();
 }
 
 /**

@@ -1,7 +1,9 @@
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, unlinkSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, writeFileSync, readFileSync, readdirSync, unlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
+import { resolveWritablePath } from '../../utils/path-safety.js';
+import { turnWritesNoFile } from '../exec/containment.js';
 import type { FeatureFlagReader } from '../../runtime/feature-flags/index.js';
 import { isFeatureGateEnabled } from '../../runtime/feature-flags/index.js';
 
@@ -94,16 +96,39 @@ export interface OverflowOptions {
  */
 export class FileBackend implements SpillBackend {
   readonly type: SpillBackendType = 'file';
+  private readonly baseDir: string;
+  private readonly gvDir: string;
   private readonly overflowDir: string;
 
   constructor(baseDir: string) {
+    this.baseDir = baseDir;
+    this.gvDir = join(baseDir, '.goodvibes');
     this.overflowDir = join(baseDir, OVERFLOW_DIR);
+  }
+
+  private isSymlinkPath(candidate: string): boolean {
+    try {
+      return lstatSync(candidate).isSymbolicLink();
+    } catch {
+      return false;
+    }
+  }
+
+  private isSafeOverflowDir(): boolean {
+    if (this.isSymlinkPath(this.gvDir) || this.isSymlinkPath(this.overflowDir)) return false;
+    try {
+      resolveWritablePath(this.overflowDir, this.baseDir);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private ensureDir(): boolean {
     try {
-      mkdirSync(this.overflowDir, { recursive: true });
-      return true;
+      if (!this.isSafeOverflowDir()) return false;
+      mkdirSync(this.overflowDir, { recursive: true, mode: 0o700 });
+      return this.isSafeOverflowDir();
     } catch {
       return false;
     }
@@ -111,14 +136,23 @@ export class FileBackend implements SpillBackend {
 
   private _safePath(id: string): string | null {
     if (id.includes('/') || id.includes('\\') || id.includes('\0') || id.includes('..')) return null;
+    if (!this.isSafeOverflowDir()) return null;
     const resolved = join(this.overflowDir, id);
     // Prevent path traversal, id must not escape overflowDir
-    return resolved.startsWith(this.overflowDir + '/') ? resolved : null;
+    if (!resolved.startsWith(this.overflowDir + '/') || this.isSymlinkPath(resolved)) return null;
+    try {
+      return resolveWritablePath(resolved, this.baseDir);
+    } catch {
+      return null;
+    }
   }
 
   write(filename: string, content: string): SpillEntry | null {
+    if (turnWritesNoFile()) return null;
     let target: string | null = null;
     try {
+      target = this._safePath(filename);
+      if (!target) return null;
       if (!this.ensureDir()) return null;
       target = this._safePath(filename);
       if (!target) return null;
@@ -156,6 +190,7 @@ export class FileBackend implements SpillBackend {
   }
 
   cleanup(policy?: RetentionPolicyConfig): void {
+    if (turnWritesNoFile() || !this.isSafeOverflowDir()) return;
     const cfg: Required<RetentionPolicyConfig> = { ...DEFAULT_RETENTION, ...policy };
     const now = Date.now();
     let files: string[];
@@ -175,6 +210,7 @@ export class FileBackend implements SpillBackend {
     const entries: FE[] = [];
     for (const file of files) {
       const p = join(this.overflowDir, file);
+      if (this.isSymlinkPath(p)) continue;
       try {
         const s = statSync(p);
         entries.push({ file, path: p, mtimeMs: s.mtimeMs, size: s.size });
@@ -213,6 +249,7 @@ export class FileBackend implements SpillBackend {
 
   /** Lists all overflow entries. Reads file content eagerly, acceptable for small overflow directories. */
   list(): SpillEntry[] {
+    if (!this.isSafeOverflowDir()) return [];
     let files: string[];
     try {
       files = readdirSync(this.overflowDir);
@@ -226,6 +263,7 @@ export class FileBackend implements SpillBackend {
     const result: SpillEntry[] = [];
     for (const file of files) {
       const p = join(this.overflowDir, file);
+      if (this.isSymlinkPath(p)) continue;
       try {
         const s = statSync(p);
         let content = '';
@@ -437,7 +475,9 @@ export class OverflowHandler {
     this.backend = backend ?? createSpillBackend(spillBackend, config.baseDir);
     this.retention = { ...DEFAULT_RETENTION, ...config.retention };
     // Outputs of earlier sessions are pruned when the runtime starts; `handle` repeats it for long sessions.
-    this.pruneExpired();
+    if (!(this.backend.type === 'file' && turnWritesNoFile())) {
+      this.pruneExpired();
+    }
   }
 
   private lastCleanupAt = 0;
@@ -482,13 +522,18 @@ export class OverflowHandler {
     const label = this.sanitizeLabel(options.label ?? 'output');
     const filename = `${Date.now()}-${crypto.randomUUID()}-${label}.txt`;
 
-    if (Date.now() - this.lastCleanupAt >= OVERFLOW_CLEANUP_INTERVAL_MS) this.pruneExpired();
+    const readOnlyDiskTurn = this.backend.type === 'file' && turnWritesNoFile();
+    if (!readOnlyDiskTurn && Date.now() - this.lastCleanupAt >= OVERFLOW_CLEANUP_INTERVAL_MS) this.pruneExpired();
     let entry: SpillEntry | null;
-    try {
-      entry = this.backend.write(filename, content);
-    } catch (err) {
-      logger.info(`[overflow] Backend write error: ${summarizeError(err)}`);
+    if (readOnlyDiskTurn) {
       entry = null;
+    } else {
+      try {
+        entry = this.backend.write(filename, content);
+      } catch (err) {
+        logger.info(`[overflow] Backend write error: ${summarizeError(err)}`);
+        entry = null;
+      }
     }
 
     const kept = keepHeadAndTail(content, maxChars);

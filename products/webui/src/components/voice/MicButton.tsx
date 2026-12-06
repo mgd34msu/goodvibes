@@ -14,7 +14,7 @@
  *     the mic dictates with it in one tap; Settings, Voice shows and reverses the choice.
  *   - permission blocked                 -> "allow it and try again".
  */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Loader, Mic, MicOff, Square } from 'lucide-react';
 import { useVoiceInput } from '../../lib/voice/useVoice';
 import { STT_UNAVAILABLE_MESSAGE } from '../../lib/voice/voice-config';
@@ -50,6 +50,13 @@ export function MicButton({ onTranscript, disabled }: MicButtonProps) {
   // beside the reason, as a choice that says where the audio goes (lib/voice/browser-speech.ts).
   const [browserListening, setBrowserListening] = useState<BrowserDictation | null>(null);
   const [browserFailure, setBrowserFailure] = useState<string>();
+  const onTranscriptRef = useRef(onTranscript);
+  onTranscriptRef.current = onTranscript;
+  const browserDictationRef = useRef<BrowserDictation | null>(null);
+  useEffect(() => () => {
+    browserDictationRef.current?.abort();
+    browserDictationRef.current = null;
+  }, []);
   const offerBrowser = support === 'ok' && !availability.sttAvailable && browserSpeechAvailable();
   // Whether the person agreed to it before (remembered in this browser; Settings, Voice turns it off).
   const [preferences, setPreference] = useWebUiPreferences();
@@ -58,12 +65,19 @@ export function MicButton({ onTranscript, disabled }: MicButtonProps) {
     listenWithBrowser();
   };
   const listenWithBrowser = () => {
+    browserDictationRef.current?.abort();
+    browserDictationRef.current = null;
     setReasonOpen(false);
     setBrowserFailure(undefined);
-    const dictation = dictateWithBrowser(onTranscript, (failure) => {
-      setBrowserListening(null);
-      if (failure) { setBrowserFailure(failure); setReasonOpen(true); }
-    });
+    const dictation = dictateWithBrowser(
+      (text) => onTranscriptRef.current(text),
+      (failure) => {
+        browserDictationRef.current = null;
+        setBrowserListening(null);
+        if (failure) { setBrowserFailure(failure); setReasonOpen(true); }
+      },
+    );
+    browserDictationRef.current = dictation ?? null;
     setBrowserListening(dictation ?? null);
   };
 

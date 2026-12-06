@@ -1,8 +1,10 @@
 import { statSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { inflateSync } from 'node:zlib';
-import { extname, isAbsolute, relative } from 'node:path';
+import { extname, isAbsolute, relative, resolve } from 'node:path';
 import { resolveAndValidatePath } from '../../utils/path-safety.js';
+import { assertCapturedInputPathContext } from '../../contract/input-authority.js';
+import { hasCapturedToolInvocation } from '../shared/captured-input-tools.js';
 import { logger } from '../../utils/logger.js';
 import { isNotebookFile } from '../../utils/notebook.js';
 import { FileStateCache } from '../../state/file-cache.js';
@@ -494,12 +496,21 @@ async function readTextFile(target: ReadTarget, context: ReadExecutionContext, f
   const lineCount = lines.length > 1 && lines[lines.length - 1] === '' ? lines.length - 1 : lines.length;
 
   const range = fileInput.range;
-  if (range && (target.extract === 'content' || target.extract === 'lines') && (range.end < range.start || range.start > lineCount)) {
-    return {
-      ...createReadBaseResult(target, byteSize, 0),
-      lineCount,
-      error: `Requested lines ${range.start}-${range.end} are outside this file, which has ${lineCount} line${lineCount === 1 ? '' : 's'}.`,
-    };
+  if (range && (target.extract === 'content' || target.extract === 'lines')) {
+    if (!Number.isInteger(range.start) || !Number.isInteger(range.end) || range.start < 1) {
+      return {
+        ...createReadBaseResult(target, byteSize, 0),
+        lineCount,
+        error: `Requested line range ${range.start}-${range.end} is invalid: start and end must be integers with start >= 1.`,
+      };
+    }
+    if (range.end < range.start || range.start > lineCount) {
+      return {
+        ...createReadBaseResult(target, byteSize, 0),
+        lineCount,
+        error: `Requested lines ${range.start}-${range.end} are outside this file, which has ${lineCount} line${lineCount === 1 ? '' : 's'}.`,
+      };
+    }
   }
 
   let extractedContent: string | undefined;
@@ -609,7 +620,13 @@ export async function readOneFile(
   return readTextFile(target, context, fileInput);
 }
 
-export function paginateFiles(files: ReadFileInput[], tokenBudget: number, projectRoot: string, allowOutsideProject = false): Array<number[]> {
+export function paginateFiles(
+  files: ReadFileInput[],
+  tokenBudget: number,
+  projectRoot: string,
+  allowOutsideProject = false,
+  canRead?: (resolvedPath: string) => boolean,
+): Array<number[]> {
   const pages: Array<number[]> = [];
   let currentPage: number[] = [];
   let currentTokens = 0;
@@ -617,8 +634,17 @@ export function paginateFiles(files: ReadFileInput[], tokenBudget: number, proje
   for (let i = 0; i < files.length; i++) {
     let est = 0;
     try {
-      const resolved = resolveAndValidatePath((files[i]?.path ?? ''), projectRoot, allowOutsideProject);
-      est = Math.ceil(statSync(resolved).size / 4);
+      const rawPath = files[i]?.path ?? '';
+      const lexical = resolve(projectRoot, rawPath);
+      const lexicalAdmitted = canRead !== undefined ? canRead(lexical) : true;
+      if (lexicalAdmitted) {
+        const resolved = resolveAndValidatePath(rawPath, projectRoot, allowOutsideProject);
+        assertCapturedInputPathContext(resolved);
+        const admitted = canRead !== undefined ? canRead(resolved) : !hasCapturedToolInvocation();
+        if (admitted) {
+          est = Math.ceil(statSync(resolved).size / 4);
+        }
+      }
     } catch {
       est = 0;
     }

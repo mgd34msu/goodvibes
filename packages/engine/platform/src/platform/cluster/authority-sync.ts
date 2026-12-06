@@ -40,6 +40,7 @@ import {
 import { isWrappedKeyEnvelope, openSealedEnvelope, sealForMember, type NodeKeyMaterial } from './group-crypto.js';
 import { findTombstone, isCurrentMember, isGroupEntry, type GroupStateDocument } from './group-state.js';
 import { readGroupSigningMaterial, type GroupSigningMaterial } from './group-store.js';
+import { MAX_DATAGRAM_SKEW_MS } from './protocol.js';
 import {
   keyOf,
   readAuthorityEntry,
@@ -65,6 +66,8 @@ const PART_BYTES = 12 * 1024;
 /** A transfer larger than this is not a real household record. */
 const MAX_TRANSFER_BYTES = 8 * 1024 * 1024;
 const TRANSFER_TTL_MS = 30_000;
+/** Most concurrent in-flight pull nonces remembered per peer. */
+const MAX_INFLIGHT_PULL_NONCES_PER_PEER = 4;
 /** Entries per delta datagram; a larger change goes as several. */
 const ENTRIES_PER_DELTA = 12;
 /** Least gap between two catch-ups asked of the whole group. */
@@ -133,6 +136,7 @@ interface Transfer {
   readonly from: string;
   readonly count: number;
   readonly parts: Map<number, string>;
+  totalBytes: number;
   readonly startedAt: number;
 }
 
@@ -140,7 +144,9 @@ export class AuthoritySync {
   /** Each member's last gossiped head, by cluster node id. */
   private readonly peerHeads = new Map<string, AuthorityHead>();
   private readonly lastPullAt = new Map<string, number>();
+  private readonly lastInboundPullAt = new Map<string, number>();
   private readonly lastRemovedAt = new Map<string, number>();
+  private readonly pendingPullNonces = new Map<string, Map<string, number>>();
   private lastCatchUpAt = Number.NEGATIVE_INFINITY;
   private readonly pending: PendingDelta[] = [];
   private readonly transfers = new Map<string, Transfer>();
@@ -261,9 +267,14 @@ export class AuthoritySync {
     const view = this.host.file.view();
     if (membership && view && view.record.scope.groupId !== membership.groupId) await this.host.file.rescope({ groupId: membership.groupId });
     for (const [id, transfer] of this.transfers) if (now - transfer.startedAt > TRANSFER_TTL_MS) this.transfers.delete(id);
+    for (const [nodeId, sentAt] of this.lastRemovedAt) if (now - sentAt >= PULL_MIN_GAP_MS) this.lastRemovedAt.delete(nodeId);
+    this.prunePullNonces(now);
     const roster = this.host.roster();
     if (!roster) return;
     for (const nodeId of [...this.peerHeads.keys()]) if (!isCurrentMember(roster, nodeId)) this.peerHeads.delete(nodeId);
+    for (const nodeId of [...this.lastPullAt.keys()]) if (!isCurrentMember(roster, nodeId)) this.lastPullAt.delete(nodeId);
+    for (const nodeId of [...this.lastInboundPullAt.keys()]) if (!isCurrentMember(roster, nodeId)) this.lastInboundPullAt.delete(nodeId);
+    for (const nodeId of [...this.pendingPullNonces.keys()]) if (!isCurrentMember(roster, nodeId)) this.pendingPullNonces.delete(nodeId);
     if (this.standing() !== 'current') {
       // Nothing of this machine's goes out until it has the group's truth.
       await this.pullAll();
@@ -288,6 +299,7 @@ export class AuthoritySync {
     if (!membership || !roster) return;
     const peeked = peekIdentityClassMessage(raw);
     if (!peeked || peeked.groupId !== membership.groupId || peeked.type !== type || peeked.nodeId === this.host.nodeId) return;
+    if (!Number.isFinite(peeked.ts) || Math.abs(this.host.now() - peeked.ts) > MAX_DATAGRAM_SKEW_MS) return;
     // Rule 7: only a current member's message is taken, checked against the
     // identity key this machine's roster holds for it, never one the datagram carries.
     const sender = roster.members.find((member) => member.nodeId === peeked.nodeId);
@@ -305,9 +317,16 @@ export class AuthoritySync {
       case GROUP_MESSAGE_TYPES.authorityDelta:
         await this.onDelta(peeked.body, membership.node);
         return;
-      case GROUP_MESSAGE_TYPES.authorityPull:
-        if (peeked.body['forNodeId'] === this.host.nodeId && this.answersPull(sender.nodeId, peeked.body)) await this.sendRecordTo(sender.nodeId, sender.agreementKey);
+      case GROUP_MESSAGE_TYPES.authorityPull: {
+        if (peeked.body['forNodeId'] !== this.host.nodeId || !this.answersPull(sender.nodeId, peeked.body)) return;
+        const now = this.host.now();
+        if (now - (this.lastInboundPullAt.get(sender.nodeId) ?? Number.NEGATIVE_INFINITY) < PULL_MIN_GAP_MS) return;
+        this.lastInboundPullAt.set(sender.nodeId, now);
+        const rawNonce = peeked.body['nonce'];
+        const pullNonce = typeof rawNonce === 'string' && rawNonce.length > 0 && rawNonce.length <= 128 ? rawNonce : undefined;
+        await this.sendRecordTo(sender.nodeId, sender.agreementKey, pullNonce);
         return;
+      }
       case GROUP_MESSAGE_TYPES.authorityPart:
         if (peeked.body['forNodeId'] === this.host.nodeId) await this.onPart(sender.nodeId, peeked.body, membership.node);
         return;
@@ -346,8 +365,53 @@ export class AuthoritySync {
     const now = this.host.now();
     if (now - (this.lastPullAt.get(nodeId) ?? Number.NEGATIVE_INFINITY) < PULL_MIN_GAP_MS) return;
     this.lastPullAt.set(nodeId, now);
+    const nonce = randomUUID();
+    this.recordPullNonce(nodeId, nonce, now);
     const own = this.head();
-    await this.sendSigned(GROUP_MESSAGE_TYPES.authorityPull, { forNodeId: nodeId, revision: own?.revision ?? 0, digest: own?.digest ?? '', standing: this.standing() });
+    await this.sendSigned(GROUP_MESSAGE_TYPES.authorityPull, {
+      forNodeId: nodeId,
+      revision: own?.revision ?? 0,
+      digest: own?.digest ?? '',
+      standing: this.standing(),
+      nonce,
+    });
+  }
+
+  private recordPullNonce(nodeId: string, nonce: string, now: number): void {
+    let byNonce = this.pendingPullNonces.get(nodeId);
+    if (!byNonce) {
+      byNonce = new Map();
+      this.pendingPullNonces.set(nodeId, byNonce);
+    }
+    for (const [existing, sentAt] of byNonce) {
+      if (now - sentAt > TRANSFER_TTL_MS) byNonce.delete(existing);
+    }
+    byNonce.set(nonce, now);
+    while (byNonce.size > MAX_INFLIGHT_PULL_NONCES_PER_PEER) {
+      const oldest = byNonce.keys().next().value;
+      if (oldest === undefined) break;
+      byNonce.delete(oldest);
+    }
+  }
+
+  private consumePullNonce(nodeId: string, nonce: string | undefined): boolean {
+    if (!nonce) return false;
+    const byNonce = this.pendingPullNonces.get(nodeId);
+    if (!byNonce) return false;
+    const sentAt = byNonce.get(nonce);
+    if (sentAt === undefined) return false;
+    byNonce.delete(nonce);
+    if (byNonce.size === 0) this.pendingPullNonces.delete(nodeId);
+    return this.host.now() - sentAt <= TRANSFER_TTL_MS;
+  }
+
+  private prunePullNonces(now: number): void {
+    for (const [nodeId, byNonce] of this.pendingPullNonces) {
+      for (const [nonce, sentAt] of byNonce) {
+        if (now - sentAt > TRANSFER_TTL_MS) byNonce.delete(nonce);
+      }
+      if (byNonce.size === 0) this.pendingPullNonces.delete(nodeId);
+    }
   }
 
   private async sendDelta(keys: readonly AuthorityKey[]): Promise<void> {
@@ -401,12 +465,17 @@ export class AuthoritySync {
   }
 
   /** The whole record, private parts included, and the current key generation's secrets, sealed to one asker and sent in parts. */
-  private async sendRecordTo(nodeId: string, agreementKey: string): Promise<void> {
+  private async sendRecordTo(nodeId: string, agreementKey: string, pullNonce?: string): Promise<void> {
     const view = this.host.file.view();
     if (!view) return;
     // Whether this record is the group's truth: a sender behind its group too
     // (every member was away) offers a copy to merge, never one to drop by.
-    const payload = { record: toAuthorityWire(view.record), epochs: this.host.epochSecrets(null), standing: this.standing() };
+    const payload = {
+      record: toAuthorityWire(view.record),
+      epochs: this.host.epochSecrets(null),
+      standing: this.standing(),
+      ...(pullNonce !== undefined ? { nonce: pullNonce } : {}),
+    };
     const sealed = JSON.stringify(sealForMember(agreementKey, JSON.stringify(payload), SEAL_CONTEXT));
     const count = Math.ceil(sealed.length / PART_BYTES);
     if (sealed.length > MAX_TRANSFER_BYTES) {
@@ -445,7 +514,12 @@ export class AuthoritySync {
       if (isWrappedKeyEnvelope(mine)) {
         const opened = openSealedEnvelope(node.agreement, mine, SEAL_CONTEXT);
         if (opened) {
-          try { privates = JSON.parse(opened) as Record<string, unknown>; } catch { privates = {}; }
+          try {
+            const parsed: unknown = JSON.parse(opened);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              privates = parsed as Record<string, unknown>;
+            }
+          } catch { privates = {}; }
         }
       }
     }
@@ -491,18 +565,25 @@ export class AuthoritySync {
 
   private async onPart(from: string, body: Record<string, unknown>, node: NodeKeyMaterial): Promise<void> {
     const transferId = body['transferId'], index = body['index'], count = body['count'], data = body['data'];
-    if (typeof transferId !== 'string' || transferId.length > 64 || typeof data !== 'string'
+    if (typeof transferId !== 'string' || transferId.length > 64 || typeof data !== 'string' || data.length > PART_BYTES
       || typeof index !== 'number' || typeof count !== 'number' || !Number.isSafeInteger(index) || !Number.isSafeInteger(count)
       || count < 1 || index < 0 || index >= count || count * PART_BYTES > MAX_TRANSFER_BYTES) return;
     let transfer = this.transfers.get(transferId);
     if (!transfer) {
       // One transfer per sender at a time: a newer one replaces an unfinished older one.
       for (const [id, other] of this.transfers) if (other.from === from) this.transfers.delete(id);
-      transfer = { from, count, parts: new Map(), startedAt: this.host.now() };
+      transfer = { from, count, parts: new Map(), totalBytes: 0, startedAt: this.host.now() };
       this.transfers.set(transferId, transfer);
     }
     if (transfer.from !== from || transfer.count !== count) return;
+    const prev = transfer.parts.get(index);
+    const nextTotal = transfer.totalBytes - (prev?.length ?? 0) + data.length;
+    if (nextTotal > MAX_TRANSFER_BYTES) {
+      this.transfers.delete(transferId);
+      return;
+    }
     transfer.parts.set(index, data);
+    transfer.totalBytes = nextTotal;
     if (transfer.parts.size < count) return;
     this.transfers.delete(transferId);
     const joined = Array.from({ length: count }, (_, part) => transfer.parts.get(part) ?? '').join('');
@@ -514,13 +595,16 @@ export class AuthoritySync {
     let record: AuthorityRecord | null;
     let secrets: EpochSecrets[] = [];
     let senderCurrent = false;
+    let responseNonce: string | undefined;
     try {
       const payload = JSON.parse(opened) as Record<string, unknown>;
       senderCurrent = payload['standing'] === 'current';
+      responseNonce = typeof payload['nonce'] === 'string' && payload['nonce'].length > 0 ? payload['nonce'] : undefined;
       record = readAuthorityRecord(payload['record']);
       secrets = readEpochSecrets(payload['epochs']);
     } catch { record = null; }
     if (!record) return;
+    if (!this.consumePullNonce(from, responseNonce)) return;
     const membership = this.host.membership();
     if (membership && this.standing() !== 'current' && senderCurrent) {
       // Back after longer than the retention, or new to the group: the

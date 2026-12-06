@@ -219,16 +219,19 @@ can reach the daemon through the relay until its code is revoked.
   act on the daemon the operator controls. The security of the control rests on
   the signature check against the registered public key and the single-use,
   time-bound challenge, not on attestation provenance.
-- **LAN HTTPS posture: the daemon never mints certificates.** There is no
-  self-provisioned CA and no daemon-generated certificate, ever. The
-  recommended path to https is **tailscale serve**: it fronts the daemon's
-  port and terminates TLS with tailscale's own certificates, certificate
-  issuance and renewal are tailscale's business, never the daemon's. The
-  daemon side is strictly read-only detection plus one explicit
-  user-initiated enable (`tailscale.get` / `tailscale.serve.run`; see
-  `platform/remote-access/tailscale.ts`). Where tailscale is absent, LAN
-  access stays plain http on the interface the operator chose, an honest
-  posture rather than a locally-minted trust root.
+- **LAN HTTPS posture (`Settings → Network & Devices → Secure address`).**
+  The relay path itself carries no certificate machinery. For direct LAN HTTPS
+  (needed for browser-gated features like PWA install, push notifications, and
+  the microphone), the daemon offers four explicit opt-in choices under
+  `Settings → Network & Devices → Secure address` (implemented under
+  `platform/daemon/lan-https/`): `lets-encrypt` (automatic ACME certificate for
+  a domain you own), `own-files` (your own PEM certificate chain and private
+  key), `tailscale` (the recommended zero-certificate path via `tailscale serve`
+  using Tailscale's own certificates, managed through `tailscale.get` /
+  `tailscale.serve.run` in `platform/remote-access/tailscale.ts`), and
+  `local-authority` (GoodVibes' own local certificate authority, installed once
+  on each phone from `/lan-https`). When none is enabled, LAN access stays
+  plain http on the interface the operator chose.
 - **Relay connections are visibly distinct.** Every tunneled request is tagged
   with an `x-goodvibes-via-relay` header (`isRelayTunneledRequest`), and the
   daemon exposes the relay registration status, so surfaces can show a
@@ -247,14 +250,15 @@ All three must agree before the daemon opens an outbound registration; with no U
 configured, or with either gate switched off, the relay path is byte-for-byte inert
 and the daemon stays LAN-only.
 
-The registration itself is opened when the daemon starts, so enabling relay
-access, or changing `relay.url`, takes effect at the next daemon start. The
-rendezvous id is not a choice: the daemon records the id derived from its
+The registration opens when the daemon starts and reconciles live whenever
+`relay.enabled`, `relay.url`, or the `relay-connect` feature changes—starting,
+stopping, or restarting the outbound registration without restarting the daemon.
+The rendezvous id is not a choice: the daemon records the id derived from its
 identity key in `relay.rendezvousId`, and `relay.reachability.get` reports it
-while a registration runs. Turning `relay.enabled` or the `relay-connect` feature off applies
-at once to traffic: a request that arrives over an already-open registration is
-answered `503` with code `relay-disabled` (its `next` says to connect directly
-or turn relay access back on) until the daemon is restarted.
+while a registration runs. Turning `relay.enabled` or the `relay-connect`
+feature off applies at once to traffic: any in-flight request arriving over a
+disabled or closing relay is answered `503` with code `RELAY_DISABLED` (its
+`next` says to connect directly or turn relay access back on).
 
 Run your own relay with the bundled server:
 

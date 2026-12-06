@@ -123,7 +123,7 @@ defineList<ModelCommandContext>({
   async read(ctx) {
     return backupOrder(ctx).map((key, index): ListRow => ({ value: key, label: key, detail: `tried ${ordinal(index + 1)}` }));
   },
-  operator: { terminalOnly: 'Backup models are kept in this terminal app\'s settings.' },
+  operator: { terminalOnly: 'Fallback models are kept in the daemon\'s settings.' },
 });
 
 const EFFORT_LEVELS = defineList<ModelCommandContext>({
@@ -287,7 +287,7 @@ export const MODEL_COMMAND: CommandDescription<ModelCommandContext> = {
         const backups = backupOrder(ctx);
         return [
           current ? `In use: ${current.displayName} (${current.providerId}), ${current.registryKey}` : 'No model is in use yet. /model use chooses one.',
-          backups.length === 0 ? 'No backup model: a turn that fails stops and says why.' : `Backup models, in order: ${backups.join(', ')}.`,
+          backups.length === 0 ? 'No fallback model: a turn that fails stops and says why.' : `Fallback models, in order: ${backups.join(', ')}.`,
           '',
           models.length === 0 ? 'No model can be chosen yet: add a provider of your own or sign in with a subscription in Models and providers.' : 'Models you can switch to (/model use <model>):',
           ...models.map((model) => `  ${model.current ? '▶' : ' '} ${model.registryKey.padEnd(36)} ${model.displayName} (${model.providerId})`),

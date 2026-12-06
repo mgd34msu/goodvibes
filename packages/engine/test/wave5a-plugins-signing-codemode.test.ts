@@ -45,7 +45,7 @@ import {
 import { installJudgmentPort } from '@goodvibes/engine/errors';
 import { choiceAnswer, fakePort, noulAnswer } from '@goodvibes/judgment/testing';
 import { configureDecisionModelPolicy, withDecisionModelPolicy } from '../platform/src/platform/runtime/decision-policy.js';
-import { gateReadingAnswers } from './_helpers/gate-readings.ts';
+import { forgetGateReadings, gateReadingAnswers } from './_helpers/gate-readings.ts';
 import { seedBenchmarkCache } from './_helpers/benchmark-cache.ts';
 
 async function buildPluginApiHarness(
@@ -59,7 +59,7 @@ async function buildPluginApiHarness(
   readonly gatewayMethods: GatewayMethodCatalog;
   readonly channelRegistry: ChannelPluginRegistry;
   readonly routeStates: Map<string, unknown>;
-  readonly cleanup: Array<() => void>;
+  readonly cleanup: Array<() => void | Promise<void>>;
 }> {
   seedBenchmarkCache(scratchDir, 'goodvibes-test');
   const configManager = new ConfigManager({
@@ -90,7 +90,7 @@ async function buildPluginApiHarness(
   const gatewayMethods = new GatewayMethodCatalog();
   const channelRegistry = new ChannelPluginRegistry();
   const routeStates = new Map<string, unknown>();
-  const cleanup: Array<() => void> = [() => services.dispose()];
+  const cleanup: Array<() => void | Promise<void>> = [() => services.close()];
   const grant = resolvePluginGrant(
     pluginName,
     { version: '1.0.0', description: 'Wave 5A test plugin', capabilities: [...capabilities] },
@@ -260,7 +260,7 @@ describe('Wave 5A.1: limited-tier QuickJS-WASM plugin bridge parity', () => {
         const status = await chan!.getStatus!();
         expect((status as unknown as Record<string, unknown>)['state']).toBe('healthy');
       } finally {
-        for (const fn of [...granted.cleanup].reverse()) fn();
+        for (const fn of [...granted.cleanup].reverse()) await fn();
         sandbox.dispose();
       }
       expect(granted.providerRegistry.has('sandbox-llm')).toBe(false);
@@ -286,7 +286,7 @@ describe('Wave 5A.1: limited-tier QuickJS-WASM plugin bridge parity', () => {
       try {
         await expect(noCapVm.entry.init(missingCap.api)).rejects.toThrow(/without declaring 'register\.provider'/);
       } finally {
-        for (const fn of [...missingCap.cleanup].reverse()) fn();
+        for (const fn of [...missingCap.cleanup].reverse()) await fn();
         noCapVm.dispose();
       }
 
@@ -324,7 +324,7 @@ describe('Wave 5A.1: limited-tier QuickJS-WASM plugin bridge parity', () => {
           }
           expect(caught).toBeInstanceOf(PluginTierRefusalError);
         } finally {
-          for (const fn of [...harness.cleanup].reverse()) fn();
+          for (const fn of [...harness.cleanup].reverse()) await fn();
           vm.dispose();
         }
       }
@@ -776,6 +776,8 @@ describe('Wave 5A.3: codemode hardening (__proto__, error/abort budgets, caps, s
 describe('Wave 5A audit regression proofs', () => {
   test('codemode timeout aborts in-flight nested tools via signalOverride', async () => {
     const workDir = mkdtempSync(join(tmpdir(), 'gv-wave5a-abort-'));
+    const prevPort = installJudgmentPort(undefined);
+    forgetGateReadings();
     try {
       const cfgDir = join(workDir, 'cfg');
       mkdirSync(cfgDir, { recursive: true });
@@ -841,6 +843,8 @@ describe('Wave 5A audit regression proofs', () => {
       expect(observedSignal?.aborted).toBe(true);
       expect(abortListenerFired).toBe(true);
     } finally {
+      installJudgmentPort(prevPort);
+      forgetGateReadings();
       cleanupCodemodeSpillFiles('wave5a-abort-proof');
       rmSync(workDir, { recursive: true, force: true });
     }
@@ -1127,7 +1131,7 @@ describe('Wave 5A audit regression proofs', () => {
         resolveConfirm(true);
         expect(await callA).toEqual({ confirmed: true });
       } finally {
-        for (const fn of [...harness.cleanup].reverse()) fn();
+        for (const fn of [...harness.cleanup].reverse()) await fn();
         sandbox.dispose();
       }
     } finally {

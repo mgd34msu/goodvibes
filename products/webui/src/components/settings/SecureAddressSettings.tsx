@@ -20,6 +20,7 @@ import { useEffect, useState } from 'react';
 import { invokeMethod } from '../../lib/goodvibes';
 import { NO_EVENT_LIST_FRESHNESS } from '../../lib/queries';
 import { formatError } from '../../lib/errors';
+import { safeHttpUrl } from '../../lib/safe-url';
 import { Button } from '../ui/Button';
 import { Field, Input } from '../ui/Field';
 import { StatusDot } from '../ui/StatusDot';
@@ -310,14 +311,25 @@ export function SecureAddressSettings() {
             </SettingsBlock>
           )}
 
-          {words('tailscale') && (
-            <SettingsBlock title={words('tailscale')!.title} testId="secure-address-tailscale">
-              <ChoiceWordsList words={words('tailscale')!} />
-              {data.tailscale.address
-                ? <p className="settings-empty">Served now at <a href={data.tailscale.address} target="_blank" rel="noreferrer">{data.tailscale.address}</a>. Manage Tailscale serving in Network above.</p>
-                : <p className="settings-empty">When Tailscale is installed and signed in on this computer, turn on Tailscale serving in Network above.</p>}
-            </SettingsBlock>
-          )}
+          {words('tailscale') && (() => {
+            const tailscaleHref = safeHttpUrl(data.tailscale.address);
+            return (
+              <SettingsBlock title={words('tailscale')!.title} testId="secure-address-tailscale">
+                <ChoiceWordsList words={words('tailscale')!} />
+                {data.tailscale.address
+                  ? (
+                    <p className="settings-empty">
+                      Served now at{' '}
+                      {tailscaleHref
+                        ? <a href={tailscaleHref} target="_blank" rel="noreferrer noopener">{data.tailscale.address}</a>
+                        : <span>{data.tailscale.address}</span>}
+                      . Manage Tailscale serving in Network above.
+                    </p>
+                  )
+                  : <p className="settings-empty">When Tailscale is installed and signed in on this computer, turn on Tailscale serving in Network above.</p>}
+              </SettingsBlock>
+            );
+          })()}
 
           {words('local-authority') && (
             <SettingsBlock title={words('local-authority')!.title} testId="secure-address-local-authority">

@@ -19,7 +19,7 @@
  * carried forward untouched, and every other entry loads.
  */
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, readdirSync, unlinkSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, readdirSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { logger } from '../utils/logger.js';
 import { isRecord } from '../utils/record-coerce.js';
@@ -529,7 +529,10 @@ export class SessionBrokerFileStorage implements SessionBrokerStorage {
     const read = readSessionBrokerSnapshot(document as SharedSessionStoreSnapshot);
     this.#setAside.push(...read.setAside);
     const backup = `${this.path}.whole-store-backup`;
-    if (!existsSync(backup)) copyFileSync(this.path, backup);
+    if (!existsSync(backup)) {
+      copyFileSync(this.path, backup);
+      if (process.platform !== 'win32') chmodSync(backup, 0o600);
+    }
     const ids = new Set([...read.messages.keys(), ...read.inputs.keys()]);
     for (const sessionId of ids) {
       const existing = this.loadSession(sessionId);

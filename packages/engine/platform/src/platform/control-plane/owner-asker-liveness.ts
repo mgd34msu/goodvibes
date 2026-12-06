@@ -222,7 +222,7 @@ export function processTaker(storePath: string): string {
     return token;
   }
   const path = takerLockPath(storePath, token);
-  mkdirSync(dirname(path), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const lock = holdProcessLock(path);
   taker = { token, lock };
   takers.set(storePath, taker);

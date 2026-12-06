@@ -5,6 +5,7 @@ import { writeJsonFileAtomic } from '../utils/atomic-json-store.js';
 import { summarizeError } from '../utils/error-display.js';
 import { TTL_24H_MS, isTtlCacheStale, validateTtlCacheEnvelope } from './json-ttl-cache.js';
 import { instrumentedFetch, fetchWithTimeout } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, readBoundedResponseJson } from '../utils/bounded-response.js';
 import { knownCatalogModelIdentity } from './model-catalog-facts.js';
 
 export interface ModelBenchmarks {
@@ -301,11 +302,13 @@ export class BenchmarkStore {
   private async fetchBenchmarks(): Promise<BenchmarkEntry[]> {
     const response = await fetchWithTimeout(ZEROEVAL_URL, {
       headers: { Accept: 'application/json' },
+      redirect: 'manual',
     }, FETCH_TIMEOUT_MS, instrumentedFetch);
     if (!response.ok) {
+      await cancelResponseBody(response);
       throw new Error(`ZeroEval API returned ${response.status} ${response.statusText}`);
     }
-    return parseEntries(await response.json());
+    return parseEntries(await readBoundedResponseJson(response, 16 * 1024 * 1024, 'ZeroEval benchmarks'));
   }
 
   private loadCache(): BenchmarksCache | null {

@@ -2,6 +2,7 @@ import type { OAuthProviderConfig } from '../../config/subscriptions.js';
 import { createSha256Hash, randomBytesBase64url } from './crypto-adapter.js';
 
 import type { OAuthStartState, OAuthTokenPayload } from '../../../client-auth/oauth-types.js';
+import { readBoundedResponseText } from '../../utils/bounded-response.js';
 import { createTimeoutController, instrumentedFetch } from '../../utils/fetch-with-timeout.js';
 export type { OAuthStartState, OAuthTokenPayload } from '../../../client-auth/oauth-types.js';
 
@@ -124,32 +125,14 @@ function parseOAuthErrorBody(text: string): { readonly error?: string | undefine
 }
 
 async function readBoundedTextResponse(response: Response, maxBytes: number): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const text = await response.text();
-    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+  try {
+    return await readBoundedResponseText(response, maxBytes, 'OAuth token endpoint');
+  } catch (error) {
+    if (error instanceof Error && error.message.includes(`exceeds ${maxBytes} bytes`)) {
       throw new Error(`OAuth token endpoint response exceeds ${maxBytes} bytes.`);
     }
-    return text;
+    throw error;
   }
-  const decoder = new TextDecoder();
-  let text = '';
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) {
-        void reader.cancel().catch(() => undefined);
-        throw new Error(`OAuth token endpoint response exceeds ${maxBytes} bytes.`);
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return text + decoder.decode();
 }
 
 /** Bound on a token exchange: an authorization server that accepts the socket and hangs must not hang the caller's turn. */

@@ -23,6 +23,7 @@ import {
   extractResponseId,
   firstNonEmpty,
   fitForSurface,
+  readBoundedResponseText,
   requireOkResponse,
   resolveAttachments,
   resolveChannelDeliverySurfaceKind,
@@ -59,7 +60,7 @@ function postToExplicitChatWebhook(
 
 async function requireChatWebhookOk(label: string, response: Response): Promise<void> {
   if (!response.ok) {
-    const detail = await response.text().catch(() => '');
+    const detail = await readBoundedResponseText(response).catch(() => '');
     throw new HttpStatusError(`${label} webhook rejected the request (${response.status}): ${detail}`, { status: response.status });
   }
   await retireDeliveryResponse(response);
@@ -144,7 +145,8 @@ export function createWebhookDeliveryStrategy(
         }),
       }, { resolveHost: options.resolveHost, approvedPrivateHosts, assertCurrent: request.assertCurrent, withPublication: request.withPublication });
       if (!response.ok) {
-        throw new HttpStatusError(`HTTP ${response.status}: ${await response.text().catch(() => '')}`, { status: response.status });
+        const detail = await readBoundedResponseText(response).catch(() => '');
+        throw new HttpStatusError(`HTTP ${response.status}: ${detail}`, { status: response.status });
       }
       await retireDeliveryResponse(response);
       return success();
@@ -233,6 +235,9 @@ export function createDiscordDeliveryStrategy(
      * through a webhook carries no identity and is not repeat-safe.
      */
     repeatSafe(request) {
+      const applicationId = readString(request.binding?.metadata.applicationId);
+      const interactionToken = readString(request.binding?.metadata.interactionToken);
+      if (applicationId && interactionToken) return true;
       if (request.target.address?.startsWith('https://')) return false;
       const channelId = firstNonEmpty(
         request.target.address,
@@ -241,8 +246,7 @@ export function createDiscordDeliveryStrategy(
         String(configManager.get('surfaces.discord.defaultChannelId') ?? ''),
       );
       if (channelId) return Boolean(request.announces);
-      return typeof request.binding?.metadata.applicationId === 'string'
-        && typeof request.binding?.metadata.interactionToken === 'string';
+      return false;
     },
     canHandle(request) {
       return resolveChannelDeliverySurfaceKind(request.target) === 'discord';
@@ -251,12 +255,8 @@ export function createDiscordDeliveryStrategy(
       const attachments = await resolveAttachments(request, artifactStore, configManager);
       const bodyWithAttachments = appendAttachmentSummary(request.body, attachments);
       const discord = new DiscordIntegration('', '');
-      const applicationId = typeof request.binding?.metadata.applicationId === 'string'
-        ? request.binding.metadata.applicationId
-        : undefined;
-      const interactionToken = typeof request.binding?.metadata.interactionToken === 'string'
-        ? request.binding.metadata.interactionToken
-        : undefined;
+      const applicationId = readString(request.binding?.metadata.applicationId);
+      const interactionToken = readString(request.binding?.metadata.interactionToken);
       const replyChannel = firstNonEmpty(request.binding?.channelId, request.binding?.externalId);
       if (applicationId && interactionToken) {
         // An interaction token lasts fifteen minutes. A reply that takes longer is
@@ -400,7 +400,12 @@ export function createWebControlPlaneDeliveryStrategy(
 
 /** A file name for a link's label: lower case words joined by `-`. */
 function linkFileStem(label: string): string {
-  return label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'delivery';
+  const dashed = label.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  let start = 0;
+  let end = dashed.length;
+  while (start < end && dashed.charCodeAt(start) === 45 /* '-' */) start += 1;
+  while (end > start && dashed.charCodeAt(end - 1) === 45 /* '-' */) end -= 1;
+  return dashed.slice(start, end).slice(0, 48) || 'delivery';
 }
 
 /**

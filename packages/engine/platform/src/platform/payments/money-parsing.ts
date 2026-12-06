@@ -167,7 +167,10 @@ function amountNumeral(raw: string, currency: string): string | null {
   // Nothing here removes a digit or a separator, so the grammar still sees the
   // full layout the page chose.
   let text = raw.replace(CURRENCY_ORNAMENT, '');
-  text = text.replace(new RegExp(currency, 'gi'), '');
+  const escapedCurrency = currency.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (escapedCurrency.length > 0) {
+    text = text.replace(new RegExp(escapedCurrency, 'gi'), '');
+  }
   text = text.trim();
   if (text.length === 0) return null;
 

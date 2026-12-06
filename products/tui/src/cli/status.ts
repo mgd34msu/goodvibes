@@ -641,7 +641,7 @@ export function renderCliStatus(options: CliStatusOptions): string {
     ] : []),
     '',
     'Decision model:',
-    `  when the decision model is missing or fails: ${snapshot.decisionModel.policyLabel}`,
+    `  Jev fallback policy: ${snapshot.decisionModel.policyLabel}`,
     `  ${snapshot.decisionModel.line}`,
     `  statistical drift: ${describeJudgmentDriftStatus(snapshot.decisionModel.drift)}`,
     '',

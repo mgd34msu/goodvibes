@@ -38,7 +38,7 @@ export interface DisposableRegistry {
    * Register a value for automatic disposal and return it unchanged.
    *
    * With no explicit disposer, the first method the value actually has out of
-   * `dispose`, `stop`, `close`, `destroy`, `shutdown` is used. A value with
+   * `close`, `dispose`, `stop`, `destroy`, `shutdown` is used. A value with
    * none of those and no explicit disposer is rejected loudly rather than
    * silently leaking.
    */
@@ -52,7 +52,7 @@ export interface DisposableRegistry {
 }
 
 /** Checked in order; the first one the value actually has wins. */
-const DISPOSE_METHODS = ['dispose', 'stop', 'close', 'destroy', 'shutdown'] as const;
+const DISPOSE_METHODS = ['close', 'dispose', 'stop', 'destroy', 'shutdown'] as const;
 
 function hasMethod(value: object, name: string): boolean {
   return typeof (value as Record<string, unknown>)[name] === 'function';
@@ -83,7 +83,7 @@ function autoDisposer(value: unknown): Disposer {
   }
   throw new Error(
     `trackDisposables().add() received a ${describeValue(value)} with no ` +
-      `dispose/stop/close/destroy/shutdown method. Pass an explicit disposer: ` +
+      `close/dispose/stop/destroy/shutdown method. Pass an explicit disposer: ` +
       `add(value, (v) => v.yourTeardown()).`,
   );
 }

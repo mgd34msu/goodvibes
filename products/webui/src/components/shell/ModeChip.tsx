@@ -37,14 +37,14 @@ export function ModeChip({ onOpenSettings }: { onOpenSettings: (section: string)
   const accessible = differs && words.because && words.failure !== true ? `${full}: ${words.because}` : full;
   return (
     <Menu
-      label="When GoodVibes asks"
+      label="Approval mode"
       placement="bottom-end"
       width={300}
       trigger={(props) => (
         <button
           type="button"
           {...props}
-          aria-label={`When GoodVibes asks. ${accessible}`}
+          aria-label={`Approval mode. ${accessible}`}
           className={`status-strip__segment status-strip__segment--button mode-chip${differs ? ' mode-chip--differs' : ''}`}
         >
           {differs

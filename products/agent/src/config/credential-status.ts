@@ -146,6 +146,7 @@ export async function fetchDaemonCredentialAvailability(
     const response = await fetchImpl(url, {
       method: 'GET',
       headers: { authorization: `Bearer ${connection.token}` },
+      redirect: 'error',
       signal: AbortSignal.timeout(CREDENTIAL_STATUS_TIMEOUT_MS),
     });
     const text = await response.text();

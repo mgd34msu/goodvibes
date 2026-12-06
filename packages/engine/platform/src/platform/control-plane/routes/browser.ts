@@ -37,6 +37,7 @@
  *    refusal reaches the caller as a 403 carrying its own fix rather than
  *    being flattened into a 500.
  */
+import { isLoopbackHost } from '../../utils/reachable-base-url.js';
 import type { GatewayMethodCatalog } from '../method-catalog.js';
 import type { GatewayMethodHandler, GatewayMethodInvocation } from '../method-catalog-shared.js';
 import { GatewayVerbError } from './gateway-verb-error.js';
@@ -276,14 +277,37 @@ function provisionLifetime(invocation: GatewayMethodInvocation): BrowserGatewayL
  */
 export function assertLoopbackCdpEndpoint(endpoint: string): void {
   const trimmed = endpoint.trim();
-  if (/^\d+$/.test(trimmed)) return;
-  let host: string;
+  if (/^\d+$/.test(trimmed)) {
+    const port = Number(trimmed);
+    if (Number.isInteger(port) && port >= 1 && port <= 65_535) return;
+    throw new GatewayVerbError(
+      `Invalid cdpEndpoint: "${endpoint}" is not a valid port (expected 1-65535)`,
+      'INVALID_ARGUMENT',
+      400,
+      'cdpEndpoint',
+    );
+  }
+  let parsed: URL;
   try {
-    host = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`).hostname;
+    parsed = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`);
   } catch {
     throw new GatewayVerbError(`Invalid cdpEndpoint: "${endpoint}" is not a port, host:port or URL`, 'INVALID_ARGUMENT', 400, 'cdpEndpoint');
   }
-  if (host === 'localhost' || host === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(host)) return;
+  if (
+    parsed.protocol !== 'http:'
+    && parsed.protocol !== 'https:'
+    && parsed.protocol !== 'ws:'
+    && parsed.protocol !== 'wss:'
+  ) {
+    throw new GatewayVerbError(
+      `Invalid cdpEndpoint: unsupported protocol "${parsed.protocol}"; expected http:, https:, ws:, or wss:`,
+      'INVALID_ARGUMENT',
+      400,
+      'cdpEndpoint',
+    );
+  }
+  const host = parsed.hostname;
+  if (isLoopbackHost(host)) return;
   throw new GatewayVerbError(
     `The daemon only attaches to a browser on this machine's loopback address, and "${host}" is not one. Forward the remote debugging port to this host (for example ssh -L 9222:localhost:9222) and attach to 127.0.0.1:9222.`,
     'BROWSER_REQUEST_REFUSED', 403, 'cdpEndpoint',

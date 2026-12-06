@@ -1,3 +1,4 @@
+import { isArtifactUploadRequest } from '@goodvibes/engine/daemon-api/artifact-upload';
 import {
   bindDaemonHosted,
   bindProgramProcess,
@@ -7,6 +8,7 @@ import {
   readProgramRegistration,
 } from '@goodvibes/engine/daemon-api/control-routes';
 import { missingScopeRefusal } from '@goodvibes/engine/daemon-api/error-response';
+import { scopeMatches } from '@goodvibes/engine/daemon-api/route-helpers';
 import type { ArtifactTurnMaker } from '../../artifacts/turn-maker.js';
 import { CALLER_RULES_ABSENT, callerPathRefusal } from '../../control-plane/caller-paths.js';
 import { callerReachRefusal, reachableAnswer, reachFilterOf } from '../../control-plane/caller-reach.js';
@@ -18,6 +20,7 @@ import { SHARED_KIND_NOT_GIVEN } from '../../control-plane/shared-kinds.js';
 import { callReachesKnowledge } from '../../knowledge/knowledge-reach.js';
 import { LOCAL_OWNER_PRINCIPAL } from '../../pairing/principal-ids.js';
 import { admitEffects } from '../../security/effect-authority.js';
+import { parseStrictContentLength, readTextBodyWithinLimit } from '../../utils/request-body.js';
 import { projectNamerOf, type ProjectNamer } from '../../workspace/caller-project.js';
 import { isInProcessRequest } from '../client-address.js';
 import { principalHasScope, type RequestPrincipal } from '../http-policy.js';
@@ -27,6 +30,120 @@ import { buildErrorResponseBody, jsonErrorResponse } from './error-response.js';
 import { catalogPathname, declaredRouteTarget, type DaemonRouteTarget } from './route-manifest.js';
 import type { buildDaemonRouteTable } from './route-table.js';
 import type { DaemonHttpRouterContext } from './router-types.js';
+
+const MAX_PRE_ROUTE_JSON_BODY_BYTES = 1 * 1024 * 1024;
+const ARTIFACT_UPLOAD_PATHS: ReadonlySet<string> = new Set([
+  '/api/artifacts',
+  '/api/knowledge/ingest/artifact',
+  '/api/home-graph/artifacts',
+]);
+
+export type BoundedJsonPeek =
+  | { readonly kind: 'ok'; readonly body: unknown }
+  | { readonly kind: 'too-large'; readonly response: Response };
+
+const boundedJsonPeekCache = new WeakMap<Request, Promise<BoundedJsonPeek>>();
+
+async function readClonedTextWithinLimit(req: Request, maxBytes: number): Promise<string | Response> {
+  if (!req.body) return '';
+  const strictLength = parseStrictContentLength(req);
+  if (strictLength !== null && strictLength > maxBytes) {
+    // Declared length exceeds limit: no route will run, so drain/cancel req directly without teeing.
+    return readTextBodyWithinLimit(req, maxBytes);
+  }
+  const cloned = req.clone();
+  if (strictLength !== null && strictLength <= maxBytes) {
+    const raw = await readTextBodyWithinLimit(cloned, maxBytes);
+    if (raw instanceof Response) {
+      await req.body?.cancel('Payload exceeds limit').catch(() => undefined);
+    }
+    return raw;
+  }
+  if (!cloned.body) return '';
+  const reader = cloned.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        cancelled = true;
+        // Cancel both tee branches concurrently: WHATWG ReadableStream.tee() waits for both branches
+        // before resolving branch.cancel(), so cancelling only the clone would deadlock.
+        await Promise.allSettled([
+          reader.cancel('Payload exceeds limit'),
+          req.body?.cancel('Payload exceeds limit'),
+        ]);
+        return Response.json({ error: `Payload exceeds the ${maxBytes}-byte limit.` }, { status: 413 });
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await Promise.allSettled([
+        reader.cancel('Payload read aborted'),
+        req.body?.cancel('Payload read aborted'),
+      ]);
+    }
+    reader.releaseLock();
+  }
+}
+
+/**
+ * Peek a non-GET/DELETE request's JSON body at most once per Request, bounded by
+ * the router's 1 MiB JSON body limit. Skips non-JSON artifact upload requests
+ * whose upload routes enforce their own artifact size limits, and returns a 413
+ * Response immediately when an oversized JSON body is sent.
+ */
+export async function peekBoundedJsonBody(
+  req: Request,
+  maxBytes: number = MAX_PRE_ROUTE_JSON_BODY_BYTES,
+): Promise<BoundedJsonPeek> {
+  if (req.method === 'GET' || req.method === 'DELETE' || !req.body) {
+    return { kind: 'ok', body: undefined };
+  }
+  let cached = boundedJsonPeekCache.get(req);
+  if (!cached) {
+    cached = (async (): Promise<BoundedJsonPeek> => {
+      try {
+        const pathname = catalogPathname(new URL(req.url).pathname);
+        if (isArtifactUploadRequest(req) && ARTIFACT_UPLOAD_PATHS.has(pathname)) {
+          return { kind: 'ok', body: undefined };
+        }
+      } catch {
+        // Fall through to bounded read when URL parsing fails.
+      }
+      let raw: string | Response;
+      try {
+        raw = await readClonedTextWithinLimit(req, maxBytes);
+      } catch {
+        return { kind: 'ok', body: undefined };
+      }
+      if (raw instanceof Response) {
+        return { kind: 'too-large', response: raw };
+      }
+      try {
+        return { kind: 'ok', body: raw ? (JSON.parse(raw) as unknown) : undefined };
+      } catch {
+        // A body that is not JSON is left for the route to validate or refuse.
+        return { kind: 'ok', body: undefined };
+      }
+    })();
+    boundedJsonPeekCache.set(req, cached);
+  }
+  const result = await cached;
+  return result.kind === 'too-large' ? { kind: 'too-large', response: result.response.clone() } : result;
+}
 
 export interface RouterAdmission {
   principalOf(req: Request): RequestPrincipal | null;
@@ -141,7 +258,9 @@ export function createRouterAdmission(deps: {
     let body: unknown;
     if (req.method !== 'GET' && req.method !== 'DELETE') {
       // A body that is not JSON (an upload of the caller's own file) is the route's own to read.
-      try { body = await req.clone().json(); } catch { body = undefined; }
+      const peek = await peekBoundedJsonBody(req);
+      if (peek.kind === 'too-large') return peek.response;
+      body = peek.body;
     }
     let project: string | undefined;
     try { project = req.headers.get('x-goodvibes-project') ? decodeURIComponent(req.headers.get('x-goodvibes-project')!) : undefined; } catch { project = undefined; }
@@ -218,7 +337,9 @@ export function createRouterAdmission(deps: {
     if (!reach) return null;
     let body: unknown;
     if (req.method !== 'GET' && req.method !== 'DELETE') {
-      try { body = await req.clone().json(); } catch { body = undefined; }
+      const peek = await peekBoundedJsonBody(req);
+      if (peek.kind === 'too-large') return peek.response;
+      body = peek.body;
     }
     const refusal = await callerReachRefusal(reach.descriptor.id, body, reach.params, reach.context, rules);
     if (refusal !== undefined) {
@@ -247,11 +368,11 @@ export function createRouterAdmission(deps: {
     let raw: string | undefined;
     try { raw = req.headers.get('x-goodvibes-project') ? decodeURIComponent(req.headers.get('x-goodvibes-project')!) : undefined; } catch { raw = undefined; }
     if (!raw && req.method !== 'GET' && req.method !== 'DELETE') {
-      try {
-        const body = await req.clone().json() as unknown;
-        const named = body !== null && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>)['workingDirectory'] : undefined;
-        if (typeof named === 'string') raw = named;
-      } catch { /* not JSON: the route reads it */ }
+      const peek = await peekBoundedJsonBody(req);
+      if (peek.kind === 'too-large') return peek.response;
+      const body = peek.body;
+      const named = body !== null && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>)['workingDirectory'] : undefined;
+      if (typeof named === 'string') raw = named;
     }
     raw = (raw ?? url.searchParams.get('workingDirectory') ?? '').trim() || undefined;
     let project: string | undefined;
@@ -313,7 +434,7 @@ export function createRouterAdmission(deps: {
     // since then closes it (the client reopens it under the narrower grant), so a
     // frame the narrower grant does not cover is never written.
     const covered = (now: RequestPrincipal): boolean => (now.admin || !opened.admin)
-      && (now.scopeSet.has('*') || opened.scopes.every((scope) => now.scopeSet.has(scope)));
+      && opened.scopes.every((scope) => now.scopes.some((granted) => scopeMatches(granted, scope)));
     return {
       principalId: opened.principalId,
       reachContext,
@@ -341,8 +462,13 @@ export function createRouterAdmission(deps: {
     const refuse = (error: string, status: number): Promise<Response> => Promise.resolve(Response.json({ error, code: status === 400 ? 'INVALID_ARGUMENT' : 'NOT_INVOKABLE', status }, { status }));
     const invoke = getRouteTable().handlers.invokeGatewayRestVerb;
     if (typeof invoke !== 'function') return refuse(`${descriptor.id} is decided by the owner's rule, and this daemon cannot send it through its dispatch. Nothing was changed.`, 501);
-    const template = (descriptor.http.path.replace(/\/+$/, '') || '/').split('/');
-    const parts = (pathname.replace(/\/+$/, '') || '/').split('/');
+    const trimSlashes = (value: string): string => {
+      let end = value.length;
+      while (end > 0 && value[end - 1] === '/') end -= 1;
+      return end === value.length ? value : value.slice(0, end);
+    };
+    const template = (trimSlashes(descriptor.http.path) || '/').split('/');
+    const parts = (trimSlashes(pathname) || '/').split('/');
     if (template.length !== parts.length) return refuse(`${pathname} does not fit ${descriptor.http.path}.`, 400);
     const params: Record<string, string> = {};
     for (let index = 0; index < template.length; index += 1) {

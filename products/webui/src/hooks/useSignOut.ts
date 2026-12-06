@@ -10,7 +10,9 @@
  */
 import { useSyncExternalStore } from 'react';
 import { forgetUnendedSignIn, retryDaemonSignOut, signOut, type SignOutOutcome } from '../lib/goodvibes';
+import { subscribeSignInCompleted } from '../lib/goodvibes/auth';
 import { unpairRelay } from '../lib/relay-connection';
+import { subscribeRelayPairingChange } from '../lib/relay-pairing';
 
 /** A sign-out whose daemon session could not be ended: signed out here, the reason, and whether a retry is running. */
 export interface SignOutProblem {
@@ -19,12 +21,25 @@ export interface SignOutProblem {
 }
 
 let problem: SignOutProblem | null = null;
+let operationGeneration = 0;
 const listeners = new Set<() => void>();
 
 function setProblem(next: SignOutProblem | null): void {
   problem = next;
   for (const listener of listeners) listener();
 }
+
+subscribeSignInCompleted(() => {
+  operationGeneration += 1;
+  if (problem !== null) setProblem(null);
+});
+
+subscribeRelayPairingChange(() => {
+  // Replacing or clearing a relay pairing retires any pending sign-out banner/retry for the old daemon,
+  // so a stale retry or late sign-out settlement can never wipe the newly paired daemon.
+  operationGeneration += 1;
+  if (problem !== null) setProblem(null);
+});
 
 function subscribe(listener: () => void): () => void {
   listeners.add(listener);
@@ -42,24 +57,30 @@ function finish(): void {
   setProblem(null);
 }
 
-function settle(outcome: SignOutOutcome): void {
+function settle(outcome: SignOutOutcome, gen: number): void {
+  if (gen !== operationGeneration) return;
   if (outcome.endedOnDaemon) finish();
   else setProblem({ error: outcome.error ?? 'no answer', retrying: false });
 }
 
 /** Sign out here and on the daemon. */
 export function signOutEverywhere(): Promise<void> {
-  return signOut().then(settle);
+  const gen = ++operationGeneration;
+  setProblem(null);
+  return signOut().then((outcome) => settle(outcome, gen));
 }
 
 /** Try again to end the daemon session the sign-out could not end. */
 export function retrySignOut(): Promise<void> {
-  if (problem !== null) setProblem({ ...problem, retrying: true });
-  return retryDaemonSignOut().then(settle);
+  if (problem === null) return Promise.resolve();
+  const gen = ++operationGeneration;
+  setProblem({ ...problem, retrying: true });
+  return retryDaemonSignOut().then((outcome) => settle(outcome, gen));
 }
 
 /** Leave the daemon session to end by its own expiry. */
 export function leaveSignOutUnended(): void {
+  operationGeneration += 1;
   forgetUnendedSignIn();
   finish();
 }

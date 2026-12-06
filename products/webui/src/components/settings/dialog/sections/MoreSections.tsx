@@ -110,7 +110,7 @@ export function DecisionModelsSection() {
 /** The order a person meets the decision model's settings in: which model, then how it is reached, then its rules, then the alerts. */
 function decisionRowRank(key: string): number {
   // A decision model set aside (carried from "No Decision Model") is offered back before the choice of model.
-  const order = ['judgment.noDecisionModel', 'judgment.setAside', 'judgment.model', 'judgment.backend', 'judgment.endpoint', 'judgment.policy', 'judgment.fallbacks', 'judgment.decisionDeadlineMs'];
+  const order = ['judgment.noDecisionModel', 'judgment.setAside', 'judgment.model', 'judgment.backend', 'judgment.endpoint', 'judgment.policy', 'judgment.fallbacks', 'judgment.timeoutMs'];
   const at = order.findIndex((prefix) => key === prefix || key.startsWith(`${prefix}.`));
   if (key.startsWith('judgment.volumeMonitor')) return 1000;
   return at === -1 ? 500 : at;

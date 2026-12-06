@@ -78,8 +78,13 @@ While you are in BotFather, two optional settings make the bot nicer to use:
 ## Step 2: store the token
 
 Store the token as a secret rather than pasting it into a settings file.
-`surfaces.telegram.botToken` accepts either a literal token or a
-`goodvibes://` secret reference, and the reference is resolved at use time:
+Settings writes to `surfaces.telegram.botToken` require a
+`goodvibes://secrets/...` reference (resolved at use time); literal tokens
+written directly through settings/config APIs are refused with
+`CONFIG_SECRET_LITERAL` (or `SECRET_CONFIG_KEY` on HTTP `config.set`). Store a
+literal token through `credentials.set`, the settings UI, or
+`goodvibes-daemon config set`, which saves it to `SecretsManager` and writes the
+reference:
 
 ```json
 {
@@ -97,7 +102,7 @@ The `TELEGRAM_BOT_TOKEN` environment variable is also honoured, and a
 Resolution order for the bot token:
 
 1. Service registry: `telegram` or `primary`
-2. `surfaces.telegram.botToken` (literal or `goodvibes://` reference)
+2. `surfaces.telegram.botToken` (`goodvibes://secrets/...` reference)
 3. `TELEGRAM_BOT_TOKEN`
 
 ### Which config file actually gets read
@@ -211,7 +216,7 @@ and set `web.publicBaseUrl` to the tunnel's public HTTPS URL. Or just use
 |---|---:|---|
 | `surfaces.telegram.enabled` | `false` | Enables the Telegram surface. Nothing runs until this is true. |
 | `surfaces.telegram.mode` | `"webhook"` | Ingress mode: `polling` or `webhook`. See the note above about the default. |
-| `surfaces.telegram.botToken` | `""` | BotFather token, or a `goodvibes://` secret reference. |
+| `surfaces.telegram.botToken` | `""` | `goodvibes://secrets/...` reference to the BotFather token (literal tokens in direct settings writes are refused with `CONFIG_SECRET_LITERAL`; store via `credentials.set`, the settings UI, or `goodvibes-daemon config set`). |
 | `surfaces.telegram.webhookSecret` | `""` | Configured-secret ingress for embedders/external resolvers. Native registration manages its own credential. Webhook mode only. |
 | `surfaces.telegram.botUsername` | `""` | The bot's `@name`, used for mention matching and `/command@bot` handling in groups. |
 | `surfaces.telegram.defaultChatId` | `""` | Chat, group, or channel id used for outbound delivery when no route binding applies. |
@@ -358,7 +363,7 @@ A cursor saved by an earlier version (version 1) names no bot. At start the
 daemon binds it to the bot recorded in `surfaces.telegram.discoveredBotTokenId`,
 which is the bot that version last polled for, keeping the saved offset. Only
 when no bot was ever recorded does polling wait (status `blocked`) for your
-review: in WebUI, open **Settings → Surfaces → Telegram cursor recovery** and
+review: in WebUI, open **Settings → Channels & Mail** (Telegram cursor recovery) and
 choose **Review saved Telegram cursor**; TUI and Agent provide the same
 confirmation at **Telegram's reading position** (`c` on the Channels tab of Mail,
 calendar and channels). With polling enabled and a
@@ -435,8 +440,8 @@ does) and how long the review row is kept (default 7d). Times are written
 `telegram.status` and `telegram.list`, for a script or an outside agent;
 a message is named by the short id `telegram.list` prints.
 
-In the web UI the same actions are under Settings, Account, Devices and
-pairing, "Telegram delegated intake".
+In the web UI the same actions are under Settings, Channels & Mail,
+"Telegram delegated intake".
 
 Reading an original marks its review as read, so the queue shows which
 messages are still unread. A selected chat is not answered normally until it is

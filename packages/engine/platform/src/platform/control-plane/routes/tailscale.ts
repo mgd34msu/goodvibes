@@ -19,6 +19,7 @@ import {
   type TailscaleServeReceiptStore,
 } from '../../remote-access/tailscale.js';
 import { GatewayVerbError } from './gateway-verb-error.js';
+import { fetchWithTimeout, instrumentedFetch } from '../../utils/fetch-with-timeout.js';
 import { logger } from '../../utils/logger.js';
 import { noteListChanged } from '../../runtime/list-changes.js';
 
@@ -39,7 +40,7 @@ export interface TailscaleGatewayDeps {
    */
   readonly getPublicBaseUrl?: (() => string) | undefined;
   /** Checks that the served https address answers; the default makes one request (verifyHttpsAnswers). */
-  readonly verifyHttps?: ((url: string) => Promise<{ readonly ok: boolean; readonly detail: string }>) | undefined;
+  readonly verifyHttps?: ((url: string, signal?: AbortSignal) => Promise<{ readonly ok: boolean; readonly detail: string }>) | undefined;
 }
 
 function requirePrincipal(invocation: GatewayMethodInvocation): void {
@@ -90,7 +91,7 @@ function createServeRunHandler(deps: TailscaleGatewayDeps): GatewayMethodHandler
     }
     const receiptRecorded = record(deps, 'tailscale.serve.run', receipt);
     // One request to the https address the serve reports, so the person learns whether it really answers.
-    const answers = receipt.ok && receipt.url ? await (deps.verifyHttps ?? verifyHttpsAnswers)(receipt.url) : undefined;
+    const answers = receipt.ok && receipt.url ? await (deps.verifyHttps ?? verifyHttpsAnswers)(receipt.url, invocation.signal) : undefined;
     let publicBaseUrlUpdated = false;
     if (receipt.ok && receipt.url && answers?.ok === true) {
       try {
@@ -112,13 +113,27 @@ function createServeRunHandler(deps: TailscaleGatewayDeps): GatewayMethodHandler
  * Whether the daemon answers at `url` over https: one GET of its health route
  * through the tailnet, no retry. A refused, failed or non-2xx answer says why.
  */
-export async function verifyHttpsAnswers(url: string): Promise<{ readonly ok: boolean; readonly detail: string }> {
-  const target = `${url.replace(/\/+$/, '')}/api/health`;
+export async function verifyHttpsAnswers(
+  url: string,
+  signal?: AbortSignal,
+): Promise<{ readonly ok: boolean; readonly detail: string }> {
+  let end = url.length;
+  while (end > 0 && url.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  const target = `${end === url.length ? url : url.slice(0, end)}/api/health`;
   try {
-    const response = await fetch(target, { method: 'GET', redirect: 'manual' });
-    return response.ok
-      ? { ok: true, detail: `${url} answers over https` }
-      : { ok: false, detail: `${url} answered HTTP ${response.status}, so web.publicBaseUrl was not changed` };
+    const response = await fetchWithTimeout(
+      target,
+      { method: 'GET', redirect: 'manual', ...(signal ? { signal } : {}) },
+      10_000,
+      instrumentedFetch,
+    );
+    try {
+      return response.ok
+        ? { ok: true, detail: `${url} answers over https` }
+        : { ok: false, detail: `${url} answered HTTP ${response.status}, so web.publicBaseUrl was not changed` };
+    } finally {
+      await response.body?.cancel().catch(() => undefined);
+    }
   } catch (error) {
     return { ok: false, detail: `${url} did not answer over https (${error instanceof Error ? error.message : String(error)}), so web.publicBaseUrl was not changed` };
   }

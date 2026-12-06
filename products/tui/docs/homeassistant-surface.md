@@ -17,18 +17,18 @@ Open "Chat apps and services" on the Setup tab of System (the menu, `Ctrl+G` the
 | Device ID and device name | `surfaces.homeassistant.deviceId` / `deviceName` | Identify the GoodVibes daemon inside Home Assistant metadata |
 | Event type | `surfaces.homeassistant.eventType` | Defaults to `goodvibes_message` for daemon-to-Home Assistant events |
 
-If auto-start is set to `No`, the setup values are saved but the surface stays idle until `surfaces.homeassistant.enabled` is turned on from Settings > Surfaces.
+If auto-start is set to `No`, the setup values are saved but the surface stays idle until `surfaces.homeassistant.enabled` is turned on from Settings → Channels & Mail.
 
 ## Settings
 
 Home Assistant values are also editable after setup:
 
-- `/settings open surfaces.homeassistant.instanceUrl` opens the settings screen on that setting; the Home Assistant settings are listed under General, in its Advanced section.
-- Edit `surfaces.homeassistant.instanceUrl` inline from the `Surfaces` category to update the instance URL.
-- Edit `surfaces.homeassistant.accessToken` from the same workspace to store raw token input in the GoodVibes user secret store and write a `goodvibes://secrets/goodvibes/...` reference to config.
+- `/settings open surfaces.homeassistant.instanceUrl` opens the settings screen on that setting; the Home Assistant settings are listed under Channels & Mail.
+- Edit `surfaces.homeassistant.instanceUrl` inline from the `Channels & Mail` topic to update the instance URL.
+- Edit `surfaces.homeassistant.accessToken` from the same workspace to store raw token input in the GoodVibes daemon secret store and write a `goodvibes://secrets/goodvibes/...` reference to config.
 - Edit `surfaces.homeassistant.webhookSecret` from the same workspace to use the same secret-backed persistence path.
 
-Clearing or resetting a Home Assistant secret-backed config key removes the derived GoodVibes user secret when possible. Existing `goodvibes://secrets/env/...`, `goodvibes://secrets/file/...`, and `goodvibes://secrets/goodvibes/...` references are preserved as references rather than copied.
+Clearing or resetting a Home Assistant secret-backed config key removes the derived GoodVibes daemon secret when possible. Existing `goodvibes://secrets/env/...`, `goodvibes://secrets/file/...`, and `goodvibes://secrets/goodvibes/...` references are preserved as references rather than copied.
 
 ## Daemon contract
 

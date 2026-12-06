@@ -11,17 +11,19 @@
  * input cannot be resolved.
  */
 
-/** Pattern for an environment variable assignment (KEY=value). */
-const ENV_VAR_PREFIX = /^[A-Z_][A-Z0-9_]*=/i;
+import {
+  ENV_VAR_PREFIX,
+  extractEnvAssignmentName,
+  isEnvAssignmentToken,
+  matchEnvAssignmentPrefix,
+} from './tokenizer.js';
 
-/**
- * True for a `KEY=value` environment assignment token. A command line's first
- * word is not the command while it is one of these: the command is the next
- * word that is not.
- */
-export function isEnvAssignmentToken(token: string): boolean {
-  return ENV_VAR_PREFIX.test(token);
-}
+export {
+  ENV_VAR_PREFIX,
+  extractEnvAssignmentName,
+  isEnvAssignmentToken,
+  matchEnvAssignmentPrefix,
+};
 
 /**
  * Strips shell quoting (single or double) from a string.
@@ -70,11 +72,12 @@ export function canonicalize(raw: string): string {
   if (unquoted !== raw) {
     commandPart = unquoted;
   } else {
-    const parts = raw.split(/(?<!\\)\s+/).map(unescapeBackslashes).filter((part) => part !== '');
-    // Walk forward past any KEY=value segments
-    commandPart = parts[0] ?? '';
-    for (const part of parts) {
-      if (!isEnvAssignmentToken(part)) {
+    const rawParts = raw.split(/(?<!\\)\s+/).filter((part) => part !== '');
+    // Walk forward past any KEY=value segments (checking raw tokens before backslash removal)
+    commandPart = unescapeBackslashes(rawParts[0] ?? '');
+    for (const rawPart of rawParts) {
+      const part = unescapeBackslashes(rawPart);
+      if (!isEnvAssignmentToken(rawPart) && !isEnvAssignmentToken(part)) {
         commandPart = part;
         break;
       }

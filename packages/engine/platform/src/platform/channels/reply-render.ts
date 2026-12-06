@@ -78,14 +78,65 @@ interface CompletionReportSpan {
  * READ the report (fenced ```json block, then brace-counting from `"version"`)
  * so the channel recognises exactly what the contract runner recognises.
  */
-function findCompletionReportSpan(text: string): CompletionReportSpan | null {
-  const fenced = /```json\s*\n(\{[\s\S]*?\})\s*\n```/.exec(text);
-  if (fenced?.[1]) {
-    const summary = readCompletionReportSummary(safeParseJson(fenced[1]));
-    if (summary !== null) {
-      return { start: fenced.index, end: fenced.index + fenced[0].length, summary };
+function isAsciiWhitespace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v';
+}
+
+function findFencedCompletionReportSpan(text: string): CompletionReportSpan | null {
+  let cursor = 0;
+  let cachedClose = -1;
+  while (cursor < text.length) {
+    const open = text.indexOf('```json', cursor);
+    if (open === -1) return null;
+    let pos = open + 7;
+    let sawNewline = false;
+    while (pos < text.length) {
+      const ch = text[pos]!;
+      if (ch === '\n') {
+        sawNewline = true;
+        pos += 1;
+        break;
+      }
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\f' || ch === '\v') {
+        pos += 1;
+        continue;
+      }
+      break;
     }
+    if (!sawNewline) {
+      cursor = open + 7;
+      continue;
+    }
+    while (pos < text.length && isAsciiWhitespace(text[pos])) {
+      pos += 1;
+    }
+    if (text[pos] !== '{') {
+      cursor = pos;
+      continue;
+    }
+    if (cachedClose < pos) {
+      cachedClose = text.indexOf('\n```', pos);
+      if (cachedClose === -1) return null;
+    }
+    let jsonEnd = cachedClose;
+    while (jsonEnd > pos && isAsciiWhitespace(text[jsonEnd - 1])) {
+      jsonEnd -= 1;
+    }
+    const fenceEnd = cachedClose + 4;
+    if (jsonEnd > pos && text[jsonEnd - 1] === '}') {
+      const summary = readCompletionReportSummary(safeParseJson(text.slice(pos, jsonEnd)));
+      if (summary !== null) {
+        return { start: open, end: fenceEnd, summary };
+      }
+    }
+    cursor = fenceEnd;
   }
+  return null;
+}
+
+function findCompletionReportSpan(text: string): CompletionReportSpan | null {
+  const fenced = findFencedCompletionReportSpan(text);
+  if (fenced !== null) return fenced;
   const versionIdx = text.indexOf('"version"');
   if (versionIdx === -1) return null;
   let open = -1;

@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { basename, resolve, sep } from 'node:path';
+import { resolveGoodVibesHome } from '../../config/goodvibes-home.js';
 import { resolveSkillRoots, listSkills, listSkillIndex } from '../../skills/index.js';
 import { TemplateManager, parseTemplateFrontmatter } from '../../templates/manager.js';
 import type {
@@ -30,11 +30,42 @@ function extractTemplateArguments(rawContent: string): McpPromptArgument[] {
     seen.add(name);
     args.push({ name, description: `Template variable "${name}"`, required: false });
   }
-  for (const match of body.matchAll(/\$\{([A-Za-z_][A-Za-z0-9_-]*):-[^}]*\}/g)) {
-    const name = match[1]!;
-    if (seen.has(name)) continue;
-    seen.add(name);
-    args.push({ name, description: `Template parameter "${name}"`, required: false });
+  let cursor = 0;
+  let cachedCloseBrace = -1;
+  while (cursor < body.length) {
+    const open = body.indexOf('${', cursor);
+    if (open === -1) break;
+    const nameStart = open + 2;
+    const firstCode = nameStart < body.length ? body.charCodeAt(nameStart) : -1;
+    const validStart = (firstCode >= 65 && firstCode <= 90) || (firstCode >= 97 && firstCode <= 122) || firstCode === 95;
+    if (!validStart) {
+      cursor = nameStart;
+      continue;
+    }
+    let nameEnd = nameStart + 1;
+    while (nameEnd < body.length) {
+      const c = body.charCodeAt(nameEnd);
+      if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 45) {
+        nameEnd += 1;
+      } else {
+        break;
+      }
+    }
+    if (!body.startsWith(':-', nameEnd)) {
+      cursor = nameEnd;
+      continue;
+    }
+    const defaultStart = nameEnd + 2;
+    if (cachedCloseBrace < defaultStart) {
+      cachedCloseBrace = body.indexOf('}', defaultStart);
+      if (cachedCloseBrace === -1) break;
+    }
+    const name = body.slice(nameStart, nameEnd);
+    if (!seen.has(name)) {
+      seen.add(name);
+      args.push({ name, description: `Template parameter "${name}"`, required: false });
+    }
+    cursor = cachedCloseBrace + 1;
   }
   if (/\$[@*]|\$\d+/.test(body) && !seen.has('args')) {
     args.push({ name: 'args', description: 'Positional arguments passed to the template', required: false });
@@ -50,7 +81,7 @@ export function createWorkspaceMcpPromptProvider(options: WorkspaceMcpProviderOp
   const workingDirectory = options.workingDirectory ? resolve(options.workingDirectory) : undefined;
   const homeDirectory = options.homeDirectory
     ? resolve(options.homeDirectory)
-    : (process.env['HOME'] ? resolve(process.env['HOME']) : homedir());
+    : resolve(resolveGoodVibesHome());
   // When workingDirectory is undefined, never fall back to process.cwd(); point both roots at
   // homeDirectory so TemplateManager only lists and loads global templates.
   const templates = new TemplateManager({

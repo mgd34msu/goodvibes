@@ -7,7 +7,9 @@ Settings are layered, not stored in a single working-directory file. Four layers
 | 1. Defaults | Built into the platform config schema |
 | 2. Global TUI settings | `~/.goodvibes/tui/settings.json` |
 | 3. Project settings | `.goodvibes/settings.json` at the project's root: one file every program and the daemon read for the project (a 3.5.0 project's `.goodvibes/tui/`, `.goodvibes/agent/` and `.goodvibes/daemon-host/settings.json` are carried into it once and left as they were) |
-| 4. CLI/runtime overrides | Flags at launch and live changes made during the session | The shared file `~/.goodvibes/goodvibes.json` is reserved for future
+| 4. CLI/runtime overrides | Flags at launch and live changes made during the session |
+
+The shared file `~/.goodvibes/goodvibes.json` is reserved for future
 cross-app state; TUI settings do not live there.
 
 A project settings file travels with a repository, so whoever wrote the
@@ -27,14 +29,14 @@ step of Work there run under its permission settings, as this program opened
 there does. Where it sets nothing, the daemon's own settings apply; where both
 set a protection, the stricter wins.
 
-`storage.automaticProjectsFolder` ("Folder for automatic projects", kept in the
+`storage.automaticProjectsFolder` ("Auto projects folder", kept in the
 daemon's settings; System, Workspaces, `f`): where the daemon makes a project for
 a chat that has none, the first time your own message there needs somewhere to
 work. Empty (the default) means `~/goodvibes-projects`; a folder inside the
 daemon's home is refused.
 
 Most settings live under the schema owned by the platform config system and
-are editable live from the fullscreen `/settings` workspace or `/settings`. See
+are editable live from the fullscreen settings workspace (`/settings open`) or `/settings set`. See
 [Key settings](#key-settings) below for a curated reference table of the most
 commonly used ones. This page also documents the additional TUI-owned
 namespaces you can add by hand to your settings file (further down). Those are
@@ -50,14 +52,14 @@ Settings sit next to several other stores that follow the same global-versus-pro
 | `~/.goodvibes/tui/services.json` | The service registry, backing auth/account surfaces in the TUI and daemon; a project's `.goodvibes/tui/services.json` adds only services whose credentials are keys in your store, and each one only after you confirm it with "Use a service this project defines" (Models and providers, Services) (an edit of its keys, header or host needs a new confirmation). A service's credential is sent by name only to its own `baseUrl` origin |
 | `~/.goodvibes/tui/providers/*.json` | Custom provider JSON |
 | `~/.goodvibes/tui/keybindings.json` | Keybinding overrides |
-| `.goodvibes/tui/repl-history.json` | REPL history |
-| `.goodvibes/tui/automation-jobs.json` | Scheduled and automation jobs |
+| `~/.goodvibes/tui/input-history.json` | Composer input history (REPL runs use unlinked per-run journals under `~/.goodvibes/repl-history/`) |
+| `~/.goodvibes/tui/automation-jobs.json` | Scheduled and automation jobs (daemon-owned in the home tree) |
 
 ## Key settings
 
 These settings live in the platform-owned config schema, not in the
 TUI-extension namespaces documented further down this page. Edit them from the
-fullscreen `/settings` workspace or `/settings`; the table below is listed here
+fullscreen settings workspace (`/settings open`) or `/settings set`; the table below is listed here
 for reference.
 
 Settings the daemon acts on (`surfaces.*`, `controlPlane.*`, `watchers.*`,
@@ -89,9 +91,9 @@ for it to read when it starts.
 | `behavior.notifyOnComplete` | `true` | Emit terminal bell and desktop notification when a long turn completes or fails (not when you cancel it) |
 | `behavior.guidanceMode` | `minimal` | Operational guidance mode: `off`, `minimal`, `guided` |
 | `storage.secretPolicy` | `preferred_secure` | Secret storage policy: prefer secure backing store, fall back when allowed |
-| `permissions.mode` | `jev-decides` | When GoodVibes asks: `ask-me`, `jev-decides`, `just-vibes`, `yolo`, or `plan` |
-| `ui.systemMessages` | `conversation` in this app | Where general system messages go: `conversation` or `both` shows them in the transcript (each is also kept in Notifications); `panel` sends them to Notifications only. Errors and warnings always show in the transcript |
-| `ui.operationalMessages` | `conversation` in this app | Where operational runtime notices (tools, agents, MCP, plugins) go: `conversation` or `both` shows them in the transcript (each is also kept in Notifications); `panel` sends them to Notifications only. Errors and warnings always show in the transcript |
+| `permissions.mode` | `jev-decides` | Approval mode: `ask-me`, `jev-decides`, `just-vibes`, `yolo`, or `plan` |
+| `ui.systemMessages` | `conversation` (TUI override; `CONFIG_SCHEMA` default `panel`) | Where general system messages go: `conversation` or `both` shows them in the transcript (each is also kept in Notifications); `panel` sends them to Notifications only. Errors and warnings always show in the transcript |
+| `ui.operationalMessages` | `conversation` (TUI override; `CONFIG_SCHEMA` default `panel`) | Where operational runtime notices (tools, agents, MCP, plugins) go: `conversation` or `both` shows them in the transcript (each is also kept in Notifications); `panel` sends them to Notifications only. Errors and warnings always show in the transcript |
 | `ui.contractMessages` | `both` | Routing target for contract lifecycle updates: status, checks, corrections, owner questions and the outcome `conversation` or `both` shows them in the transcript (each is also kept in Notifications); `panel` sends them to Notifications only |
 | `service.enabled` | `true` | Enable service-install and daemon-management verbs, including the standalone daemon's self-promotion to a supervised service at its first idle moment |
 | `service.autostart` | `false` | Install/enable or disable/remove the OS autostart service |
@@ -104,7 +106,7 @@ for it to read when it starts.
 | `web.port` | `3423` | Port of the web UI's development server; the daemon never binds it and no link uses it |
 | `orchestration.recursionEnabled` | `false` | Allow recursive agent orchestration under bounded policy controls |
 | `orchestration.maxDepth` | `0` | Maximum recursive orchestration depth: `0` disables, higher values (up to `5`) allow deeper bounded recursion |
-| `daemon.enabled` | `true` | Whether this client adopts a running daemon at all. It does not start one itself; see [deployment-and-services.md](deployment-and-services.md) |
+| `daemon.enabled` | `true` | Retired no-op kept only for 3.5.0 rollback compatibility (every program uses the daemon). Use `daemon.connectedHost.enabled: false` to stop dialing any daemon, and `service.autostart: false` to stop starting the daemon service at login; see [deployment-and-services.md](deployment-and-services.md) |
 | `danger.httpListener` | `false` | Enable HTTP webhook listener |
 | `tools.autoHeal` | `false` | Auto-fix syntax errors on write/edit |
 | `tools.hooksFile` | `hooks.json` | Hook configuration file name, relative to the project working directory (the default is `<project>/hooks.json`) |
@@ -133,12 +135,14 @@ Older settings files keep working: `safe-owner`, `prompt`, `normal`,
 is not rewritten, and `prompt`, `normal`, `accept-edits` and `custom` print a
 one-line notice. How much each mode asks is in
 [decision models](../../../docs/decision-model-policy.md#how-much-you-are-asked).
-"When the decision model is missing or fails" (`judgment.policy`, in the
+"Jev fallback policy" (`judgment.policy`, in the
 decision model settings) says what happens to a call the decision model would
-read or decide while a set model fails: `Hybrid` (the default) decides it as
-`ask-me` does (held to the end of the run in `just-vibes`); `Decision Model Only`
-refuses it with the reason. With no decision model set, `jev-decides` behaves as
-`ask-me` whatever this setting.
+read or decide while a set model fails, or turns decision models off: `Hybrid`
+(the default) decides it as `ask-me` does (held to the end of the run in
+`just-vibes`); `Decision Model Only` refuses it with the reason; `No Decision
+Model` asks no decision model, as with none set, so every decision takes its
+fallback (a permission call comes to you, or is held in `just-vibes`). With no
+decision model set, `jev-decides` behaves as `ask-me` whatever this setting.
 `--just-vibes` and `--yolo` select those modes for one launch. `behavior.autoApprove` is a deprecated alias for `yolo`;
 selecting an execution mode clears it. Per-tool overrides are the separate
 `permissions.tools.<name>` keys, each `allow`, `prompt` or `deny`; an explicit
@@ -173,7 +177,7 @@ An adjacent trust layer grades plugins into trust tiers, can quarantine a plugin
 The workspace checkpoint manager takes whole-workspace snapshots at turn and
 agent boundaries so a session can rewind. These keys tune the root guard that
 decides where and how much it snapshots. All keys are optional; an omitted key
-uses the manager's own default. They are listed in Settings under Storage. A
+uses the manager's own default. They are listed in Settings under Sessions & History. A
 value of the wrong type or out of range is reported at start and the default
 applies.
 
@@ -185,7 +189,7 @@ applies.
 | `checkpoints.maxFirstSnapshotFiles` | number | `50000` | Ceiling for the first-ever snapshot's file sweep, a whole number from 1 to 10000000. |
 | `checkpoints.autoRetention` | boolean | `true` | Run a retention sweep automatically after each snapshot and once at startup. Set `false` to drive retention only via manual garbage collection. Retention keeps checkpoints by age and count (turn and agent-run: 24 h, 20; manual: 7 days, 100) and never removes the newest one; `/checkpoint list` and `checkpoints.list` say what the last sweep removed and why. |
 
-Example (`.goodvibes/tui/settings.json`; `checkpoints.allowBroadRoot` is taken only from your own settings file):
+Example (`.goodvibes/settings.json`; `checkpoints.allowBroadRoot` is taken only from your own settings file):
 
 ```json
 {
@@ -202,7 +206,7 @@ Point `statusline.command` at any command and its output renders as a dim line
 in the status area (just above the prompt). The command runs as a POSIX shell
 command (`/bin/sh -c <command>`) in your working directory at each turn
 boundary, when a turn completes, errors, or is cancelled, and once at
-startup. Both keys are listed in Settings under UI and can be set with
+startup. Both keys are listed in Settings under Look & Feel and can be set with
 `/settings set statusline.command <command>`.
 
 | Key | Type | Default | Meaning |
@@ -238,8 +242,8 @@ Example (`~/.goodvibes/tui/settings.json`):
 
 These keys are read directly by the TUI's notifier modules rather than by
 the platform schema, so they do not appear in the Key Settings table above.
-They are still editable from `/settings open behavior`, which injects them into the
-behavior group alongside the schema-owned keys.
+They are still editable from `/settings open behavior`, which injects them under
+Look & Feel alongside the schema-owned `behavior.*` keys.
 
 `behavior.notifyAfterSeconds` gates the long-running-turn notification, and
 four separate boolean keys gate point-in-time alert classes covering a budget
@@ -258,11 +262,11 @@ of them.
 
 ## `session.*`: session behavior
 
-Listed in Settings under Behavior.
+Listed in Settings under Sessions & History.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `session.autoTitle` | boolean | `false` | Auto-title an untitled session using the helper model when `helper.enabled` is on and a helper route is set, otherwise the configured tool LLM (`/settings` → tools), after the first turn completes. Off by default because it spends a small model call. Only ever sets a system title (a title you set yourself is never overwritten), and it runs at most once per session. |
+| `session.autoTitle` | boolean | `false` | Auto-title an untitled session using the helper model when `helper.enabled` is on and a helper route is set, otherwise the configured tool LLM (`/settings` → Tools & Agents), after the first turn completes. Off by default because it spends a small model call. Only ever sets a system title (a title you set yourself is never overwritten), and it runs at most once per session. |
 
 ```json
 {
@@ -287,7 +291,7 @@ why not), checks that keep failing, a release that is downloaded and waiting
 (since when, and behind which work), and a release it rejected after a crash
 loop. `/update daemon --check` runs one check now; it never forces an install.
 The same view is in the Agent, in `goodvibes-daemon update`, and in the web
-UI under Settings, General.
+UI under Settings, Daemon & Telemetry.
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |

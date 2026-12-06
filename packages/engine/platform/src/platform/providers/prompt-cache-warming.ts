@@ -295,7 +295,11 @@ export class PromptCacheWarmer {
 
     if (this.options.estimateCacheWriteSavingsUsd) {
       const savingsUsd = this.options.estimateCacheWriteSavingsUsd();
-      if (savingsUsd !== undefined) {
+      if (savingsUsd === undefined) {
+        if (estimatedPingCost > 0) {
+          return { sent: false, reason: 'negative-ev' };
+        }
+      } else {
         const ratio = typeof this.options.minExpectedValueRatio === 'number'
           && Number.isFinite(this.options.minExpectedValueRatio)
           && this.options.minExpectedValueRatio > 0

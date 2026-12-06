@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { GitService } from '@goodvibes/engine/platform/platform/git';
 import { logger } from '@goodvibes/engine/platform/platform/utils';
@@ -29,6 +29,26 @@ function fileStamp(path: string): string {
   }
 }
 
+const MAX_GIT_POINTER_BYTES = 64 * 1024;
+const OPEN_GIT_FILE_FLAGS = fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0);
+
+/** Read a small regular git metadata file without following symlinks or blocking on a FIFO. */
+function readSmallGitFile(path: string, maxBytes = MAX_GIT_POINTER_BYTES): string | null {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, OPEN_GIT_FILE_FLAGS);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > maxBytes) return null;
+    return readFileSync(fd, 'utf-8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
 /** The repository's `.git` entry, its git directory and its common directory (they differ in a linked worktree). */
 function locateGitDir(workingDirectory: string): { readonly entry: string; readonly gitDir: string; readonly commonDir: string } | null {
   let dir = resolve(workingDirectory);
@@ -38,14 +58,14 @@ function locateGitDir(workingDirectory: string): { readonly entry: string; reado
       const stat = statSync(entry, { throwIfNoEntry: false });
       if (stat?.isDirectory()) return { entry, gitDir: entry, commonDir: entry };
       if (stat?.isFile()) {
-        const pointer = /^gitdir:\s*(.+)$/m.exec(readFileSync(entry, 'utf-8'))?.[1]?.trim();
+        const dotGitText = readSmallGitFile(entry);
+        if (dotGitText === null) return null;
+        const pointer = /^gitdir:\s*(.+)$/m.exec(dotGitText)?.[1]?.trim();
         if (!pointer) return null;
         const gitDir = isAbsolute(pointer) ? pointer : resolve(dir, pointer);
         let commonDir = gitDir;
-        try {
-          const common = readFileSync(join(gitDir, 'commondir'), 'utf-8').trim();
-          if (common) commonDir = isAbsolute(common) ? common : resolve(gitDir, common);
-        } catch { /* not a linked worktree */ }
+        const common = readSmallGitFile(join(gitDir, 'commondir'))?.trim();
+        if (common) commonDir = isAbsolute(common) ? common : resolve(gitDir, common);
         return { entry, gitDir, commonDir };
       }
     } catch {
@@ -176,6 +196,7 @@ export class GitStatusProvider {
         logger.debug('GitStatusProvider: poll refresh failed', { error: summarizeError(err) });
       });
     }, intervalMs);
+    this.pollTimer.unref?.();
   }
 
   /** Stop the poll started by startPolling(). No-op if not polling. */

@@ -8,10 +8,13 @@
  * machine on the network, so the words are made printable before they are
  * shown.
  */
+import { isIP } from 'node:net';
 import { AFTER_REPLY, type ClusterGroupVerbs } from '../../daemon/http/cluster-group-routes.js';
 import type { GroupOperationResult } from '../../cluster/group-operations.js';
 import { describeReplicaAct } from '../../cluster/config-replication.js';
 import { generateQrMatrix, renderQrToString } from '../../pairing/qr-generator.js';
+import { isCloudMetadataAddress, pinnedFetch, systemResolver, type ResolvedAddress } from '../../runtime/network/destination.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../../utils/bounded-response.js';
 import { CapabilityRefusal, type CapabilityCaller, type CapabilityDefinition, type CapabilityResult, type InputDescription, type ListName } from '../types.js';
 
 /** What the group capabilities need: the daemon's group verbs, or null where this daemon composed no group runtime. */
@@ -433,19 +436,49 @@ async function onAnotherMachine(id: string, values: Readonly<Record<string, stri
   let origin: URL;
   try { origin = new URL(address); } catch { throw new CapabilityRefusal(`"${plain(address)}" is not an address: give it as https://host:port.`); }
   if (origin.protocol !== 'https:' && origin.protocol !== 'http:') throw new CapabilityRefusal(`"${plain(address)}" is not a web address: give it as https://host:port.`);
+  if (origin.username || origin.password) throw new CapabilityRefusal(`"${plain(address)}" must not include a user name or password.`);
+  const host = origin.hostname.replace(/^\[|\]$/g, '');
+  if (isCloudMetadataAddress(host)) {
+    throw new CapabilityRefusal(`Nothing was sent to ${origin.origin}: cloud metadata addresses are not allowed.`);
+  }
   if (!values.token) throw new CapabilityRefusal(`Nothing was sent to ${origin.origin}: give that daemon's token (its operator token, typed hidden).`);
+  let answers: readonly ResolvedAddress[];
+  const ipFamily = isIP(host);
+  if (ipFamily !== 0) {
+    answers = [{ address: host, family: ipFamily }];
+  } else {
+    try {
+      answers = await systemResolver(host);
+    } catch (error) {
+      throw new CapabilityRefusal(`Could not reach the daemon at ${origin.origin}: ${error instanceof Error ? plain(error.message) : 'host did not resolve'}.`, 'Check that machine is on and its daemon listens at that address.');
+    }
+    if (answers.length === 0) {
+      throw new CapabilityRefusal(`Could not reach the daemon at ${origin.origin}: host did not resolve.`, 'Check that machine is on and its daemon listens at that address.');
+    }
+  }
+  for (const answer of answers) {
+    if (isCloudMetadataAddress(answer.address)) {
+      throw new CapabilityRefusal(`Nothing was sent to ${origin.origin}: host resolves to a cloud metadata address.`);
+    }
+  }
   const inputs = Object.fromEntries(Object.entries(values).filter(([input]) => input !== 'address' && input !== 'token'));
+  const signal = AbortSignal.timeout(30_000);
   let response: Response;
   try {
-    response = await fetch(new URL('/api/control-plane/methods/capabilities.run/invoke', origin), {
-      method: 'POST', redirect: 'error',
+    response = await pinnedFetch(new URL('/api/control-plane/methods/capabilities.run/invoke', origin).toString(), {
+      method: 'POST', redirect: 'error', signal,
       headers: { authorization: `Bearer ${values.token}`, 'content-type': 'application/json', ...(caller.personAsked ? { 'x-goodvibes-explicit-user-request': 'true' } : {}) },
       body: JSON.stringify({ body: { id, inputs } }),
-    });
+    }, answers);
   } catch (error) {
     throw new CapabilityRefusal(`Could not reach the daemon at ${origin.origin}: ${error instanceof Error ? plain(error.message) : 'no answer'}.`, 'Check that machine is on and its daemon listens at that address.');
   }
-  const body = await response.json().catch(() => ({})) as { text?: unknown; detail?: unknown; error?: unknown; next?: unknown; data?: unknown; reveal?: { value?: unknown; qr?: unknown } };
+  let body: { text?: unknown; detail?: unknown; error?: unknown; next?: unknown; data?: unknown; reveal?: { value?: unknown; qr?: unknown } } = {};
+  try {
+    body = await readBoundedResponseJson<typeof body>(response, DEFAULT_MAX_RESPONSE_BYTES, `daemon at ${origin.origin}`);
+  } catch {
+    await cancelResponseBody(response);
+  }
   if (!response.ok) {
     const next = Array.isArray(body.next) && typeof body.next[0] === 'string' ? plain(body.next[0]) : undefined;
     throw new CapabilityRefusal(`The daemon at ${origin.origin} did not do it: ${said(body.error) || `it answered ${response.status}`}`, next);

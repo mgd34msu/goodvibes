@@ -176,7 +176,7 @@ export function describeConnectionProbe(
       nextActions: ['Make the secret store readable on the daemon\'s computer (its key file must be the one the store was written with); nothing needs to be given again.'],
     };
   }
-  const steps = code === null ? undefined : SETUP_STEPS[code];
+  const steps = code !== null && Object.hasOwn(SETUP_STEPS, code) ? SETUP_STEPS[code] : undefined;
   if (steps !== undefined) {
     return {
       surface,

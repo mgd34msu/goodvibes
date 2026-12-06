@@ -7,13 +7,18 @@ import {
   validateManifestV2,
   type PluginManifest,
 } from '@goodvibes/engine/platform/platform/plugins';
+import { stripAllAnsi } from './ansi-sanitize.js';
 
 export interface GitPluginInstallOptions {
   readonly spec: string;
   readonly binary: string;
   readonly confirmed: boolean;
+  /** Optional git ref (`--ref <ref>`), applied when `spec` has no `@ref` and refused on conflict. */
+  readonly ref?: string | undefined;
   readonly homeDirectory?: string | undefined;
   readonly json?: boolean | undefined;
+  /** Custom hint describing how to raise the plugin's trust tier after install. */
+  readonly trustHint?: ((name: string) => string) | undefined;
 }
 
 export interface GitPluginInstallResult {
@@ -21,7 +26,7 @@ export interface GitPluginInstallResult {
   readonly exitCode: number;
 }
 
-const SAFE_GIT_URL = /^(https:\/\/[^\s"'`$;|&<>\x00-\x1f\x7f]+|ssh:\/\/[^\s"'`$;|&<>\x00-\x1f\x7f]+|git@[a-zA-Z0-9._-]+:[^\s"'`$;|&<>\x00-\x1f\x7f]+)$/;
+const SAFE_GIT_URL = /^(https:\/\/[^\s"'`$;|&<>\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+|ssh:\/\/[^\s"'`$;|&<>\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+|git@[a-zA-Z0-9._-]+:[^\s"'`$;|&<>\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+)$/;
 const SAFE_GIT_REF = /^[a-zA-Z0-9][a-zA-Z0-9._/@-]{0,127}$/;
 const COMMIT_SHA_REF = /^[0-9a-fA-F]{7,40}$/;
 const GIT_SAFE_CONFIG = [
@@ -33,11 +38,12 @@ const GIT_SAFE_CONFIG = [
   'submodule.recurse=false',
 ] as const;
 
-// Strip ANSI CSI, OSC, DCS/PM/APC/SOS, 2-byte ESC sequences, and C0/C1 control characters.
-const UNTRUSTED_ANSI_AND_CTRL_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[PX^_][\s\S]*?(?:\x1b\\|\x07|$)|\x1b[@-Z\\-_]|[\x00-\x1f\x7f-\x9f]/g;
+// Strip all ANSI/VT500 escape sequences (CSI, OSC, DCS/PM/APC/SOS, 2-byte/nF ESC, C1),
+// C0/C1 control characters, and Unicode bidirectional override/isolate controls.
+const UNTRUSTED_CTRL_AND_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
 
 function sanitizeUntrustedText(raw: string): string {
-  return raw.replace(UNTRUSTED_ANSI_AND_CTRL_RE, ' ').replace(/\s+/g, ' ').trim();
+  return stripAllAnsi(raw).replace(UNTRUSTED_CTRL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
 }
 
 export function parseGitPluginSpec(spec: string): { readonly url: string; readonly ref?: string | undefined } | null {
@@ -223,32 +229,60 @@ function readChangelogExcerpt(repoDir: string): string | undefined {
  * requires explicit confirmation (`--yes`) before writing to `~/.goodvibes/plugins/<name>`.
  */
 export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitPluginInstallResult {
+  const fail = (code: string, error: string, exitCode: number): GitPluginInstallResult => ({
+    output: options.json ? JSON.stringify({ ok: false, code, error }, null, 2) : error,
+    exitCode,
+  });
+
   const parsed = parseGitPluginSpec(options.spec);
   if (!parsed) {
-    return {
-      output: `Invalid git plugin specification "${options.spec}". Expected git:https://<host>/<repo>[@<ref>] or git:git@<host>:<repo>[@<ref>].`,
-      exitCode: 2,
-    };
+    return fail(
+      'invalid_spec',
+      `Invalid git plugin specification "${sanitizeUntrustedText(options.spec)}". Expected git:https://<host>/<repo>[@<ref>] or git:git@<host>:<repo>[@<ref>].`,
+      2,
+    );
+  }
+
+  let effectiveRef = parsed.ref;
+  if (options.ref !== undefined) {
+    const explicitRef = options.ref.trim();
+    if (!explicitRef || !SAFE_GIT_REF.test(explicitRef) || explicitRef.startsWith('-') || explicitRef.includes('..')) {
+      return fail(
+        'invalid_ref',
+        `Invalid git ref "${sanitizeUntrustedText(options.ref)}". Expected a branch, tag, or commit SHA.`,
+        2,
+      );
+    }
+    if (parsed.ref !== undefined && parsed.ref !== explicitRef) {
+      return fail(
+        'conflicting_ref',
+        `Conflicting git refs: "${sanitizeUntrustedText(options.spec)}" specifies "@${parsed.ref}" while --ref specifies "${explicitRef}".`,
+        2,
+      );
+    }
+    effectiveRef = explicitRef;
   }
 
   const stagingRoot = mkdtempSync(join(tmpdir(), 'goodvibes-plugin-git-'));
   const cloneDir = join(stagingRoot, 'repo');
   try {
-    const cloned = cloneGitPluginRepo(parsed.url, parsed.ref, cloneDir);
+    const cloned = cloneGitPluginRepo(parsed.url, effectiveRef, cloneDir);
     if (!cloned.ok) {
-      return {
-        output: `Failed to clone ${parsed.url}${parsed.ref ? `@${parsed.ref}` : ''}: ${cloned.error}`,
-        exitCode: 1,
-      };
+      return fail(
+        'clone_failed',
+        `Failed to clone ${parsed.url}${effectiveRef ? `@${effectiveRef}` : ''}: ${cloned.error}`,
+        1,
+      );
     }
 
     // Refuse any committed symlink before reading any file from the cloned repository.
     const committedSymlink = findCommittedGitSymlink(cloneDir);
     if (committedSymlink !== null) {
-      return {
-        output: `Repository ${parsed.url} contains a symbolic link (${sanitizeUntrustedText(committedSymlink)}); refusing to install for security.`,
-        exitCode: 1,
-      };
+      return fail(
+        'symlink_refused',
+        `Repository ${parsed.url} contains a symbolic link (${sanitizeUntrustedText(committedSymlink)}); refusing to install for security.`,
+        1,
+      );
     }
 
     // Capture commit history before stripping .git metadata (reads git objects only, never working-tree files).
@@ -260,38 +294,42 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
     // Recursively refuse any symlink anywhere inside cloneDir before reading manifest.json, CHANGELOG.md, or hashing.
     const foundSymlink = findFirstSymlink(cloneDir);
     if (foundSymlink !== null) {
-      return {
-        output: `Repository ${parsed.url} contains a symbolic link (${sanitizeUntrustedText(foundSymlink)}); refusing to install for security.`,
-        exitCode: 1,
-      };
+      return fail(
+        'symlink_refused',
+        `Repository ${parsed.url} contains a symbolic link (${sanitizeUntrustedText(foundSymlink)}); refusing to install for security.`,
+        1,
+      );
     }
 
     const changelogExcerpt = readChangelogExcerpt(cloneDir);
 
     const manifestPath = join(cloneDir, 'manifest.json');
     if (!existsSync(manifestPath)) {
-      return {
-        output: `Repository ${parsed.url} does not contain a root manifest.json; refusing to install.`,
-        exitCode: 1,
-      };
+      return fail(
+        'manifest_missing',
+        `Repository ${parsed.url} does not contain a root manifest.json; refusing to install.`,
+        1,
+      );
     }
 
     let rawManifest: unknown;
     try {
       rawManifest = JSON.parse(readFileSync(manifestPath, 'utf-8')) as unknown;
     } catch (err) {
-      return {
-        output: `Plugin manifest.json is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
-        exitCode: 1,
-      };
+      return fail(
+        'manifest_invalid_json',
+        `Plugin manifest.json is not valid JSON: ${sanitizeUntrustedText(err instanceof Error ? err.message : String(err))}`,
+        1,
+      );
     }
 
     const validationProblem = validateManifestV2(rawManifest as Record<string, unknown>);
     if (validationProblem !== null) {
-      return {
-        output: `Plugin manifest validation failed: ${validationProblem}`,
-        exitCode: 1,
-      };
+      return fail(
+        'manifest_invalid',
+        `Plugin manifest validation failed: ${sanitizeUntrustedText(validationProblem)}`,
+        1,
+      );
     }
 
     const manifest = rawManifest as PluginManifest;
@@ -301,10 +339,11 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
       pluginDir: cloneDir,
     });
     if (!digest) {
-      return {
-        output: `Unable to compute SHA-256 content digest for plugin "${sanitizeUntrustedText(manifest.name)}".`,
-        exitCode: 1,
-      };
+      return fail(
+        'digest_failed',
+        `Unable to compute SHA-256 content digest for plugin "${sanitizeUntrustedText(manifest.name)}".`,
+        1,
+      );
     }
 
     const capabilities = (manifest.capabilities ?? []).map((cap) => sanitizeUntrustedText(cap));
@@ -315,10 +354,11 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
     const targetDir = resolve(targetBase, manifest.name);
     const basePrefix = targetBase.endsWith(sep) ? targetBase : `${targetBase}${sep}`;
     if (targetDir === targetBase || !targetDir.startsWith(basePrefix)) {
-      return {
-        output: `Plugin name "${sanitizeUntrustedText(manifest.name)}" resolves outside the plugin directory; refusing to install.`,
-        exitCode: 1,
-      };
+      return fail(
+        'invalid_target_path',
+        `Plugin name "${sanitizeUntrustedText(manifest.name)}" resolves outside the plugin directory; refusing to install.`,
+        1,
+      );
     }
 
     let previousVersion: string | undefined;
@@ -352,7 +392,7 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
       ...(previousVersion ? { previousVersion } : {}),
       description: safeDescription,
       source: parsed.url,
-      ...(parsed.ref ? { ref: parsed.ref } : {}),
+      ...(effectiveRef ? { ref: effectiveRef } : {}),
       sha256: digest,
       capabilities,
       targetDir,
@@ -360,16 +400,17 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
     };
 
     if (!options.confirmed) {
+      const refFlag = parsed.ref === undefined && effectiveRef ? ` --ref ${effectiveRef}` : '';
       const text = [
         `Plugin preview: ${safeName} v${safeVersion}${previousVersion ? ` (updating from v${previousVersion})` : ''}`,
-        `  Source:       ${parsed.url}${parsed.ref ? `@${parsed.ref}` : ''}`,
+        `  Source:       ${parsed.url}${effectiveRef ? `@${effectiveRef}` : ''}`,
         `  SHA-256:      ${digest}`,
         `  Capabilities: ${capabilities.length > 0 ? capabilities.join(', ') : 'none (untrusted safe subset only)'}`,
         `  Install path: ${targetDir}`,
         ...changelogLines,
         '',
         `Not installed yet. Review the SHA-256 digest and capabilities above, then confirm with:`,
-        `  ${options.binary} plugin install ${options.spec} --yes`,
+        `  ${options.binary} plugin install ${options.spec}${refFlag} --yes`,
       ].join('\n');
       return {
         output: options.json ? JSON.stringify(previewPayload, null, 2) : text,
@@ -402,13 +443,16 @@ export function installPluginFromGitSpec(options: GitPluginInstallOptions): GitP
       throw installErr;
     }
 
+    const trustHint = options.trustHint
+      ? options.trustHint(safeName)
+      : `raise tier via '${options.binary} plugin trust ${safeName} limited' if needed`;
     const doneText = [
       previousVersion
         ? `Updated plugin ${safeName} v${previousVersion} -> v${safeVersion} in ${targetDir}.`
         : `Installed plugin ${safeName} v${safeVersion} to ${targetDir}.`,
       `  SHA-256: ${digest}`,
       ...changelogLines,
-      `  Trust tier: untrusted (raise tier via '${options.binary} plugin trust ${safeName} limited' if needed).`,
+      `  Trust tier: untrusted (${trustHint}).`,
     ].join('\n');
     return {
       output: options.json ? JSON.stringify(previewPayload, null, 2) : doneText,

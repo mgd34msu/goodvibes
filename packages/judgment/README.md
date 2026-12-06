@@ -2,13 +2,9 @@
 
 The level 0 Jev foundation for GoodVibes. Every decision the engine and the products hand to Jev goes through this package: the judgment port that talks to the TypeSafe System One models, the typed readings those models return, named batteries of questions with fixtures and accuracy floors, reusable patterns and compound patterns, the decision log, and live calibration.
 
-## Install
+## Workspace usage
 
-```sh
-npm install @goodvibes/judgment
-```
-
-`@goodvibes/engine` depends on this package and installs it with the engine.
+`@goodvibes/judgment` is not published to npm by default (npm publication is opt-in via `PUBLISH_NPM=true` on tagged releases). When not installed from npm, consume it from a release-tag checkout of this repository via Bun workspace dependencies (`"@goodvibes/judgment": "workspace:*"`), as `@goodvibes/engine` and the products under `products/` do after `bun install` at the repository root.
 
 ## Entry points
 

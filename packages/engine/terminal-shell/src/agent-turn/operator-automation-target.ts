@@ -29,7 +29,7 @@ export function isOperatorAutomationTargetMethod(methodId: string): boolean {
 export async function captureOperatorAutomationTarget(methodId: string, input: Record<string, unknown>,
   connection: ReturnType<typeof captureOperatorConnection>, options: { readonly signal?: AbortSignal | undefined; readonly assertCurrent: () => void }): Promise<OperatorAutomationTarget> {
   if (CREATED_METHODS.has(methodId)) return { wireFields: {} };
-  const targetKey = SELECTED_TARGETS[methodId];
+  const targetKey = Object.hasOwn(SELECTED_TARGETS, methodId) ? SELECTED_TARGETS[methodId] : undefined;
   if (!targetKey) return { wireFields: {} };
   const targetId = input[targetKey];
   if (typeof targetId !== 'string' || !targetId.trim()) {

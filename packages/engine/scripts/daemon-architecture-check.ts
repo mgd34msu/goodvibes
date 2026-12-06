@@ -287,7 +287,7 @@ export function programSpawnProblems(root: string): string[] {
   const problems: string[] = [];
   for (const file of spawning) {
     if (!PRODUCT_PROGRAM_SPAWN_FILES.has(file)) {
-      problems.push(`process spawn outside the reviewed list: packages/engine/platform/src/${file}; start a program a project, model or plugin chose through runContained (runtime/sandbox/contained-spawn.ts), or add a fixed product program's file to PRODUCT_PROGRAM_SPAWN_FILES in scripts/daemon-architecture-check.ts`);
+      problems.push(`process spawn outside the reviewed list: packages/engine/platform/src/${file}; start a program a project, model or plugin chose through runContained (runtime/sandbox/contained-spawn.ts), or add a fixed product program's file to PRODUCT_PROGRAM_SPAWN_FILES in packages/engine/scripts/daemon-architecture-check.ts`);
     }
   }
   for (const file of PRODUCT_PROGRAM_SPAWN_FILES) {
@@ -342,7 +342,7 @@ export async function undeclaredRouteProblems(root: string): Promise<string[]> {
   for (const route of dispatchedDaemonRoutes(root)) {
     const methods = route.method === '*' ? ['GET', 'POST'] : [route.method];
     if (methods.every((method) => catalog.findByHttpBinding(method, route.path) || declaredRoute(method, route.path))) continue;
-    problems.add(`route ${route.method} ${route.path} (${route.at}) has no catalog method and no entry in platform/src/platform/daemon/http/route-manifest.ts; bind it to a method or declare its effect or the reason it needs none`);
+    problems.add(`route ${route.method} ${route.path} (${route.at}) has no catalog method and no entry in packages/engine/platform/src/platform/daemon/http/route-manifest.ts; bind it to a method or declare its effect or the reason it needs none`);
   }
   return [...problems];
 }

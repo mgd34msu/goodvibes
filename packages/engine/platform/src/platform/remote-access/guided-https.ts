@@ -16,7 +16,7 @@
  */
 import { existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { detectTailscale, type TailscaleCommandRunner, type TailscaleDetection } from './tailscale.js';
 
 /** Browser capabilities that require a secure context (HTTPS) on a LAN origin. */
@@ -157,7 +157,8 @@ function findBinaryOnPath(
   const candidates = platform === 'win32'
     ? [`${binaryName}.exe`, `${binaryName}.cmd`, `${binaryName}.bat`, binaryName]
     : [binaryName];
-  for (const rawDir of envPath.split(delimiter)) {
+  const pathDelimiter = platform === 'win32' ? ';' : ':';
+  for (const rawDir of envPath.split(pathDelimiter)) {
     const dir = rawDir.trim();
     if (!dir) continue;
     for (const candidate of candidates) {

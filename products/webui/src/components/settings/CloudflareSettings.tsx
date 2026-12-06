@@ -244,7 +244,7 @@ export function CloudflareSettings() {
             description={[connector.detail, connector.state !== 'connected' ? connector.next[0] : ''].filter(Boolean).join(' Next: ')}
             control={(
               <span className="settings-row__value">
-                <StatusDot tone={CONNECTOR_TONE[connector.state] ?? 'info'} />
+                <StatusDot tone={(Object.hasOwn(CONNECTOR_TONE, connector.state) ? CONNECTOR_TONE[connector.state] : undefined) ?? 'info'} />
                 {connector.state}
               </span>
             )}

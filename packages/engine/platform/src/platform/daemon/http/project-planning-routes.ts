@@ -12,6 +12,7 @@ import type {
 } from '../../knowledge/index.js';
 import { RefusalError, refusal } from '@goodvibes/engine/errors';
 import { requireParsedBody, routeFailureResponse } from './route-helpers.js';
+import { peekBoundedJsonBody } from './router-admission.js';
 
 type JsonRecord = Record<string, unknown>;
 
@@ -36,11 +37,15 @@ export const PLANNING_NO_PROJECT = 'NO_PROJECT';
  * The project a planning call names: `workingDirectory` in its query or body, else the call's project
  * (`x-goodvibes-project`, as every program and the web UI send theirs). Undefined: it names none.
  */
-async function namedProject(req: Request, url: URL): Promise<string | undefined> {
+async function namedProject(req: Request, url: URL): Promise<string | Response | undefined> {
   const fromQuery = url.searchParams.get('workingDirectory')?.trim();
   if (fromQuery) return fromQuery;
   if (req.method !== 'GET' && req.method !== 'DELETE') {
-    const body = await req.clone().json().catch(() => undefined) as Record<string, unknown> | undefined;
+    const peek = await peekBoundedJsonBody(req);
+    if (peek.kind === 'too-large') return peek.response;
+    const body = peek.body !== null && typeof peek.body === 'object' && !Array.isArray(peek.body)
+      ? peek.body as Record<string, unknown>
+      : undefined;
     const fromBody = typeof body?.['workingDirectory'] === 'string' ? body['workingDirectory'].trim() : '';
     if (fromBody) return fromBody;
   }
@@ -84,6 +89,7 @@ export class ProjectPlanningRoutes {
       // Every planning call names its project, checked as every call's folder is (the one folder check): the plan it
       // reads or changes is that project's, and what it announces says so (events/about.ts). One naming none is refused.
       const folder = await namedProject(req, url);
+      if (folder instanceof Response) return folder;
       if (!folder) {
         throw new RefusalError(refusal({
           code: PLANNING_NO_PROJECT, state: 'nothing was read or changed',

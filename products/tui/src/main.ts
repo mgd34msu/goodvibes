@@ -16,7 +16,13 @@ keepProcessPrivate();
 // Installation reader checks, help, version and completion never load the
 // UI/config/provider runtime: they are answered from the parser alone, and the
 // interactive and management graph loads only after them.
-const readerDescription = installedReaderCommand(process.argv.slice(2), COMPILED_VERSION);
+let readerDescription: string | undefined;
+try {
+  readerDescription = installedReaderCommand(process.argv.slice(2), COMPILED_VERSION);
+} catch (error) {
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  process.exit(1);
+}
 const metadata = readerDescription === undefined ? metadataCliResult(process.argv.slice(2)) : null;
 if (readerDescription !== undefined) {
   process.stdout.write(readerDescription + '\n');

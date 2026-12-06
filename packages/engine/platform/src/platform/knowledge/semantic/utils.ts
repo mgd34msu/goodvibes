@@ -47,7 +47,7 @@ export function semanticSlug(value: string): string {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_.:-]+/g, '-')
-    .replace(/^-+|-+$/g, '')
+    .replace(/^-+|(?<!-)-+$/g, '')
     .slice(0, 120) || 'knowledge';
 }
 

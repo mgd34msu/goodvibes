@@ -1225,8 +1225,7 @@ So the registration is mandatory, not cosmetic:
 
 | Surface | Required change |
 |---|---|
-| TUI | add `'profile'` to `SettingsCategory` and to a `SETTINGS_CATEGORY_GROUPS` group in `src/input/settings-modal-types.ts` |
-| Agent | the same two edits in its own `src/input/settings-modal-types.ts` |
+| TUI & Agent (shared) | add `'profile'` to `CommonSettingsCategory` in `packages/engine/terminal-shell/src/settings-model-types.ts`, to `SCREEN_CATEGORIES` in `packages/engine/terminal-shell/src/settings-screen/rows.ts`, and to a section in `packages/engine/platform/src/platform/config/setting-topics.ts` |
 | Webui | regenerate `src/lib/generated/config-schema.ts` from the platform; add `CATEGORY_LABELS['profile']` in `src/lib/config-redaction.ts` for the display name |
 
 The webui derives its groups with no hand-maintained category list, so it cannot

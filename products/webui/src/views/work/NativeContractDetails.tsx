@@ -3,14 +3,16 @@
  * The run's own records (ids, revisions, receipts) are not shown: they say nothing a person acts on.
  */
 import type { ReactNode } from 'react';
-import { DetailSection } from '../../components/data-view/DataView';
+import { DetailSection, Facts } from '../../components/data-view/DataView';
 import type { FleetProcessNode } from '../../lib/goodvibes';
 import type { ContractRecord } from './ContractTree';
+import { formatOrigin, readOriginRecord } from './ProcessDetail';
 import {
   ActiveAgentsSection,
   RecentActivitySection,
   collectRecentActivity,
   collectWorkRunActivityEntries,
+  mergeContractOrigin,
   type WorkRunLiveSummary,
 } from './WorkLiveActivity';
 
@@ -42,8 +44,13 @@ export function NativeContractDetails({ contract, childNodes, workRun, onOpenIte
   const changed = [...new Set(contract.units.flatMap((unit) => unit.touchedPaths))].sort();
   const liveChildren = childNodes ?? [];
   const recentActivity = collectRecentActivity(liveChildren, 12, collectWorkRunActivityEntries(workRun));
-  const standingText = contract.statusLine || workRun?.statusLine || `It is ${STANDING[contract.status] ?? contract.status}.`;
+  const standingText = contract.statusLine || workRun?.statusLine || `It is ${(Object.hasOwn(STANDING, contract.status) ? STANDING[contract.status] : undefined) ?? contract.status}.`;
   const showPlanningPhase = Boolean(workRun?.planningPhase && !standingText.includes(workRun.planningPhase));
+  const contractRecord = contract as Record<string, unknown>;
+  const clientOrigin = readOriginRecord(contractRecord.clientOrigin);
+  const liveOrigin = readOriginRecord(contractRecord.origin) ?? workRun?.origin;
+  const resolvedOrigin = mergeContractOrigin(clientOrigin, liveOrigin);
+  const originLabel = formatOrigin(resolvedOrigin);
   return <>
     <DetailSection title="What the work is">
       <Text>{goal || 'Not recorded.'}</Text>
@@ -54,6 +61,7 @@ export function NativeContractDetails({ contract, childNodes, workRun, onOpenIte
     <DetailSection title="Where it stands">
       <Text>{standingText}</Text>
       {showPlanningPhase && workRun?.planningPhase && <Text>{workRun.planningPhase}</Text>}
+      {originLabel && <Facts items={[{ label: 'Started from', value: originLabel }]} />}
     </DetailSection>
     <ActiveAgentsSection nodes={liveChildren} workChildren={workRun?.activeChildren} onOpenItem={onOpenItem} />
     <RecentActivitySection entries={recentActivity} />

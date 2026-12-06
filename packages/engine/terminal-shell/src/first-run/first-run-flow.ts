@@ -928,7 +928,7 @@ export class FirstRunModal implements SurfaceModal {
 async function useUsableProvider(deps: FirstRunDeps): Promise<'used' | undefined> {
   let usable: UsableProvider | undefined;
   try {
-    usable = readUsableProvider(await gatherProviderFacts(deps.providerRegistry), { isSet: (name) => typeof process.env[name] === 'string' && process.env[name] !== '' });
+    usable = readUsableProvider(await gatherProviderFacts(deps.providerRegistry), { isSet: (name) => Object.hasOwn(process.env, name) && typeof process.env[name] === 'string' && process.env[name] !== '' });
   } catch (error) {
     logger.warn('[first-run] the providers could not be read; first run asks', { error: summarizeError(error) });
     return undefined;

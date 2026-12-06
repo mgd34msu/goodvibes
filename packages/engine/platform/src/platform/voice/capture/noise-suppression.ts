@@ -295,10 +295,33 @@ export function createNoiseSuppressingOpener(
 
     let stream: AudioCaptureStream | null = null;
     let stopped = false;
+    let failureError: AudioCaptureError | null = null;
+    let innerStopPromise: Promise<void> | null = null;
+
+    const stopInner = (): Promise<void> => {
+      if (innerStopPromise !== null) return innerStopPromise;
+      const target = stream;
+      if (target === null) {
+        stage.close();
+        return Promise.resolve();
+      }
+      innerStopPromise = (async (): Promise<void> => {
+        try {
+          await target.stop();
+        } finally {
+          stopped = true;
+          stage.close();
+        }
+      })();
+      return innerStopPromise;
+    };
+
     /**
      * A frame the filter cannot handle stops the stream instead of reaching a
      * consumer: half-filtered audio is the failure this row exists to prevent, so
-     * it surfaces as a stream failure the supervisor can act on.
+     * it surfaces as a stream failure the supervisor can act on. The consumer is
+     * notified only after the inner capture stream has finished stopping so a
+     * restart or lease handback cannot race the still-open device slot.
      */
     const failed = (message: string): void => {
       if (stopped) return;
@@ -306,8 +329,11 @@ export function createNoiseSuppressingOpener(
       options.warn?.('the noise-suppression stage failed; stopping capture', { detail: message });
       stage.close();
       const error = new AudioCaptureError('noise-suppression-unavailable', message);
-      void stream?.stop().catch(() => {});
-      handlers.onStopped('failed', error);
+      failureError = error;
+      if (stream === null) return;
+      void stopInner().catch(() => {}).then(() => {
+        handlers.onStopped('failed', error);
+      });
     };
 
     try {
@@ -339,14 +365,20 @@ export function createNoiseSuppressingOpener(
       throw error;
     }
 
+    if (failureError !== null) {
+      try {
+        await stopInner();
+      } catch {
+        // Preserve the noise-suppression failure once the inner stream releases.
+      }
+      throw failureError;
+    }
+
     const opened = stream;
     return {
       label: opened.label,
       deviceSelectable: opened.deviceSelectable,
-      stop: async (): Promise<void> => {
-        await opened.stop();
-        stage.close();
-      },
+      stop: (): Promise<void> => stopInner(),
     };
   };
 }

@@ -22,6 +22,7 @@ import {
   type ClientCompatibilityVerdict,
   type ClientRestartWording,
 } from '@goodvibes/engine/platform/platform/control-plane/build-compatibility';
+import { subscribeActiveRoute } from './active-route';
 import { subscribeClientLifetime } from './client-lifetime';
 
 export { CLIENT_COMPATIBILITY_FLOOR_HEADER, compareBuildVersions, readClientCompatibilityFloor };
@@ -74,6 +75,7 @@ function setObservedFloor(floor: string | undefined): void {
 }
 
 subscribeClientLifetime(() => setObservedFloor(undefined));
+subscribeActiveRoute(() => setObservedFloor(undefined));
 
 /** The floor the most recent daemon response carried, or undefined if none has. */
 export function getObservedClientCompatibilityFloor(): string | undefined {

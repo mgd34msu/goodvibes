@@ -8,13 +8,27 @@ switches that make the screen calmer or plainer.
 ## With a screen reader
 
 A screen reader reading the terminal reads what is painted, cell by cell, and a
-full-screen program repaints rows as they change. Expect the conversation and
-the places to be readable but noisy: the status line, the composer and an
-answer being written are repainted, so a reader that announces changes repeats
-them.
+full-screen program repaints rows as they change. Expect the default full-screen
+conversation and places to be readable but noisy: the status line, the composer
+and an answer being written are repainted, so a reader that announces changes
+repeats them.
 
-The route that reads well is the plain one: run the Agent headless and read its
-output line by line.
+For interactive terminal sessions with a screen reader, launch with
+`--accessible`:
+
+```sh
+goodvibes-agent --accessible
+goodvibes-agent --inline
+```
+
+`--accessible` runs in screen-reader-friendly linear inline mode (implies
+`--inline` and `--no-alt-screen`), avoiding full-screen alternate-buffer
+repaints. `--inline` renders inline on the main screen with native terminal
+scrollback, native mouse selection, and per-line diffing (implies
+`--no-alt-screen`) while keeping fullscreen modals available.
+
+For non-interactive prompts, the other plain route is to run the Agent headless
+and read its output line by line.
 
 ```sh
 goodvibes-agent run "summarize the current project"
@@ -36,12 +50,14 @@ an ordinary web page with headings, buttons and labels.
 
 | What | How |
 | --- | --- |
+| Linear screen-reader mode | Start with `--accessible` (`goodvibes-agent --accessible`): runs in screen-reader-friendly linear inline mode on the main screen (implies `--inline` and `--no-alt-screen`). |
+| Inline on the main screen | Start with `--inline` (`goodvibes-agent --inline`): renders inline on the main screen with native terminal scrollback, native mouse selection, and per-line diffing (implies `--no-alt-screen`). |
 | Less motion | Turn on `display.reduceMotion` (`/settings`, Reduce motion): the working spinner becomes one still mark with no colour sweep, and running rows stop spinning; times still count. With `display.stream` off as well, each answer appears whole. |
-| Select with the terminal | Turn off `display.mouseCapture` (`/settings`, Use the mouse in the terminal programs) and start the Agent again: the terminal keeps the mouse, so dragging selects text its own way. Copy (`Ctrl+Y` for a block) uses a clipboard program when one is installed (wl-copy, xclip, xsel, pbcopy, clip.exe) and says `Copied` only when it confirmed the copy; otherwise the text goes to the terminal as OSC 52 and the status line says `Sent to your terminal's clipboard`. |
+| Select with the terminal | Turn off `display.mouseCapture` (`/settings`, Terminal mouse) and start the Agent again: the terminal keeps the mouse, so dragging selects text its own way. Copy (`Ctrl+Y` for a block) uses a clipboard program when one is installed (wl-copy, xclip, xsel, pbcopy, clip.exe) and says `Copied` only when it confirmed the copy; otherwise the text goes to the terminal as OSC 52 and the status line says `Sent to your terminal's clipboard`. |
 | No colour at all | Set `NO_COLOR` to any value before starting (`NO_COLOR=1 goodvibes-agent`). `TERM=dumb` does the same. Everything is still drawn; nothing depends on colour alone to be read (an ask that cannot be undone also says `This can't be undone.`). |
-| Answers all at once, not word by word | `/settings`, `Show answers as they are written` off (`display.stream`). The answer is painted once, when it is complete. |
-| Plain ASCII lines in the work tree | `/settings`, `Line style for the work tree`, `ascii` (`display.treeGlyphs`). |
-| Light or dark | `/settings`, `Light or dark appearance` (`display.themeMode`): `auto` asks the terminal once at start; `dark` and `light` force one. |
+| Answers all at once, not word by word | `/settings`, `Stream responses` off (`display.stream`). The answer is painted once, when it is complete. |
+| Plain ASCII lines in the work tree | `/settings`, `Tree line style`, `ascii` (`display.treeGlyphs`). |
+| Light or dark | `/settings`, `Color mode` (`display.themeMode`): `auto` asks the terminal once at start; `dark` and `light` force one. |
 
 ## Contrast
 

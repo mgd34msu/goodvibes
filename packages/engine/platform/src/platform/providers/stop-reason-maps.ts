@@ -1,17 +1,23 @@
 import type { ChatStopReason } from './interface.js';
 import { readStopReason } from '../routing/provider-readings.js';
 
+function createStopReasonTable(
+  entries: Readonly<Record<string, ChatStopReason>>,
+): Readonly<Record<string, ChatStopReason>> {
+  return Object.freeze(Object.assign(Object.create(null) as Record<string, ChatStopReason>, entries));
+}
+
 /** Maps Anthropic raw stop_reason values to the canonical ChatStopReason vocab. */
-export const ANTHROPIC_STOP_REASON_MAP: Readonly<Record<string, ChatStopReason>> = {
+export const ANTHROPIC_STOP_REASON_MAP: Readonly<Record<string, ChatStopReason>> = createStopReasonTable({
   end_turn: 'completed',
   max_tokens: 'max_tokens',
   tool_use: 'tool_call',
   stop_sequence: 'stop_sequence',
   model_context_window_exceeded: 'context_overflow',
-};
+});
 
 export function mapAnthropicStopReason(raw: string | null | undefined): ChatStopReason {
-  if (!raw) return 'unknown';
+  if (!raw || !Object.hasOwn(ANTHROPIC_STOP_REASON_MAP, raw)) return 'unknown';
   return ANTHROPIC_STOP_REASON_MAP[raw] ?? 'unknown';
 }
 
@@ -42,21 +48,21 @@ export function isContextOverflowSignal(
 }
 
 /** Maps OpenAI finish_reason values to the canonical ChatStopReason vocab. */
-export const OPENAI_STOP_REASON_MAP: Readonly<Record<string, ChatStopReason>> = {
+export const OPENAI_STOP_REASON_MAP: Readonly<Record<string, ChatStopReason>> = createStopReasonTable({
   stop: 'completed',
   length: 'max_tokens',
   tool_calls: 'tool_call',
   content_filter: 'content_filter',
   function_call: 'tool_call',
-};
+});
 
 export function mapOpenAIStopReason(raw: string | null | undefined): ChatStopReason {
-  if (!raw) return 'unknown';
+  if (!raw || !Object.hasOwn(OPENAI_STOP_REASON_MAP, raw)) return 'unknown';
   return OPENAI_STOP_REASON_MAP[raw] ?? 'unknown';
 }
 
 /** Maps Gemini finishReason values to the canonical ChatStopReason vocab. */
-export const GEMINI_STOP_REASON_MAP: Readonly<Record<string, ChatStopReason>> = {
+export const GEMINI_STOP_REASON_MAP: Readonly<Record<string, ChatStopReason>> = createStopReasonTable({
   STOP: 'completed',
   MAX_TOKENS: 'max_tokens',
   SAFETY: 'content_filter',
@@ -66,10 +72,10 @@ export const GEMINI_STOP_REASON_MAP: Readonly<Record<string, ChatStopReason>> = 
   PROHIBITED_CONTENT: 'content_filter',
   SPII: 'content_filter',
   MALFORMED_FUNCTION_CALL: 'unknown',
-};
+});
 
 export function mapGeminiStopReason(raw: string | null | undefined): ChatStopReason {
-  if (!raw) return 'unknown';
+  if (!raw || !Object.hasOwn(GEMINI_STOP_REASON_MAP, raw)) return 'unknown';
   return GEMINI_STOP_REASON_MAP[raw] ?? 'unknown';
 }
 
@@ -95,7 +101,7 @@ export function mapLlamaCppStopReason(
  * of the tool-call value has varied across versions, so both spellings are
  * listed; a value outside the table is read by routing.stop-reason.
  */
-export const OLLAMA_DONE_REASON_MAP: Readonly<Record<string, ChatStopReason>> = {
+export const OLLAMA_DONE_REASON_MAP: Readonly<Record<string, ChatStopReason>> = createStopReasonTable({
   stop: 'completed',
   load: 'completed',
   unload: 'completed',
@@ -103,7 +109,7 @@ export const OLLAMA_DONE_REASON_MAP: Readonly<Record<string, ChatStopReason>> = 
   max_tokens: 'max_tokens',
   tool_calls: 'tool_call',
   'tool-calls': 'tool_call',
-};
+});
 
 /**
  * Maps an Ollama done_reason to the canonical ChatStopReason vocab: a call to
@@ -116,7 +122,7 @@ export async function readOllamaStopReason(
   site: string,
 ): Promise<ChatStopReason> {
   if (hasToolCalls) return 'tool_call';
-  const known = OLLAMA_DONE_REASON_MAP[doneReason];
+  const known = Object.hasOwn(OLLAMA_DONE_REASON_MAP, doneReason) ? OLLAMA_DONE_REASON_MAP[doneReason] : undefined;
   if (known) return known;
   if (doneReason.trim().length === 0) return 'completed';
   return readStopReason(doneReason, site);

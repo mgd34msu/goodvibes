@@ -92,6 +92,7 @@ export class GistUploadTarget implements UploadTarget {
     try {
       response = await fetch('https://api.github.com/gists', {
         method: 'POST',
+        redirect: 'error',
         signal,
         headers: {
           'Accept': 'application/vnd.github+json',
@@ -119,6 +120,10 @@ export class GistUploadTarget implements UploadTarget {
       json = await response.json();
     } catch {
       return { ok: false, error: 'GitHub API returned non-JSON response' };
+    }
+
+    if (json === null || typeof json !== 'object' || Array.isArray(json)) {
+      return { ok: false, error: 'GitHub API returned non-object JSON response' };
     }
 
     const gistUrl = (json as Record<string, unknown>)['html_url'];

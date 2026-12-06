@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { getClientLifetime, isClientLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from '../lib/client-lifetime';
+import { getActiveRoute, subscribeActiveRoute } from '../lib/active-route';
+import { getClientLifetime, isClientLifetimeCurrent, isRouteAndLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from '../lib/client-lifetime';
 import { firstJsonSchemaFailure } from '@goodvibes/engine/transport-http';
 import contractSchema from '../lib/generated/contract-inspection-schema.json';
 import summarySchema from '../lib/generated/contract-summary-schema.json';
@@ -30,12 +31,14 @@ export async function readInContractScope<T>(
   signal: AbortSignal,
   read: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
+  const startRoute = getActiveRoute();
   const abort = new AbortController();
   const cancel = () => abort.abort();
-  const unsubscribe = subscribeClientLifetime(cancel);
+  const unsubscribeLifetime = subscribeClientLifetime(cancel);
+  const unsubscribeRoute = subscribeActiveRoute(cancel);
   signal.addEventListener('abort', cancel, { once: true });
   const check = () => {
-    if (signal.aborted || !isClientLifetimeCurrent(lifetime) || !hasSignInSync()) cancel();
+    if (signal.aborted || !isRouteAndLifetimeCurrent(lifetime, startRoute) || !hasSignInSync()) cancel();
     abort.signal.throwIfAborted();
   };
   try {
@@ -44,7 +47,8 @@ export async function readInContractScope<T>(
     check();
     return result;
   } finally {
-    unsubscribe();
+    unsubscribeLifetime();
+    unsubscribeRoute();
     signal.removeEventListener('abort', cancel);
   }
 }

@@ -68,6 +68,8 @@ export interface ModelPickerProps {
   readonly disabled: boolean;
   /** Pick a model, and its effort (null: the provider default). */
   readonly onPick: (registryKey: string, effort: string | null) => void;
+  /** Called when the menu closes without picking a model. */
+  readonly onDismiss?: () => void;
   readonly onMakeDefault: () => void;
   readonly makeDefaultPending: boolean;
   /** Open where a provider is connected (Settings, Models and providers). */
@@ -173,11 +175,17 @@ export function ModelPicker(props: ModelPickerProps) {
   const currentModel = allModels.find((model) => model.registryKey === current.registryKey);
   const currentProvider = providers.find((provider) => provider.id === currentModel?.providerId);
 
-  const close = useCallback((refocus = true) => {
+  const onDismissRef = useRef(props.onDismiss);
+  useEffect(() => {
+    onDismissRef.current = props.onDismiss;
+  }, [props.onDismiss]);
+
+  const close = useCallback((refocus = true, picked = false) => {
     setOpen(false);
     setQuery('');
     setStatus(null);
     if (refocus) triggerRef.current?.focus();
+    if (!picked) onDismissRef.current?.();
   }, []);
   // A press outside closes it. Over the page a press lands on the backdrop, which
   // closes it itself and keeps the press from becoming a mouse press, so focus
@@ -193,7 +201,7 @@ export function ModelPicker(props: ModelPickerProps) {
 
   const pick = (model: PickerModel, effort: string | null) => {
     props.onPick(model.registryKey, effort);
-    close();
+    close(true, true);
   };
 
   /** A model row: into its effort step when it has efforts to choose, else picked. */
@@ -256,7 +264,7 @@ export function ModelPicker(props: ModelPickerProps) {
       if (connected.length > 0) out.push({ id: 'h:connected', kind: 'header', label: 'Connected' });
       else {
         out.push({ id: 'none-set-up', kind: 'note', label: 'No model is set up yet. Choose a provider to connect it in Settings.' });
-        if (others.length === 0) out.push({ id: 'settings:models', kind: 'item', label: 'Open Models and providers', hint: 'Settings', onActivate: () => { close(false); props.onOpenSettings(); } });
+        if (others.length === 0) out.push({ id: 'settings:models', kind: 'item', label: 'Open Models & Routing', hint: 'Settings', onActivate: () => { close(false); props.onOpenSettings(); } });
       }
       for (const provider of connected) {
         // A failed read: the daemon's whole sentence ("Could not reach <provider> at <address>: <reason>.

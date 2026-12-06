@@ -266,9 +266,9 @@ export function createSupportBundle<Runtime extends SupportBundleSource, Service
             version: bundle.version, type: bundle.type,
             operationProvenance: 'classic', semanticAssessment: 'not-evaluated' }, null, 2);
         }
-        mkdirSync(dirname(targetPath), { recursive: true });
+        mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
         current();
-        writeFileSync(targetPath, serialized + '\n', 'utf-8');
+        writeFileSync(targetPath, serialized + '\n', { encoding: 'utf-8', mode: 0o600 });
         return { path: targetPath, redactedConfigPaths: redactedConfig.redactedPaths, issues: service.issues };
       }, { catalog: { contextWindowEnrichment: 'none' } });
     });

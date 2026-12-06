@@ -913,7 +913,7 @@ describe('Wave 5B: cost cap, OAuth hardening, unified VT500 ANSI sanitizer, and 
     // 2. Stalled onCallback times out via responseDeadline with HTTP 500 error HTML and rejects waitForCode()
     const stalledTimeoutListener = await createOAuthLocalListener({
       expectedState: 'st-timeout-inflight',
-      timeoutMs: 50,
+      timeoutMs: 2_000,
       onCallback: async () => new Promise<void>(() => {}),
     });
     const timeoutRes = await fetch(`${stalledTimeoutListener.redirectUri}?code=c1&state=st-timeout-inflight`);

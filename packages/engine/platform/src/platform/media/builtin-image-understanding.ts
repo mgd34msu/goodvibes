@@ -52,11 +52,31 @@ function buildAnalysisPrompt(prompt?: string): string {
   ].join('\n');
 }
 
+function extractFencedJsonBlocks(content: string): string[] {
+  const blocks: string[] = [];
+  const openPattern = /```json/gi;
+  let match: RegExpExecArray | null;
+  while ((match = openPattern.exec(content)) !== null) {
+    const bodyStart = match.index + match[0].length;
+    const close = content.indexOf('```', bodyStart);
+    if (close === -1) break;
+    const trimmed = content.slice(bodyStart, close).trim();
+    if (trimmed.length > 0) blocks.push(trimmed);
+    openPattern.lastIndex = close + 3;
+  }
+  return blocks;
+}
+
 function parseStructuredAnalysis(content: string): StructuredImageAnalysis | null {
+  const firstBrace = content.indexOf('{');
+  const lastBrace = firstBrace === -1 ? -1 : content.lastIndexOf('}');
+  const braced = firstBrace !== -1 && lastBrace > firstBrace
+    ? content.slice(firstBrace, lastBrace + 1).trim()
+    : '';
   const candidates = [
     content.trim(),
-    ...[...content.matchAll(/```json\s*([\s\S]*?)```/gi)].map((match) => match[1]?.trim() ?? ''),
-    ...[...content.matchAll(/(\{[\s\S]*\})/g)].map((match) => match[1]?.trim() ?? ''),
+    ...extractFencedJsonBlocks(content),
+    braced,
   ].filter((candidate, index, values) => candidate.length > 0 && values.indexOf(candidate) === index);
 
   for (const candidate of candidates) {

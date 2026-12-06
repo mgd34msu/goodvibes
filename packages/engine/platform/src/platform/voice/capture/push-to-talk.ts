@@ -87,6 +87,8 @@ export class PushToTalkSession {
   #stream: AudioCaptureStream | null = null;
   #captureGeneration = 0;
   #recorder: VoiceInputRecorder | null = null;
+  /** Settles once any retiring capture stream has finished releasing its device slot. */
+  #retiring: Promise<void> | null = null;
 
   constructor(options: PushToTalkOptions) {
     this.#options = options;
@@ -139,6 +141,10 @@ export class PushToTalkSession {
     const generation = ++this.#captureGeneration;
     const current = (): boolean => generation === this.#captureGeneration;
     this.#setPhase('requesting');
+    if (this.#retiring !== null) {
+      await this.#retiring;
+      if (!current()) return;
+    }
     const recorder = new VoiceInputRecorder(this.#recorderPolicy(this.#options.silenceStopMs ?? 0));
     try {
       const stream = await this.#openCapture(
@@ -160,7 +166,12 @@ export class PushToTalkSession {
           },
         },
       );
-      if (!current()) { await stream.stop(); return; }
+      if (!current()) {
+        const stopping = stream.stop();
+        this.#trackRetirement(stopping);
+        await stopping;
+        return;
+      }
       this.#recorder = recorder;
       this.#stream = stream;
       this.#setPhase('recording');
@@ -183,7 +194,10 @@ export class PushToTalkSession {
    */
   async stop(): Promise<CapturedUtterance | null> {
     if (this.#phase === 'requesting') { await this.cancel(); return null; }
-    if (this.#stream === null || this.#recorder === null) return null;
+    if (this.#stream === null || this.#recorder === null) {
+      if (this.#retiring !== null) await this.#retiring;
+      return null;
+    }
     return this.#endWith('requested');
   }
 
@@ -191,11 +205,18 @@ export class PushToTalkSession {
   async cancel(): Promise<void> {
     const generation = ++this.#captureGeneration;
     const stream = this.#stream;
+    const retiring = this.#retiring;
     this.#stream = null;
     this.#recorder = null;
     try {
-      if (stream !== null) await stream.stop();
+      if (stream !== null) {
+        const stopping = stream.stop();
+        this.#trackRetirement(stopping);
+        await stopping;
+      }
+      if (retiring !== null) await retiring;
     } catch (error) {
+      if (retiring !== null) await retiring;
       this.#reportStopFailure(error);
     } finally {
       if (generation === this.#captureGeneration) this.#setPhase('idle');
@@ -218,7 +239,11 @@ export class PushToTalkSession {
     this.#stream = null;
     this.#setPhase('stopping');
     try {
-      if (stream !== null) await stream.stop();
+      if (stream !== null) {
+        const stopping = stream.stop();
+        this.#trackRetirement(stopping);
+        await stopping;
+      }
     } catch (error) {
       // The audio already captured is still valid, and an auto-stop has no awaiter
       // to receive a rejection; report it and carry on to the resting phase.
@@ -232,14 +257,34 @@ export class PushToTalkSession {
     return utterance;
   }
 
+  #trackRetirement(stopping: Promise<void>): Promise<void> {
+    const settled = stopping.catch(() => {});
+    const previous = this.#retiring;
+    const next = previous === null ? settled : Promise.all([previous, settled]).then(() => {});
+    this.#retiring = next;
+    void next.then(() => {
+      if (this.#retiring === next) this.#retiring = null;
+    });
+    return next;
+  }
+
   #fail(error: AudioCaptureError): void {
-    ++this.#captureGeneration;
+    const generation = ++this.#captureGeneration;
     const retiredStream = this.#stream;
-    if (retiredStream) void retiredStream.stop().catch(() => {});
     this.#recorder = null;
     this.#stream = null;
-    this.#setPhase('error');
-    this.#options.onError?.(error);
+    if (retiredStream === null) {
+      this.#setPhase('error');
+      this.#options.onError?.(error);
+      return;
+    }
+    const retire = this.#trackRetirement(retiredStream.stop());
+    void retire.then(() => {
+      if (this.#retiring === retire) this.#retiring = null;
+      if (generation !== this.#captureGeneration) return;
+      this.#setPhase('error');
+      this.#options.onError?.(error);
+    });
   }
 
   #setPhase(phase: PushToTalkPhase): void {

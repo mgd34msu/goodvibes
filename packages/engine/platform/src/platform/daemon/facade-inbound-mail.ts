@@ -778,7 +778,12 @@ type FurtherMailboxReading =
 
 /** The secret a further account's password is read from when its entry names none. */
 function furtherMailboxPasswordKey(account: string): string {
-  const name = account.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const underscored = account.toUpperCase().replace(/[^A-Z0-9]+/g, '_');
+  let start = 0;
+  let end = underscored.length;
+  while (start < end && underscored.charCodeAt(start) === 95 /* '_' */) start += 1;
+  while (end > start && underscored.charCodeAt(end - 1) === 95 /* '_' */) end -= 1;
+  const name = underscored.slice(start, end);
   return `GOODVIBES_EMAIL_INBOUND_${name.length > 0 ? name : 'ACCOUNT'}_PASSWORD`;
 }
 

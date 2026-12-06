@@ -1,15 +1,16 @@
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../../utils/bounded-response.js';
 import { loadOptionalDependency } from '../../utils/optional-dependency.js';
 import type { VoiceDescriptor, VoiceProvider } from '../types.js';
 import {
   buildStatus,
   inferExtFromOutputFormat,
   inferMimeFromExtension,
+  voiceFetch,
   voiceHttpError,
 } from './shared.js';
-import { instrumentedFetch } from '../../utils/fetch-with-timeout.js';
 
 type MicrosoftVoiceListEntry = {
   ShortName?: string | undefined;
@@ -52,12 +53,12 @@ async function buildMicrosoftVoiceHeaders(): Promise<Record<string, string>> {
 }
 
 async function listMicrosoftVoices(): Promise<readonly VoiceDescriptor[]> {
-  const response = await instrumentedFetch(
+  const response = await voiceFetch(
     `https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/voices/list?trustedclienttoken=${(await loadEdgeTtsDrm()).TRUSTED_CLIENT_TOKEN}`,
     { headers: await buildMicrosoftVoiceHeaders() },
   );
   if (!response.ok) throw await voiceHttpError('Microsoft', 'voice list', response);
-  const payload = await response.json() as MicrosoftVoiceListEntry[];
+  const payload = await readBoundedResponseJson<MicrosoftVoiceListEntry[]>(response, DEFAULT_MAX_RESPONSE_BYTES, 'Microsoft voice list');
   return Array.isArray(payload)
     ? payload
         .map((voice) => ({

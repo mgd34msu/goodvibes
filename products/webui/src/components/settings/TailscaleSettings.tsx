@@ -27,6 +27,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { client as platformClient } from '../../lib/goodvibes';
 import { NO_EVENT_LIST_FRESHNESS, queryKeys } from '../../lib/queries';
 import { formatError } from '../../lib/errors';
+import { safeHttpUrl } from '../../lib/safe-url';
 import { useToast } from '../../lib/toast';
 import { Button } from '../ui/Button';
 import { useConfirm } from '../ui/ConfirmDialog';
@@ -110,6 +111,8 @@ export function TailscaleSettings() {
   const mutationReceipts = [serveRun.data?.receipt, serveStop.data?.receipt]
     .filter((receipt): receipt is NonNullable<typeof receipt> => receipt !== undefined);
   const lastServe = mutationReceipts.sort((a, b) => b.at - a.at)[0] ?? detection.data.lastServe;
+  const serveHref = safeHttpUrl(lastServe?.url);
+  const enableHref = safeHttpUrl(lastServe?.enableUrl);
 
   return (
     <SettingsBlock
@@ -157,15 +160,17 @@ export function TailscaleSettings() {
             {lastServe.ok && lastServe.url && lastServe.action !== 'stop' ? (
               <>
                 Serving at{' '}
-                <a href={lastServe.url} target="_blank" rel="noreferrer">{lastServe.url}</a>
+                {serveHref
+                  ? <a href={serveHref} target="_blank" rel="noreferrer noopener">{lastServe.url}</a>
+                  : <span>{lastServe.url}</span>}
               </>
             ) : (
               lastServe.detail
             )}
-            {!lastServe.ok && lastServe.enableUrl && (
+            {!lastServe.ok && enableHref && (
               <>
                 {' '}
-                <a href={lastServe.enableUrl} target="_blank" rel="noreferrer">Turn on Serve for your tailnet</a>
+                <a href={enableHref} target="_blank" rel="noreferrer noopener">Turn on Serve for your tailnet</a>
               </>
             )}
             {whenLabel(lastServe.at) ? ` · ${whenLabel(lastServe.at)}` : ''}

@@ -6,18 +6,48 @@
  * into the merged model; every failure is a named degraded state via CalendarApiError.
  */
 
-import { authedRequest, authedWrite } from './calendar-api-shared.js';
+import { authedRequest, authedWrite, CalendarApiError } from './calendar-api-shared.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 import { normalizeGoogleEvent } from './merged-calendar-model.js';
 import { resolveNewEventTimes, type ZonedWallTime } from './new-event-times.js';
 import type { CalendarCreateResult, CalendarRequestOptions, HttpFetch, MergedCalendarEvent, NewCalendarEvent, ProviderCalendar } from './oauth-types.js';
 
 const BASE = 'https://www.googleapis.com/calendar/v3';
+/** A calendar with more pages than this is not being paged, it is looping. */
+const MAX_PAGES = 100;
+
+function nextGooglePageToken(
+  rawNextPageToken: unknown,
+  pagesFetched: number,
+  seenPageTokens: Set<string>,
+): string | undefined {
+  if (typeof rawNextPageToken !== 'string' || rawNextPageToken.length === 0) return undefined;
+  if (seenPageTokens.has(rawNextPageToken)) {
+    throw new CalendarApiError({
+      kind: 'provider-error',
+      status: 200,
+      detail: 'Google Calendar returned a duplicate nextPageToken; stopped to avoid a paging loop.',
+    });
+  }
+  if (pagesFetched >= MAX_PAGES) {
+    throw new CalendarApiError({
+      kind: 'provider-error',
+      status: 200,
+      detail: `Google Calendar kept returning nextPageToken after ${String(MAX_PAGES)} pages; stopped.`,
+    });
+  }
+  seenPageTokens.add(rawNextPageToken);
+  return rawNextPageToken;
+}
 
 /** List the user's calendars. Write access is inferred from accessRole. */
 export async function listGoogleCalendars(fetchImpl: HttpFetch, token: string, options: CalendarRequestOptions = {}): Promise<ProviderCalendar[]> {
   const out: ProviderCalendar[] = [];
+  const seenPageTokens = new Set<string>();
   let pageToken: string | undefined;
+  let pages = 0;
   do {
+    pages += 1;
     const url = new URL(`${BASE}/users/me/calendarList`);
     url.searchParams.set('maxResults', '250');
     if (pageToken) url.searchParams.set('pageToken', pageToken);
@@ -37,7 +67,7 @@ export async function listGoogleCalendars(fetchImpl: HttpFetch, token: string, o
         canWrite: accessRole === 'owner' || accessRole === 'writer',
       });
     }
-    pageToken = typeof body.nextPageToken === 'string' ? body.nextPageToken : undefined;
+    pageToken = nextGooglePageToken(body.nextPageToken, pages, seenPageTokens);
   } while (pageToken);
   return out;
 }
@@ -61,9 +91,12 @@ export async function listGoogleEvents(
   options: CalendarRequestOptions = {},
 ): Promise<MergedCalendarEvent[]> {
   const out: MergedCalendarEvent[] = [];
+  const seenPageTokens = new Set<string>();
   let pageToken: string | undefined;
+  let pages = 0;
   do {
-    const url = new URL(`${BASE}/calendars/${encodeURIComponent(query.calendarId)}/events`);
+    pages += 1;
+    const url = new URL(`${BASE}/calendars/${encodeSafePathSegment(query.calendarId, 'Google calendar id')}/events`);
     url.searchParams.set('timeMin', query.timeMin);
     url.searchParams.set('timeMax', query.timeMax);
     url.searchParams.set('singleEvents', 'true');
@@ -80,7 +113,7 @@ export async function listGoogleEvents(
       const event = normalizeGoogleEvent(raw, query.calendarId, query.calendarLabel);
       if (event) out.push(event);
     }
-    pageToken = typeof body.nextPageToken === 'string' ? body.nextPageToken : undefined;
+    pageToken = nextGooglePageToken(body.nextPageToken, pages, seenPageTokens);
   } while (pageToken);
   return out;
 }
@@ -106,7 +139,7 @@ export async function createGoogleEvent(
     ...(event.location ? { location: event.location } : {}),
     ...(event.description ? { description: event.description } : {}),
   };
-  const url = `${BASE}/calendars/${encodeURIComponent(calendarId)}/events`;
+  const url = `${BASE}/calendars/${encodeSafePathSegment(calendarId, 'Google calendar id')}/events`;
   const created = await authedWrite(fetchImpl, 'google', { url, method: 'POST', token, operation: 'create-event', body: payload }, options);
   const normalized = created.body === undefined ? null : normalizeGoogleEvent(created.body, calendarId, calendarLabel);
   if (normalized) return { kind: 'created', event: normalized };

@@ -35,6 +35,7 @@ import type { TreeGlyphSetName } from './renderer/lane-graph-glyphs.js';
 import { renderUserMessage } from './renderer/user-message.js';
 import { activeTokens } from './renderer/theme.js';
 import { formatElapsed, formatUsd } from './format.js';
+import { formatProcessOrigin } from './ps-cli.js';
 import { getDisplayWidth, truncateDisplay } from '@goodvibes/engine/platform/platform/utils';
 export interface AgentViewInput {
     readonly lineCache?: Pick<MessageLineCache<ConversationRenderContext>, 'renderInto'> | undefined;
@@ -230,6 +231,8 @@ function renderDaemonChildBody(lines: LineSink, input: AgentViewInput): void {
     const costLabel = input.agent.costUsd !== undefined
         ? formatUsd(input.agent.costUsd, { estimated: input.agent.costEstimated })
         : undefined;
+    const rawOriginLabel = node?.origin ? formatProcessOrigin(node.origin) : undefined;
+    const originLabel = rawOriginLabel && rawOriginLabel !== '-' ? rawOriginLabel : undefined;
 
     // Telemetry strip
     const telemetryRow = blankLine(input.width);
@@ -237,6 +240,7 @@ function renderDaemonChildBody(lines: LineSink, input: AgentViewInput): void {
     tx = put(telemetryRow, tx + 1, end, state, { fg: markFg, bold: true });
     const metaParts = [
         model,
+        originLabel,
         elapsedMs !== undefined ? formatElapsed(elapsedMs) : undefined,
         toolCalls > 0 ? `${toolCalls} tool${toolCalls === 1 ? '' : 's'}` : undefined,
         turns > 0 ? `${turns} turn${turns === 1 ? '' : 's'}` : undefined,
@@ -462,7 +466,7 @@ function renderDelegatedWorkBody(lines: LineSink, input: AgentViewInput): void {
         lines.push(blankLine(input.width));
         const hint = blankLine(input.width);
         const contractSuffix = run?.contractId ? ` · contract ${run.contractId}` : '';
-        put(hint, TEXT_X + 2, end, truncateDisplay(`Running on daemon (work ${input.agent.delegatedWorkId}${contractSuffix}) · Ctrl+G then w opens Work`, Math.max(0, end - TEXT_X - 2)), { fg: t.textFaint });
+        put(hint, TEXT_X + 2, end, truncateDisplay(`Running on daemon (work ${input.agent.delegatedWorkId}${contractSuffix}) · Ctrl+G then m → Work and agents`, Math.max(0, end - TEXT_X - 2)), { fg: t.textFaint });
         lines.push(hint);
     }
 }

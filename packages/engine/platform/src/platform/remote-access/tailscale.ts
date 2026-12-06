@@ -42,33 +42,79 @@ export interface TailscaleCommandRunner {
 }
 
 const COMMAND_TIMEOUT_MS = 10_000;
+const MAX_STDOUT_BYTES = 1024 * 1024;
+const MAX_STDERR_BYTES = 64 * 1024;
+
+function appendBoundedChunk(
+  state: { text: string; bytes: number },
+  chunk: string,
+  maxBytes: number,
+): void {
+  if (state.bytes >= maxBytes) return;
+  const chunkBytes = Buffer.byteLength(chunk, 'utf8');
+  const remaining = maxBytes - state.bytes;
+  if (chunkBytes <= remaining) {
+    state.text += chunk;
+    state.bytes += chunkBytes;
+    return;
+  }
+  const buf = Buffer.from(chunk, 'utf8');
+  let end = remaining;
+  if (end > 0 && end < buf.length && (buf[end]! & 0xc0) === 0x80) {
+    while (end > 0 && (buf[end - 1]! & 0xc0) === 0x80) {
+      end -= 1;
+    }
+    if (end > 0) end -= 1;
+  }
+  if (end > 0) {
+    state.text += buf.subarray(0, end).toString('utf8');
+  }
+  state.bytes = maxBytes;
+}
 
 /** Real runner: a hard timeout, never a shell. `run` is spawnSync; `runAsync` is a non-blocking spawn. */
 export function defaultTailscaleRunner(): TailscaleCommandRunner {
   return {
     runAsync(command, args) {
       return new Promise<TailscaleCommandResult>((resolve) => {
-        let stdout = '';
-        let stderr = '';
+        const stdout = { text: '', bytes: 0 };
+        const stderr = { text: '', bytes: 0 };
         let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
         const finish = (result: TailscaleCommandResult): void => {
           if (settled) return;
           settled = true;
-          clearTimeout(timer);
+          if (timer !== undefined) clearTimeout(timer);
           resolve(result);
         };
-        const child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
-        const timer = setTimeout(() => {
+        let child: ReturnType<typeof spawn>;
+        try {
+          child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+        } catch (error) {
+          const err = error as NodeJS.ErrnoException;
+          finish({
+            status: null,
+            stdout: '',
+            stderr: error instanceof Error ? error.message : String(error),
+            ...(err?.code ? { errorCode: err.code } : {}),
+          });
+          return;
+        }
+        timer = setTimeout(() => {
           child.kill('SIGKILL');
-          finish({ status: null, stdout, stderr, errorCode: 'ETIMEDOUT' });
+          finish({ status: null, stdout: stdout.text, stderr: stderr.text, errorCode: 'ETIMEDOUT' });
         }, COMMAND_TIMEOUT_MS);
         timer.unref?.();
-        child.stdout.setEncoding('utf-8').on('data', (chunk: string) => { stdout += chunk; });
-        child.stderr.setEncoding('utf-8').on('data', (chunk: string) => { stderr += chunk; });
-        child.on('error', (error: NodeJS.ErrnoException) => {
-          finish({ status: null, stdout, stderr: stderr || error.message, ...(error.code ? { errorCode: error.code } : {}) });
+        child.stdout?.setEncoding('utf-8').on('data', (chunk: string) => {
+          appendBoundedChunk(stdout, chunk, MAX_STDOUT_BYTES);
         });
-        child.on('close', (code) => finish({ status: code, stdout, stderr }));
+        child.stderr?.setEncoding('utf-8').on('data', (chunk: string) => {
+          appendBoundedChunk(stderr, chunk, MAX_STDERR_BYTES);
+        });
+        child.on('error', (error: NodeJS.ErrnoException) => {
+          finish({ status: null, stdout: stdout.text, stderr: stderr.text || error.message, ...(error.code ? { errorCode: error.code } : {}) });
+        });
+        child.on('close', (code) => finish({ status: code, stdout: stdout.text, stderr: stderr.text }));
       });
     },
     run(command, args) {

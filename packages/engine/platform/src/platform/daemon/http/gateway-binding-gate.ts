@@ -1,6 +1,7 @@
 import type { GatewayMethodCatalog, GatewayMethodDescriptor } from '../../control-plane/method-catalog.js';
 import { grantedGatewayScopes } from '../../control-plane/method-catalog.js';
 import { missingScopeRefusal } from '@goodvibes/engine/daemon-api/error-response';
+import { hasAnyScope } from '@goodvibes/engine/daemon-api/route-helpers';
 import { EngineErrorCodes } from '@goodvibes/engine/errors';
 import { actorHoldsScope, type Actor } from '../http-policy.js';
 import { EFFECTS, admitRules, declaredAccessRules, type EffectAdmission, type EffectRule } from '../../security/effect-authority.js';
@@ -185,5 +186,5 @@ const CONTROL_EVENTS_STREAM_ID = 'control.events.stream';
 /** Whether a caller holds a scope that lets it follow its own sessions (OWN_SESSION_FOLLOW_SCOPES). */
 function followsOwnSessions(actor: Actor): boolean {
   const scopes = actor.scopes;
-  return scopes === 'all' || OWN_SESSION_FOLLOW_SCOPES.some((scope) => scopes.has(scope));
+  return scopes === 'all' || hasAnyScope([...scopes], OWN_SESSION_FOLLOW_SCOPES);
 }

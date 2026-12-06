@@ -40,8 +40,14 @@ function escape(value: string): string { return value.replace(/[.*+?^${}()|[\]\\
 
 const ALIAS_WORDS = String.raw`(?:also\s+)?(?:called|known\s+as|named|nicknamed|abbreviated(?:\s+as)?|short\s+for|stands\s+for|or\s+simply)|aka|a\.k\.a\.`;
 
+const ALIAS_EDGE_CHAR = /[\s"'“”‘’`]/u;
+
 function clean(raw: string): string {
-  const words = raw.replace(/^[\s"'“”‘’`]+|[\s"'“”‘’`]+$/gu, '').replace(/\s+/g, ' ').split(' ');
+  let start = 0;
+  let end = raw.length;
+  while (start < end && ALIAS_EDGE_CHAR.test(raw[start]!)) start += 1;
+  while (end > start && ALIAS_EDGE_CHAR.test(raw[end - 1]!)) end -= 1;
+  const words = raw.slice(start, end).replace(/\s+/g, ' ').split(' ');
   return words.slice(0, 4).join(' ');
 }
 
@@ -55,7 +61,7 @@ function nominate(title: string, evidence: string): string[] {
   const found: string[] = [];
   const patterns = [
     new RegExp(`${t}\\s*\\(\\s*([^()\\n]{1,${MAX_ENTITY_ALIAS_NAME_CHARS}}?)\\s*\\)`, 'giu'),
-    new RegExp(`([\\p{L}\\p{N}][\\p{L}\\p{N}\\p{M}._'’-]*)\\s*\\(\\s*${t}\\s*\\)`, 'giu'),
+    new RegExp(`([\\p{L}\\p{N}][\\p{L}\\p{N}\\p{M}._'’-]{0,${MAX_ENTITY_ALIAS_NAME_CHARS + 16}})\\s*\\(\\s*${t}\\s*\\)`, 'giu'),
     new RegExp(`${t}[,]?\\s+(?:is\\s+)?(?:${ALIAS_WORDS})\\s+["“'‘]?([^"”'’,.;:()\\n]{1,${MAX_ENTITY_ALIAS_NAME_CHARS}})`, 'giu'),
     new RegExp(`["“'‘]?([^"”'’,.;:()\\n]{1,${MAX_ENTITY_ALIAS_NAME_CHARS}}?)["”'’]?[,]?\\s+(?:is\\s+)?(?:${ALIAS_WORDS})\\s+${t}\\b`, 'giu'),
   ];

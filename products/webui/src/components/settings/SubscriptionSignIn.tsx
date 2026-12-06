@@ -14,6 +14,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { invokeOwnerMethod } from '../../lib/goodvibes';
 import { formatError } from '../../lib/errors';
 import { queryKeys } from '../../lib/queries';
+import { safeHttpUrl } from '../../lib/safe-url';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Field';
 
@@ -26,10 +27,11 @@ interface SignInStarted {
 
 function readStarted(value: unknown): SignInStarted {
   const record = (value ?? {}) as Partial<SignInStarted>;
-  if (typeof record.authorizationUrl !== 'string' || !record.authorizationUrl) throw new Error('The daemon did not answer with a sign-in page.');
+  const authorizationUrl = safeHttpUrl(record.authorizationUrl);
+  if (!authorizationUrl) throw new Error('The daemon did not answer with a valid sign-in page.');
   return {
     provider: typeof record.provider === 'string' ? record.provider : '',
-    authorizationUrl: record.authorizationUrl,
+    authorizationUrl,
     finishes: record.finishes === 'on-its-own' ? 'on-its-own' : 'paste',
     ...(typeof record.listenerNote === 'string' && record.listenerNote ? { listenerNote: record.listenerNote } : {}),
   };
@@ -71,10 +73,14 @@ export function SubscriptionSignIn({ provider, label = 'Sign in' }: { provider: 
     );
   }
 
+  const authHref = safeHttpUrl(started.authorizationUrl);
+
   return (
     <form className="settings-signin settings-signin--open" onSubmit={submit} onClick={(event) => event.stopPropagation()}>
       <span className="settings-signin__step">
-        <a href={started.authorizationUrl} target="_blank" rel="noreferrer noopener">Open {provider}&apos;s sign-in page</a>
+        {authHref
+          ? <a href={authHref} target="_blank" rel="noreferrer noopener">Open {provider}&apos;s sign-in page</a>
+          : <span>Open {provider}&apos;s sign-in page</span>}
         {started.finishes === 'on-its-own'
           ? ' and sign in there. This row updates by itself when it is done. If that page ends on a code or an address that does not open, paste it here:'
           : ' and sign in there, then paste the code (or the whole address) the page ends on:'}

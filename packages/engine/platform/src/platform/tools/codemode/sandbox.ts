@@ -7,6 +7,7 @@ import type { ToolExecuteOptions, ToolResult } from '../../types/tools.js';
 import { codemodeDurationMs, codemodeRunsTotal, platformTracer } from '../../runtime/metrics.js';
 import { SpanStatusCode } from '../../runtime/telemetry/types.js';
 import { withActiveSpan } from '../../runtime/telemetry/trace-context.js';
+import { createSafeBunTranspiler } from '../../utils/safe-bun-transpiler.js';
 import type { CodemodeToolCatalogEntry } from './schema.js';
 import type {
   CodemodeHostToWorkerMessage,
@@ -64,13 +65,19 @@ export interface CodemodeExecutionResult {
  * and wrap in an async IIFE so top-level `await` and `return` work naturally.
  */
 export function transpileCodemodeTypeScript(source: string): string {
-  const transpiler = new Bun.Transpiler({
+  const transpiler = createSafeBunTranspiler({
     loader: 'ts',
     target: 'browser',
   });
   // Wrap inside an async function BEFORE transpiling so top-level `return` and `await`
   // are valid TypeScript syntax while preserving type annotations, interfaces, and enums.
   const wrappedTs = `async function __codemode_main__() {\n${source}\n}\n__codemode_main__();\n`;
+  // Reject any static/dynamic import or export statements (including macro imports
+  // smuggled out of the wrapper function) before running the transpiler.
+  const scanned = transpiler.scan(wrappedTs);
+  if (scanned.imports.length > 0 || scanned.exports.length > 0) {
+    throw new Error('Codemode scripts cannot contain import or export statements.');
+  }
   return transpiler.transformSync(wrappedTs);
 }
 
@@ -78,6 +85,7 @@ const DANGEROUS_DUMP_KEYS = new Set<string>(['__proto__', 'constructor', 'protot
 const MAX_DUMP_DEPTH = 64;
 const MAX_ERROR_CHARS = 16_384;
 const WORKER_ABORT_GRACE_MS = 150;
+const WORKER_BOOT_MIN_TIMEOUT_MS = 10_000;
 
 const INTERRUPT_ABORTED = 1;
 const INTERRUPT_TIMEOUT = 2;
@@ -476,6 +484,19 @@ async function runInWorkerThread(
   options: CodemodeExecutionOptions,
 ): Promise<WorkerRunOutcome> {
   const signal = options.executeOptions?.signal;
+  if (signal?.aborted) {
+    return {
+      result: {
+        type: 'result',
+        ok: false,
+        error: 'Codemode execution aborted.',
+        consoleLines: [],
+        textOutputs: [],
+        images: [],
+      },
+      toolCallsInvoked: 0,
+    };
+  }
   const localAbort = new AbortController();
   const localSignal = localAbort.signal;
   const localExecuteOptions: ToolExecuteOptions = options.executeOptions
@@ -497,6 +518,7 @@ async function runInWorkerThread(
   let workerReady = false;
   let settled = false;
   let interruptedReason: string | null = null;
+  let bootTimer: ReturnType<typeof setTimeout> | undefined;
   let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
@@ -573,11 +595,13 @@ async function runInWorkerThread(
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      timeoutTimer = setTimeout(() => {
-        beginInterrupt(INTERRUPT_TIMEOUT, `Codemode execution exceeded timeout of ${effectiveTimeoutMs}ms.`);
-      }, effectiveTimeoutMs);
-      if (typeof (timeoutTimer as { unref?: () => void }).unref === 'function') {
-        (timeoutTimer as { unref: () => void }).unref();
+      const bootTimeoutMs = Math.max(effectiveTimeoutMs, WORKER_BOOT_MIN_TIMEOUT_MS);
+      bootTimer = setTimeout(() => {
+        if (workerReady || settled) return;
+        beginInterrupt(INTERRUPT_TIMEOUT, `Codemode worker failed to become ready within ${bootTimeoutMs}ms.`);
+      }, bootTimeoutMs);
+      if (typeof (bootTimer as { unref?: () => void }).unref === 'function') {
+        (bootTimer as { unref: () => void }).unref();
       }
 
       worker.onmessage = (event: MessageEvent<CodemodeWorkerToHostMessage>): void => {
@@ -585,7 +609,18 @@ async function runInWorkerThread(
         const msg = event.data;
         if (!msg || typeof msg !== 'object') return;
         if (msg.type === 'ready') {
+          if (workerReady) return;
+          if (bootTimer !== undefined) {
+            clearTimeout(bootTimer);
+            bootTimer = undefined;
+          }
           workerReady = true;
+          timeoutTimer = setTimeout(() => {
+            beginInterrupt(INTERRUPT_TIMEOUT, `Codemode execution exceeded timeout of ${effectiveTimeoutMs}ms.`);
+          }, effectiveTimeoutMs);
+          if (typeof (timeoutTimer as { unref?: () => void }).unref === 'function') {
+            (timeoutTimer as { unref: () => void }).unref();
+          }
           const sent = postSafe(initMessage);
           if (!sent.ok) {
             finish({
@@ -746,6 +781,7 @@ async function runInWorkerThread(
       worker.addEventListener('close', onClose);
     });
   } finally {
+    if (bootTimer !== undefined) clearTimeout(bootTimer);
     if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
     if (graceTimer !== undefined) clearTimeout(graceTimer);
     if (signal && onAbort) {
@@ -780,6 +816,19 @@ async function runInCurrentThreadFallback(
 ): Promise<WorkerRunOutcome> {
   const { executeCodemodeInQuickJS } = await import('./sandbox-worker.js');
   const signal = options.executeOptions?.signal;
+  if (signal?.aborted) {
+    return {
+      result: {
+        type: 'result',
+        ok: false,
+        error: 'Codemode execution aborted.',
+        consoleLines: [],
+        textOutputs: [],
+        images: [],
+      },
+      toolCallsInvoked: 0,
+    };
+  }
   const localAbort = new AbortController();
   const localSignal = localAbort.signal;
   const localExecuteOptions: ToolExecuteOptions = options.executeOptions

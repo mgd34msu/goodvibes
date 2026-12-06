@@ -41,10 +41,9 @@
  */
 import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { whyNeverAProject } from '@goodvibes/engine/platform/platform/workspace';
-import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
+import { resolveGoodVibesHome, type ConfigManager } from '@goodvibes/engine/platform/platform/config';
 import { getOperatorContract } from '@goodvibes/engine/contracts';
 import { callDaemonRoute, resolveRemoteDaemonTarget } from '@goodvibes/engine/terminal-shell';
 import { createHttpJsonTransport, createOperatorRemoteClient } from '@goodvibes/engine/platform/platform/runtime/transport';
@@ -73,6 +72,8 @@ type McpFetch = (input: string | URL | Request, init?: RequestInit) => Promise<R
 export interface RunMcpCommandInput {
   readonly configManager: Pick<ConfigManager, 'get'>;
   readonly daemonHomeDir: string;
+  /** The user's home directory, whose per-origin store holds credentials for paired remote daemons. */
+  readonly homeDirectory?: string | undefined;
   readonly flags: {
     readonly host: string | undefined;
     readonly port: number | undefined;
@@ -181,9 +182,8 @@ async function outsideAgentCredential(target: { readonly baseUrl: string; readon
  * project (the root, the home folder itself, anything in or above the GoodVibes or daemon home): then none, and a call
  * that needs a project names one itself (any project, nothing asked).
  */
-function startProject(folder: string, daemonHomeDir: string): { readonly project?: string; readonly why?: string } {
-  const home = homedir();
-  const never = whyNeverAProject(folder, { homeDirectory: home, goodVibesHome: join(home, '.goodvibes'), daemonHome: daemonHomeDir });
+function startProject(folder: string, homeDirectory: string, daemonHomeDir: string): { readonly project?: string; readonly why?: string } {
+  const never = whyNeverAProject(folder, { homeDirectory, goodVibesHome: join(homeDirectory, '.goodvibes'), daemonHome: daemonHomeDir });
   return never === undefined ? { project: folder } : { why: never };
 }
 
@@ -209,12 +209,14 @@ export async function runMcpCommand(input: RunMcpCommandInput): Promise<number> 
     },
     configManager: input.configManager,
     daemonHomeDir: input.daemonHomeDir,
+    ...(input.homeDirectory ? { homeDirectory: input.homeDirectory } : {}),
     ...(input.readToken ? { readToken: input.readToken } : {}),
   });
   if (!resolved.ok) return refuse(resolved.error, resolved.fix);
   const fetchImpl: McpFetch = input.fetchImpl;
+  const homeDirectory = input.homeDirectory ?? resolveGoodVibesHome();
   // The folder it was started in is the project its calls name when they name none, unless it can never be one.
-  const started = startProject(input.workingDirectory ?? process.cwd(), input.daemonHomeDir);
+  const started = startProject(input.workingDirectory ?? process.cwd(), homeDirectory, input.daemonHomeDir);
   // A credential of its own (see the header); one given by hand is used as given.
   const own: OwnCredential | undefined = input.flags.token === undefined ? await outsideAgentCredential(resolved.target, input.daemonHomeDir, fetchImpl, started.project) : undefined;
   if (own !== undefined && 'refusal' in own) return refuse(own.refusal, own.fix);
@@ -246,7 +248,7 @@ export async function runMcpCommand(input: RunMcpCommandInput): Promise<number> 
 
   // By default two tools, capability_find and capability_run, through the daemon's capabilities.find and
   // capabilities.run; the one-tool-per-method listing is behind --categories, --allow-write and --allow-destructive.
-  const workspacePrompts = createWorkspaceMcpPromptProvider({ workingDirectory: started.project, homeDirectory: homedir() });
+  const workspacePrompts = createWorkspaceMcpPromptProvider({ workingDirectory: started.project, homeDirectory });
   const workspaceResources = createWorkspaceMcpResourceProvider({ workingDirectory: started.project });
   const perMethod = (input.flags.categories ?? []).length > 0 || input.flags.allowWrite === true || input.flags.allowDestructive === true;
   if (!perMethod) {

@@ -42,7 +42,7 @@ export function completeFetchSection(frames: readonly ImapFetchFrame[], uid: num
     return first.literal;
   }
   if (responseFrames.length !== 1) return null;
-  const marker = first.syntax.toUpperCase().indexOf(item);
+  const marker = first.syntax.replace(/[a-z]/g, (ch) => ch.toUpperCase()).indexOf(item.replace(/[a-z]/g, (ch) => ch.toUpperCase()));
   if (marker < 0) return null;
   const start = marker + item.length;
   const quoted = /^"(?:[^"\\\r\n\x00-\x1f\x7f-\uffff]|\\["\\])*"/.exec(first.syntax.slice(start));

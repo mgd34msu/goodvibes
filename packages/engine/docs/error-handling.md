@@ -95,7 +95,7 @@ try {
 
 ## Useful fields
 
-Every error exposes the full set of 18 structured fields. See the canonical [Useful fields on every `GoodVibesError`](./error-kinds.md#useful-fields-on-every-goodvibeserror) table for the complete list and types.
+Every error exposes the full set of 20 structured fields. See the canonical [Useful fields on every `GoodVibesError`](./error-kinds.md#useful-fields-on-every-goodvibeserror) table for the complete list and types.
 
 Do not parse `message` strings when the structured fields are available.
 

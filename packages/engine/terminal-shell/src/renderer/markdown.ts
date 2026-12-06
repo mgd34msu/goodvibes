@@ -291,14 +291,15 @@ function compositeInlineLine(
   const chars: StyledChar[] = [];
 
   for (const token of tokens) {
+    const cleanText = token.text.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
     if (token.type === 'text') {
-      for (const ch of token.text) chars.push({ char: ch, style: token.style });
+      for (const ch of cleanText) chars.push({ char: ch, style: token.style });
     } else if (token.type === 'code') {
-      for (const ch of token.text) chars.push({ char: ch, style: { fg: tk.markdownCode } });
+      for (const ch of cleanText) chars.push({ char: ch, style: { fg: tk.markdownCode } });
     } else if (token.type === 'link') {
       // Resolve URL: if url is empty or relative, treat as text; if it's a file path, use file:// protocol
       const resolvedUrl = safeTerminalLink(token.url);
-      for (const ch of token.text) chars.push({ char: ch, style: { fg: T.link, underline: true, link: resolvedUrl || undefined } });
+      for (const ch of cleanText) chars.push({ char: ch, style: { fg: T.link, underline: true, link: resolvedUrl || undefined } });
     }
   }
 
@@ -318,8 +319,9 @@ function compositeInlineLine(
     if (rowPrefix !== undefined) {
       let px = 0;
       for (const ch of rowPrefix) {
-        if (px >= width) break;
         const cw = getDisplayWidth(ch);
+        if (cw <= 0) continue;
+        if (px + cw > width) break;
         line[px] = createStyledCell(ch, { fg: prefixStyle.fg ?? '', bg: prefixStyle.bg ?? '', bold: prefixStyle.bold ?? false, dim: prefixStyle.dim ?? false, underline: prefixStyle.underline ?? false, italic: prefixStyle.italic ?? false, strikethrough: prefixStyle.strikethrough ?? false });
         if (cw === 2 && px + 1 < width) line[px + 1] = { ...requireDefined(line[px]), char: '' };
         px += cw;
@@ -340,8 +342,9 @@ function compositeInlineLine(
     // Write content chars
     let cx = textStartX;
     for (const sc of lineChars) {
-      if (cx >= width) break;
       const cw = getDisplayWidth(sc.char);
+      if (cw <= 0) continue;
+      if (cx + cw > width) break;
       line[cx] = createStyledCell(sc.char, sc.style);
       if (cw === 2 && cx + 1 < width) line[cx + 1] = { ...requireDefined(line[cx]), char: '' };
       cx += cw;

@@ -52,28 +52,59 @@ class ResponseTooLargeError extends Error {
  * connection failure naming the cap, so an endpoint cannot make this process
  * hold an unbounded answer.
  */
-async function readTextBounded(response: Response, maxBytes: number): Promise<string> {
-  const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new ResponseTooLargeError(maxBytes);
+async function readTextBounded(response: Response, maxBytes: number, signal?: AbortSignal): Promise<string> {
+  if (!response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const declared = Number(rawLength);
+      if (!Number.isSafeInteger(declared) || declared > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new ResponseTooLargeError(maxBytes);
+      }
+    }
   }
   const reader = response.body?.getReader();
   if (!reader) return '';
+  let completed = false;
+  let cancelled = false;
+  const onAbort = () => {
+    cancelled = true;
+    void reader.cancel().catch(() => undefined);
+  };
+  if (signal?.aborted) {
+    cancelled = true;
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+    throw signal.reason ?? new APIUserAbortError();
+  }
+  signal?.addEventListener('abort', onAbort, { once: true });
   const decoder = new TextDecoder();
   let received = 0;
   let text = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    received += value.byteLength;
-    if (received > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      throw new ResponseTooLargeError(maxBytes);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      received += value.byteLength;
+      if (received > maxBytes) {
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        throw new ResponseTooLargeError(maxBytes);
+      }
+      text += decoder.decode(value, { stream: true });
     }
-    text += decoder.decode(value, { stream: true });
+    return text + decoder.decode();
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
   }
-  return text + decoder.decode();
 }
 
 /** A request body already serialized by the caller, sent as is. */
@@ -100,8 +131,14 @@ export async function requestWithoutDeadline(
   let text: string;
   try {
     signal.throwIfAborted();
-    response = await interruptible(recordingRequestIds(base)(url, init), signal);
-    text = await interruptible(readTextBounded(response, MAX_RESPONSE_BYTES), signal);
+    const fetchPromise = recordingRequestIds(base)(url, init).then((res) => {
+      if (signal.aborted) {
+        void res.body?.cancel().catch(() => undefined);
+      }
+      return res;
+    });
+    response = await interruptible(fetchPromise, signal);
+    text = await interruptible(readTextBounded(response, MAX_RESPONSE_BYTES, signal), signal);
   } catch (error) {
     if (signal.aborted) throw new APIUserAbortError(undefined, { cause: error });
     throw new APIConnectionError(error instanceof ResponseTooLargeError ? error.message : 'System One transport failed', { cause: error });

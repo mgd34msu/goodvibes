@@ -9,6 +9,7 @@ import { DetailSection } from '../../components/data-view/DataView';
 import { Row, RowList } from '../../components/ui/Row';
 import { StatusDot, type StatusTone } from '../../components/ui/StatusDot';
 import type { ContractRecord } from './ContractTree';
+import type { WebProcessOrigin } from './ProcessDetail';
 import { fleetStatePhrase, fleetTone, whenLabel } from './work-items';
 
 export interface LiveActivityEntry {
@@ -38,8 +39,42 @@ export interface WorkRunLiveSummary {
   readonly contractId?: string;
   readonly planningPhase?: string;
   readonly statusLine?: string;
+  readonly origin?: WebProcessOrigin;
   readonly recentActivity: readonly LiveActivityEntry[];
   readonly activeChildren: readonly WorkRunChildSummary[];
+}
+
+/** Merge persisted contract clientOrigin with live fleet/run origin (overlaying live `alive` so `[dead]` renders cleanly). */
+export function mergeContractOrigin(
+  contractOrigin: WebProcessOrigin | undefined,
+  fleetOrigin: WebProcessOrigin | undefined,
+): WebProcessOrigin | undefined {
+  if (!contractOrigin) return fleetOrigin;
+  if (!fleetOrigin) return contractOrigin;
+  return {
+    ...fleetOrigin,
+    ...contractOrigin,
+    ...(fleetOrigin.alive !== undefined ? { alive: fleetOrigin.alive } : {}),
+    ...(fleetOrigin.detached !== undefined && contractOrigin.detached === undefined ? { detached: fleetOrigin.detached } : {}),
+  };
+}
+
+function parseOrigin(raw: unknown): WebProcessOrigin | undefined {
+  const candidate = asRecord(raw);
+  if (!candidate) return undefined;
+  const host = asText(candidate['host']) || undefined;
+  const program = asText(candidate['program']) || undefined;
+  const rawPid = candidate['pid'];
+  const pid = typeof rawPid === 'number' && Number.isSafeInteger(rawPid) && rawPid > 0 ? rawPid : undefined;
+  const device = asText(candidate['device']) || undefined;
+  const principal = asText(candidate['principal']) || undefined;
+  const projectRoot = asText(candidate['projectRoot']) || undefined;
+  const detached = typeof candidate['detached'] === 'boolean' ? candidate['detached'] : undefined;
+  const alive = typeof candidate['alive'] === 'boolean' ? candidate['alive'] : undefined;
+  if (!host && !program && pid === undefined && !device && !principal && !projectRoot && detached === undefined && alive === undefined) {
+    return undefined;
+  }
+  return { host, program, pid, device, principal, projectRoot, detached, alive };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -85,6 +120,7 @@ export function parseWorkListRuns(response: unknown): readonly WorkRunLiveSummar
     const contractId = asText(run['contractId']) || undefined;
     const planningPhase = asText(run['planningPhase']) || undefined;
     const statusLine = asText(run['statusLine']) || undefined;
+    const origin = parseOrigin(run['origin'] ?? work?.['origin']);
     const recentActivity = parseActivityList(run['recentActivity']);
     const rawChildren = Array.isArray(run['activeChildren']) ? run['activeChildren'] : [];
     const activeChildren: WorkRunChildSummary[] = [];
@@ -125,6 +161,7 @@ export function parseWorkListRuns(response: unknown): readonly WorkRunLiveSummar
       ...(contractId ? { contractId } : {}),
       ...(planningPhase ? { planningPhase } : {}),
       ...(statusLine ? { statusLine } : {}),
+      ...(origin ? { origin } : {}),
       recentActivity,
       activeChildren,
     });
@@ -363,7 +400,6 @@ export function ActiveAgentsSection({
               leading={<StatusDot tone={childSummaryTone(child.state)} />}
               title={title}
               meta={meta || undefined}
-              onSelect={onOpenItem ? () => onOpenItem(`fleet:${child.id}`) : undefined}
             />
           );
         })}

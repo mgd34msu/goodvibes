@@ -18,6 +18,7 @@
  * capabilities. This file holds no terminal code: the web UI draws these
  * lists too (places/browser.ts).
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import type { PlaceAction, PlaceCapabilityAction, PlaceDetailLine, PlaceFollow, PlaceItem, PlaceList, PlaceProgramName, PlaceRow } from './place-types.js';
 
 type Review = 'fresh' | 'reviewed' | 'stale';
@@ -114,10 +115,10 @@ export type MemoryStoreItem = NoteItem | PersonaItem | RoutineItem | DraftItem |
 const text = (value: unknown): string => typeof value === 'string' ? value : '';
 const record = (value: unknown): Readonly<Record<string, unknown>> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const list = (value: unknown): readonly Readonly<Record<string, unknown>>[] => Array.isArray(value) ? value.map(record) : [];
-/** Text written by a person, a model or a file, on one line: control characters out. */
-const plain = (value: unknown): string => text(value).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
-/** Longer text kept on its own lines: control characters but the line break out. */
-const block = (value: unknown): string => text(value).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]+/g, ' ').trim();
+/** Text written by a person, a model or a file, on one line: ANSI, control, and bidi characters out. */
+const plain = (value: unknown): string => stripAllAnsi(text(value)).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
+/** Longer text kept on its own lines: ANSI, control (except line break), and bidi characters out. */
+const block = (value: unknown): string => stripAllAnsi(text(value)).replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
 const strings = (value: unknown): readonly string[] => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string').map(plain) : [];
 const dataOf = (output: unknown): Readonly<Record<string, unknown>> => record(record(output)['data']);
 const review = (value: unknown): Review => value === 'reviewed' || value === 'stale' ? value : 'fresh';

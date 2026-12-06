@@ -1,5 +1,5 @@
 import type { OperatorMethodInput, OperatorMethodOutput } from '@goodvibes/engine/contracts';
-import { heldBearerSync } from '../client-lifetime';
+import { getActiveRoute } from '../relay-connection';
 import type {
   SessionsChangesGetResult,
   SessionsDetachResult,
@@ -48,21 +48,20 @@ export interface SessionCompactionRestoreResult {
  * left to await the ordinary async platform.operator.sessions.hosted.detach round trip. Fires
  * one `fetch` with `keepalive: true`, so the browser completes the request after the page
  * itself has gone away. On the direct route the browser adds the HttpOnly sign-in cookie by
- * itself; a bearer held in memory (signed in over the relay) is added as the header.
+ * itself (`credentials: 'include'`); no in-memory relay bearer is ever attached here.
  *
- * SAME-ORIGIN ONLY: this always targets GOODVIBES_BASE_URL directly, never routedFetch's
+ * DIRECT ROUTE ONLY: this always targets GOODVIBES_BASE_URL directly, never routedFetch's
  * relay path, a relay round trip involves its own encryption/signing handshake that
- * cannot complete synchronously at teardown either, so a relay-routed session gets no
- * keepalive detach here. That is an accepted, honestly-reported limitation (see this
- * function's callers), not a silent gap: the ordinary async detach still covers every
- * case where the page stays alive long enough for it to settle.
+ * cannot complete synchronously at teardown either. When the active route is `'relay'`,
+ * this returns immediately without calling `fetch`. The ordinary async detach still covers
+ * every case where the page stays alive long enough for it to settle.
  *
  * Never throws and never rejects visibly, by the time this fires there is often no view
  * left to report a failure to.
  */
 export function hostedSessionDetachBeacon(sessionId: string, clientId: string): void {
+  if (getActiveRoute() === 'relay') return;
   if (typeof window === 'undefined' || typeof fetch === 'undefined') return;
-  const token = heldBearerSync();
   try {
     void fetch(buildUrl('/api/control-plane/methods/sessions.hosted.detach/invoke'), {
       method: 'POST',
@@ -70,7 +69,6 @@ export function hostedSessionDetachBeacon(sessionId: string, clientId: string): 
       keepalive: true,
       headers: {
         'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ body: { sessionId, clientId } }),
     }).catch(() => undefined);
@@ -105,7 +103,7 @@ export const sessionsClient = {
   delete: (sessionId: string, signal?: AbortSignal): Promise<SessionDeleteResult> =>
     invokeOperator('sessions.delete', { sessionId }, signal),
   // sessions.search: ws-only, generic-invoke via invokeGatewayMethod.
-  search: (input?: SessionsSearchInput) => invokeGatewayMethod<'sessions.search', SessionsSearchResult>('sessions.search', input ?? {}),
+  search: (input?: SessionsSearchInput, signal?: AbortSignal) => invokeGatewayMethod<'sessions.search', SessionsSearchResult>('sessions.search', input ?? {}, signal),
   messages: {
     create: (sessionId: string, input: WithoutSessionId<OperatorMethodInput<'sessions.messages.create'>>) =>
       invokeOperator('sessions.messages.create', { sessionId, ...input }),

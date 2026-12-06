@@ -7,6 +7,7 @@
  * gets that text, and every caller gets the facts as data.
  */
 import type { ArtifactDescriptor } from '@goodvibes/engine/platform/platform/artifacts';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import type { AgentModelCompareArtifactStore, CompareCandidateResult, LoadedComparisonJudgment, StoredComparison } from './model-compare-types.js';
 import { loadComparisonFromArtifact } from './model-compare-run.js';
 import { loadJudgmentFromArtifact, loadSavedJudgments } from './model-compare-judgment.js';
@@ -44,9 +45,12 @@ export interface SavedComparisonEntry {
 
 const str = (value: unknown): string => typeof value === 'string' ? value : '';
 /** Text a model or a file wrote, without terminal control sequences. */
-const plain = (value: string): string => value.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ');
+const plain = (value: string): string => stripAllAnsi(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ');
 const date = (iso: string): string => iso ? iso.slice(0, 16).replace('T', ' ') + ' UTC' : 'an unknown time';
-const kindOf = (artifact: ArtifactDescriptor): SavedComparisonKind | undefined => KINDS[str(artifact.metadata?.['purpose'])];
+const kindOf = (artifact: ArtifactDescriptor): SavedComparisonKind | undefined => {
+  const purpose = str(artifact.metadata?.['purpose']);
+  return Object.hasOwn(KINDS, purpose) ? KINDS[purpose] : undefined;
+};
 
 /** Every saved comparison artifact, newest first, each with the prompt of the comparison it belongs to. */
 export function savedComparisons(store: AgentModelCompareArtifactStore | undefined): readonly SavedComparisonEntry[] {

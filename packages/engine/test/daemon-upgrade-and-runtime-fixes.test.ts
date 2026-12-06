@@ -185,7 +185,7 @@ describe('daemon upgrade, version mismatch, openai subscription discovery, and v
     expect(formatDelegatedWorkProgress(multilineTitle, 'needs-you', {
       statusLine: 'The work finished; waiting for acceptance.',
       steps: [{ id: 'u1', title: 'Review', status: 'passed' }],
-    })).toContain('needs you in Work (Ctrl+G then w) (1/1 steps done)');
+    })).toContain('needs you in Work (Ctrl+G then m → Work and agents) (1/1 steps done)');
   });
 
   test('decisionModelSet recognizes a stored daemon secret key when systemd env lacks TYPESAFE_API_KEY', () => {

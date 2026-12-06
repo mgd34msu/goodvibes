@@ -72,7 +72,7 @@ export function isProviderAuthRouteUsable(route: ProviderAuthRouteDescriptor): b
 }
 
 export function deriveProviderApiKeyEnvVar(providerId: string): string {
-  const stem = providerId.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const stem = providerId.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|(?<!_)_+$/g, '');
   return `${stem}_API_KEY`;
 }
 

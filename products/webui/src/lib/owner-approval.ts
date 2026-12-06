@@ -18,7 +18,8 @@
  * and the approval is still decided on the daemon that asked. It is never read
  * as cancelled through another identity or daemon.
  */
-import { getClientLifetime, isClientLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from './client-lifetime';
+import { getActiveRoute, subscribeActiveRoute, type ConnectionRoute } from './active-route';
+import { getClientLifetime, isRouteAndLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from './client-lifetime';
 
 /** The daemon's answer to a change it put to the owner. */
 export interface OwnerApprovalPendingAnswer {
@@ -73,6 +74,8 @@ export interface PendingOwnerChange {
   readonly sessionId?: string | undefined;
   /** The client lifetime the change was raised under; only it can read the approval's outcome. */
   readonly lifetime: ClientLifetime;
+  /** The connection route the change was raised under; only the same daemon/route can settle it. */
+  readonly route: ConnectionRoute;
   readonly outcome: OwnerApprovalOutcome;
 }
 
@@ -86,11 +89,11 @@ function publish(next: readonly PendingOwnerChange[]): void {
   for (const listener of listeners) listener();
 }
 
-/** Settle every waiting change raised under a lifetime that has ended as `left`. */
+/** Settle every waiting change raised under a lifetime or route that has ended as `left`. */
 function leaveRetiredChanges(): void {
-  if (!changes.some((change) => change.outcome === 'pending' && !isClientLifetimeCurrent(change.lifetime))) return;
+  if (!changes.some((change) => change.outcome === 'pending' && !isRouteAndLifetimeCurrent(change.lifetime, change.route))) return;
   publish(changes.map((change) => (
-    change.outcome === 'pending' && !isClientLifetimeCurrent(change.lifetime) ? { ...change, outcome: 'left' } : change
+    change.outcome === 'pending' && !isRouteAndLifetimeCurrent(change.lifetime, change.route) ? { ...change, outcome: 'left' } : change
   )));
 }
 
@@ -105,6 +108,7 @@ export function trackOwnerApproval(answer: OwnerApprovalPendingAnswer): void {
   if (!watchingLifetime) {
     watchingLifetime = true;
     subscribeClientLifetime(leaveRetiredChanges);
+    subscribeActiveRoute(leaveRetiredChanges);
   }
   if (changes.some((change) => change.approvalId === answer.approvalId)) return;
   publish([...changes, {
@@ -113,6 +117,7 @@ export function trackOwnerApproval(answer: OwnerApprovalPendingAnswer): void {
     keys: [...(answer.keys ?? [])],
     ...(answer.sessionId ? { sessionId: answer.sessionId } : {}),
     lifetime: getClientLifetime(),
+    route: getActiveRoute(),
     outcome: 'pending',
   }]);
 }
@@ -123,20 +128,36 @@ export function outcomeOfApprovalStatus(status: unknown): OwnerApprovalOutcome {
 }
 
 /**
- * Record how a pending change's approval settled, as read under `lifetime`. A
- * reading taken under a lifetime that is not the change's own (or no longer
+ * Record how a pending change's approval settled, as read under `lifetime` (and `route`). A
+ * reading taken under a lifetime or route that is not the change's own (or no longer
  * current) is dropped: only the identity and daemon that raised the change know it.
  */
-export function settleOwnerApproval(approvalId: string, outcome: OwnerApprovalOutcome, lifetime: ClientLifetime): void {
-  if (outcome === 'pending' || !isClientLifetimeCurrent(lifetime)) return;
+export function settleOwnerApproval(
+  approvalId: string,
+  outcome: OwnerApprovalOutcome,
+  lifetime: ClientLifetime,
+  route: ConnectionRoute = getActiveRoute(),
+): void {
+  if (outcome === 'pending' || !isRouteAndLifetimeCurrent(lifetime, route)) return;
   publish(changes.map((change) => (
-    change.approvalId === approvalId && change.outcome === 'pending' && change.lifetime === lifetime ? { ...change, outcome } : change
+    change.approvalId === approvalId
+    && change.outcome === 'pending'
+    && change.lifetime === lifetime
+    && change.route === route
+      ? { ...change, outcome }
+      : change
   )));
 }
 
 /** Forget a change once its outcome was shown. */
 export function dismissOwnerApproval(approvalId: string): void {
   publish(changes.filter((change) => change.approvalId !== approvalId));
+}
+
+/** Forget every tracked owner approval (sign-out, session expiry, or a new sign-in). */
+export function clearOwnerApprovals(): void {
+  if (changes.length === 0) return;
+  publish([]);
 }
 
 export function subscribeOwnerApprovals(listener: Listener): () => void {

@@ -31,6 +31,51 @@ export interface StreamSubscriber<E> {
   onEnd(end: StreamEnd): void;
 }
 
+const MAX_SSE_ERROR_BYTES = 64 * 1024;
+const MAX_SSE_EVENT_CHARS = 16 * 1024 * 1024;
+
+async function readBoundedErrorText(response: Response, maxBytes: number): Promise<string> {
+  const reader = response.body && typeof response.body.getReader === 'function'
+    ? response.body.getReader()
+    : undefined;
+  if (!reader) {
+    try {
+      const text = typeof response.text === 'function' ? await response.text() : '';
+      return text.slice(0, maxBytes);
+    } catch {
+      return '';
+    }
+  }
+  const decoder = new TextDecoder();
+  let text = '';
+  let total = 0;
+  let completed = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      const room = maxBytes - total;
+      if (room <= 0) break;
+      const slice = value.byteLength > room ? value.subarray(0, room) : value;
+      total += slice.byteLength;
+      text += decoder.decode(slice, { stream: true });
+      if (total >= maxBytes) break;
+    }
+    return text + decoder.decode();
+  } catch {
+    return text;
+  } finally {
+    if (!completed) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
+
 /** Control frames never count as progress for the retry budget. */
 export const STREAM_CONTROL_FRAMES: ReadonlySet<string> = new Set(['ready', 'heartbeat']);
 
@@ -289,6 +334,7 @@ export async function openRawServerSentEventStream(
         response = await fetchImpl(url, {
           method: 'GET',
           credentials: 'include',
+          redirect: 'manual',
           signal,
           headers,
         });
@@ -307,7 +353,7 @@ export async function openRawServerSentEventStream(
       }
 
       if (!response.ok || !response.body) {
-        const body = await response.text().catch(() => '');
+        const body = await readBoundedErrorText(response, MAX_SSE_ERROR_BYTES);
         const wrapped = createStreamError(response.status, url, body, response.headers);
         if (!readySettled) {
           settleReady(wrapped);
@@ -407,7 +453,11 @@ export async function openRawServerSentEventStream(
           return;
         }
         if (line.startsWith('data:')) {
-          data += `${data ? '\n' : ''}${line.slice(5).replace(/^ /, '')}`;
+          const piece = line.slice(5).replace(/^ /, '');
+          if (data.length + piece.length + 1 > MAX_SSE_EVENT_CHARS) {
+            throw createStreamError(response.status, url, `SSE event payload exceeded ${MAX_SSE_EVENT_CHARS} characters`);
+          }
+          data += `${data ? '\n' : ''}${piece}`;
         }
       };
 
@@ -419,6 +469,9 @@ export async function openRawServerSentEventStream(
           if (done) break;
           armIdleTimer();
           buffer += decoder.decode(value, { stream: true });
+          if (buffer.length > MAX_SSE_EVENT_CHARS) {
+            throw createStreamError(response.status, url, `SSE stream buffer exceeded ${MAX_SSE_EVENT_CHARS} characters`);
+          }
           let newlineIndex = buffer.indexOf('\n');
           while (newlineIndex >= 0) {
             const line = buffer.slice(0, newlineIndex).replace(/\r$/, '');
@@ -447,6 +500,8 @@ export async function openRawServerSentEventStream(
         throw stalled ?? error;
       } finally {
         clearTimeout(idleTimer);
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
         controller.abort();
         if (activeController === controller) {
           activeController = null;

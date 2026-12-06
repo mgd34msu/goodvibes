@@ -846,7 +846,7 @@ export function routineScheduleConfirmCommand(preview: RoutineSchedulePromotionP
   if (payload.enabled === false) args.push(input('paused', 'yes'));
   for (const target of payload.delivery?.targets ?? []) {
     const flag = deliveryTargetFlag(target);
-    const id = flag ? DELIVERY_INPUT[flag.flag] : undefined;
+    const id = flag && Object.hasOwn(DELIVERY_INPUT, flag.flag) ? DELIVERY_INPUT[flag.flag] : undefined;
     const hidden = options.redactWebhook === true && id === 'webhook';
     if (flag && id) args.push(input(id, hidden ? '<webhook-url>' : flag.value));
   }

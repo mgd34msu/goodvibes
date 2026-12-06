@@ -5,11 +5,9 @@ TypeScript platform for building GoodVibes operator, peer, web, mobile, and daem
 > **What this platform is:** a client for the GoodVibes daemon. Not a direct provider SDK.
 > See [Getting Started](../docs/getting-started.md) for the full walkthrough.
 
-Install:
+## Getting it
 
-```bash
-npm install @goodvibes/engine
-```
+`@goodvibes/engine` is consumed as a workspace dependency (`"@goodvibes/engine": "workspace:*"`) from a release-tag checkout of this repository (npm publishing is opt-in via `PUBLISH_NPM=true`); see [Getting started](../docs/getting-started.md#install) and [Getting it](../README.md#getting-it).
 
 Quick example (Bun):
 
@@ -58,5 +56,5 @@ as `@goodvibes/engine/platform/platform/node`,
 The platform is a directory and public import namespace inside the
 `@goodvibes/engine` package. Its client facade composes the contract, error,
 transport, daemon API, operator-client and peer-client modules maintained in
-that same package. Install the engine package and select the explicit import
+that same package. Depend on `@goodvibes/engine` from a release-tag checkout (`workspace:*`) and select the explicit import
 subpath for your runtime.

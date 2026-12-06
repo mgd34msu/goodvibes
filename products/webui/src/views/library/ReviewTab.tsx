@@ -22,18 +22,21 @@ import { DetailPane, DetailSection, EmptyState, ListDetail, RowGroup, SkeletonRo
 import { Row, RowList } from '../../components/ui/Row';
 import ErrorBoundary from '../../components/feedback/ErrorBoundary';
 import { ErrorState } from '../../components/feedback/ErrorState';
-import { ConsolidationProposals, ConsolidationRuns, PROPOSAL_KIND_LABEL } from '../memory/ConsolidationReceipts';
+import { ConsolidationProposals, ConsolidationRuns, isConsolidationUnavailable, PROPOSAL_KIND_LABEL } from '../memory/ConsolidationReceipts';
 import { MemoryRecordPane } from '../memory/MemoryRecordPane';
 import { MemoryRecordRow } from '../memory/MemoryRecordRow';
 import { KnowledgeCandidatePane, KnowledgeCandidateRows, parseCandidate } from '../knowledge/KnowledgeCandidates';
 import { motionReduced } from '../../lib/ui-preferences';
+import { firstString } from '../../lib/object';
 import {
   candidateItems,
   includesText,
+  isUndecidedCandidate,
   sentence,
   useConsolidationReceipts,
   useKnowledgeCandidates,
   useMemoryRecordMutations,
+  usePendingKnowledgeCandidates,
   useReviewTally,
   REVIEW_PAGE_LIMIT,
   useReviewQueue,
@@ -51,16 +54,32 @@ export interface ReviewTabProps {
 export function ReviewTab({ query = '' }: ReviewTabProps) {
   const queue = useReviewQueue();
   const candidates = useKnowledgeCandidates();
+  const pendingCandidates = usePendingKnowledgeCandidates();
   const receipts = useConsolidationReceipts();
-  const { count: total, capped, queueTotal } = useReviewTally();
+  const { count: total, capped, queueTotal, candidateTotal } = useReviewTally();
   const { remove, saveReview, saveEdit } = useMemoryRecordMutations();
   const [selection, setSelection] = useState<Selection | null>(null);
   const [highlight, setHighlight] = useState<ReadonlySet<string>>(new Set());
   const listRef = useRef<HTMLDivElement>(null);
 
+  const rawQueueCount = queue.data?.records.length ?? 0;
   const records = useMemo(
     () => (queue.data?.records ?? []).filter((r) => includesText([r.summary, r.detail, r.cls, r.scope, ...r.tags], query)),
     [queue.data, query],
+  );
+  const matchingProposalsCount = useMemo(
+    () => (receipts.data?.pendingProposals ?? []).filter((proposal) =>
+      includesText([proposal.reason, PROPOSAL_KIND_LABEL[proposal.kind], ...proposal.ids], query),
+    ).length,
+    [receipts.data, query],
+  );
+  const matchingCandidatesCount = useMemo(
+    () => candidateItems(candidates.data)
+      .map(parseCandidate)
+      .filter((c) => c.id !== '')
+      .filter((c) => includesText([c.title, c.summary, c.type], query))
+      .length,
+    [candidates.data, query],
   );
   const queueById = useMemo(() => new Map((queue.data?.records ?? []).map((r) => [r.id, r])), [queue.data]);
   const queryClient = useQueryClient();
@@ -102,7 +121,24 @@ export function ReviewTab({ query = '' }: ReviewTabProps) {
     return candidateItems(candidates.data).map(parseCandidate).find((c) => c.id === selection.id);
   }, [selection, candidates.data]);
 
+  const visibleUndecidedCandidates = useMemo(
+    () => candidateItems(pendingCandidates.data).filter((c) => isUndecidedCandidate(firstString(c, ['status']) || 'unknown')).length,
+    [pendingCandidates.data],
+  );
+  const hasMoreQueue = queueTotal !== undefined && queueTotal > rawQueueCount;
+  const hasMoreCandidates = candidateTotal !== undefined && candidateTotal > visibleUndecidedCandidates;
+  const truncationNotices: string[] = [];
+  if (hasMoreQueue) {
+    truncationNotices.push(`Showing ${rawQueueCount} of ${queueTotal} queued records.`);
+  }
+  if (hasMoreCandidates) {
+    truncationNotices.push(`Showing ${visibleUndecidedCandidates} of ${candidateTotal} pending candidates.`);
+  }
+  if (truncationNotices.length === 0 && capped) {
+    truncationNotices.push(`Showing the first ${REVIEW_PAGE_LIMIT} queued records and candidates.`);
+  }
   const loaded = !queue.isPending && !candidates.isPending && !receipts.isPending;
+  const anyFailed = Boolean(queue.error || candidates.error || (receipts.isError && !isConsolidationUnavailable(receipts.error)));
 
   const list = (
     <div ref={listRef}>
@@ -119,7 +155,7 @@ export function ReviewTab({ query = '' }: ReviewTabProps) {
       {queue.isPending && <SkeletonRows count={3} label="Loading the review queue" />}
       {queue.error && <ErrorState error={queue.error} onRetry={() => void queue.refetch()} title="Review queue unavailable" />}
       {records.length > 0 && (
-        <RowGroup label="Review queue" count={queueTotal ?? records.length}>
+        <RowGroup label="Review queue" count={query.trim() ? records.length : (queueTotal ?? records.length)}>
           {records.map((record) => (
             <MemoryRecordRow
               key={record.id}
@@ -138,20 +174,18 @@ export function ReviewTab({ query = '' }: ReviewTabProps) {
         onSelect={(id) => setSelection({ kind: 'candidate', id })}
       />
 
-      {loaded && total === 0 && !query.trim() && (
+      {loaded && !anyFailed && total === 0 && !query.trim() && (
         <EmptyState icon={<ClipboardList />} title="Nothing is waiting for review">
           Records the store prioritizes for review, consolidation proposals and knowledge candidates appear here.
         </EmptyState>
       )}
-      {loaded && total > 0 && records.length === 0 && query.trim() && (
+      {loaded && total > 0 && records.length === 0 && matchingProposalsCount === 0 && matchingCandidatesCount === 0 && query.trim() && (
         <p className="lib-quiet">Nothing in the review queue matches this search.</p>
       )}
 
-      {(capped || (queueTotal !== undefined && queueTotal > records.length)) && (
+      {truncationNotices.length > 0 && (
         <p className="lib-quiet" role="note">
-          {queueTotal !== undefined && queueTotal > records.length
-            ? `Showing ${records.length} of ${queueTotal} queued records. Decide items on this page to bring the next ones forward.`
-            : `Showing the first ${REVIEW_PAGE_LIMIT} queued records and candidates. More may be waiting: decide some and the next ones appear.`}
+          {truncationNotices.join(' ')} Decide items on this page to bring the next ones forward.
         </p>
       )}
 
@@ -191,16 +225,24 @@ export function ReviewTab({ query = '' }: ReviewTabProps) {
             {proposal.ids.map((id, index) => {
               const record = recordById(id);
               const position = proposal.ids.length > 1 ? (index === 0 ? 'First · ' : index === 1 ? 'Second · ' : '') : '';
-              return record ? (
-                <Row
-                  key={id}
-                  title={record.summary}
-                  meta={`${position}${sentence(record.cls)} · ${record.scope} · ${record.reviewState}`}
-                  onSelect={queueById.has(id) ? () => setSelection({ kind: 'record', id }) : undefined}
-                />
-              ) : (
-                <Row key={id} title={id} meta={`${position}Loading…`} />
-              );
+              if (record) {
+                return (
+                  <Row
+                    key={id}
+                    title={record.summary}
+                    meta={`${position}${sentence(record.cls)} · ${record.scope} · ${record.reviewState}`}
+                    onSelect={queueById.has(id) ? () => setSelection({ kind: 'record', id }) : undefined}
+                  />
+                );
+              }
+              const queryIndex = proposalIds.indexOf(id);
+              const query = queryIndex >= 0 ? proposalRecords[queryIndex] : undefined;
+              const meta = query?.isError
+                ? `${position}Could not load (${formatError(query.error)})`
+                : (query?.isPending ?? true)
+                  ? `${position}Loading…`
+                  : `${position}Unavailable`;
+              return <Row key={id} title={id} meta={meta} />;
             })}
           </RowList>
         </DetailSection>

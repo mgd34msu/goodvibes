@@ -4,13 +4,13 @@ import type { OperatorMethodId } from './operator-method-ids.js';
 /**
  * GENERATED. Do not edit. Regenerate with `bun run refresh:contracts`.
  *
- * The mechanical transport layer for the webui facade (src/lib/goodvibes.ts),
- * emitted from the operator contract by scripts/generate-webui-facade.ts. The
+ * The mechanical transport layer for the webui facade (products/webui/src/lib/goodvibes.ts),
+ * emitted from the operator contract by packages/engine/scripts/generate-webui-facade.ts. The
  * webui keeps its ergonomic wrappers (route interpolation, per-family typed
  * call sites) hand-written on top of these generated primitives.
  *
- * Contract product version: 3.9.2
- * Methods: 688 total, 550 REST-routed, 138 ws-only invoke.
+ * Contract product version: 3.10.0
+ * Methods: 689 total, 550 REST-routed, 139 ws-only invoke.
  */
 
 export type WebuiHttpMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE';
@@ -2302,6 +2302,7 @@ export const WEBUI_WS_INVOKE_METHOD_IDS: readonly string[] = [
   "fleet.attempts.judge",
   "fleet.attempts.list",
   "fleet.attempts.pick",
+  "fleet.clean",
   "fleet.conflicts.list",
   "fleet.conflicts.resolve",
   "fleet.conflicts.retry",
@@ -2634,6 +2635,7 @@ export const WEBUI_METHOD_DISPOSITION: Readonly<Record<string, WebuiMethodDispos
   "fleet.attempts.judge": "ws-invoke",
   "fleet.attempts.list": "ws-invoke",
   "fleet.attempts.pick": "ws-invoke",
+  "fleet.clean": "ws-invoke",
   "fleet.conflicts.list": "ws-invoke",
   "fleet.conflicts.resolve": "ws-invoke",
   "fleet.conflicts.retry": "ws-invoke",
@@ -11929,6 +11931,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "schemaVersion": 0,
         "sessionId": "sample",
         "origin": "turn",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "ownerPrincipalId": "sample",
         "sessionCreatedForDispatch": false,
         "ask": "sample",
@@ -13195,6 +13210,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
       "schemaVersion": 0,
       "sessionId": "sample",
       "origin": "turn",
+      "clientOrigin": {
+        "host": "sample",
+        "program": "sample",
+        "pid": 0,
+        "startedAt": 0,
+        "processIdentity": "sample",
+        "device": "sample",
+        "principal": "sample",
+        "sessionId": "sample",
+        "projectRoot": "sample",
+        "detached": false,
+        "alive": false
+      },
       "ownerPrincipalId": "sample",
       "sessionCreatedForDispatch": false,
       "ask": "sample",
@@ -14460,6 +14488,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "schemaVersion": 0,
           "sessionId": "sample",
           "origin": "turn",
+          "clientOrigin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
           "ownerPrincipalId": "sample",
           "sessionCreatedForDispatch": false,
           "ask": "sample",
@@ -15761,6 +15802,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "schemaVersion": 0,
         "sessionId": "sample",
         "origin": "turn",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "ownerPrincipalId": "sample",
         "sessionCreatedForDispatch": false,
         "ask": "sample",
@@ -18339,7 +18393,21 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
               "reason": "sample"
             },
             "steerDrillInOnly": false
-          }
+          },
+          "origin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
+          "projectRoot": "sample"
         }
       ]
     }
@@ -18526,6 +18594,60 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "scoredBy": "model"
         }
       }
+    }
+  },
+  "fleet.clean": {
+    "input": {
+      "dryRun": false,
+      "orphaned": false,
+      "hung": false,
+      "stalledForMs": 0,
+      "projectRoot": "sample",
+      "includeDetached": false,
+      "kinds": [
+        "agent"
+      ]
+    },
+    "output": {
+      "dryRun": false,
+      "daemonHost": "sample",
+      "daemon": {
+        "host": "sample",
+        "pid": 0,
+        "version": "sample",
+        "startedAt": 0
+      },
+      "inspected": 0,
+      "matched": [
+        {
+          "id": "sample",
+          "kind": "agent",
+          "label": "sample",
+          "state": "thinking",
+          "reason": "orphaned",
+          "detail": "sample",
+          "projectRoot": "sample",
+          "origin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
+          "stopped": false
+        }
+      ],
+      "stopped": 0,
+      "affected": [
+        "sample"
+      ],
+      "skipped": 0
     }
   },
   "fleet.conflicts.list": {
@@ -18730,12 +18852,32 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
               "reason": "sample"
             },
             "steerDrillInOnly": false
-          }
+          },
+          "origin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
+          "projectRoot": "sample"
         }
       ],
       "nextCursor": "sample",
       "hasMore": false,
-      "capturedAt": 0
+      "capturedAt": 0,
+      "daemon": {
+        "host": "sample",
+        "pid": 0,
+        "version": "sample",
+        "startedAt": 0
+      }
     }
   },
   "fleet.observed.steer": {
@@ -18868,11 +19010,31 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
               "reason": "sample"
             },
             "steerDrillInOnly": false
-          }
+          },
+          "origin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
+          "projectRoot": "sample"
         }
       ],
       "truncated": false,
-      "totalCount": 0
+      "totalCount": 0,
+      "daemon": {
+        "host": "sample",
+        "pid": 0,
+        "version": "sample",
+        "startedAt": 0
+      }
     }
   },
   "fleet.steer": {
@@ -32821,6 +32983,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -32883,6 +33058,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -32923,6 +33111,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -32962,6 +33163,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -33017,6 +33231,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -33057,6 +33284,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
           "terminatedReason": "sample",
           "restoredFromDisk": false,
           "originSurface": "sample",
+          "clientOrigin": {
+            "host": "sample",
+            "program": "sample",
+            "pid": 0,
+            "startedAt": 0,
+            "processIdentity": "sample",
+            "device": "sample",
+            "principal": "sample",
+            "sessionId": "sample",
+            "projectRoot": "sample",
+            "detached": false,
+            "alive": false
+          },
           "owners": [
             "sample"
           ],
@@ -33098,6 +33338,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],
@@ -33142,6 +33395,19 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
         "terminatedReason": "sample",
         "restoredFromDisk": false,
         "originSurface": "sample",
+        "clientOrigin": {
+          "host": "sample",
+          "program": "sample",
+          "pid": 0,
+          "startedAt": 0,
+          "processIdentity": "sample",
+          "device": "sample",
+          "principal": "sample",
+          "sessionId": "sample",
+          "projectRoot": "sample",
+          "detached": false,
+          "alive": false
+        },
         "owners": [
           "sample"
         ],

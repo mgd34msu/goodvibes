@@ -570,6 +570,8 @@ export const runtimeSecondaryConfigSettings: ConfigSettingDefinition[] = [
     label: "Name of the daemon's service",
     type: 'string',
     description: 'Name of the daemon\'s service unit, used by the installer, the daemon\'s and the terminal apps\' service commands and onboarding alike. Empty (the default) uses goodvibes (goodvibes.service under systemd) on Linux and Windows, and sh.goodvibes.daemon (the launchd label) on macOS.',
+    validate: (v) => typeof v === 'string' && (v === '' || (/^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/.test(v) && !v.includes('..'))),
+    validationHint: 'empty (use the platform default) or 1-128 characters starting with a letter or digit, containing only letters, digits, ., _, @, or - (and no ..)',
   },
   {
     key: 'service.logPath', valueKind: 'path',

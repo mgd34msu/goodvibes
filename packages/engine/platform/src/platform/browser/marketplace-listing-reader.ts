@@ -44,7 +44,7 @@ export function readMarketplaceListingFacts(): Omit<MarketplaceListingFacts, 'ur
     const text = clean(widget.textContent);
     const positive = /(\d{1,3}(?:\.\d+)?)\s*%\s*positive/i.exec(text);
     if (positive && percent === null) percent = Number(positive[1]);
-    const sold = /seller feedback\s*\(\s*([\d,]+)\s*\)/i.exec(text) ?? /([\d,]+)\s+(?:ratings?|feedback)\s+as\s+(?:a\s+)?seller/i.exec(text);
+    const sold = /seller feedback\s*\(\s*([\d,]+)\s*\)/i.exec(text) ?? /(?<![\d,])([\d,]+)\s+(?:ratings?|feedback)\s+as\s+(?:a\s+)?seller/i.exec(text);
     if (sold && count === null) count = Number(sold[1]!.replace(/,/g, ''));
     if (seller === null) {
       const name = widget.querySelector('.x-sellercard-atf__info__about-seller a, [data-testid="str-title"] a, .x-sellercard-atf__info__about-seller');

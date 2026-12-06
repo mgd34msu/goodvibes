@@ -21,7 +21,9 @@ import {
   type ActionRisk, type ActionShape, type ActionValues, type InputDescription,
 } from '@goodvibes/engine/terminal-shell/command-actions/data';
 import type { ActionData, CommandActionsData, InputData } from './command-actions-types';
+import { getClientLifetime, isClientLifetimeCurrent, subscribeClientLifetime } from './client-lifetime';
 import { invokeOwnerMethod } from './goodvibes';
+import { getActiveRoute, subscribeActiveRoute } from './relay-connection';
 
 export interface PlaceCapability {
   readonly id: string;
@@ -90,24 +92,43 @@ let index: CapabilityIndex | null = null;
 let loading: Promise<CapabilityIndex> | null = null;
 const listeners = new Set<() => void>();
 
-/** Read every capability from the daemon (once per tab; a read that failed is tried again by the next caller). */
+function resetCapabilities(): void {
+  if (index === null && loading === null) return;
+  index = null;
+  loading = null;
+  for (const listener of [...listeners]) listener();
+}
+
+subscribeClientLifetime(resetCapabilities);
+subscribeActiveRoute(resetCapabilities);
+
+/** Read every capability from the daemon (once per client lifetime/route; a read that failed is tried again by the next caller). */
 export function loadCapabilities(): Promise<CapabilityIndex> {
+  const lifetime = getClientLifetime();
   if (index) return Promise.resolve(index);
-  loading ??= invokeOwnerMethod('capabilities.list', {}).then((output) => {
+  if (loading) return loading;
+  const route = getActiveRoute();
+  const request = invokeOwnerMethod('capabilities.list', {}).then((output) => {
     const listed = Array.isArray(record(output).capabilities) ? record(output).capabilities as unknown[] : [];
     const next = new Map<string, PlaceCapability>();
     for (const entry of listed) {
       const capability = capabilityOf(record(entry));
       if (capability && !next.has(capability.id)) next.set(capability.id, capability);
     }
+    if (!isClientLifetimeCurrent(lifetime) || getActiveRoute() !== route) {
+      if (loading === request) loading = null;
+      return next;
+    }
     index = next;
+    if (loading === request) loading = null;
     for (const listener of [...listeners]) listener();
     return next;
   }, (error: unknown) => {
-    loading = null;
+    if (loading === request) loading = null;
     throw error;
   });
-  return loading;
+  loading = request;
+  return request;
 }
 
 function subscribe(listener: () => void): () => void {
@@ -151,7 +172,9 @@ export function daemonCapabilities(capabilities: CapabilityIndex): readonly Plac
 /** The input values as a person reads them: a secret's value never, an item's id as its title. */
 export function displayValues(capability: PlaceCapability, values: ActionValues, names: Readonly<Record<string, string>>): ActionValues {
   const safe = withoutSecrets(capability.shape, values);
-  return Object.fromEntries(Object.entries(safe).map(([input, value]) => [input, names[value] ?? value]));
+  return Object.fromEntries(
+    Object.entries(safe).map(([input, value]) => [input, (Object.hasOwn(names, value) ? names[value] : undefined) ?? value]),
+  );
 }
 
 export function capabilitySentence(capability: PlaceCapability, shown: ActionValues): string {
@@ -237,8 +260,8 @@ export function shownInBrowser(input: { readonly id: string; readonly showWhen?:
 /** Whether an action always opens its form (`form: true`), else only when a required input is left. */
 export function opensForm(capability: PlaceCapability, values: ActionValues, always: boolean): boolean {
   if (always) return true;
-  if (capability.action.inputs.some((input) => namedByCaller(input) && !values[input.id])) return true;
-  return capability.action.inputs.some((input) => input.required === true && values[input.id] === undefined
+  if (capability.action.inputs.some((input) => namedByCaller(input) && !(Object.hasOwn(values, input.id) && values[input.id]))) return true;
+  return capability.action.inputs.some((input) => input.required === true && (!Object.hasOwn(values, input.id) || values[input.id] === undefined)
     && isShown(input as unknown as InputDescription, values) && !('impliedBy' in input.typed));
 }
 

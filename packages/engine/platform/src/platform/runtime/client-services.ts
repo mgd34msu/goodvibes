@@ -68,6 +68,7 @@
  */
 
 import { createProjectEnvironment } from './project-environment.js';
+import { decideInProject } from '../permissions/call-project.js';
 import type { ConfigManager } from '../config/manager.js';
 import type { SecretsManager } from '../config/secrets.js';
 import { ServiceRegistry } from '../config/service-registry.js';
@@ -725,7 +726,10 @@ function composeClientRuntimeServices(
     ownerConversationMessages: options.ownerConversationMessages,
     readAccessFilter: async (path) => (await permissionManager.readAccess(path)) === 'allow',
     admitSetupCommand: async (command, cwd) => {
-      const decision = await permissionManager.checkDetailed('exec', { commands: [{ cmd: command }], working_dir: cwd });
+      const decision = await decideInProject(
+        cwd,
+        () => permissionManager.checkDetailed('exec', { commands: [{ cmd: command }], working_dir: cwd }),
+      );
       return decision.approved ? { allowed: true } : { allowed: false, reason: `the permission check refused it (${decision.reasonCode})` };
     },
     runtimeBus: options.runtimeBus,

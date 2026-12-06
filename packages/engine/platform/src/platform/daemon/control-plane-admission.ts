@@ -43,6 +43,7 @@ import {
 import { turnInputParty } from '../security/turn-input-party.js';
 import { withFirstUseCall, type FirstUseCall } from './capability-owner-gate.js';
 import type { SettingAct } from '@goodvibes/engine/daemon-api/control-routes';
+import { intersectScopes } from '@goodvibes/engine/daemon-api/route-helpers';
 import { EngineErrorCodes } from '@goodvibes/engine/errors';
 import type { Actor, CredentialKind } from './http-policy.js';
 import type { ControlPlaneAuthHelper } from './control-plane-auth.js';
@@ -281,10 +282,7 @@ export async function admitGatewayMethodCall(
       || (context?.principalKind !== undefined && context.principalKind !== principal.principalKind)) {
       return { ok: false, response: { status: 401, ok: false, body: refusalBody('Operator authentication is no longer valid', 'AUTH_REQUIRED', 401) } };
     }
-    const cachedScopes = new Set(context?.scopes ?? principal.scopes);
-    const scopes = cachedScopes.has('*') ? principal.scopes
-      : principal.scopes.includes('*') ? [...cachedScopes]
-      : principal.scopes.filter(scope => cachedScopes.has(scope));
+    const scopes = intersectScopes(context?.scopes ?? principal.scopes, principal.scopes);
     const admin = (context === undefined || context.admin === true) && principal.admin;
     context = {
       ...context, principalId: principal.principalId, principalKind: principal.principalKind,

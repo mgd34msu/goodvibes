@@ -764,9 +764,9 @@ function buildAgentHarnessTool(deps: AgentHarnessToolDeps): Tool {
             skipped: result.skipped,
             skillIds: result.skillIds,
             message: result.proposed > 0
-              ? `Drafted ${result.proposed} skill${result.proposed !== 1 ? 's' : ''} for review. Find them under Memory > Skills with enabled:false.`
+              ? `Drafted ${result.proposed} skill${result.proposed !== 1 ? 's' : ''} for review. Find them under Tools and extensions, Skills with enabled:false.`
               : 'No new skill drafts this pass.',
-            policy: 'Drafted skills are disabled and require review before use. Enable them under Memory > Skills.',
+            policy: 'Drafted skills are disabled and require review before use. Enable them under Tools and extensions, Skills.',
           });
           assertSkillDraftRunResultCurrent(result, deps.commandContext, learningEffectOptions);
           return rendered;
@@ -842,7 +842,8 @@ const HARNESS_MODE_QUESTIONS: Readonly<Partial<Record<string, string>>> = {
 };
 
 export function agentHarnessAskWords(args: Readonly<Record<string, unknown>>): ToolAskWords | undefined {
-  const question = HARNESS_MODE_QUESTIONS[readString(args.mode)];
+  const mode = readString(args.mode);
+  const question = Object.hasOwn(HARNESS_MODE_QUESTIONS, mode) ? HARNESS_MODE_QUESTIONS[mode] : undefined;
   return question ? { question, lines: [], subject: question.replace(/\?$/, '') } : undefined;
 }
 

@@ -45,12 +45,7 @@ export interface RuntimeEndpointBinding {
   readonly port: number;
 }
 
-export function hostModeForHostname(hostname: string): RuntimeHostMode {
-  const normalized = hostname.toLowerCase();
-  if (normalized === '0.0.0.0' || normalized === '::') return 'network';
-  if (normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1') return 'local';
-  return 'custom';
-}
+export { hostModeForHostname } from '@goodvibes/engine/platform/platform/support/service-posture';
 
 export function resolveRuntimeEndpointBinding(
   config: RuntimeEndpointConfigReader,

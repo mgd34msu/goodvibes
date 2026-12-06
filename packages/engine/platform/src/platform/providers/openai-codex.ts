@@ -16,6 +16,7 @@ import { toProviderError } from '../utils/error-display.js';
 import { parseRateLimitHeaders } from './rate-limit-headers.js';
 import { mapCodexStopReason } from './stop-reason-maps.js';
 import { fetchWithTimeout, instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson, readBoundedResponseText } from '../utils/bounded-response.js';
 import { toolCallArgumentFields } from './tool-formats.js';
 import { openAIResponsesReasoningBlocks, type ReasoningBlock } from './reasoning-blocks.js';
 import { SseLineBuffer } from './sse-line-buffer.js';
@@ -58,10 +59,14 @@ export async function fetchOpenAISubscriptionModelIds(
       accept: 'application/json',
       'User-Agent': getOpenAICodexUserAgent(),
     },
+    redirect: 'manual',
   }, MODEL_LIST_TIMEOUT_MS, instrumentedFetch);
   // The status rides on the error so a listing the route refused (400) is not read as a provider that cannot serve.
-  if (!res.ok) throw listingHttpError(`OpenAI subscription model list returned ${res.status} ${res.statusText}`, res.status);
-  const body = await res.json() as { models?: unknown; data?: unknown };
+  if (!res.ok) {
+    await cancelResponseBody(res);
+    throw listingHttpError(`OpenAI subscription model list returned ${res.status} ${res.statusText}`, res.status);
+  }
+  const body = await readBoundedResponseJson<{ models?: unknown; data?: unknown }>(res, DEFAULT_MAX_RESPONSE_BYTES, 'OpenAI subscription model list');
   const entries = Array.isArray(body.models) ? body.models : Array.isArray(body.data) ? body.data : [];
   const ids = entries.flatMap((entry: unknown) => {
     if (typeof entry === 'string') return [entry];
@@ -117,7 +122,21 @@ function extractAccountId(accessToken: string): string {
       phase: 'auth',
     });
   }
-  const payload = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf-8')) as Record<string, unknown>;
+  let payload: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf-8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('JWT payload is not a JSON object');
+    }
+    payload = parsed as Record<string, unknown>;
+  } catch {
+    throw new ProviderError('OpenAI subscription token has a malformed JWT payload.', {
+      statusCode: 401,
+      provider: OPENAI_CODEX_PROVIDER_NAME,
+      operation: 'chat',
+      phase: 'auth',
+    });
+  }
   const auth = payload['https://api.openai.com/auth'];
   if (!auth || typeof auth !== 'object') {
     throw new ProviderError('OpenAI subscription token does not include account metadata.', {
@@ -214,6 +233,49 @@ function buildResponsesInput(messages: ProviderMessage[]): ResponsesInputItem[] 
   return input;
 }
 
+function codexStreamFailureStatusCode(code: string | undefined): number {
+  if (!code) return 502;
+  const normalized = code.trim().toLowerCase();
+  if (
+    normalized === 'rate_limit_exceeded'
+    || normalized === 'too_many_requests'
+    || normalized === 'rate_limited'
+    || normalized === 'usage_limit_reached'
+  ) {
+    return 429;
+  }
+  if (
+    normalized === 'server_error'
+    || normalized === 'internal_error'
+    || normalized === 'model_overloaded'
+    || normalized === 'overloaded'
+    || normalized === 'service_unavailable'
+  ) {
+    return 503;
+  }
+  if (
+    normalized === 'invalid_request_error'
+    || normalized === 'invalid_request'
+    || normalized === 'context_length_exceeded'
+    || normalized === 'invalid_prompt'
+    || normalized === 'content_policy_violation'
+    || normalized === 'bad_request'
+  ) {
+    return 400;
+  }
+  if (
+    normalized === 'unauthorized'
+    || normalized === 'invalid_api_key'
+    || normalized === 'authentication_error'
+  ) {
+    return 401;
+  }
+  if (normalized === 'forbidden' || normalized === 'permission_denied') {
+    return 403;
+  }
+  return 502;
+}
+
 function buildErrorMessage(status: number, body: string): string {
   try {
     const parsed = JSON.parse(body) as Record<string, unknown>;
@@ -290,6 +352,7 @@ export async function chatWithOpenAICodex(
             session_id: sessionId,
           },
           body: JSON.stringify(body),
+          redirect: 'manual',
           ...(params.signal !== undefined ? { signal: params.signal } : {}),
         } as RequestInit);
       } catch (error: unknown) {
@@ -301,7 +364,10 @@ export async function chatWithOpenAICodex(
       }
 
       if (!response.ok) {
-        const errorBody = await response.text();
+        const errorBody = await readBoundedResponseText(response, 64 * 1024, 'OpenAI Codex').catch(async () => {
+          await cancelResponseBody(response);
+          return '';
+        });
         const retryAfterMs = parseRateLimitHeaders(response.headers)?.retryAfterMs;
         throw new ProviderError(buildErrorMessage(response.status, errorBody), {
           statusCode: response.status,
@@ -481,17 +547,21 @@ export async function chatWithOpenAICodex(
           const error = (failed as Record<string, unknown>)['error'];
           if (error && typeof error === 'object') {
             const record = error as Record<string, unknown>;
-            const code = typeof record['code'] === 'string' ? `${record['code']}: ` : '';
+            const rawCode = typeof record['code'] === 'string' && record['code'].trim().length > 0
+              ? record['code'].trim()
+              : undefined;
+            const codePrefix = rawCode ? `${rawCode}: ` : '';
             const message = typeof record['message'] === 'string' ? record['message'] : 'Unknown failure';
-            throw new ProviderError(`OpenAI Codex API error: ${code}${message}`, {
-              statusCode: 400,
+            throw new ProviderError(`OpenAI Codex API error: ${codePrefix}${message}`, {
+              statusCode: codexStreamFailureStatusCode(rawCode),
+              ...(rawCode ? { providerCode: rawCode } : {}),
               provider: OPENAI_CODEX_PROVIDER_NAME,
               operation: 'chat',
               phase: 'stream',
             });
           }
           throw new ProviderError('OpenAI Codex API returned a failed response.', {
-            statusCode: 400,
+            statusCode: 502,
             provider: OPENAI_CODEX_PROVIDER_NAME,
             operation: 'chat',
             phase: 'stream',
@@ -524,6 +594,7 @@ export async function chatWithOpenAICodex(
         } finally {
           // A failed response or a throwing handler releases the connection before the retry starts.
           await reader.cancel().catch(() => undefined);
+          reader.releaseLock();
         }
 
         if (status === 'in_progress') throw new ProviderError('OpenAI Codex stream ended without a terminal response.', {

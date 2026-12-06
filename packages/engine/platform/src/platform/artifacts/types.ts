@@ -131,7 +131,8 @@ export const EXTENSION_MIME_TYPES: Record<string, string> = {
 
 export function guessMimeType(filename?: string): string {
   if (!filename) return 'application/octet-stream';
-  const ext = filename.toLowerCase().match(/\.[^.]+$/)?.[0] ?? '';
+  const dot = filename.lastIndexOf('.');
+  const ext = dot !== -1 && dot < filename.length - 1 ? filename.slice(dot).toLowerCase() : '';
   return EXTENSION_MIME_TYPES[ext] ?? 'application/octet-stream';
 }
 

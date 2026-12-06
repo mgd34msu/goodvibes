@@ -111,6 +111,8 @@ const PING_TIMEOUT_MS = 5_000;
 const DISCOVER_PROBE_TIMEOUT_MS = 3_000;
 /** The handshake is bounded separately from tool calls, on both transports; OAuth-style servers can take a while to answer it. */
 const HANDSHAKE_TIMEOUT_MS = 30_000;
+/** Maximum buffered stdout data from a stdio MCP server before failing closed. */
+const MAX_MCP_STDOUT_BUFFER_CHARS = 32 * 1024 * 1024;
 
 export type { JsonRpcId } from './jsonrpc.js';
 export type {
@@ -987,19 +989,35 @@ export class McpClient {
     const decoder = new TextDecoder();
 
     (async () => {
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let overflowReason: string | undefined;
       try {
-        const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+        reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           this.buffer += decoder.decode(value, { stream: true });
+          if (this.buffer.length > MAX_MCP_STDOUT_BUFFER_CHARS) {
+            overflowReason = `the server stdout buffer exceeded ${MAX_MCP_STDOUT_BUFFER_CHARS} characters`;
+            this.buffer = '';
+            logger.warn('McpClient: stdout buffer cap exceeded; terminating server', {
+              server: this.config.name,
+              limit: MAX_MCP_STDOUT_BUFFER_CHARS,
+            });
+            await reader.cancel().catch(() => {});
+            try { proc.kill('SIGKILL'); } catch { /* already gone */ }
+            break;
+          }
           this._processBuffer();
         }
       } catch (err) {
         logger.warn('McpClient: stdout read loop ended', { server: this.config.name, err: summarizeError(err) });
       } finally {
+        if (reader) {
+          try { reader.releaseLock(); } catch { /* already released */ }
+        }
         if (this.readLoopProc === proc) this.readLoopProc = null;
-        if (this.proc === proc) this.#onProcessExit(proc);
+        if (this.proc === proc) this.#onProcessExit(proc, overflowReason);
       }
     })();
   }
@@ -1029,10 +1047,10 @@ export class McpClient {
     this.#reportUnexpectedExit();
   }
 
-  #onProcessExit(proc: Bun.Subprocess): void {
+  #onProcessExit(proc: Bun.Subprocess, reasonOverride?: string): void {
     // Reject remaining pending requests before retiring the connection, so
     // callers learn the process exited rather than a bare abort.
-    const exited = this.#withStderr('the server process exited unexpectedly', proc);
+    const exited = reasonOverride ?? this.#withStderr('the server process exited unexpectedly', proc);
     for (const [, pending] of this.pendingRequests) {
       clearTimeout(pending.timer);
       pending.reject(new Error(`McpClient(${this.config.name}): ${exited}`));

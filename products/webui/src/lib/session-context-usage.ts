@@ -46,7 +46,9 @@ export function formatSessionContextUsage(usage: ContextUsage): string {
   const summary = knownWindow
     ? `${percentage}(${tokens} of ${contextWindow.toLocaleString()} tokens, estimated)`
     : `${tokens} tokens estimated; context window unknown`;
-  const source = contextWindowSource ? SOURCE_LABELS[contextWindowSource] : undefined;
+  const source = contextWindowSource && Object.hasOwn(SOURCE_LABELS, contextWindowSource)
+    ? SOURCE_LABELS[contextWindowSource]
+    : undefined;
   const origin = contextWindowOrigin ? originLabel(contextWindowOrigin) : undefined;
   const provenance = [source, origin].filter(Boolean).join(' · ');
   const floor = typeof contextWindowAcceptedFloor === 'number' && Number.isFinite(contextWindowAcceptedFloor)

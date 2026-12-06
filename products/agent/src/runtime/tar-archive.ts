@@ -21,6 +21,14 @@ import { dirname, resolve, sep } from 'node:path';
 
 const TAR_BLOCK = 512;
 
+/** Default upper bound on decompressed tar bytes to fail closed on gzip bombs. */
+export const DEFAULT_MAX_TAR_OUTPUT_BYTES = 256 * 1024 * 1024;
+
+export interface ReadTarGzOptions {
+  /** Bound gzip expansion before allocating the decompressed archive. Defaults to {@link DEFAULT_MAX_TAR_OUTPUT_BYTES}. */
+  readonly maxOutputLength?: number;
+}
+
 export type TarEntryKind = 'file' | 'directory' | 'other';
 
 export interface TarEntry {
@@ -61,8 +69,12 @@ function paxOverridesPath(data: Buffer): boolean {
  * corrupted download must fail loudly, never read as "the archive was empty"
  * or hand back a partial tree.
  */
-export function* readTarGzEntries(archive: Buffer | Uint8Array): Generator<TarEntry> {
-  const tar = gunzipSync(archive);
+export function* readTarGzEntries(archive: Buffer | Uint8Array, options: ReadTarGzOptions = {}): Generator<TarEntry> {
+  const maxOutputLength = options.maxOutputLength ?? DEFAULT_MAX_TAR_OUTPUT_BYTES;
+  if (!Number.isSafeInteger(maxOutputLength) || maxOutputLength <= 0) {
+    throw new RangeError('tar archive maxOutputLength must be a positive safe integer');
+  }
+  const tar = gunzipSync(archive, { maxOutputLength });
   let offset = 0;
   while (offset + TAR_BLOCK <= tar.length) {
     const header = tar.subarray(offset, offset + TAR_BLOCK);
@@ -84,7 +96,7 @@ export function* readTarGzEntries(archive: Buffer | Uint8Array): Generator<TarEn
     if (typeflag === 0x4c || typeflag === 0x4b) {
       throw new Error(`tar archive entry ${normalized} uses a GNU long name, which this reader does not support`);
     }
-    if (typeflag === 0x78 && paxOverridesPath(tar.subarray(dataStart, dataStart + size))) {
+    if ((typeflag === 0x78 || typeflag === 0x67) && paxOverridesPath(tar.subarray(dataStart, dataStart + size))) {
       throw new Error(`tar archive entry ${normalized} uses a PAX path header, which this reader does not support`);
     }
     yield {
@@ -101,8 +113,12 @@ export function* readTarGzEntries(archive: Buffer | Uint8Array): Generator<TarEn
  * Extract one regular-file entry by its exact path. Returns the file bytes, or
  * null when the archive holds no such entry.
  */
-export function extractTarGzEntry(archive: Buffer | Uint8Array, entryPath: string): Buffer | null {
-  for (const entry of readTarGzEntries(archive)) {
+export function extractTarGzEntry(
+  archive: Buffer | Uint8Array,
+  entryPath: string,
+  options: ReadTarGzOptions = {},
+): Buffer | null {
+  for (const entry of readTarGzEntries(archive, options)) {
     if (entry.kind === 'file' && entry.path === entryPath) return entry.data;
   }
   return null;
@@ -116,12 +132,23 @@ export interface ExtractTarGzTreeOptions {
   readonly stripComponents?: number;
   /** Called for each written file, so a caller can report what it installed. */
   readonly onFile?: (relativePath: string) => void;
+  /** Bound gzip expansion before allocating the decompressed archive. Defaults to {@link DEFAULT_MAX_TAR_OUTPUT_BYTES}. */
+  readonly maxOutputLength?: number;
 }
 
 export interface ExtractTarGzTreeResult {
   readonly files: number;
   readonly directories: number;
   readonly bytes: number;
+}
+
+function assertSafeEntryPath(entryPath: string): void {
+  if (entryPath.startsWith('/') || entryPath.startsWith('\\') || /^[a-zA-Z]:/.test(entryPath)) {
+    throw new Error(`archive entry ${entryPath} is an absolute path`);
+  }
+  if (entryPath.split(/[\\/]/).includes('..')) {
+    throw new Error(`archive entry ${entryPath} escapes the destination directory`);
+  }
 }
 
 /**
@@ -132,12 +159,7 @@ export interface ExtractTarGzTreeResult {
  * extract, and quietly rewriting it would hide that.
  */
 function safeJoin(destination: string, relativePath: string): string {
-  if (relativePath.startsWith('/') || relativePath.startsWith('\\') || /^[a-zA-Z]:/.test(relativePath)) {
-    throw new Error(`archive entry ${relativePath} is an absolute path`);
-  }
-  if (relativePath.split(/[\\/]/).includes('..')) {
-    throw new Error(`archive entry ${relativePath} escapes the destination directory`);
-  }
+  assertSafeEntryPath(relativePath);
   const target = resolve(destination, relativePath);
   const root = resolve(destination);
   if (target !== root && !target.startsWith(root + sep)) {
@@ -170,8 +192,9 @@ export function extractTarGzTree(
   let directories = 0;
   let bytes = 0;
   mkdirSync(destination, { recursive: true });
-  for (const entry of readTarGzEntries(archive)) {
+  for (const entry of readTarGzEntries(archive, options.maxOutputLength === undefined ? {} : { maxOutputLength: options.maxOutputLength })) {
     if (entry.kind === 'other') continue;
+    assertSafeEntryPath(entry.path);
     const relative = strip(entry.path, stripComponents);
     if (relative === null || relative.length === 0) continue;
     const target = safeJoin(destination, relative);

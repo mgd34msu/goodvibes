@@ -159,6 +159,27 @@ Open the browser automatically after the web UI starts.
 
 Disable the alternate screen buffer. Useful for terminals that do not support it or when capturing TUI output in a log.
 
+### `--inline`
+
+Render inline on the main screen with native terminal scrollback and per-line diffing (implies `--no-alt-screen`). Preserves your terminal's normal scrollback buffer and native mouse selection while keeping fullscreen modals available.
+
+### `--accessible`
+
+Run in screen-reader-friendly linear inline mode (implies `--inline` and `--no-alt-screen`). See [Accessibility](accessibility.md).
+
+## Remote SSH execution
+
+### `--ssh <target>`
+
+Run core file, `exec` (including interactive PTY), and remote stdio MCP tools on a remote SSH host (`[user@]host[:port][:/remote/dir]`) via a multiplexed zero-install Python3 JSON-RPC stdio shim over `ssh`. Credentials, memory, Jev, and the local permission gate stay strictly on your local host. Interactive sessions only (refused on non-interactive commands); fails closed if the remote shim cannot attach rather than falling back to local tools.
+
+Use `goodvibes remote discover [--json]` to list SSH (`~/.ssh/config`), Tailscale, and cluster/daemon peers reachable with `--ssh`:
+
+```sh
+goodvibes remote discover
+goodvibes --ssh dev@buildbox:/srv/app
+```
+
 ## Paths
 
 ### `--daemon-home <path>`
@@ -198,7 +219,7 @@ goodvibes --just-vibes --prompt 'Tidy the test fixtures and tell me what you cou
 Apply a settings override at startup. May be repeated.
 
 ```sh
-goodvibes --config log.level=debug --config feature.x=true
+goodvibes --config permissions.mode=ask-me --config display.showThinking=true
 ```
 
 A key that is not a setting, or a value the setting does not take, stops the launch with exit `2` and one line that names the key: the nearest setting (`permissions.mod is not a setting; did you mean permissions.mode?`), or what the setting takes (`permissions.mode does not accept that value; it takes one of ask-me, jev-decides, just-vibes, yolo, plan.`). The value you gave is never repeated.
@@ -384,7 +405,7 @@ The GitHub Action passes `--timeout 30m --max-turns 50` to a prompt run unless i
 | `schemaVersion` | yes | Frame shape version, currently `1`. |
 | `ok` | yes | `true` exactly when the exit code is `0`. |
 | `response` | yes | The answer, or the native status message. |
-| `stopReason` | yes | Why the run ended. Model turn: `completed`, `empty_response`, `max_turns`, `timeout`, `cancelled` (Ctrl-C, SIGTERM, or work the run delegated was cancelled by the run itself), `contract-failed` or `agent-failed` (delegated work ended without a result; `error` says why), `awaiting-owner` (delegated work stopped for an owner decision: open the session interactively, answer it, and the work continues), `preflight_failed` or `context_overflow` (the turn was refused before it started: an equivalent turn already in flight, or a conversation too large for the model's context window; exit `1`, `error` says why), `turn-unsettled` (the turn ended without a final event), `session-open-elsewhere` (the session to resume is open in another running copy; see Crash recovery), `invalid-input`. Native intake: `native-<kind>` for the recorded outcome (for example `native-turn`, `native-work`, `native-blocked`, `native-refused`, `native-cancelled`), `native-unknown`, `native-unavailable`. |
+| `stopReason` | yes | Why the run ended. Model turn: `completed`, `empty_response`, `max_turns`, `timeout`, `cancelled` (Ctrl-C, SIGTERM, or work the run delegated was cancelled by the run itself), `contract-failed` or `agent-failed` (delegated work ended without a result; `error` says why), `awaiting-owner` (delegated work stopped for an owner decision: open the session interactively, answer it, and the work continues), `preflight_failed` or `context_overflow` (the turn was refused before it started: an equivalent turn already in flight, or a conversation too large for the model's context window; exit `1`, `error` says why), `provider_error` (the provider refused or failed the request and no model of `provider.fallbackModels` was left to try; exit `1`), `provider_exhausted` (every provider serving the selected synthetic model is exhausted; exit `1`), `hook_denied` (a `Pre:llm:chat` hook denied the model request; exit `1`), `input-blocked` (a `Pre:input:submit` hook blocked or emptied the input; exit `1`), `tool_loop_circuit_breaker` (stopped by a turn limit or budget before the request was complete; exit `1`), `unexpected_error` (the turn failed with an error that is not a provider's; exit `1`), `turn-unsettled` (the turn ended without a final event), `session-open-elsewhere` (the session to resume is open in another running copy; see Crash recovery), `session-not-found` (`--resume <id>` or `--session <id>` named a session that does not exist, or `--continue`/`--resume` found none to continue; exit `1`), `invalid-input`. Native intake: `native-<kind>` for the recorded outcome (for example `native-turn`, `native-work`, `native-blocked`, `native-refused`, `native-cancelled`), `native-unknown`, `native-unavailable`. |
 | `sessionId` | yes | The conversation session, or `null` when no model turn ran. |
 | `usage` | yes | `{ modelCalls, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, costUsdCents? }` summed over the run, or `null` when no model turn ran. `costUsdCents` is present only when every response was priced. |
 | `error` | no | What went wrong. |
@@ -395,7 +416,7 @@ The GitHub Action passes `--timeout 30m --max-turns 50` to a prompt run unless i
 | `refusal` | no | Present when the run was refused before it started: `code`, `state`, `reason`, `next`. |
 | `heldForOwner` | no | Present when the run held calls for the owner: Just vibes holds what it does not run, and in any other mode a call the mode puts to the owner while nobody in the run can answer it (no `--answer-permissions`) is held the same way. One `{ id, tool, summary, reason }` per call. None of them ran; the owner approves one in Waiting for you, under Held calls. |
 | `recovery` | no | Present when the run restored its session from a crash snapshot: `sessionId`, `applied`, `refusal` (when not applied: `no-snapshot`, `unusable-snapshot`, `apply-failed`), `snapshotAt` (ISO time the snapshot was written), `snapshotKept` (still on disk), `messages`, `turns` (prompts), `interruptedTurn` (`prompt` masked and cut at 1000 characters, `toolResults` already obtained, `interruptedToolCalls` as `{ callId, tool }`, `partialReply` when a reply was cut off), `lost` (what could not be brought back, one sentence each). |
-| `diagnostics` | no | Present when no decision model was in use: `decisionModel` with `inUse: false`, `policy` (the stored "When the decision model is missing or fails" value: `Hybrid`, `Decision Model Only` or `No Decision Model`), `reason` (`selected` for No Decision Model, `not-set` or `unavailable`), `line` (the sentence also printed on stderr) and, when the set model was failing, `failure` (`model`, `what`, `nextStep`). The exit code is what the work earned; a run that finished without the decision model still exits `0`. |
+| `diagnostics` | no | Present when no decision model was in use: `decisionModel` with `inUse: false`, `policy` (the stored "Jev fallback policy" value: `Hybrid`, `Decision Model Only` or `No Decision Model`), `reason` (`selected` for No Decision Model, `not-set` or `unavailable`), `line` (the sentence also printed on stderr) and, when the set model was failing, `failure` (`model`, `what`, `nextStep`). The exit code is what the work earned; a run that finished without the decision model still exits `0`. |
 
 ### Stream frames
 
@@ -404,7 +425,7 @@ Every `stream-json` line carries `schemaVersion` and `type`. Consumers should ig
 | `type` | Fields | When |
 | --- | --- | --- |
 | `SESSION` | `sessionId`, `model`, `provider`, `workingDirectory`, `version`, `permissionMode`, `chosenMode`, `modeReason` | The first frame of every run that reached a session, before the first request: the session, the model that will answer, the working folder, the GoodVibes version, the permission mode in force (`permissionMode`) and the mode chosen in settings (`chosenMode`). When they differ, `modeReason` says why in one sentence (for example, Jev decides was chosen but no decision model is set, so calls Jev would decide ask you). |
-| `PERMISSION_MODE_CHANGED` | `permissionMode`, `previousMode`, `chosenMode`, `modeReason` | The mode in force changed during the run: a setting changed, or the decision model stopped or started answering. `modeReason` is present when the new mode in force is not the chosen one. With "When the decision model is missing or fails" on Hybrid, a run stays on the mode without the model for the rest of its turn once the model failed (the turn asks it nothing more), so the change back comes in a later run; on Decision Model Only the model keeps being asked and the change back comes as soon as it answers. |
+| `PERMISSION_MODE_CHANGED` | `permissionMode`, `previousMode`, `chosenMode`, `modeReason` | The mode in force changed during the run: a setting changed, or the decision model stopped or started answering. `modeReason` is present when the new mode in force is not the chosen one. With "Jev fallback policy" on Hybrid, a run stays on the mode without the model for the rest of its turn once the model failed (the turn asks it nothing more), so the change back comes in a later run; on Decision Model Only the model keeps being asked and the change back comes as soon as it answers. |
 | `STREAM_DELTA` | `content`, `accumulated` (omitted with `--omit-accumulated`) | Each chunk of model output. |
 | `DRAFT_WITHDRAWN` | `reason` | The answer streamed so far was withdrawn (the turn moved to another model after it had begun). Drop that text; the replacement streams from empty. |
 | `TOOL_EXECUTING` | `turnId`, `callId`, `tool` | A tool call starts. |
@@ -427,3 +448,25 @@ Every `stream-json` line carries `schemaVersion` and `type`. Consumers should ig
 Tool arguments are never included, and neither are agent task text, agent output or the contract's ask. Fields shown that are optional are omitted when unknown.
 
 `PERMISSION_REQUESTED` is sent for every tool call that reaches the permission gate, not only the ones that ask someone; `ownerPrompt` on it and on `PERMISSION_DECIDED` is `true` when the owner was asked and `false` when a rule, preset or remembered approval decided. The turn runs in the `run` process itself, so these frames are always the turn's own.
+
+## Inspecting and cleaning daemon jobs: `goodvibes ps`
+
+`goodvibes ps` (and the identical `goodvibes-daemon ps` / `goodvibes-agent ps`) inspects, stops, cleans, and waits for daemon-managed jobs without auto-starting a stopped daemon. It is intentionally pure process management (no `steer`).
+
+```sh
+goodvibes ps                             # tree view of active jobs + daemon header + origin
+goodvibes ps --wide --all                # include MODEL, COST, completed and archived jobs
+goodvibes ps --flat --sort elapsed       # flat table sorted by elapsed time
+goodvibes ps --orphaned -q               # print orphaned job IDs only for shell piping
+goodvibes ps --watch 2                   # live refresh (NDJSON stream with --watch --json)
+goodvibes ps inspect <id-or-prefix>      # detailed single-job report (origin, usage, children)
+goodvibes ps stop <id-or-prefix...> [--no-cascade]
+goodvibes ps clean [--dry-run] [--orphaned] [--hung|--stalled] [--stalled-for <dur>] [--project <dir>] [--kind <kind>] [--include-detached]
+goodvibes ps wait <id-or-prefix> [--timeout <dur>]
+```
+
+- **Filters:** `--all`/`-a`, `--orphaned` (same-host client exited and job is not detached), `--hung`/`--stalled` (stalled/quiet and not awaiting approval), `--project <dir>` (basename or full path), `--kind <kind>`, `--machine <host>`.
+- **Short ID prefixes:** `inspect`, `stop`, and `wait` accept exact IDs or unique prefixes; ambiguous prefixes fail with exit `1` and list matching candidates.
+- **Origin provenance:** `goodvibes` stamps `x-goodvibes-client-program`, `x-goodvibes-client-pid`, `x-goodvibes-client-host`, and `x-goodvibes-client-started-at` on daemon calls so `ps` and the Work detail views show `program:pid@host` (with `[dead]` or `[detached]` markers).
+- **Detached protection:** `ps clean` protects intentionally detached jobs (schedules, channel-started work, detached runs) unless `--include-detached` is passed. Use `--dry-run` to preview what would be stopped.
+- **`ps wait` exit codes:** `0` when the job completes, `1` when it fails/is stopped or not found, `124` when `--timeout` expires.

@@ -373,6 +373,18 @@ export function createHostedFrameRenderer(
         requestRender();
         return;
       }
+      case 'TOOL_CANCELLED': {
+        const callId = readString(payload, 'callId');
+        if (!callId) return;
+        const reason = readString(payload, 'reason');
+        conversation.addToolResults([{
+          callId,
+          success: false,
+          error: reason ? `cancelled: ${reason}` : 'cancelled',
+        } as ToolResult]);
+        requestRender();
+        return;
+      }
       case 'LLM_RESPONSE_RECEIVED': {
         // Held, not written: it belongs on the message that closes the turn.
         const inputTokens = readNumber(payload, 'inputTokens');

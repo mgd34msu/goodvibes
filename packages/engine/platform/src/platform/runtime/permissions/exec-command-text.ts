@@ -84,44 +84,125 @@ export interface ShellCommandAt {
    * working directory or absolute; undefined when it names none.
    */
   readonly cwd?: string | undefined;
+  /**
+   * Per-command or top-level environment overrides supplied alongside the
+   * command, preserved raw so the gate can inspect keys, values and malformed
+   * shapes.
+   */
+  readonly env?: unknown;
 }
 
-/** A directory named under another, as the exec tool resolves it: an absolute one replaces the one above it. */
+/** Whether a directory operand is already rooted or uses a home/variable/URI prefix that must not be joined under a parent dir. */
+function isStandaloneDirRef(dir: string): boolean {
+  return isAbsolute(dir)
+    || dir.startsWith('~')
+    || dir.startsWith('$')
+    || /^[a-z][a-z0-9+.-]*:\/\//i.test(dir);
+}
+
+/** A directory named under another, as the exec tool resolves it: an absolute/standalone one replaces the one above it. */
 function under(parent: string | undefined, child: string | undefined): string | undefined {
   if (child === undefined) return parent;
-  if (parent === undefined || isAbsolute(child)) return child;
+  if (parent === undefined || isStandaloneDirRef(child)) return child;
   return join(parent, child);
 }
 
 const nonEmpty = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
 
+function isPlainEnvRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function mergeEnv(callEnv: unknown, ownEnv: unknown): unknown {
+  if (callEnv === undefined) return ownEnv;
+  if (ownEnv === undefined) return callEnv;
+  if (!isPlainEnvRecord(callEnv)) return callEnv;
+  if (!isPlainEnvRecord(ownEnv)) return ownEnv;
+  return { ...callEnv, ...ownEnv };
+}
+
 /**
  * The shell commands a call carries (as execShellCommands) with the directory
  * each runs in: a `commands` entry in its own `cwd` (or `working_dir`) under
  * the call's `working_dir`, every other command in the call's `working_dir`.
- * One entry per distinct text and directory.
+ * One entry per distinct text and directory (entries carrying `env` are always
+ * kept so distinct environment overrides cannot be deduplicated away).
  */
 export function execShellCommandsAt(args: Record<string, unknown>): ShellCommandAt[] {
-  const callDir = nonEmpty(args['working_dir']);
+  const rawTopWorkingDir = nonEmpty(args['working_dir']);
+  const rawTopCwd = nonEmpty(args['cwd']);
+  const topLevelWorkingDir = rawTopWorkingDir ?? rawTopCwd;
+  const topLevelDirs: string[] = [];
+  const addTopDir = (dir: string | undefined): void => {
+    if (dir !== undefined && !topLevelDirs.includes(dir)) topLevelDirs.push(dir);
+  };
+  addTopDir(topLevelWorkingDir);
+  if (rawTopWorkingDir !== undefined && rawTopCwd !== undefined) {
+    addTopDir(rawTopCwd);
+    addTopDir(under(rawTopWorkingDir, rawTopCwd));
+  }
+  const callEnv = Object.prototype.hasOwnProperty.call(args, 'env') ? args['env'] : undefined;
   const out: ShellCommandAt[] = [];
   const seen = new Set<string>();
-  const add = (text: string, cwd: string | undefined): void => {
-    const key = `${cwd ?? ''}\u0000${text}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push({ text, cwd });
+  const add = (text: string, cwd: string | undefined, env: unknown): void => {
+    if (env === undefined) {
+      const key = `${cwd ?? ''}\u0000${text}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ text, cwd });
+      return;
+    }
+    out.push({ text, cwd, env });
   };
   const commands = args['commands'];
   if (Array.isArray(commands)) {
+    const singleNoTop = topLevelWorkingDir === undefined && commands.length === 1;
+    let promotedDir: string | undefined;
+    if (singleNoTop) {
+      const first = commands[0];
+      if (first && typeof first === 'object') {
+        const rec = first as Record<string, unknown>;
+        promotedDir = nonEmpty(rec['working_dir']) ?? nonEmpty(rec['cwd']);
+      }
+    }
     for (const entry of commands) {
       const record = entry && typeof entry === 'object' ? entry as Record<string, unknown> : undefined;
-      const own = record ? nonEmpty(record['cwd']) ?? nonEmpty(record['working_dir']) : undefined;
-      for (const text of execEntryTexts(entry)) add(text, under(callDir, own));
+      const cmdWorkingDir = record ? nonEmpty(record['working_dir']) : undefined;
+      const cmdCwd = record ? nonEmpty(record['cwd']) : undefined;
+      // Mirror normalizeExecInput + resolveCwd exactly: when a single command promotes its
+      // working_dir/cwd to top-level working_dir, a relative cwd on that same entry resolves
+      // under promotedDir (and an entry that only gave cwd does not double-join against itself).
+      const entryCwd = singleNoTop
+        ? (cmdWorkingDir !== undefined ? under(promotedDir, cmdCwd) : promotedDir)
+        : under(topLevelWorkingDir, cmdCwd ?? cmdWorkingDir);
+      const entryDirs: Array<string | undefined> = [];
+      const addEntryDir = (dir: string | undefined): void => {
+        if (!entryDirs.includes(dir)) entryDirs.push(dir);
+      };
+      addEntryDir(entryCwd);
+      for (const altTopDir of topLevelDirs) {
+        if (altTopDir === topLevelWorkingDir) continue;
+        addEntryDir(under(altTopDir, cmdCwd ?? cmdWorkingDir));
+      }
+      const ownEnv = record && Object.prototype.hasOwnProperty.call(record, 'env') ? record['env'] : undefined;
+      const env = mergeEnv(callEnv, ownEnv);
+      for (const text of execEntryTexts(entry)) {
+        for (const dir of entryDirs) add(text, dir, env);
+      }
     }
   }
-  for (const key of ['command', 'cmd']) if (typeof args[key] === 'string') add(args[key] as string, callDir);
-  for (const text of installedCommandTexts(args)) add(text, callDir);
+  const flatDirs: readonly (string | undefined)[] = topLevelDirs.length > 0 ? topLevelDirs : [undefined];
+  for (const key of ['command', 'cmd']) {
+    if (typeof args[key] === 'string') {
+      for (const dir of flatDirs) add(args[key] as string, dir, callEnv);
+    }
+  }
+  for (const text of installedCommandTexts(args)) {
+    for (const dir of flatDirs) add(text, dir, callEnv);
+  }
   return out;
 }
 

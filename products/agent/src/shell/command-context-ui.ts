@@ -143,6 +143,7 @@ export function createCommandContextUi(options: CommandContextUiOptions): Comman
         options.render();
       } else {
         waiting.push({ request, settle });
+        options.render();
       }
     }),
   };

@@ -24,6 +24,7 @@ import {
   type ResolvedAddress,
 } from '../runtime/network/destination.js';
 import { ownerDeliveryTargetProblem } from '../utils/url-safety.js';
+import { readBoundedResponseText } from '../utils/bounded-response.js';
 import { isRecord } from '../utils/record-coerce.js';
 import {
   assertValidPkceVerifier,
@@ -359,7 +360,7 @@ export function canonicalizeMcpResourceUrl(rawUrl: string): string {
   if (parsed.username || parsed.password) {
     throw new Error(`MCP OAuth resource URL must not contain userinfo credentials: '${rawUrl}'`);
   }
-  const pathname = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+  const pathname = parsed.pathname === '/' ? '' : stripTrailingSlashes(parsed.pathname);
   return `${parsed.origin}${pathname}${parsed.search}`;
 }
 
@@ -440,7 +441,7 @@ function normalizeOAuthIdentifierUrl(rawUrl: string, allowQuery: boolean, stripF
   if (parsed.username || parsed.password || parsed.hash) return null;
   if (!allowQuery && parsed.search) return null;
 
-  const pathname = parsed.pathname.replace(/\/+$/, '');
+  const pathname = stripTrailingSlashes(parsed.pathname);
   return `${parsed.origin}${pathname}${allowQuery ? parsed.search : ''}`;
 }
 
@@ -460,8 +461,8 @@ function isHierarchicalParentResource(candidateNormalized: string, expectedNorma
     return false;
   }
   if (candidate.origin !== expected.origin) return false;
-  const candPath = candidate.pathname.replace(/\/+$/, '');
-  const expPath = expected.pathname.replace(/\/+$/, '');
+  const candPath = stripTrailingSlashes(candidate.pathname);
+  const expPath = stripTrailingSlashes(expected.pathname);
   if (candPath === '') return true;
   return expPath === candPath || expPath.startsWith(`${candPath}/`);
 }
@@ -525,32 +526,14 @@ export async function assertSafeOAuthUrl(
 }
 
 async function readBoundedText(response: Response, label: string): Promise<string> {
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const text = await response.text();
-    if (Buffer.byteLength(text, 'utf8') > MAX_METADATA_BYTES) {
+  try {
+    return await readBoundedResponseText(response, MAX_METADATA_BYTES, `MCP OAuth ${label}`);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes(`exceeds ${MAX_METADATA_BYTES} bytes`)) {
       throw new Error(`MCP OAuth ${label} response exceeds ${MAX_METADATA_BYTES} bytes`);
     }
-    return text;
+    throw error;
   }
-  const decoder = new TextDecoder();
-  let text = '';
-  let size = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > MAX_METADATA_BYTES) {
-        void reader.cancel().catch(() => undefined);
-        throw new Error(`MCP OAuth ${label} response exceeds ${MAX_METADATA_BYTES} bytes`);
-      }
-      text += decoder.decode(value, { stream: true });
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return text + decoder.decode();
 }
 
 async function readBoundedJsonResponse(response: Response, label: string): Promise<unknown> {
@@ -630,10 +613,16 @@ async function fetchSafeOAuthJson(
   }
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 /** Build RFC 9728 Protected Resource Metadata candidate URLs (path-aware first, then root). */
 export function buildProtectedResourceMetadataCandidates(resourceUrl: string): readonly string[] {
   const parsed = new URL(stripUrlFragment(resourceUrl.trim()));
-  const path = parsed.pathname.replace(/\/+$/, '');
+  const path = stripTrailingSlashes(parsed.pathname);
   const rootCandidate = `${parsed.origin}/.well-known/oauth-protected-resource`;
   if (path && path !== '/') {
     return [`${parsed.origin}/.well-known/oauth-protected-resource${path}`, rootCandidate];
@@ -644,7 +633,7 @@ export function buildProtectedResourceMetadataCandidates(resourceUrl: string): r
 /** Build RFC 8414 and OpenID Connect Discovery candidate URLs for an Authorization Server issuer URL. */
 export function buildAuthorizationServerMetadataCandidates(issuerUrl: string): readonly string[] {
   const parsed = new URL(issuerUrl);
-  const path = parsed.pathname.replace(/\/+$/, '');
+  const path = stripTrailingSlashes(parsed.pathname);
   if (path && path !== '/') {
     return [
       `${parsed.origin}/.well-known/oauth-authorization-server${path}`,
@@ -1220,8 +1209,67 @@ export async function exchangeMcpOAuthCode(
   };
 }
 
+interface InFlightMcpRefresh {
+  readonly promise: Promise<McpOAuthTokenRecord>;
+  readonly controller: AbortController;
+  activeCallers: number;
+  settled: boolean;
+}
+
 /** In-process single-flight map preventing concurrent refresh races on rotating refresh tokens. */
-const inFlightMcpRefreshes = new Map<string, Promise<McpOAuthTokenRecord>>();
+const inFlightMcpRefreshes = new Map<string, InFlightMcpRefresh>();
+
+function mcpRefreshAbortErrorOf(signal: AbortSignal): unknown {
+  return signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
+}
+
+function attachMcpRefreshCaller(
+  entry: InFlightMcpRefresh,
+  signal: AbortSignal | undefined,
+): Promise<McpOAuthTokenRecord> {
+  if (signal?.aborted) {
+    return Promise.reject(mcpRefreshAbortErrorOf(signal));
+  }
+  entry.activeCallers += 1;
+  if (!signal) {
+    return entry.promise.finally(() => {
+      entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+    });
+  }
+  return new Promise<McpOAuthTokenRecord>((resolve, reject) => {
+    let done = false;
+    const cleanup = (): void => {
+      signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = (): void => {
+      if (done) return;
+      done = true;
+      cleanup();
+      entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+      if (entry.activeCallers === 0 && !entry.settled) {
+        entry.controller.abort(mcpRefreshAbortErrorOf(signal));
+      }
+      reject(mcpRefreshAbortErrorOf(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      (record) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+        resolve(record);
+      },
+      (error: unknown) => {
+        if (done) return;
+        done = true;
+        cleanup();
+        entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+        reject(error);
+      },
+    );
+  });
+}
 
 interface RefreshCoordinationDocument {
   readonly version: 1;
@@ -1282,12 +1330,28 @@ export async function refreshMcpOAuthTokens(
     throw new Error('Cannot refresh MCP OAuth tokens: no token_endpoint is known for this server.');
   }
 
+  if (options.signal?.aborted) {
+    throw mcpRefreshAbortErrorOf(options.signal);
+  }
   const canonicalResource = canonicalizeMcpResourceUrl(storedTokens.resource);
   const flightKey = `${options.serverName ?? canonicalResource}|${storedTokens.issuer}|${storedTokens.clientId}`;
   const existingFlight = inFlightMcpRefreshes.get(flightKey);
-  if (existingFlight) return existingFlight;
+  if (existingFlight && !existingFlight.controller.signal.aborted) {
+    return attachMcpRefreshCaller(existingFlight, options.signal);
+  }
 
   const lockFile = options.lockPath ?? defaultRefreshLockPath();
+  // Decouple the shared token refresh from any single caller's AbortSignal:
+  // abort it only once every attached caller has aborted.
+  const controller = new AbortController();
+  const sharedOptions: RefreshMcpOAuthTokensOptions = { ...options, signal: controller.signal };
+
+  const entry: InFlightMcpRefresh = {
+    controller,
+    activeCallers: 0,
+    settled: false,
+    promise: Promise.resolve() as unknown as Promise<McpOAuthTokenRecord>,
+  };
 
   const run = (async (): Promise<McpOAuthTokenRecord> => {
     // Check cross-process coordination state: if another process already rotated this token, reload and reuse it.
@@ -1342,7 +1406,7 @@ export async function refreshMcpOAuthTokens(
         headers,
         body: params.toString(),
       },
-      options,
+      sharedOptions,
     );
     if (!fetched.ok) {
       throw new Error(formatOAuthHttpError(
@@ -1398,14 +1462,16 @@ export async function refreshMcpOAuthTokens(
     return updatedRecord;
   })();
 
-  inFlightMcpRefreshes.set(flightKey, run);
-  const clear = () => {
-    if (inFlightMcpRefreshes.get(flightKey) === run) {
+  const started = run.finally(() => {
+    entry.settled = true;
+    if (inFlightMcpRefreshes.get(flightKey) === entry) {
       inFlightMcpRefreshes.delete(flightKey);
     }
-  };
-  run.then(clear, clear);
-  return run;
+  });
+  started.catch(() => undefined);
+  const inFlight: InFlightMcpRefresh = Object.assign(entry, { promise: started });
+  inFlightMcpRefreshes.set(flightKey, inFlight);
+  return attachMcpRefreshCaller(inFlight, options.signal);
 }
 
 /**
@@ -1413,7 +1479,7 @@ export async function refreshMcpOAuthTokens(
  * declared `GOODVIBES_MCP_OAUTH_` daemon-needed prefix family.
  */
 export function mcpOAuthSecretKey(serverName: string): string {
-  const clean = serverName.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const clean = serverName.trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|(?<!_)_+$/g, '');
   const exact = /^[a-z0-9]+$/i.test(serverName.trim());
   if (exact && clean) return `${MCP_OAUTH_SECRET_KEY_PREFIX}${clean}`;
   const digest = createHash('sha256').update(serverName).digest('hex').slice(0, 12).toUpperCase();

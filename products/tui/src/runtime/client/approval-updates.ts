@@ -59,13 +59,15 @@ export function createTerminalApprovalUpdateSubscriber(
       return null;
     }
     const token = endpoint.token;
+    const baseFetch = options.fetchImpl ?? fetch;
+    const noRedirectFetch: typeof fetch = ((input, init) => baseFetch(input, { ...init, redirect: 'error' })) as typeof fetch;
     return await watchApprovalUpdates({
       baseUrl: endpoint.baseUrl,
       getAuthToken: () => token,
       onUpdate,
       // The raiser reads the record instead once the stream has ended.
       ...(onTerminate ? { onTerminate: () => onTerminate() } : {}),
-      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      fetchImpl: noRedirectFetch,
     });
   };
 }

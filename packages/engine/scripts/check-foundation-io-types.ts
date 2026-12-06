@@ -8,7 +8,7 @@
  * from says.
  *
  * WHY THIS EXISTS: the InputMap/OutputMap entries are written by
- * scripts/generate-foundation-io-entries.ts from the method-catalog schemas,
+ * packages/engine/scripts/generate-foundation-io-entries.ts from the method-catalog schemas,
  * and this check proves they cannot silently drift from those schemas.
  *
  * SCOPE, every method id in
@@ -20,13 +20,13 @@
  * cannot be outside the check, adding one to the catalog adds it here.
  *
  * The rendering rules live in foundation-io-render.ts, shared with
- * scripts/generate-foundation-io-entries.ts (which writes the entries this
+ * packages/engine/scripts/generate-foundation-io-entries.ts (which writes the entries this
  * script verifies), so the writer and the checker cannot disagree about what an
  * entry should look like.
  *
  * Usage:
- *   bun run scripts/check-foundation-io-types.ts          # print rendered entries
- *   bun run scripts/check-foundation-io-types.ts --check   # exit 1 on drift
+ *   bun packages/engine/scripts/check-foundation-io-types.ts          # print rendered entries
+ *   bun packages/engine/scripts/check-foundation-io-types.ts --check   # exit 1 on drift
  */
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -89,7 +89,7 @@ if (drifted) {
   console.error(report.join('\n\n'));
   console.error(
     `\n[check-foundation-io-types] drift detected across ${report.length} entr${report.length === 1 ? 'y' : 'ies'}, ` +
-      'run `bun run scripts/generate-foundation-io-entries.ts` to re-render foundation-client-types.ts ' +
+      'run `bun packages/engine/scripts/generate-foundation-io-entries.ts` to re-render foundation-client-types.ts ' +
       'from the method-catalog schemas.',
   );
   if (CHECK_ONLY) process.exit(1);

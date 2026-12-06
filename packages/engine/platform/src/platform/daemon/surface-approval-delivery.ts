@@ -20,6 +20,7 @@ import type { SharedApprovalRecord } from '../control-plane/index.js';
 import { isOpenApprovalStatus } from '../control-plane/approval-lifecycle.js';
 import { SlackIntegration, DiscordIntegration, NtfyIntegration, ntfyBaseUrl, resolveNtfyDefaultPriority } from '../integrations/index.js';
 import { logger } from '../utils/logger.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
 import { postToPublicWebhook } from '../utils/url-safety.js';
 import type { HostResolver } from '../runtime/network/destination.js';
 import { summarizeError } from '../utils/error-display.js';
@@ -50,6 +51,8 @@ export interface SurfaceApprovalDeliveryDeps {
   /** Resolves a delivery host before posting; the system resolver when absent (utils/url-safety.ts). */
   readonly resolveHost?: HostResolver | undefined;
 }
+
+const SLACK_RESPONSE_URL_TIMEOUT_MS = 15_000;
 
 function failed(error: unknown): SurfaceNoticeDelivery {
   return { delivered: false, reason: 'delivery-failed', error: summarizeError(error) };
@@ -83,22 +86,34 @@ export async function deliverSlackApprovalUpdate(
     : undefined;
   if (typeof binding.metadata.responseUrl === 'string' && binding.metadata.responseUrl.startsWith('https://')) {
     // Held to the webhook rules: resolved, every answer checked, pinned, no redirects.
-    const delivered = await postToPublicWebhook(binding.metadata.responseUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        response_type: 'in_channel',
-        text,
-        ...(blocks ? { blocks } : {}),
-      }),
-    }, { resolveHost: deps.resolveHost }).then(() => true, (error: unknown) => {
+    let delivered: true | unknown;
+    try {
+      const res = await postToPublicWebhook(binding.metadata.responseUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(SLACK_RESPONSE_URL_TIMEOUT_MS),
+        body: JSON.stringify({
+          response_type: 'in_channel',
+          text,
+          ...(blocks ? { blocks } : {}),
+        }),
+      }, { resolveHost: deps.resolveHost });
+      try {
+        if (!res.ok) {
+          throw new Error(`Slack responseUrl returned HTTP ${res.status}`);
+        }
+        delivered = true;
+      } finally {
+        await cancelResponseBody(res);
+      }
+    } catch (error: unknown) {
       logger.warn('Slack approval response delivery failed', {
         approvalId: approval.id,
         fallback: binding.channelId ? 'the bound channel' : 'none',
         error: summarizeError(error),
       });
-      return error;
-    });
+      delivered = error;
+    }
     if (delivered === true) return { delivered: true };
     if (!binding.channelId) return failed(delivered);
   }

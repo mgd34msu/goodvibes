@@ -1,3 +1,5 @@
+import { resolve } from 'node:path';
+
 // Contract artifacts are generated from package source and committed so release
 // packages can expose stable JSON contracts without running generators at
 // install time. This script is the CI/local check-mode wrapper for that refresh.
@@ -10,11 +12,16 @@ await import('./refresh-contract-artifacts.ts');
 // refresh-contract-artifacts.ts never touches
 // contracts/src/generated/foundation-client-types.ts (it only
 // regenerates operator-contract/operator-method-ids/peer-contract/
-// peer-endpoint-ids/foundation-metadata). That file's input/output maps are
-// written by scripts/generate-foundation-io-entries.ts from the method catalog;
-// run the consistency check here so `contracts:check` stays the one gate that
-// catches drift in either generated surface.
-await import('./check-foundation-io-types.ts');
+// peer-endpoint-ids/foundation-metadata). That file's input/output maps,
+// CompanionChatMessage type, and OperatorEventPayloadMap runtime entries are
+// written by packages/engine/scripts/generate-foundation-io-entries.ts from the
+// method catalog and runtime event domains; run its check mode here so
+// `contracts:check` catches drift across all of those generated sections.
+const { generateFoundationIoEntries } = await import('./generate-foundation-io-entries.ts');
+if (generateFoundationIoEntries({ check: true })) {
+  console.error('[contracts:check] foundation-client-types.ts drift, run `bun run refresh:contracts`');
+  process.exit(1);
+}
 
 // The published OpenAPI 3.1 operator contract is generated from the committed
 // operator-contract.json. Same gate, same idiom: drift in
@@ -50,5 +57,5 @@ if (consumerDrift) {
 // The slash commands' actions as data for the web UI's sheets
 // (contracts/artifacts/command-actions.json), from the command descriptions:
 // stale, or naming an operator method the contract lacks, reddens the gate.
-const commandActions = Bun.spawnSync(['bun', 'packages/engine/scripts/generate-command-actions.ts', '--check'], { stdout: 'inherit', stderr: 'inherit' });
+const commandActions = Bun.spawnSync([process.execPath, resolve(import.meta.dir, 'generate-command-actions.ts'), '--check'], { stdout: 'inherit', stderr: 'inherit' });
 if (commandActions.exitCode !== 0) process.exit(1);

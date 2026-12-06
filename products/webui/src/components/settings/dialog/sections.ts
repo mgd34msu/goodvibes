@@ -220,18 +220,18 @@ export function sectionsOfPage(id: SettingsPageId): SettingsSectionDef[] {
 }
 
 /** Old or alternate section names that deep links may carry. */
-const SECTION_ALIASES: Readonly<Record<string, SettingsSectionId>> = {
-  general: 'look-and-feel',
-  permissions: 'safety',
-  notifications: 'schedules',
-  admin: 'account',
-  providers: 'models',
-  principals: 'people',
-  pairing: 'devices',
-  advanced: 'daemon',
-  checkin: 'checkins',
-  https: 'secure-address',
-};
+const SECTION_ALIASES: ReadonlyMap<string, SettingsSectionId> = new Map<string, SettingsSectionId>([
+  ['general', 'look-and-feel'],
+  ['permissions', 'safety'],
+  ['notifications', 'schedules'],
+  ['admin', 'account'],
+  ['providers', 'models'],
+  ['principals', 'people'],
+  ['pairing', 'devices'],
+  ['advanced', 'daemon'],
+  ['checkin', 'checkins'],
+  ['https', 'secure-address'],
+]);
 
 export const DEFAULT_SETTINGS_SECTION: SettingsSectionId = 'look-and-feel';
 
@@ -239,7 +239,7 @@ export const DEFAULT_SETTINGS_SECTION: SettingsSectionId = 'look-and-feel';
 export function resolveSettingsSection(raw: string | null | undefined): SettingsSectionId {
   const key = (raw ?? '').trim();
   if (SECTION_BY_ID.has(key as SettingsSectionId)) return key as SettingsSectionId;
-  return SECTION_ALIASES[key] ?? DEFAULT_SETTINGS_SECTION;
+  return SECTION_ALIASES.get(key) ?? DEFAULT_SETTINGS_SECTION;
 }
 
 export function settingsSection(id: SettingsSectionId): SettingsSectionDef {

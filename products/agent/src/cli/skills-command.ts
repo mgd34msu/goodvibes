@@ -1,4 +1,5 @@
 import { discoverSkills, type SkillRecord } from '../agent/skill-discovery.ts';
+import { stripAllAnsi } from '@goodvibes/engine/terminal-shell/ansi-sanitize';
 import { copiedFromProvenance } from '@goodvibes/engine/platform/platform/skills';
 import { commandArgsWithLiteralMarker } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { formatAgentRecordOrigin, formatAgentRecordReviewState } from '@goodvibes/engine/terminal-shell/agent-turn/record-labels';
@@ -13,6 +14,7 @@ import {
   errorOutput,
   failure,
   hasFlag,
+  LOCAL_LIBRARY_VALUE_OPTIONS,
   optionValue,
   parseOptions,
   requiredOption,
@@ -22,37 +24,78 @@ import {
   type ParsedOptions,
 } from './local-library-command-shared.ts';
 
+const SKILL_VALUED_FLAGS: ReadonlySet<string> = new Set(LOCAL_LIBRARY_VALUE_OPTIONS.map((name) => `--${name}`));
+
+function extractSkillSubcommand(args: readonly string[]): {
+  readonly sub: string | undefined;
+  readonly rest: readonly string[];
+  readonly hasLiteralAfterMissingSub: boolean;
+} {
+  let ddIndex = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === '--') {
+      ddIndex = i;
+      break;
+    }
+    if (!token.startsWith('--')) {
+      return { sub: token, rest: [...args.slice(0, i), ...args.slice(i + 1)], hasLiteralAfterMissingSub: false };
+    }
+    if (token.includes('=')) continue;
+    if (SKILL_VALUED_FLAGS.has(token)) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('--')) i += 1;
+    }
+  }
+  return { sub: undefined, rest: args, hasLiteralAfterMissingSub: ddIndex >= 0 && ddIndex + 1 < args.length };
+}
+
 function summarizeSkill(skill: AgentSkillRecord): string {
   const enabled = skill.enabled ? 'enabled' : 'disabled';
-  const tags = skill.tags.length > 0 ? `  tags ${skill.tags.join(', ')}` : '';
+  const tags = skill.tags.length > 0 ? `  tags ${skill.tags.map(sanitizeCliText).join(', ')}` : '';
   const readiness = evaluateAgentSkillReadiness(skill);
-  const ready = readiness.ready ? 'ready' : `needs ${readiness.missing.map(formatAgentSkillRequirement).join(',')}`;
-  return `  ${skill.id}  ${enabled}  ${formatAgentRecordReviewState(skill.reviewState)}  ${ready}  ${skill.name} - ${skill.description}${tags}`;
+  const ready = readiness.ready ? 'ready' : `needs ${readiness.missing.map((req) => sanitizeCliText(formatAgentSkillRequirement(req))).join(',')}`;
+  return `  ${sanitizeCliText(skill.id)}  ${enabled}  ${sanitizeCliText(formatAgentRecordReviewState(skill.reviewState))}  ${ready}  ${sanitizeCliText(skill.name)} - ${sanitizeCliText(skill.description)}${tags}`;
 }
 
 function renderSkillList(title: string, path: string, skills: readonly AgentSkillRecord[], emptyMessage?: string): string {
+  const safeTitle = sanitizeCliText(title);
   if (skills.length === 0) {
     return [
-      title,
+      safeTitle,
       emptyMessage ? '' : '  No local Agent skills yet.',
-      `  ${emptyMessage ?? 'No Agent-local skills yet.'}`,
+      `  ${emptyMessage ? sanitizeCliText(emptyMessage) : 'No Agent-local skills yet.'}`,
       emptyMessage ? '' : '  Create one with: goodvibes-agent skills create --name <name> --description <summary> --procedure <steps>',
     ].filter(Boolean).join('\n');
   }
   return [
-    `${title} (${skills.length})`,
-    `  store ${path}`,
+    `${safeTitle} (${skills.length})`,
+    `  store ${sanitizeCliText(path)}`,
     ...skills.map(summarizeSkill),
   ].join('\n');
 }
 
+const UNTRUSTED_CLI_CTRL_AND_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+const UNTRUSTED_CLI_MULTILINE_CTRL_AND_BIDI_RE = /[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+
+function sanitizeCliText(raw: string): string {
+  return stripAllAnsi(raw).replace(UNTRUSTED_CLI_CTRL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function sanitizeCliMultilineText(raw: string): string {
+  return stripAllAnsi(raw)
+    .replace(/\r\n?/g, '\n')
+    .replace(/\t/g, ' ')
+    .replace(UNTRUSTED_CLI_MULTILINE_CTRL_AND_BIDI_RE, '');
+}
+
 function summarizeDiscoveredSkill(skill: SkillRecord): string {
-  const description = skill.description ? ` - ${skill.description}` : '';
-  const dependencies = skill.dependencies.length > 0 ? `  dependencies ${skill.dependencies.join(', ')}` : '';
-  const includes = skill.includes.length > 0 ? `  includes ${skill.includes.join(', ')}` : '';
+  const description = skill.description ? ` - ${sanitizeCliText(skill.description)}` : '';
+  const dependencies = skill.dependencies.length > 0 ? `  dependencies ${skill.dependencies.map(sanitizeCliText).join(', ')}` : '';
+  const includes = skill.includes.length > 0 ? `  includes ${skill.includes.map(sanitizeCliText).join(', ')}` : '';
   return [
-    `  ${skill.name}  ${skill.origin}${description}${dependencies}${includes}`,
-    `    path ${skill.path}`,
+    `  ${sanitizeCliText(skill.name)}  ${sanitizeCliText(skill.origin)}${description}${dependencies}${includes}`,
+    `    path ${sanitizeCliText(skill.path)}`,
   ].join('\n');
 }
 
@@ -89,23 +132,23 @@ function findDiscoveredSkill(skills: readonly SkillRecord[], idOrName: string): 
 function renderSkill(skill: AgentSkillRecord): string {
   const readiness = evaluateAgentSkillReadiness(skill);
   return [
-    `Skill ${skill.name}`,
-    `  id ${skill.id}`,
+    `Skill ${sanitizeCliText(skill.name)}`,
+    `  id ${sanitizeCliText(skill.id)}`,
     `  enabled: ${skill.enabled ? 'yes' : 'no'}`,
     `  readiness: ${readiness.ready ? 'ready' : 'needs setup'}`,
-    `  requirements: ${skill.requirements.map(formatAgentSkillRequirement).join(', ') || '(none)'}`,
-    readiness.missing.length > 0 ? `  missing: ${readiness.missing.map(formatAgentSkillRequirement).join(', ')}` : '',
-    `  review: ${formatAgentRecordReviewState(skill.reviewState)}`,
-    `  origin: ${formatAgentRecordOrigin(skill.source, skill.provenance)}`,
-    `  tags: ${skill.tags.join(', ') || '(none)'}`,
-    `  triggers: ${skill.triggers.join(', ') || '(manual)'}`,
+    `  requirements: ${skill.requirements.map((req) => sanitizeCliText(formatAgentSkillRequirement(req))).join(', ') || '(none)'}`,
+    readiness.missing.length > 0 ? `  missing: ${readiness.missing.map((req) => sanitizeCliText(formatAgentSkillRequirement(req))).join(', ')}` : '',
+    `  review: ${sanitizeCliText(formatAgentRecordReviewState(skill.reviewState))}`,
+    `  origin: ${sanitizeCliText(formatAgentRecordOrigin(skill.source, skill.provenance))}`,
+    `  tags: ${skill.tags.map(sanitizeCliText).join(', ') || '(none)'}`,
+    `  triggers: ${skill.triggers.map(sanitizeCliText).join(', ') || '(manual)'}`,
     `  created: ${appendTemporalLabel(skill.createdAt, skill.createdAt)}`,
     `  updated: ${appendTemporalLabel(skill.updatedAt, skill.updatedAt)}`,
-    skill.staleReason ? `  stale reason: ${skill.staleReason}` : '',
+    skill.staleReason ? `  stale reason: ${sanitizeCliText(skill.staleReason)}` : '',
     '',
-    skill.description,
+    sanitizeCliMultilineText(skill.description),
     '',
-    skill.procedure,
+    sanitizeCliMultilineText(skill.procedure),
   ].filter((line): line is string => Boolean(line)).join('\n');
 }
 
@@ -141,8 +184,11 @@ function skillPayloadFromOptions(options: ParsedOptions): {
 
 export async function handleSkillsCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
   try {
-    const [sub = 'list', ...rest] = commandArgsWithLiteralMarker(runtime.cli);
-    const normalized = sub.toLowerCase();
+    const { sub, rest, hasLiteralAfterMissingSub } = extractSkillSubcommand(commandArgsWithLiteralMarker(runtime.cli));
+    if (hasLiteralAfterMissingSub || (sub === undefined && rest.length > 0)) {
+      return failure(runtime, 'invalid_skill_command', usageSkills(), 2);
+    }
+    const normalized = (sub ?? 'list').toLowerCase();
     if (normalized === 'bundle' || normalized === 'bundles') return handleSkillBundleCommand(runtime, rest);
     const registry = skillRegistry(runtime);
     const snapshot = registry.snapshot();
@@ -174,15 +220,15 @@ export async function handleSkillsCommand(runtime: CliCommandRuntime): Promise<C
       if (!name) return failure(runtime, 'invalid_skill_command', 'Usage: goodvibes-agent skills import-discovered <name> [--enabled] --yes', 2);
       const discovered = findDiscoveredSkill(await discoverSkills(shellPaths(runtime)), name);
       if (!discovered) {
-        return failure(runtime, 'skill_discovery_not_found', `Unknown discovered Agent skill ${name}\nRun goodvibes-agent skills discover to inspect available skill files.`, 1);
+        return failure(runtime, 'skill_discovery_not_found', `Unknown discovered Agent skill ${sanitizeCliText(name)}\nRun goodvibes-agent skills discover to inspect available skill files.`, 1);
       }
       if (!hasFlag(options, 'yes')) {
         return success(runtime, 'agent.skills.import_discovered.preview', { skill: discovered }, [
           'Agent skill import preview',
-          `  name ${discovered.name}`,
-          `  origin ${discovered.origin}`,
-          `  path ${discovered.path}`,
-          `  description ${discovered.description || '(none)'}`,
+          `  name ${sanitizeCliText(discovered.name)}`,
+          `  origin ${sanitizeCliText(discovered.origin)}`,
+          `  path ${sanitizeCliText(discovered.path)}`,
+          `  description ${discovered.description ? sanitizeCliText(discovered.description) : '(none)'}`,
           `  procedure characters ${discovered.body.length}`,
           '  next rerun with --yes to import into the Agent-local skill registry',
         ].join('\n'));
@@ -190,37 +236,39 @@ export async function handleSkillsCommand(runtime: CliCommandRuntime): Promise<C
       // The person's file is never changed: the skill is copied into the store and GoodVibes' facts go on the copy.
       const { skill, original } = registry.copyIn(discovered.name, { enabled: hasFlag(options, 'enabled'), source: 'user' });
       return success(runtime, 'agent.skills.import_discovered', { ...skill, original }, [
-        `Copied the skill into your skills as ${skill.id}${skill.enabled ? ' (enabled)' : ''}.`,
-        `  the copy is ${skill.path ?? registry.folder}`,
-        `  the original, ${original}, was not changed`,
+        `Copied the skill into your skills as ${sanitizeCliText(skill.id)}${skill.enabled ? ' (enabled)' : ''}.`,
+        `  the copy is ${sanitizeCliText(skill.path ?? registry.folder)}`,
+        `  the original, ${sanitizeCliText(original)}, was not changed`,
         `  enabled ${skill.enabled ? 'yes' : 'no'}`,
       ].join('\n'));
     }
     if (normalized === 'search' || normalized === 'find') {
-      const query = rest.join(' ').trim();
+      const options = parseOptions(rest);
+      const query = options.positionals.join(' ').trim();
       const results = registry.search(query);
-      return success(runtime, 'agent.skills.search', { query, results }, renderSkillList(`Agent skills matching "${query}"`, snapshot.path, results));
+      return success(runtime, 'agent.skills.search', { query, results }, renderSkillList(`Agent skills matching "${sanitizeCliText(query)}"`, snapshot.path, results));
     }
     if (normalized === 'show' || normalized === 'get') {
-      const id = rest[0];
+      const options = parseOptions(rest);
+      const id = options.positionals[0];
       if (!id) return failure(runtime, 'invalid_skill_command', 'Usage: goodvibes-agent skills show <id>', 2);
       const skill = registry.get(id);
-      if (!skill) return failure(runtime, 'skill_not_found', `Unknown Agent skill ${id}`, 1);
+      if (!skill) return failure(runtime, 'skill_not_found', `Unknown Agent skill ${sanitizeCliText(id)}`, 1);
       return success(runtime, 'agent.skills.show', skill, renderSkill(skill));
     }
     if (normalized === 'create') {
       const skill = registry.create(skillPayloadFromOptions(parseOptions(rest)));
       return success(runtime, 'agent.skills.create', skill, [
         'Agent skill created',
-        `  id ${skill.id}`,
+        `  id ${sanitizeCliText(skill.id)}`,
         skill.enabled ? '  (enabled)' : '',
         `  enabled ${skill.enabled ? 'yes' : 'no'}`,
       ].filter(Boolean).join('\n'));
     }
     if (normalized === 'update') {
-      const id = rest[0];
+      const options = parseOptions(rest);
+      const id = options.positionals[0];
       if (!id) return failure(runtime, 'invalid_skill_command', 'Usage: goodvibes-agent skills update <id> [--name ...] [--description ...] [--procedure ...]', 2);
-      const options = parseOptions(rest.slice(1));
       const skill = registry.update(id, {
         name: optionValue(options, 'name'),
         description: optionValue(options, 'description'),
@@ -237,50 +285,53 @@ export async function handleSkillsCommand(runtime: CliCommandRuntime): Promise<C
       });
       return success(runtime, 'agent.skills.update', skill, [
         'Agent skill updated',
-        `  id ${skill.id}`,
+        `  id ${sanitizeCliText(skill.id)}`,
       ].join('\n'));
     }
     if (normalized === 'enable' || normalized === 'disable') {
-      const id = rest[0];
+      const options = parseOptions(rest);
+      const id = options.positionals[0];
       if (!id) return failure(runtime, 'invalid_skill_command', `Usage: goodvibes-agent skills ${normalized} <id>`, 2);
       const skill = registry.setEnabled(id, normalized === 'enable');
       return success(runtime, `agent.skills.${normalized}`, skill, [
         `Agent skill ${normalized === 'enable' ? 'enabled' : 'disabled'}`,
-        `  id ${skill.id}`,
+        `  id ${sanitizeCliText(skill.id)}`,
       ].join('\n'));
     }
     if (normalized === 'review') {
-      const id = rest[0];
+      const options = parseOptions(rest);
+      const id = options.positionals[0];
       if (!id) return failure(runtime, 'invalid_skill_command', 'Usage: goodvibes-agent skills review <id>', 2);
       const skill = registry.markReviewed(id);
       return success(runtime, 'agent.skills.review', skill, [
         'Agent skill reviewed',
-        `  id ${skill.id}`,
+        `  id ${sanitizeCliText(skill.id)}`,
       ].join('\n'));
     }
     if (normalized === 'stale') {
-      const id = rest[0];
-      if (!id || rest.length < 2) return failure(runtime, 'invalid_skill_command', 'Usage: goodvibes-agent skills stale <id> <reason>', 2);
-      const skill = registry.markStale(id, rest.slice(1).join(' '));
+      const options = parseOptions(rest);
+      const [id, ...reasonParts] = options.positionals;
+      if (!id || reasonParts.length === 0) return failure(runtime, 'invalid_skill_command', 'Usage: goodvibes-agent skills stale <id> <reason>', 2);
+      const skill = registry.markStale(id, reasonParts.join(' '));
       return success(runtime, 'agent.skills.stale', skill, [
         'Agent skill marked stale',
-        `  id ${skill.id}`,
+        `  id ${sanitizeCliText(skill.id)}`,
       ].join('\n'));
     }
     if (normalized === 'delete' || normalized === 'remove' || normalized === 'rm') {
       const options = parseOptions(rest);
       const id = options.positionals[0];
       if (!id) return failure(runtime, 'invalid_skill_command', 'Usage: goodvibes-agent skills delete <id> --yes', 2);
-      if (!hasFlag(options, 'yes')) return failure(runtime, 'confirmation_required', `Refusing to delete Agent skill ${id} without --yes.`, 2);
+      if (!hasFlag(options, 'yes')) return failure(runtime, 'confirmation_required', `Refusing to delete Agent skill ${sanitizeCliText(id)} without --yes.`, 2);
       const deleted = registry.deleteSkill(id);
       return success(runtime, 'agent.skills.delete', {
         ...deleted.skill,
         removedBundles: deleted.removedBundles.map((bundle) => bundle.id),
         changedBundles: deleted.changedBundles.map((bundle) => bundle.id),
       }, [
-        `Agent skill deleted: ${id}`,
-        `  id ${deleted.skill.id}`,
-        ...formatSkillDeleteBundleLines(deleted),
+        `Agent skill deleted: ${sanitizeCliText(id)}`,
+        `  id ${sanitizeCliText(deleted.skill.id)}`,
+        ...formatSkillDeleteBundleLines(deleted).map(sanitizeCliText),
       ].join('\n'));
     }
     return failure(runtime, 'invalid_skill_command', usageSkills(), 2);

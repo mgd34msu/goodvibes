@@ -9,8 +9,8 @@
  *  - messages summarized and tokens freed (absolute + percentage),
  *  - strategy / quality / standing-instruction / section audit lines, and
  *  - an explicit inline restore action card naming the exact snapshot id
- *    (or `latest`) and the `/session compaction-restore` command + palette
- *    shortcut so users can discover and undo compaction inline.
+ *    (when available) and the command palette / This conversation → Controls restore path
+ *    so users can discover and undo compaction inline.
  *
  * The `[Compaction]` prefix is in `FORCE_CONVERSATION_PREFIXES`, so the
  * system-message router always surfaces the card inline in the conversation.
@@ -40,6 +40,7 @@ export interface CompactionRestoreCardInput {
   readonly detail?: string | undefined;
   readonly snapshotId?: string | undefined;
   readonly pinnedMemoryCount?: number | undefined;
+  readonly paletteKey?: string | undefined;
 }
 
 function fmtN(n: number): string {
@@ -64,16 +65,16 @@ function describeOutcome(outcome: NonNullable<CompactionRestoreCardInput['outcom
  * Keeps the restore affordance consistent across auto-compaction receipts and
  * manual `/compact` notices.
  */
-export function buildCompactionRestoreHintLines(snapshotId?: string, indent = '  '): string[] {
-  const ref = snapshotId?.trim() || 'latest';
+export function buildCompactionRestoreHintLines(snapshotId?: string, indent = '  ', paletteKey?: string): string[] {
+  const key = paletteKey?.trim() || 'Ctrl+P';
   const snapshotLine = snapshotId?.trim()
     ? `Snapshot: ${snapshotId.trim()} (pre-compaction state saved)`
     : 'Pre-compaction snapshot saved for rollback';
   return [
     `${indent}┌─ Restore pre-compaction context ─────────────────────────────`,
     `${indent}│ ${snapshotLine}`,
-    `${indent}│ Restore inline: /session compaction-restore ${ref}`,
-    `${indent}│ Inspect all:    /session compactions  ·  Palette: Ctrl+K → compaction-restore`,
+    `${indent}│ Restore:   ${key} → Restore conversation before a compaction`,
+    `${indent}│ History:   This conversation → Controls (${key} → See what compaction removed)`,
     `${indent}└──────────────────────────────────────────────────────────────`,
   ];
 }
@@ -145,17 +146,18 @@ export function buildCompactionRestoreCard(input: CompactionRestoreCardInput): s
   }
 
   if (outcome === 'applied') {
-    lines.push(...buildCompactionRestoreHintLines(input.snapshotId));
+    lines.push(...buildCompactionRestoreHintLines(input.snapshotId, '  ', input.paletteKey));
   }
 
   return lines.join('\n');
 }
 
 /**
- * Shared plain-text compaction history summary for `/session compactions`
+ * Shared plain-text compaction history summary for This conversation → Controls / compaction history views
  * (used directly by Agent; TUI enriches with its out-of-band quality cache).
  */
-export function buildSharedCompactionHistoryText(sessionId?: string): string {
+export function buildSharedCompactionHistoryText(sessionId?: string, paletteKey?: string): string {
+  const key = paletteKey?.trim() || 'Ctrl+P';
   const allEvents = getCompactionEvents();
   const events = sessionId ? allEvents.filter((ev) => !ev.sessionId || ev.sessionId === sessionId) : allEvents;
   const snapshots = listCompactionSnapshots(sessionId);
@@ -198,7 +200,7 @@ export function buildSharedCompactionHistoryText(sessionId?: string): string {
         snapshotId: snap.snapshotId,
       }, ordered.length - i));
     }
-    lines.push('  Restore with: /session compaction-restore <#|latest|snapshot-id>');
+    lines.push(`  Restore from the command palette (${key} → Restore conversation before a compaction) or This conversation → Controls.`);
     return lines.join('\n');
   }
 
@@ -210,7 +212,7 @@ export function buildSharedCompactionHistoryText(sessionId?: string): string {
     lines.push('  ' + formatRow(ordered[i]!, ordered.length - i));
   }
   if (ordered.some((ev) => Boolean(ev.snapshotId)) || snapshots.length > 0) {
-    lines.push('  Restore with: /session compaction-restore <#|latest|snapshot-id>');
+    lines.push(`  Restore from the command palette (${key} → Restore conversation before a compaction) or This conversation → Controls.`);
   }
   return lines.join('\n');
 }

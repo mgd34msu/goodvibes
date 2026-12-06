@@ -67,7 +67,7 @@ function toModifiedUtf7(mailbox: string): string {
   const flush = (): void => {
     if (run.length === 0) return;
     const utf16be = Buffer.from(run, 'utf16le').swap16();
-    out += `&${utf16be.toString('base64').replace(/=+$/, '').replace(/\//g, ',')}-`;
+    out += `&${utf16be.toString('base64').replace(/(?<!=)=+$/, '').replace(/\//g, ',')}-`;
     run = '';
   };
   for (const char of mailbox) {

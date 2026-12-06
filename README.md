@@ -57,8 +57,9 @@ and adds `~/.local/bin` to your `PATH` when it is missing. It needs no Bun,
 Node, Git or compiler. When it finishes, it prints the command to start with
 and the web app's address.
 
-- **Pick a version:** `curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.6.0 sh`
+- **Pick a version:** `curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.10.0 sh`
 - **Skip the service:** add `GOODVIBES_DAEMON_SERVICE=0` the same way.
+- **Nix flake:** `nix develop` opens a pinned dev shell (`bun`, `node`, `rg`, `jq`, and `bubblewrap` on Linux), and `nix build .#goodvibes` builds offline-safe wrappers (`bin/goodvibes`, `bin/goodvibes-agent`, `bin/goodvibes-daemon`); supply a bundled `bunDeps` FOD, `GOODVIBES_OFFLINE_CACHE=/path/to/bun-cache`, or opt in explicitly with `GOODVIBES_ALLOW_RUNTIME_INSTALL=1` (see [installation guide](docs/installation.md#installing-with-nix-flakenix)).
 - **Updates** install themselves: the daemon checks hourly and waits until no
   work is running, and the terminal apps check when they start. Running the
   install command again also updates.
@@ -85,10 +86,9 @@ goodvibes
    computer (Ollama, LM Studio and the like), or another provider. Next, sign
    in with your browser or paste the API key; a key the provider refuses is
    not kept. Then the conversation opens with one sentence saying when
-   GoodVibes asks before acting. When a key
-   in your environment already makes a provider usable, `a` uses it and skips
-   the sign-in step; with `OPENROUTER_API_KEY` set (the default model is
-   OpenRouter's free one), it asks nothing and opens the conversation. The
+   GoodVibes asks before acting. When a usable provider key is already in your
+   environment (or a stored sign-in is ready), GoodVibes uses it automatically
+   and opens the conversation without asking. The
    Setup tab of System (in the menu, `Ctrl+G` then `m`) sets up the rest one
    topic at a time, `/model` switches this conversation's
    model, and Models and providers (in the menu, `Ctrl+G` then `m`) holds the
@@ -137,11 +137,11 @@ run.
   ([Google setup](packages/engine/docs/google-setup-runbook.md))
 - **Search what it knows.** In Memory and knowledge (the menu, `Ctrl+G` then `m`,
   or `/memory`), "add a page" saves a web page, and "search" or "ask your
-  knowledge" finds it later. Memory is shared across the terminal app, the
-  assistant and the web app's Library; Knowledge has two segments on the same
-  daemon—the terminal app and web app's Library share one store, while
-  `goodvibes-agent` keeps its own isolated Agent Knowledge store
-  (`goodvibes-agent search "release checklist"`).
+  knowledge" finds it later. Memory and Knowledge are both shared across the
+  terminal app, the assistant and the web app's Library on the daemon's single
+  knowledge store (`knowledge-wiki.sqlite`; `goodvibes-agent` reaches it through
+  `/api/goodvibes-agent/knowledge/*`, such as `goodvibes-agent search "release
+  checklist"`, with any legacy `knowledge-agent.sqlite` carried over once).
   ([knowledge](products/tui/docs/knowledge-artifacts-and-multimodal.md))
 - **Buy something within limits.** Purchases are off until you set
   `payments.enabled`. Add a card in Money, on its Cards tab, then set your limits:
@@ -215,7 +215,7 @@ around is **Jev**. The setting `permissions.mode` is a dial from "ask me" to
 
 In `goodvibes`, `Shift+Tab` changes the mode for the current session.
 `--just-vibes` or `--yolo` sets it for one launch of either terminal app, and
-`/settings` (When GoodVibes asks) saves it. What Jev decided (Waiting for you, Decisions) and the rest:
+`/settings` (Approval mode) saves it. What Jev decided (Waiting for you, Decisions) and the rest:
 [permission modes](docs/decision-model-policy.md#permission-modes).
 
 ## The decision model
@@ -223,16 +223,19 @@ In `goodvibes`, `Shift+Tab` changes the mode for the current session.
 The decision model makes routine calls so you are asked less. It is optional:
 coding, commands, tests, chat and the rest work without one, and you are asked
 instead. To set one up, choose it on the model picker's Decision model tab
-or in `/settings` under Judgment; the
+or in `/settings` under Models & Routing (Decision models); the
 [decision model guide](docs/decision-model-policy.md) walks through the
 choices. By default, GoodVibes lets a decision model answer for you only when
 its accuracy has been checked, which today means the hosted Jev. To let a
 different one answer, choose the `jev-decides` mode yourself in `/settings`.
 
-In Jev decides and Just vibes, **If Jev can't answer** (in the decision model
-settings) says what happens to a call Jev would decide while the decision model
-fails: it comes to you (**Ask me**, the default) or is refused with the reason
-(**Refuse the action**).
+In Jev decides and Just vibes, **Jev fallback policy**
+(`judgment.policy`, in the decision model settings) says
+what happens when no decision model is used or while the decision model fails:
+**Hybrid** (the default, falls back to asking you, or holds the call in Just
+vibes), **Decision Model Only** (refuses a call it would decide with the
+reason), or **No Decision Model** (does not ask a decision model and takes each
+decision's fallback).
 
 You are always told when no decision model is in use: once in the
 conversation, in `goodvibes status` and `goodvibes-agent status`, in headless
@@ -274,15 +277,15 @@ By topic:
 
 - [Providers and models](products/tui/docs/providers-and-routing.md)
 - [Permission modes and the decision model](docs/decision-model-policy.md)
-- [Every slash command](products/tui/docs/commands-reference.md) and [settings](products/tui/docs/configuration.md)
+- [The 25 slash commands and 14 Places](products/tui/docs/commands-reference.md) and [settings](products/tui/docs/configuration.md)
 - [Chat channels and the daemon's API](products/tui/docs/channels-remote-and-api.md)
 - [Headless runs](products/agent/docs/headless-run.md) and [exit codes](docs/exit-codes.md)
 - [Purchases](packages/engine/docs/payments.md)
-- [Release notes for 3.6.0](docs/releases/3.6.0.md)
+- [Release notes for 3.10.0](docs/releases/3.10.0.md)
 - [Building on the platform](packages/engine/README.md) and [the Jev decision layer](packages/judgment/README.md)
 - For a language model or an agent operating GoodVibes: [docs/llms.txt](docs/llms.txt), a short index of
   the parts of [docs/llms-full.txt](docs/llms-full.txt) (everything in one file, with every setting,
-  command, tool and API method), and the [command reference](products/tui/docs/commands-reference.md)
+  command, tool and API method), and the [slash-command & Places reference](products/tui/docs/commands-reference.md)
 - [Security policy](SECURITY.md)
 
 ## License

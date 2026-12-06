@@ -24,12 +24,15 @@
  * rather than surfaced, exactly like the reconcile function's own honest
  * 'not-subscribed' no-op. Nothing here blocks first paint or shows a spinner.
  */
-import { useEffect } from 'react';
+import { useEffect, useSyncExternalStore } from 'react';
+import { getActiveRoute, subscribeActiveRoute } from '../lib/active-route';
 import { reconcilePushSubscriptionOnOpen } from '../lib/push/push-client';
 
 const PUSH_SUBSCRIPTION_CHANGED_MESSAGE = 'goodvibes-push-subscription-changed';
 
 export function usePushSubscriptionReconcile(enabled: boolean): void {
+  const route = useSyncExternalStore(subscribeActiveRoute, getActiveRoute, getActiveRoute);
+
   useEffect(() => {
     if (!enabled) return;
     void reconcilePushSubscriptionOnOpen().catch(() => undefined);
@@ -43,5 +46,5 @@ export function usePushSubscriptionReconcile(enabled: boolean): void {
     };
     navigator.serviceWorker.addEventListener('message', onMessage);
     return () => navigator.serviceWorker.removeEventListener('message', onMessage);
-  }, [enabled]);
+  }, [enabled, route]);
 }

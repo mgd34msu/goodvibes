@@ -4,11 +4,81 @@ import { retireDeliveryResponse } from './delivery-diagnostics.js';
 import { DeliveryError } from './delivery.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
-import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { fetchWithTimeout, instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 import { HttpStatusError } from '@goodvibes/engine/errors';
 import { VERSION } from '../version.js';
 
 const USER_AGENT = `DiscordBot (https://github.com/mgd34msu/goodvibes, ${VERSION})`;
+const MAX_DISCORD_ERROR_TEXT_BYTES = 64 * 1024;
+const MAX_DISCORD_JSON_BYTES = 4 * 1024 * 1024;
+const opaqueInstrumentedFetch = (url: string | URL | Request, init?: RequestInit): Promise<Response> =>
+  instrumentedFetch(url, init, 'opaque-url');
+
+async function readBoundedDiscordText(response: Response, maxBytes: number, mode: 'truncate' | 'throw'): Promise<string> {
+  if (mode === 'throw' && !response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`Discord response exceeded the ${maxBytes}-byte limit.`);
+      }
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      if (mode === 'throw') throw new Error(`Discord response exceeded the ${maxBytes}-byte limit.`);
+      return new TextDecoder().decode(bytes.subarray(0, maxBytes));
+    }
+    return new TextDecoder().decode(bytes);
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      if (totalBytes + value.byteLength > maxBytes) {
+        if (mode === 'throw') {
+          cancelled = true;
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`Discord response exceeded the ${maxBytes}-byte limit.`);
+        }
+        const remaining = maxBytes - totalBytes;
+        if (remaining > 0) {
+          text += decoder.decode(value.subarray(0, remaining), { stream: true });
+        }
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      totalBytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
+
+async function readBoundedDiscordJson<T>(response: Response): Promise<T> {
+  const raw = await readBoundedDiscordText(response, MAX_DISCORD_JSON_BYTES, 'throw');
+  return JSON.parse(raw) as T;
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -357,14 +427,15 @@ export class DiscordIntegration {
     if (embeds && embeds.length > 0) payload.embeds = embeds;
 
     assertDeliveryCurrent(lifetime);
-    const res = await runDeliveryPublication(lifetime, () => instrumentedFetch(target, {
+    const res = await runDeliveryPublication(lifetime, () => fetchWithTimeout(target, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
       body: JSON.stringify(payload),
+      redirect: 'manual',
       ...(lifetime.signal ? { signal: lifetime.signal } : {}),
-    }, 'opaque-url'));
+    }, undefined, opaqueInstrumentedFetch));
     if (!res.ok) {
-      const err = await res.text();
+      const err = await readBoundedDiscordText(res, MAX_DISCORD_ERROR_TEXT_BYTES, 'truncate').catch(() => '');
       throw new HttpStatusError(`DiscordIntegration.postWebhook failed (${res.status}): ${err}`, { status: res.status });
     }
     await retireDeliveryResponse(res);
@@ -395,7 +466,7 @@ export class DiscordIntegration {
     }
 
     assertDeliveryCurrent(lifetime);
-    const res = await runDeliveryPublication(lifetime, () => instrumentedFetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+    const res = await runDeliveryPublication(lifetime, () => fetchWithTimeout(`https://discord.com/api/v10/channels/${channelId}/messages`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -403,10 +474,11 @@ export class DiscordIntegration {
         Authorization: `Bot ${this.botToken}`,
       },
       body: JSON.stringify(payload),
+      redirect: 'manual',
       ...(lifetime.signal ? { signal: lifetime.signal } : {}),
-    }));
+    }, undefined, instrumentedFetch));
     if (!res.ok) {
-      const err = await res.text();
+      const err = await readBoundedDiscordText(res, MAX_DISCORD_ERROR_TEXT_BYTES, 'truncate').catch(() => '');
       throw new HttpStatusError(`DiscordIntegration.postMessage failed (${res.status}): ${err}`, { status: res.status });
     }
     await retireDeliveryResponse(res);
@@ -423,21 +495,24 @@ export class DiscordIntegration {
     data?: Record<string, unknown>,
   ): Promise<void> {
     this.validateSnowflake(interactionId, 'interactionId');
+    const safeToken = encodeSafePathSegment(interactionToken, 'Discord interaction token');
     const payload: Record<string, unknown> = { type };
     if (data) payload.data = data;
 
-    const res = await instrumentedFetch(
-      `https://discord.com/api/v10/interactions/${interactionId}/${interactionToken}/callback`,
+    const res = await fetchWithTimeout(
+      `https://discord.com/api/v10/interactions/${interactionId}/${safeToken}/callback`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
         body: JSON.stringify(payload),
+        redirect: 'manual',
       },
-      'opaque-url',
+      undefined,
+      opaqueInstrumentedFetch,
     );
     // 204 No Content is the normal success code
     if (!res.ok && res.status !== 204) {
-      const err = await res.text();
+      const err = await readBoundedDiscordText(res, MAX_DISCORD_ERROR_TEXT_BYTES, 'truncate').catch(() => '');
       throw new HttpStatusError(`DiscordIntegration.respondToInteraction failed (${res.status}): ${err}`, { status: res.status });
     }
     await retireDeliveryResponse(res);
@@ -454,27 +529,31 @@ export class DiscordIntegration {
     lifetime: DeliveryLifetime = {},
   ): Promise<void> {
     this.validateSnowflake(applicationId, 'applicationId');
+    const safeToken = encodeSafePathSegment(interactionToken, 'Discord interaction token');
     const payload: Record<string, unknown> = { content };
     if (embeds && embeds.length > 0) payload.embeds = embeds;
 
     assertDeliveryCurrent(lifetime);
-    const res = await runDeliveryPublication(lifetime, () => instrumentedFetch(
-      `https://discord.com/api/v10/webhooks/${applicationId}/${interactionToken}/messages/@original`,
+    const res = await runDeliveryPublication(lifetime, () => fetchWithTimeout(
+      `https://discord.com/api/v10/webhooks/${applicationId}/${safeToken}/messages/@original`,
       {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT },
         body: JSON.stringify(payload),
+        redirect: 'manual',
         ...(lifetime.signal ? { signal: lifetime.signal } : {}),
       },
-      'opaque-url',
+      undefined,
+      opaqueInstrumentedFetch,
     ));
     if (!res.ok) {
-      const err = await res.text();
+      const err = await readBoundedDiscordText(res, MAX_DISCORD_ERROR_TEXT_BYTES, 'truncate').catch(() => '');
       throw new HttpStatusError(
         `DiscordIntegration.editOriginalResponse failed (${res.status}): ${err}`,
         { status: res.status },
       );
     }
+    await retireDeliveryResponse(res);
   }
 
   private async apiFetch<T>(
@@ -489,20 +568,21 @@ export class DiscordIntegration {
     if (!token) {
       throw new Error(`DiscordIntegration: botToken is required for ${path}`);
     }
-    const res = await instrumentedFetch(`https://discord.com/api/v10${path}`, {
+    const res = await fetchWithTimeout(`https://discord.com/api/v10${path}`, {
       method: options.method ?? 'GET',
       headers: {
         Authorization: `Bot ${token}`,
         'User-Agent': USER_AGENT,
         ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
+      redirect: 'manual',
       ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
-    });
+    }, undefined, instrumentedFetch);
     if (!res.ok) {
-      const err = await res.text();
+      const err = await readBoundedDiscordText(res, MAX_DISCORD_ERROR_TEXT_BYTES, 'truncate').catch(() => '');
       throw new HttpStatusError(`DiscordIntegration.apiFetch ${path} failed (${res.status}): ${err}`, { status: res.status });
     }
-    return await res.json() as T;
+    return await readBoundedDiscordJson<T>(res);
   }
 
   // -------------------------------------------------------------------------
@@ -626,7 +706,7 @@ export class DiscordGatewayClient {
         : await this.options.integration.getGatewayBot(this.options.token);
     // stop() ran while the gateway URL was being fetched: do not open a socket nobody wants.
     if (epoch !== this.epoch) throw new Error('DiscordGatewayClient: stopped before the gateway connection opened');
-    const url = `${gateway.url.replace(/\/+$/, '')}/?v=10&encoding=json`;
+    const url = `${gateway.url.replace(/(?<!\/)\/+$/, '')}/?v=10&encoding=json`;
     const socket = new this.WebSocketImpl(url);
     this.socket = socket;
     // `started` means the gateway socket is open, not that one was constructed:

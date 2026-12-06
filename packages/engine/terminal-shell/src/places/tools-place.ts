@@ -13,6 +13,7 @@
  */
 import { HOOK_TRACE_PROGRAM_WORDS, hookRunOutcome } from '@goodvibes/engine/platform/platform/hooks/trace-words';
 import { mcpLimitWords, mcpTrustWords } from '@goodvibes/engine/platform/platform/mcp/trust-words';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { definePlace, type PlaceItem } from './place-types.js';
 import type { PlaceAction, PlaceList } from './place-types.js';
 import { TOOLS_SKILLS_ACTIONS, TOOLS_SKILLS_LISTS } from './tools-skills-entries.js';
@@ -132,8 +133,8 @@ type Item = HookItem | PointItem | RunItem | ToolItem | ServerItem | ServerFileI
 const text = (value: unknown): string => typeof value === 'string' ? value : '';
 const record = (value: unknown): Readonly<Record<string, unknown>> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const list = (value: unknown): readonly Readonly<Record<string, unknown>>[] => Array.isArray(value) ? value.map(record) : [];
-/** Text from a hooks file or another process, shown on one line: control characters out. */
-const plain = (value: unknown): string => text(value).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+/** Text from a hooks file or another process, shown on one line: ANSI, control, and bidi characters out. */
+const plain = (value: unknown): string => stripAllAnsi(text(value)).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
 
 /** What `capabilities.run` answered: the capability's `data`. */
 const dataOf = (output: unknown): Readonly<Record<string, unknown>> => record(record(output)['data']);
@@ -206,7 +207,10 @@ function runs(output: unknown): readonly RunItem[] {
 
 function tools(raw: unknown): readonly ToolItem[] {
   return list(raw).filter((tool) => text(tool['name'])).map((tool): ToolItem => ({
-    id: text(tool['name']), state: 'tool', name: plain(tool['name']), description: text(tool['description']).replace(/[\u0000-\u0008\u000b-\u001f\u007f]+/g, ' ').trim(),
+    id: text(tool['name']),
+    state: 'tool',
+    name: plain(tool['name']),
+    description: stripAllAnsi(text(tool['description'])).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim(),
   }));
 }
 
@@ -321,7 +325,7 @@ function serverDetail(item: Item) {
     ...(server.role ? [{ label: 'Role', text: `${server.role}${server.sessionRole ? ' (for this session)' : ''}` }] : []),
     ...(server.limits ? [{ label: 'Its limits', text: server.limits }] : []),
     ...(server.rules.length > 0 ? [{ label: 'Tool rules', text: server.rules.join('; ') }] : []),
-    ...(server.heldBackBecause ? [{ label: 'Held back because', text: HELD_BACK_WORDS[server.heldBackBecause] ?? server.heldBackBecause, tone: 'warning' as const }] : []),
+    ...(server.heldBackBecause ? [{ label: 'Held back because', text: Object.hasOwn(HELD_BACK_WORDS, server.heldBackBecause) ? HELD_BACK_WORDS[server.heldBackBecause]! : server.heldBackBecause, tone: 'warning' as const }] : []),
     ...(server.lastError ? [{ label: 'What went wrong', text: server.lastError, tone: 'warning' as const }] : []),
     ...(server.from ? [{ label: 'Kept in', text: server.from, tone: 'muted' as const }] : []),
   ];
@@ -372,7 +376,7 @@ export const TOOLS_PLACE = definePlace<Item>({
         return [
           ...(hook.state === 'chain'
             ? [{ label: 'Runs at', text: hook.points.join(', then ') || 'not said' }]
-            : [{ label: 'Runs at', text: hook.pattern || 'not said' }, { label: 'What it does', text: HOOK_TYPE_WORDS[hook.type] ?? hook.type }]),
+            : [{ label: 'Runs at', text: hook.pattern || 'not said' }, { label: 'What it does', text: Object.hasOwn(HOOK_TYPE_WORDS, hook.type) ? HOOK_TYPE_WORDS[hook.type]! : hook.type }]),
           { label: 'State', text: hook.state === 'off' ? 'switched off: it runs nothing' : hook.state === 'on' ? 'switched on' : 'a chain' },
           ...(hook.description ? [{ label: 'About', text: hook.description, tone: 'muted' as const }] : []),
           { label: 'Kept in', text: hook.file || 'the project\'s hooks file', tone: 'muted' as const },
@@ -504,7 +508,7 @@ export const TOOLS_PLACE = definePlace<Item>({
         return [
           ...(plugin.description ? [{ text: plugin.description }, { text: '' }] : []),
           { label: 'State', text: plugin.state === 'quarantined' ? 'quarantined: it does not load' : plugin.state === 'on' ? 'switched on' : 'switched off' },
-          { label: 'May do', text: TIER_WORDS[plugin.tier] ?? plugin.tier },
+          { label: 'May do', text: Object.hasOwn(TIER_WORDS, plugin.tier) ? TIER_WORDS[plugin.tier]! : plugin.tier },
           ...(plugin.tierNotApplied ? [{ label: 'Note', text: plugin.tierNotApplied, tone: 'warning' as const }] : []),
           ...(plugin.startFailure ? [{ label: 'Did not start', text: plugin.startFailure, tone: 'warning' as const }] : []),
           { label: 'Version', text: `${plugin.version}${plugin.author ? `, by ${plugin.author}` : ''}`, tone: 'muted' as const },
@@ -533,14 +537,15 @@ export const TOOLS_PLACE = definePlace<Item>({
       empty: 'The marketplace\'s local catalog has no curated plugins, skills, hook packs or policy packs.',
       row: (item) => {
         const entry = item as MarketEntryItem;
-        return { title: entry.name, right: entry.state === 'installed' ? `${KIND_WORDS[entry.kind] ?? entry.kind}, installed` : KIND_WORDS[entry.kind] ?? entry.kind, mark: entry.state === 'installed' ? 'ok' : 'paused' };
+        const kindWords = Object.hasOwn(KIND_WORDS, entry.kind) ? KIND_WORDS[entry.kind]! : entry.kind;
+        return { title: entry.name, right: entry.state === 'installed' ? `${kindWords}, installed` : kindWords, mark: entry.state === 'installed' ? 'ok' : 'paused' };
       },
       detail: (item) => {
         const entry = item as MarketEntryItem;
         return [
           { text: entry.summary || 'It says nothing about what it does.' },
           { text: '' },
-          { label: 'Kind', text: KIND_WORDS[entry.kind] ?? entry.kind },
+          { label: 'Kind', text: Object.hasOwn(KIND_WORDS, entry.kind) ? KIND_WORDS[entry.kind]! : entry.kind },
           { label: 'State', text: entry.state === 'installed' ? 'installed' : 'not installed' },
           { label: 'Catalog id', text: entry.entryId, tone: 'muted' as const },
         ];
@@ -555,12 +560,12 @@ export const TOOLS_PLACE = definePlace<Item>({
       empty: 'Nothing is installed from the marketplace yet.',
       row: (item) => {
         const entry = item as InstalledEntryItem;
-        return { title: entry.name, right: `${KIND_WORDS[entry.kind] ?? entry.kind}, ${entry.scope === 'user' ? 'all your projects' : 'this project'}`, mark: 'ok' };
+        return { title: entry.name, right: `${Object.hasOwn(KIND_WORDS, entry.kind) ? KIND_WORDS[entry.kind]! : entry.kind}, ${entry.scope === 'user' ? 'all your projects' : 'this project'}`, mark: 'ok' };
       },
       detail: (item) => {
         const entry = item as InstalledEntryItem;
         return [
-          { label: 'Kind', text: KIND_WORDS[entry.kind] ?? entry.kind },
+          { label: 'Kind', text: Object.hasOwn(KIND_WORDS, entry.kind) ? KIND_WORDS[entry.kind]! : entry.kind },
           { label: 'Installed for', text: entry.scope === 'user' ? 'all your projects' : 'this project' },
           ...(entry.version ? [{ label: 'Version', text: entry.version }] : []),
           { label: 'Kept in', text: entry.path, tone: 'muted' as const },

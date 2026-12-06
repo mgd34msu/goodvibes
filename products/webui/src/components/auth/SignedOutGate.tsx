@@ -30,11 +30,12 @@
  */
 
 import { Camera, KeyRound, Radio, ShieldCheck } from 'lucide-react';
-import { useEffect, useState, useSyncExternalStore, type SyntheticEvent } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type SyntheticEvent } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { GOODVIBES_BASE_URL, isFirstSignInPasswordNeeded, login, setExplicitAuthToken } from '../../lib/goodvibes';
+import { hasSignInSync, subscribeClientLifetime } from '../../lib/client-lifetime';
 import { formatError, isAuthExpiredError, isDaemonUnreachableError } from '../../lib/errors';
-import { decodeRelayPairingCode, getStoredRelayPairing, storeRelayPairing, type RelayPairingPayload } from '../../lib/relay-pairing';
+import { decodeRelayPairingCode, getStoredRelayPairing, getStoredRelayPairingKey, storeRelayPairing, type RelayPairingPayload } from '../../lib/relay-pairing';
 import { RelayPairingOffer } from './RelayPairingOffer';
 import {
   describeScannedPairing,
@@ -42,6 +43,7 @@ import {
   parseScannedPairing,
   type ScannedPairing,
 } from '../../lib/pairing-qr';
+import { safeHttpUrl } from '../../lib/safe-url';
 import { PairingQrScanner } from '../pairing/PairingQrScanner';
 import { Disclosure } from '../data-view/DataView';
 import { Button } from '../ui/Button';
@@ -51,18 +53,32 @@ import '../../styles/components/auth-gate.css';
 
 // Credential validation can replace the identity boundary before it rejects.
 // Keep its error outside that private subtree so the new gate can report it.
-let signInError: unknown = null;
+type SignInErrorState = { readonly kind: 'token' | 'login'; readonly error: unknown };
+let signInError: SignInErrorState | null = null;
 let signInsInFlight = 0;
+let relayConfirming = false;
 const signInListeners = new Set<() => void>();
 const subscribeSignIn = (listener: () => void) => { signInListeners.add(listener); return () => { signInListeners.delete(listener); }; };
 const readSignInError = () => signInError;
-async function validateSignIn<T>(read: () => Promise<T>): Promise<T> {
+function clearSignInError(): void {
+  if (signInError !== null) {
+    signInError = null;
+    for (const listener of signInListeners) listener();
+  }
+}
+async function validateSignIn<T>(kind: 'token' | 'login', read: () => Promise<T>): Promise<T> {
   signInError = null;
   signInsInFlight += 1;
   for (const listener of signInListeners) listener();
-  try { return await read(); }
+  try {
+    const result = await read();
+    clearSignedOutGateTransientState();
+    return result;
+  }
   catch (error) {
-    signInError = error;
+    signInError = { kind, error };
+    otherWaysOpenNow = true;
+    if (kind === 'login') showPasswordOpenNow = true;
     for (const listener of signInListeners) listener();
     throw error;
   }
@@ -75,22 +91,49 @@ let typedToken = '';
 // Whether "Other ways to sign in" is open. Kept beside the typed code for the same
 // reason: a refused code remounts this gate, and its message must not be folded away.
 let otherWaysOpenNow = false;
+// Whether the username/password form is open. Kept beside otherWaysOpenNow so a refused
+// password sign-in that remounts this gate keeps its form and error banner visible.
+let showPasswordOpenNow = false;
 // The relay section's state: holding a relay replaces the identity boundary (a pairing is
 // a change of identity), which remounts this gate, and its confirmation must still show.
 let relayPasteOpenNow = false;
 let relayReadyNow = false;
+let relayReadyForPairingKey: string | null = null;
 // A scanned pairing for another daemon address, held in memory only (never in
-// component state, never rendered) until the person opens that daemon or scans again.
+// component state, never rendered) until the person opens that daemon, signs in,
+// leaves the gate, or scans again.
 let scannedElsewhere: { readonly origin: string; readonly token: string | null } | null = null;
 
-/** A failure belongs to the gate that showed it: a later sign-out must open on a clean gate. */
-function retireSignInError(): void {
-  // A gate replaced while a check is still running is the case the module state exists
-  // for, so only a gate that leaves with nothing in flight drops the old failure.
-  if (signInsInFlight > 0 || signInError === null) return;
-  signInError = null;
-  for (const listener of signInListeners) listener();
+function clearSignedOutGateTransientState(): void {
+  typedToken = '';
+  otherWaysOpenNow = false;
+  showPasswordOpenNow = false;
+  relayPasteOpenNow = false;
+  relayReadyNow = false;
+  relayReadyForPairingKey = null;
+  scannedElsewhere = null;
+  clearSignInError();
 }
+
+subscribeClientLifetime(() => {
+  const currentPairingKey = getStoredRelayPairingKey();
+  if (currentPairingKey === null || currentPairingKey !== relayReadyForPairingKey) {
+    relayReadyNow = false;
+    relayReadyForPairingKey = null;
+  }
+  if (signInsInFlight === 0 && !relayConfirming) {
+    const keepRelayReady = relayReadyNow && relayReadyForPairingKey !== null && currentPairingKey === relayReadyForPairingKey && !hasSignInSync();
+    clearSignedOutGateTransientState();
+    if (keepRelayReady) {
+      relayReadyNow = true;
+      relayReadyForPairingKey = currentPairingKey;
+      otherWaysOpenNow = true;
+      relayPasteOpenNow = true;
+    }
+  } else {
+    scannedElsewhere = null;
+  }
+});
 
 export interface SignedOutGateProps {
   /** Set when a `#pair=…` hand-off token was rejected by the daemon (expired/invalid QR). */
@@ -102,12 +145,31 @@ export interface SignedOutGateProps {
 export function SignedOutGate({ pairingError, relayPairingError }: SignedOutGateProps = {}) {
   const queryClient = useQueryClient();
   const validationError = useSyncExternalStore(subscribeSignIn, readSignInError, readSignInError);
-  useEffect(() => retireSignInError, []);
   const [token, setTokenState] = useState(() => typedToken);
   const setToken = (value: string) => { typedToken = value; setTokenState(value); };
-  const [otherWaysOpen, setOtherWaysOpenState] = useState(() => otherWaysOpenNow || typedToken !== '' || validationError != null);
+  const [otherWaysOpen, setOtherWaysOpenState] = useState(
+    () => otherWaysOpenNow || typedToken !== '' || relayPasteOpenNow || showPasswordOpenNow || validationError != null,
+  );
   const setOtherWaysOpen = (open: boolean) => { otherWaysOpenNow = open; setOtherWaysOpenState(open); };
-  const [showPassword, setShowPassword] = useState(false);
+  const [showPassword, setShowPasswordState] = useState(() => showPasswordOpenNow || validationError?.kind === 'login');
+  const setShowPassword = (next: boolean | ((current: boolean) => boolean)) => {
+    setShowPasswordState((current) => { showPasswordOpenNow = typeof next === 'function' ? next(current) : next; return showPasswordOpenNow; });
+  };
+  const handledValidationErrorRef = useRef<SignInErrorState | null>(validationError);
+  useEffect(() => {
+    if (validationError === null) {
+      handledValidationErrorRef.current = null;
+      return;
+    }
+    if (handledValidationErrorRef.current === validationError) return;
+    handledValidationErrorRef.current = validationError;
+    otherWaysOpenNow = true;
+    setOtherWaysOpenState(true);
+    if (validationError.kind === 'login') {
+      showPasswordOpenNow = true;
+      setShowPasswordState(true);
+    }
+  }, [validationError]);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   // The owner's own password, asked for when the daemon says this is the first sign-in with the generated one.
@@ -119,7 +181,11 @@ export function SignedOutGate({ pairingError, relayPairingError }: SignedOutGate
   const [relayCode, setRelayCode] = useState('');
   const [relayPasteError, setRelayPasteError] = useState<unknown>(null);
   const [relayStored, setRelayStoredState] = useState(() => relayReadyNow);
-  const setRelayStored = (ready: boolean) => { relayReadyNow = ready; setRelayStoredState(ready); };
+  const setRelayStored = (ready: boolean) => {
+    relayReadyNow = ready;
+    relayReadyForPairingKey = ready ? getStoredRelayPairingKey() : null;
+    setRelayStoredState(ready);
+  };
   const [relayOffer, setRelayOffer] = useState<RelayPairingPayload | null>(null);
   const [scanOpen, setScanOpen] = useState(false);
   const [scanNotice, setScanNotice] = useState<string | null>(null);
@@ -130,9 +196,14 @@ export function SignedOutGate({ pairingError, relayPairingError }: SignedOutGate
   // state here instead would have forced the scanner to stage its token in the
   // visible input first, which would both render the secret and race the submit.
   const tokenMutation = useMutation({
-    mutationFn: (value: string) => validateSignIn(() => setExplicitAuthToken(value.trim())),
+    mutationFn: (value: string) => validateSignIn('token', () => setExplicitAuthToken(value.trim())),
     onSuccess: async () => {
+      clearSignedOutGateTransientState();
       setToken('');
+      setOtherWaysOpen(false);
+      setShowPassword(false);
+      setShowRelayPaste(false);
+      setRelayStored(false);
       // Revalidate everything, auth/boot/health flip to signed-in and the shell reveals.
       await queryClient.cancelQueries();
       await queryClient.invalidateQueries();
@@ -143,17 +214,28 @@ export function SignedOutGate({ pairingError, relayPairingError }: SignedOutGate
 
   const loginMutation = useMutation({
     mutationFn: (credentials: { username: string; password: string; newPassword?: string }) =>
-      validateSignIn(() => login(credentials.username, credentials.password, credentials.newPassword)),
+      validateSignIn('login', () => login(credentials.username, credentials.password, credentials.newPassword)),
     onSuccess: async () => {
+      clearSignedOutGateTransientState();
+      setToken('');
+      setOtherWaysOpen(false);
+      setShowPassword(false);
+      setShowRelayPaste(false);
+      setRelayStored(false);
       setPassword('');
       setNewPassword('');
-      typedToken = '';
       await queryClient.cancelQueries();
       await queryClient.invalidateQueries();
     },
+    // A refused password scan or paste reports under the password form: open both the section and form that hold it.
+    onError: () => {
+      setOtherWaysOpen(true);
+      setShowPassword(true);
+    },
   });
 
-  const tokenError = tokenMutation.error ?? (!loginMutation.error ? validationError : null);
+  const tokenError = tokenMutation.error ?? (validationError?.kind === 'token' ? validationError.error : null);
+  const loginError = loginMutation.error ?? (validationError?.kind === 'login' ? validationError.error : null);
 
   // What `goodvibes pair` prints is a link carrying the code (and a scanned QR's JSON is
   // pasteable too): read it as a scan first, so the link's code, its daemon address, a
@@ -192,7 +274,7 @@ export function SignedOutGate({ pairingError, relayPairingError }: SignedOutGate
   }
 
   // The first sign-in with the generated first-run password: it signs in only by setting the owner's own password.
-  const settingOwnPassword = isFirstSignInPasswordNeeded(loginMutation.error) || newPassword !== '';
+  const settingOwnPassword = isFirstSignInPasswordNeeded(loginError) || newPassword !== '';
 
   function submitLogin(event: SyntheticEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -212,7 +294,13 @@ export function SignedOutGate({ pairingError, relayPairingError }: SignedOutGate
 
   function confirmRelayOffer() {
     if (relayOffer === null) return;
-    storeRelayPairing(relayOffer);
+    clearSignInError();
+    relayConfirming = true;
+    try {
+      storeRelayPairing(relayOffer);
+    } finally {
+      relayConfirming = false;
+    }
     setRelayOffer(null);
     setRelayStored(true);
   }
@@ -227,11 +315,19 @@ export function SignedOutGate({ pairingError, relayPairingError }: SignedOutGate
     setScanNotice(from === 'scan' ? describeScannedPairing(scanned) : null);
     scannedElsewhere = null;
     // A sign-in for another daemon is never submitted here: it is offered for that daemon instead.
-    if (scanned.kind !== 'relay' && scanned.url && isDifferentOrigin(scanned.url, GOODVIBES_BASE_URL)) {
-      const origin = new URL(scanned.url).origin;
-      scannedElsewhere = { origin, token: scanned.kind === 'token' ? scanned.token : null };
-      setScanOriginNote(origin);
-      return;
+    if (scanned.kind !== 'relay' && scanned.url) {
+      const safeUrl = safeHttpUrl(scanned.url);
+      if (!safeUrl) {
+        setScanNotice('That code carried an invalid daemon address and was not used');
+        setScanOriginNote(null);
+        return;
+      }
+      if (isDifferentOrigin(safeUrl, GOODVIBES_BASE_URL)) {
+        const origin = new URL(safeUrl).origin;
+        scannedElsewhere = { origin, token: scanned.kind === 'token' ? scanned.token : null };
+        setScanOriginNote(origin);
+        return;
+      }
     }
     setScanOriginNote(null);
     switch (scanned.kind) {
@@ -244,7 +340,8 @@ export function SignedOutGate({ pairingError, relayPairingError }: SignedOutGate
       case 'relay':
         storeScannedRelay(scanned.relayCode);
         // A relay pairing is transport-only, so the sign-in step still has to
-        // happen; opening the relay section points at what is left to do.
+        // happen; opening the section and relay form points at what is left to do.
+        setOtherWaysOpen(true);
         setShowRelayPaste(true);
         break;
     }
@@ -306,8 +403,11 @@ export function SignedOutGate({ pairingError, relayPairingError }: SignedOutGate
                 const held = scannedElsewhere;
                 if (!held) return;
                 scannedElsewhere = null;
+                const safeOrigin = safeHttpUrl(held.origin);
+                if (!safeOrigin) return;
+                const origin = new URL(safeOrigin).origin;
                 // The code rides in the fragment, which no server receives; a password is typed again there.
-                window.location.assign(held.token ? `${held.origin}/#pair=${encodeURIComponent(held.token)}` : `${held.origin}/`);
+                window.location.assign(held.token ? `${origin}/#pair=${encodeURIComponent(held.token)}` : `${origin}/`);
               }}
             >
               Open the daemon at {scanOriginNote}
@@ -440,11 +540,11 @@ export function SignedOutGate({ pairingError, relayPairingError }: SignedOutGate
                   <Button type="submit" disabled={loginMutation.isPending || !username || !password || (settingOwnPassword && newPassword.length < 8)}>
                     {loginMutation.isPending ? 'Signing in…' : settingOwnPassword ? 'Set my password and sign in' : 'Sign in with password'}
                   </Button>
-                  {loginMutation.error && (
+                  {loginError != null && (
                     <div className="banner warning" role="alert">
-                      {isFirstSignInPasswordNeeded(loginMutation.error)
+                      {isFirstSignInPasswordNeeded(loginError)
                         ? 'This is the first sign-in with the first-run password: choose a password of your own above to finish it.'
-                        : formatError(loginMutation.error)}
+                        : formatError(loginError)}
                     </div>
                   )}
                 </form>

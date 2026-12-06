@@ -12,6 +12,7 @@ import type {
   ProviderMessage,
 } from './interface.js';
 import { openAIResponsesReasoningBlocks } from './reasoning-blocks.js';
+import { cancelResponseBody, readBoundedResponseText } from '../utils/bounded-response.js';
 
 export type ResponsesInputItem =
   | { role: 'user'; content: Array<{ type: 'input_text'; text: string } | { type: 'input_image'; image_url: string; detail: 'auto' }> }
@@ -92,7 +93,7 @@ export function createResponsesClient(
 }
 
 export function deriveNativeChatUrl(baseURL: string): string {
-  const trimmed = baseURL.replace(/\/+$/, '');
+  const trimmed = baseURL.replace(/(?<!\/)\/+$/, '');
   const origin = trimmed.endsWith('/v1') ? trimmed.slice(0, -3) : trimmed;
   return `${origin}/api/v1/chat`;
 }
@@ -211,24 +212,33 @@ export function extractNativeMessageText(output: NativeChatOutputItem[] | undefi
     .join('');
 }
 
+export const DEFAULT_MAX_LM_STUDIO_SSE_CHARS = 16 * 1024 * 1024;
+
 export async function consumeSSE(
   body: ReadableStream<Uint8Array>,
   onEvent: (eventType: string, payload: Record<string, unknown>) => void,
+  maxBufferChars: number = DEFAULT_MAX_LM_STUDIO_SSE_CHARS,
 ): Promise<void> {
+  if (!Number.isSafeInteger(maxBufferChars) || maxBufferChars <= 0) {
+    throw new RangeError('LM Studio SSE maxBufferChars must be a positive safe integer');
+  }
   const decoder = new TextDecoder();
   let buffer = '';
   let currentEvent = '';
   let currentData: string[] = [];
+  let currentDataChars = 0;
 
   const flush = (): void => {
     if (!currentEvent || currentData.length === 0) {
       currentEvent = '';
       currentData = [];
+      currentDataChars = 0;
       return;
     }
     const rawPayload = currentData.join('\n').trim();
     currentEvent = currentEvent.trim();
     currentData = [];
+    currentDataChars = 0;
     if (!rawPayload || rawPayload === '[DONE]') {
       currentEvent = '';
       return;
@@ -237,6 +247,28 @@ export async function consumeSSE(
     const eventType = currentEvent;
     currentEvent = '';
     onEvent(eventType, payload);
+  };
+
+  const processLine = (line: string): void => {
+    if (line.length > maxBufferChars) {
+      throw new Error(`LM Studio SSE line exceeded ${maxBufferChars} characters`);
+    }
+    if (!line) {
+      flush();
+      return;
+    }
+    if (line.startsWith('event:')) {
+      currentEvent = line.slice('event:'.length).trim();
+      return;
+    }
+    if (line.startsWith('data:')) {
+      const value = line.slice('data:'.length).trim();
+      currentDataChars += value.length + (currentData.length > 0 ? 1 : 0);
+      if (currentDataChars > maxBufferChars) {
+        throw new Error(`LM Studio SSE event data exceeded ${maxBufferChars} characters`);
+      }
+      currentData.push(value);
+    }
   };
 
   const reader = body.getReader();
@@ -248,42 +280,29 @@ export async function consumeSSE(
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? '';
+      if (buffer.length > maxBufferChars) {
+        throw new Error(`LM Studio SSE line buffer exceeded ${maxBufferChars} characters`);
+      }
       for (const line of lines) {
-        if (!line) {
-          flush();
-          continue;
-        }
-        if (line.startsWith('event:')) {
-          currentEvent = line.slice('event:'.length).trim();
-          continue;
-        }
-        if (line.startsWith('data:')) {
-          currentData.push(line.slice('data:'.length).trim());
-        }
+        processLine(line);
       }
     }
 
     buffer += decoder.decode();
+    if (buffer.length > maxBufferChars) {
+      throw new Error(`LM Studio SSE line buffer exceeded ${maxBufferChars} characters`);
+    }
     if (buffer) {
       const lines = buffer.split(/\r?\n/);
       for (const line of lines) {
-        if (!line) {
-          flush();
-          continue;
-        }
-        if (line.startsWith('event:')) {
-          currentEvent = line.slice('event:'.length).trim();
-          continue;
-        }
-        if (line.startsWith('data:')) {
-          currentData.push(line.slice('data:'.length).trim());
-        }
+        processLine(line);
       }
     }
     flush();
   } finally {
     // A throwing handler or a malformed event releases the connection before the error propagates.
     await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
 }
 
@@ -294,7 +313,10 @@ export async function buildHttpError(
   operation: string,
   phase: string,
 ): Promise<ProviderError> {
-  const text = await response.text();
+  const text = await readBoundedResponseText(response, 64 * 1024, prefix).catch(async () => {
+    await cancelResponseBody(response);
+    return '';
+  });
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>;
     const error = toRecord(parsed['error']);

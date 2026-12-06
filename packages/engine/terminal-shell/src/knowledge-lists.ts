@@ -10,7 +10,7 @@
 import { defineList, type ListRow } from './command-actions/lists.js';
 import type { CommandActionContext } from './command-actions/types.js';
 import { runDaemonCapability, type DaemonCapabilityBinding } from './command-actions/capability-actions.js';
-import { stripDangerousAnsi } from './ansi-sanitize.js';
+import { stripAllAnsi } from './ansi-sanitize.js';
 
 let binding: DaemonCapabilityBinding<never> | undefined;
 
@@ -19,7 +19,7 @@ export function registerKnowledgeLists<Ctx>(next: DaemonCapabilityBinding<Ctx>):
   binding = next as unknown as DaemonCapabilityBinding<never>;
 }
 
-const text = (value: unknown): string => typeof value === 'string' ? stripDangerousAnsi(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ') : '';
+const text = (value: unknown): string => typeof value === 'string' ? stripAllAnsi(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ') : '';
 const record = (value: unknown): Readonly<Record<string, unknown>> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const entries = (value: unknown): ReadonlyArray<Readonly<Record<string, unknown>>> => Array.isArray(value) ? value.map(record) : [];
 

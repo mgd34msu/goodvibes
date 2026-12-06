@@ -23,7 +23,7 @@ export default defineConfig({
   globalSetup: './e2e/support/build.ts',
   // Every journey starts its own daemon in its own home, so journeys are independent and run in parallel.
   fullyParallel: true,
-  forbidOnly: !!process.env.CI,
+  forbidOnly: true,
   retries: 0,
   workers: 4,
   reporter: [['list'], ['html', { outputFolder: 'e2e/.artifacts/report', open: 'never' }]],

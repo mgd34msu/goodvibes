@@ -208,7 +208,7 @@ function auditSettings(homeDir: string): SettingsAudit {
       classification: classifySettingsKey(key, schemaKeys, defaultKeys),
     }));
   const missingSchemaKeys = [...schemaKeys]
-    .filter((key) => !(key in flatSettings))
+    .filter((key) => !Object.hasOwn(flatSettings, key))
     .sort((a, b) => a.localeCompare(b));
   const staleCandidates = keys
     .filter((entry) => entry.classification === 'unknown-stale-candidate')

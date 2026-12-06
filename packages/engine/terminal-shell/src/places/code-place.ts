@@ -124,7 +124,7 @@ function worktreeDetail(item: Item) {
   // The short facts first: a small window shows them before the long folder.
   return [
     { label: 'State', text: WORKTREE_WORDS[worktree.state] },
-    ...(worktree.kind ? [{ label: 'Made', text: MADE_BY[worktree.kind] ?? worktree.kind }] : []),
+    ...(worktree.kind ? [{ label: 'Made', text: Object.hasOwn(MADE_BY, worktree.kind) ? MADE_BY[worktree.kind]! : worktree.kind }] : []),
     ...(worktree.sessionId ? [{ label: 'Session', text: worktree.sessionId }] : []),
     ...(worktree.taskId ? [{ label: 'Task', text: worktree.taskId }] : []),
     ...(worktree.state !== 'main' && worktree.state !== 'gone' ? [{ label: 'Setup', text: worktree.setup ?? 'never run', ...(worktree.setup === 'failed' ? { tone: 'warning' as const } : {}) }] : []),

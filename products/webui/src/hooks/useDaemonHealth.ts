@@ -20,6 +20,7 @@ import {
   deriveAuthState,
   daemonCompatibilityFromStatus,
 } from '../lib/daemon-health';
+import { getClientLifetime, isRouteAndLifetimeCurrent } from '../lib/client-lifetime';
 import { getActiveRoute, probeConnection, setActiveRoute, subscribeActiveRoute } from '../lib/relay-connection';
 import { reviveEventStreams, useEventStreamState, type EventStreamStatus } from '../lib/event-stream';
 import { queryKeys } from '../lib/queries';
@@ -74,7 +75,7 @@ function statusOf(error: unknown): number | null {
 
 /** Whether a granted scope covers `required`, by the daemon's rule (`*`, exact, or `prefix:*`). */
 function scopeCovers(granted: string, required: string): boolean {
-  return granted === '*' || granted === required || (granted.endsWith(':*') && required.startsWith(granted.slice(0, -1)));
+  return granted === '*' || granted === required || (granted.length > 2 && granted.endsWith(':*') && required.startsWith(granted.slice(0, -1)));
 }
 
 /**
@@ -110,7 +111,7 @@ function workingFromGrant(snapshot: unknown): WorkingState {
  * - Tasks and the current model refresh from stream frames, and poll only while the
  *   stream is down. No interval runs while the tab is hidden; returning refreshes.
  */
-export function useDaemonHealth(): DaemonHealth {
+export function useDaemonHealth(routeReady = true, signedInEligible = true): DaemonHealth {
   // -- Route state ------------------------------------------------------------
   // Reactive view of the module-level active-route store (lib/relay-connection.ts),
   // the SAME store routedFetch reads for every actual request, so this never drifts
@@ -210,17 +211,6 @@ export function useDaemonHealth(): DaemonHealth {
     if (streamLive) setConnectionState('connected');
   }, [streamLive]);
 
-  // -- Tasks ----------------------------------------------------------------
-  // `tasks` frames revalidate this key; it polls only while the stream is down.
-  const tasksQuery = useQuery({
-    queryKey: queryKeys.tasks,
-    queryFn: () => platformClient.operator.tasks.list(),
-    refetchInterval: streamLive ? false : HEALTH_PROBE_INTERVAL_MS,
-    refetchIntervalInBackground: false,
-    retry: 0,
-    staleTime: HEALTH_PROBE_INTERVAL_MS / 2,
-  });
-
   // -- Signed-in and working axes ---------------------------------------------
   // Read from the app's own auth query (same key and options as App.tsx), never fetched
   // here: auth.current answers whether this credential is signed in and what it may read.
@@ -230,13 +220,42 @@ export function useDaemonHealth(): DaemonHealth {
     retry: false,
     enabled: false,
   });
-  const authStatus = auth.isError ? statusOf(auth.error) : null;
-  const signedIn: AuthState = auth.isSuccess
-    ? 'signed-in'
-    : auth.isError ? deriveAuthState({ ok: false, status: authStatus }) : 'unknown';
-  const working: WorkingState = auth.isSuccess
-    ? workingFromGrant(auth.data)
-    : authStatus === 401 ? 'blocked' : 'unknown';
+  const authStatus = routeReady && signedInEligible && auth.isError ? statusOf(auth.error) : null;
+  const signedIn: AuthState = !routeReady
+    ? 'unknown'
+    : !signedInEligible
+      ? 'signed-out'
+      : auth.isSuccess
+        ? 'signed-in'
+        : auth.isError ? deriveAuthState({ ok: false, status: authStatus }) : 'unknown';
+  const working: WorkingState = !routeReady
+    ? 'unknown'
+    : !signedInEligible
+      ? 'blocked'
+      : auth.isSuccess
+        ? workingFromGrant(auth.data)
+        : authStatus === 401 ? 'blocked' : 'unknown';
+  const authenticatedReady = routeReady && signedInEligible && signedIn === 'signed-in';
+
+  // -- Tasks ----------------------------------------------------------------
+  // `tasks` frames revalidate this key; it polls only while the stream is down.
+  const tasksQuery = useQuery({
+    queryKey: queryKeys.tasks,
+    queryFn: async () => {
+      const startLifetime = getClientLifetime();
+      const startRoute = getActiveRoute();
+      const result = await platformClient.operator.tasks.list();
+      if (!isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
+        throw new DOMException('Connection route changed', 'AbortError');
+      }
+      return result;
+    },
+    enabled: authenticatedReady,
+    refetchInterval: streamLive ? false : HEALTH_PROBE_INTERVAL_MS,
+    refetchIntervalInBackground: false,
+    retry: 0,
+    staleTime: HEALTH_PROBE_INTERVAL_MS / 2,
+  });
 
   // -- Daemon build against this UI's floor -----------------------------------
   // One /status read per connection, shared with Settings' status view through its
@@ -244,18 +263,35 @@ export function useDaemonHealth(): DaemonHealth {
   // of its verbs failing one at a time.
   const daemonStatus = useQuery({
     queryKey: queryKeys.status,
-    queryFn: () => platformClient.operator.control.status(),
-    enabled: connectionState === 'connected' && signedIn === 'signed-in',
+    queryFn: async () => {
+      const startLifetime = getClientLifetime();
+      const startRoute = getActiveRoute();
+      const result = await platformClient.operator.control.status();
+      if (!isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
+        throw new DOMException('Connection route changed', 'AbortError');
+      }
+      return result;
+    },
+    enabled: connectionState === 'connected' && authenticatedReady,
     staleTime: 5 * 60_000,
     retry: false,
   });
-  const daemonCompatibility = daemonStatus.isSuccess ? daemonCompatibilityFromStatus(daemonStatus.data) : null;
+  const daemonCompatibility = authenticatedReady && daemonStatus.isSuccess ? daemonCompatibilityFromStatus(daemonStatus.data) : null;
 
   // -- Current model --------------------------------------------------------
   // MODEL_CHANGED rides the `providers` domain, which revalidates this key.
   const modelQuery = useQuery({
     queryKey: ['daemon-health', 'model'] as const,
-    queryFn: () => platformClient.operator.models.current.get(),
+    queryFn: async () => {
+      const startLifetime = getClientLifetime();
+      const startRoute = getActiveRoute();
+      const result = await platformClient.operator.models.current.get();
+      if (!isRouteAndLifetimeCurrent(startLifetime, startRoute)) {
+        throw new DOMException('Connection route changed', 'AbortError');
+      }
+      return result;
+    },
+    enabled: authenticatedReady,
     refetchInterval: streamLive ? false : 60_000,
     refetchIntervalInBackground: false,
     retry: 0,
@@ -263,11 +299,11 @@ export function useDaemonHealth(): DaemonHealth {
   });
 
   // -- Derive counts --------------------------------------------------------
-  const { activeTurns, queuedTasks } = tasksQuery.isSuccess
+  const { activeTurns, queuedTasks } = authenticatedReady && tasksQuery.isSuccess
     ? taskCountsFromList(tasksQuery.data)
     : { activeTurns: DAEMON_HEALTH_DEFAULTS.activeTurns, queuedTasks: DAEMON_HEALTH_DEFAULTS.queuedTasks };
 
-  const modelName = modelQuery.isSuccess ? modelNameFromCurrent(modelQuery.data) : null;
+  const modelName = authenticatedReady && modelQuery.isSuccess ? modelNameFromCurrent(modelQuery.data) : null;
 
   return {
     connection: connectionState,

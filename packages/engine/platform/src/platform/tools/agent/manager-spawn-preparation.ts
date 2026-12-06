@@ -16,6 +16,7 @@ import {
   type ContractOwnerBinding,
   type ContractUnitBinding,
 } from './contract-binding.js';
+import type { ProcessOrigin } from '../../runtime/fleet/types.js';
 import type { AgentRecord } from './record.js';
 import type { AgentInput } from './schema.js';
 
@@ -196,6 +197,7 @@ export interface BuildSpawnedAgentRecordParams {
   readonly startsContract: boolean;
   readonly contractSessionId: (contractId: string) => string | undefined;
   readonly contractSpendingSource: (contractId: string) => string | undefined;
+  readonly clientOrigin?: ProcessOrigin | undefined;
 }
 
 export function buildSpawnedAgentRecord(params: BuildSpawnedAgentRecordParams): AgentRecord {
@@ -214,6 +216,7 @@ export function buildSpawnedAgentRecord(params: BuildSpawnedAgentRecordParams): 
     startsContract,
     contractSessionId,
     contractSpendingSource,
+    clientOrigin: ambientClientOrigin,
   } = params;
   const executionProtocol = input.executionProtocol ?? 'gather-plan-apply';
   const reviewMode = input.reviewMode ?? (input.outsideContract && !binding ? 'none' : 'contract');
@@ -231,6 +234,7 @@ export function buildSpawnedAgentRecord(params: BuildSpawnedAgentRecordParams): 
   const spendingSource = input.spendingSource ?? parentRecord?.spendingSource
     ?? (binding ? contractSpendingSource(binding.contractId) : undefined)
     ?? (ownerBinding || startsContract ? `work "${spendingName(task)}"` : undefined);
+  const clientOrigin = ownerBinding?.clientOrigin ?? binding?.clientOrigin ?? parentRecord?.clientOrigin ?? ambientClientOrigin;
 
   const record: AgentRecord = {
     ...(decisionModelPolicyState().operation === 'no-decision-model' ? { decisionPolicy: decisionModelPolicyState() } : {}),
@@ -280,6 +284,7 @@ export function buildSpawnedAgentRecord(params: BuildSpawnedAgentRecordParams): 
     ...(input.parentAgentId ? { parentAgentId: input.parentAgentId } : {}),
     ...(parentNodeId ? { parentNodeId } : {}),
     ...(sessionId ? { sessionId } : {}),
+    ...(clientOrigin ? { clientOrigin } : {}),
     ...(spendingSource ? { spendingSource } : {}),
     ...(binding ? { contractId: binding.contractId, contractRole: 'unit' as const, contractUnitId: binding.contractUnitId } : {}),
     ...(ownerBinding ? { contractId: ownerBinding.contractId, contractRole: 'owner' as const } : {}),

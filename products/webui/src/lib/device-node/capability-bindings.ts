@@ -24,6 +24,7 @@ import {
   isDeviceCapabilityId,
   type DeviceCapabilityId,
 } from '@goodvibes/engine/platform/browser/device-capabilities';
+import { safeHttpUrl } from '../safe-url';
 
 /** How long a browser may take to start a captured stream playing and paint its first frame. */
 const FRAME_DEADLINE_MS = 10_000;
@@ -302,16 +303,16 @@ export async function runWebNodeCapability(
         return { ok: true, data: { shown: true } };
       }
       case 'device.command.open_url': {
-        const url = readString(input, 'url');
-        if (!/^https?:\/\//i.test(url)) return { ok: false, error: 'Only http and https links are opened.' };
+        const safeUrl = safeHttpUrl(input['url']);
+        if (!safeUrl) return { ok: false, error: 'Only http and https links are opened.' };
         if (!bindings.canOpenWindow) return { ok: false, error: 'This browser could not open a new window.' };
         // Opened without 'noopener' only so the handle can be read: with it the browser
         // always returns null, and a blocked popup (no recent tap on this page) would be
         // reported as opened. The opener link is cut as soon as the handle exists.
-        const opened = window.open(url, '_blank');
+        const opened = window.open(safeUrl, '_blank');
         if (!opened) return { ok: false, error: 'The browser blocked opening the link; it allows a new window only right after a tap on this page.' };
         opened.opener = null;
-        return { ok: true, data: { opened: url } };
+        return { ok: true, data: { opened: safeUrl } };
       }
       case 'device.command.vibrate': {
         if (!bindings.canVibrate) return { ok: false, error: 'This device does not offer vibration.' };

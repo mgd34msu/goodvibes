@@ -2,7 +2,7 @@
 
 Public GoodVibes realtime transport package for event-domain connectors over SSE and WebSocket.
 
-Most applications should install `@goodvibes/engine` and import `@goodvibes/engine/platform/transport-realtime`. These modules are subpath exports of the engine package.
+Most workspace applications depend on `"@goodvibes/engine": "workspace:*"` from a release-tag checkout (npm publishing is opt-in via `PUBLISH_NPM=true`) and import `@goodvibes/engine/platform/transport-realtime`. These modules are subpath exports of the engine package.
 
 Consumer import:
 

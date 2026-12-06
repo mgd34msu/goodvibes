@@ -7,6 +7,7 @@ import { emitAgentProgress, emitAgentRunning } from '../../runtime/emitters/inde
 import type { RuntimeEventBus } from '../../runtime/events/index.js';
 import type { ContractInputAuthority } from '../../contract/input-authority.js';
 import type { AgentRecord } from './record.js';
+import type { ProcessOrigin } from '../../runtime/fleet/types.js';
 import type { AutonomousToolSource } from '../../permissions/autonomous.js';
 import type { JudgmentPort } from '@goodvibes/judgment';
 
@@ -79,6 +80,8 @@ export interface ContractUnitBinding {
   readonly contractUnitId: string;
   /** The route selector's reason for the unit's model, copied to AgentRecord.routeReason. */
   readonly routeReason?: string | undefined;
+  /** Originating client provenance propagated from the owning contract. */
+  readonly clientOrigin?: ProcessOrigin | undefined;
 }
 
 /**
@@ -95,6 +98,8 @@ export interface ContractOwnerBinding {
   readonly settled?: Promise<void> | undefined;
   /** The owner's first progress line, for operator surfaces. */
   readonly progress: string;
+  /** Originating client provenance propagated from the contract start. */
+  readonly clientOrigin?: ProcessOrigin | undefined;
 }
 
 /** Which of the two bindings a spawn carries, if any. */

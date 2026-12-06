@@ -48,6 +48,55 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+const XML_TAG_NAME_RE = /^(?:([A-Za-z0-9_.-]+):)?([A-Za-z0-9_.-]+)$/;
+
+function isAsciiWhitespace(ch: string | undefined): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n';
+}
+
+/**
+ * Parse a single `<...>` opening/self-closing tag slice (contents between `<` and `>`).
+ * Returns null for closing tags, comments, declarations, processing instructions, or invalid names.
+ */
+function parseOpenTagHeader(inside: string): { readonly fullTagName: string; readonly localName: string; readonly selfClosing: boolean } | null {
+  if (inside.length === 0) return null;
+  const first = inside[0];
+  if (first === '/' || first === '!' || first === '?') return null;
+  const selfClosing = inside.endsWith('/');
+  const trimmedEnd = selfClosing ? inside.length - 1 : inside.length;
+  let nameEnd = 0;
+  while (nameEnd < trimmedEnd && !isAsciiWhitespace(inside[nameEnd])) {
+    nameEnd += 1;
+  }
+  const fullTagName = inside.slice(0, nameEnd);
+  const parsed = XML_TAG_NAME_RE.exec(fullTagName);
+  if (!parsed || !parsed[2]) return null;
+  return { fullTagName, localName: parsed[2], selfClosing };
+}
+
+function findClosingTag(xml: string, fullTagName: string, fromIndex: number): { readonly start: number; readonly end: number } | null {
+  let search = fromIndex;
+  let closeGt = -1;
+  while (search < xml.length) {
+    const closeIdx = xml.indexOf('</', search);
+    if (closeIdx === -1) return null;
+    if (closeGt <= closeIdx + 1) {
+      closeGt = xml.indexOf('>', closeIdx + 2);
+      if (closeGt === -1) return null;
+    }
+    const nextLt = xml.indexOf('<', closeIdx + 2);
+    if (nextLt !== -1 && nextLt < closeGt) {
+      search = nextLt;
+      continue;
+    }
+    if (xml.slice(closeIdx + 2, closeGt).trim() === fullTagName) {
+      return { start: closeIdx, end: closeGt + 1 };
+    }
+    search = closeGt + 1;
+  }
+  return null;
+}
+
 /**
  * Finds every element with the given local name (any or no namespace
  * prefix) at any depth within `xml`, returning its inner content. Malformed
@@ -56,31 +105,57 @@ function escapeRegExp(value: string): string {
  */
 function extractAllElements(xml: string, localName: string): ExtractedElement[] {
   const results: ExtractedElement[] = [];
-  const namePattern = escapeRegExp(localName);
-  const openRe = new RegExp(`<((?:[A-Za-z0-9_.-]+:)?${namePattern})(?:\\s[^>]*)?(/?)>`, 'g');
-  let match: RegExpExecArray | null;
-  while ((match = openRe.exec(xml)) !== null) {
-    const fullTagName = match[1] ?? '';
-    const selfClosing = match[2] === '/';
-    const startIndex = match.index;
-    const openEnd = openRe.lastIndex;
-    if (selfClosing) {
-      results.push({ tagName: fullTagName, inner: '', startIndex, endIndex: openEnd });
+  let cursor = 0;
+  let gtIdx = -1;
+  while (cursor < xml.length) {
+    const openIdx = xml.indexOf('<', cursor);
+    if (openIdx === -1) break;
+    if (xml.startsWith('<!--', openIdx)) {
+      const end = xml.indexOf('-->', openIdx + 4);
+      if (end === -1) break;
+      cursor = end + 3;
       continue;
     }
-    const closeRe = new RegExp(`</\\s*${escapeRegExp(fullTagName)}\\s*>`);
-    const rest = xml.slice(openEnd);
-    const closeMatch = closeRe.exec(rest);
-    if (!closeMatch) {
+    if (xml.startsWith('<?', openIdx)) {
+      const end = xml.indexOf('?>', openIdx + 2);
+      if (end === -1) break;
+      cursor = end + 2;
+      continue;
+    }
+    if (gtIdx <= openIdx) {
+      gtIdx = xml.indexOf('>', openIdx + 1);
+      if (gtIdx === -1) break;
+    }
+    const nextLt = xml.indexOf('<', openIdx + 1);
+    if (nextLt !== -1 && nextLt < gtIdx) {
+      cursor = nextLt;
+      continue;
+    }
+    const openEnd = gtIdx + 1;
+    const header = parseOpenTagHeader(xml.slice(openIdx + 1, gtIdx));
+    if (!header || header.localName !== localName) {
+      cursor = openEnd;
+      continue;
+    }
+    if (header.selfClosing) {
+      results.push({ tagName: header.fullTagName, inner: '', startIndex: openIdx, endIndex: openEnd });
+      cursor = openEnd;
+      continue;
+    }
+    const close = findClosingTag(xml, header.fullTagName, openEnd);
+    if (!close) {
       // Malformed: no matching close tag. Treat the remainder as inner
       // content and stop scanning, nothing useful lies past broken markup.
-      results.push({ tagName: fullTagName, inner: rest, startIndex, endIndex: xml.length });
+      results.push({ tagName: header.fullTagName, inner: xml.slice(openEnd), startIndex: openIdx, endIndex: xml.length });
       break;
     }
-    const inner = rest.slice(0, closeMatch.index);
-    const endIndex = openEnd + closeMatch.index + closeMatch[0].length;
-    results.push({ tagName: fullTagName, inner, startIndex, endIndex });
-    openRe.lastIndex = endIndex;
+    results.push({
+      tagName: header.fullTagName,
+      inner: xml.slice(openEnd, close.start),
+      startIndex: openIdx,
+      endIndex: close.end,
+    });
+    cursor = close.end;
   }
   return results;
 }
@@ -92,10 +167,35 @@ function extractElement(xml: string, localName: string): ExtractedElement | null
 /** Local names of every direct-or-nested opening/self-closing tag found in `xml`. */
 function extractChildLocalNames(xml: string): string[] {
   const names: string[] = [];
-  const re = /<(?:[A-Za-z0-9_.-]+:)?([A-Za-z0-9_.-]+)(?:\s[^>]*)?\/?>/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(xml)) !== null) {
-    if (match[1]) names.push(match[1]);
+  let cursor = 0;
+  let gtIdx = -1;
+  while (cursor < xml.length) {
+    const openIdx = xml.indexOf('<', cursor);
+    if (openIdx === -1) break;
+    if (xml.startsWith('<!--', openIdx)) {
+      const end = xml.indexOf('-->', openIdx + 4);
+      if (end === -1) break;
+      cursor = end + 3;
+      continue;
+    }
+    if (xml.startsWith('<?', openIdx)) {
+      const end = xml.indexOf('?>', openIdx + 2);
+      if (end === -1) break;
+      cursor = end + 2;
+      continue;
+    }
+    if (gtIdx <= openIdx) {
+      gtIdx = xml.indexOf('>', openIdx + 1);
+      if (gtIdx === -1) break;
+    }
+    const nextLt = xml.indexOf('<', openIdx + 1);
+    if (nextLt !== -1 && nextLt < gtIdx) {
+      cursor = nextLt;
+      continue;
+    }
+    const header = parseOpenTagHeader(xml.slice(openIdx + 1, gtIdx));
+    if (header) names.push(header.localName);
+    cursor = gtIdx + 1;
   }
   return names;
 }
@@ -105,15 +205,23 @@ function codePointOrReplacement(codePoint: number): string {
   return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : '\uFFFD';
 }
 
+const XML_ENTITIES: Readonly<Record<string, string>> = {
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&apos;': "'",
+  '&amp;': '&',
+};
+
 function decodeXmlEntities(value: string): string {
-  return value
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_match, digits: string) => codePointOrReplacement(parseInt(digits, 10)))
-    .replace(/&#x([0-9a-fA-F]+);/g, (_match, hex: string) => codePointOrReplacement(parseInt(hex, 16)))
-    .replace(/&amp;/g, '&');
+  return value.replace(
+    /&(?:lt|gt|quot|apos|amp|#(\d+)|#x([0-9a-fA-F]+));/g,
+    (entity, digits: string | undefined, hex: string | undefined) => {
+      if (digits !== undefined) return codePointOrReplacement(parseInt(digits, 10));
+      if (hex !== undefined) return codePointOrReplacement(parseInt(hex, 16));
+      return XML_ENTITIES[entity] ?? entity;
+    },
+  );
 }
 
 function isOkStatus(statusText: string): boolean {
@@ -196,13 +304,40 @@ export function parseMultistatus(xml: string): DavMultistatusEntry[] {
  */
 export function isMultistatusDocument(xml: string): boolean {
   if (typeof xml !== 'string') return false;
-  const body = xml
-    .replace(/^﻿/, '')
-    .replace(/<\?[\s\S]*?\?>/g, '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<!DOCTYPE[^>]*>/gi, '')
-    .trimStart();
-  const root = /^<(?:([A-Za-z0-9_.-]+):)?multistatus(\s[^>]*?)?\/?>/.exec(body);
+  let cursor = xml.startsWith('\uFEFF') ? 1 : 0;
+  while (cursor < xml.length) {
+    while (
+      cursor < xml.length
+      && (xml[cursor] === ' ' || xml[cursor] === '\t' || xml[cursor] === '\r' || xml[cursor] === '\n')
+    ) {
+      cursor += 1;
+    }
+    if (cursor >= xml.length) return false;
+    if (xml.startsWith('<?', cursor)) {
+      const end = xml.indexOf('?>', cursor + 2);
+      if (end === -1) return false;
+      cursor = end + 2;
+      continue;
+    }
+    if (xml.startsWith('<!--', cursor)) {
+      const end = xml.indexOf('-->', cursor + 4);
+      if (end === -1) return false;
+      cursor = end + 3;
+      continue;
+    }
+    if (xml.slice(cursor, cursor + 9).toUpperCase() === '<!DOCTYPE') {
+      const end = xml.indexOf('>', cursor + 9);
+      if (end === -1) return false;
+      cursor = end + 1;
+      continue;
+    }
+    break;
+  }
+  if (cursor >= xml.length || xml[cursor] !== '<') return false;
+  const gtIdx = xml.indexOf('>', cursor + 1);
+  if (gtIdx === -1) return false;
+  const openTag = xml.slice(cursor, gtIdx + 1);
+  const root = /^<(?:([A-Za-z0-9_.-]+):)?multistatus(\s[^>]*)?\/?>$/.exec(openTag);
   if (!root) return false;
   const declaration = root[1] === undefined ? 'xmlns' : `xmlns:${root[1]}`;
   return new RegExp(`\\s${escapeRegExp(declaration)}\\s*=\\s*(["'])DAV:\\1`).test(root[2] ?? '');

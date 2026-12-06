@@ -33,7 +33,13 @@ export function readOptionValues(args: readonly string[], name: string): string[
 export function hasCommandFlag(args: readonly string[], name: string): boolean {
   return args.some((arg) => splitCommandOption(arg).name === name);
 }
-export function commandValues(args: readonly string[]): string[] {
+export function commandValues(
+  args: readonly string[],
+  options?: {
+    readonly booleanFlags?: ReadonlySet<string> | undefined;
+    readonly valuedFlags?: ReadonlySet<string> | undefined;
+  },
+): string[] {
   const values: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const token = args[index]!;
@@ -41,7 +47,12 @@ export function commandValues(args: readonly string[]): string[] {
       values.push(token);
       continue;
     }
-    if (!token.includes('=') && args[index + 1] && !args[index + 1]!.startsWith('--')) index += 1;
+    if (token.includes('=')) continue;
+    const next = args[index + 1];
+    if (!next || next.startsWith('--')) continue;
+    if (options?.booleanFlags?.has(token)) continue;
+    if (options?.valuedFlags !== undefined && !options.valuedFlags.has(token)) continue;
+    index += 1;
   }
   return values;
 }

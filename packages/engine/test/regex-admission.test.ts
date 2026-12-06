@@ -84,8 +84,31 @@ describe('isolated regex worker lifecycle and concurrency', () => {
 
     await using shared = createSharedRegexTester({ operation: 'catastrophic-shared', timeoutMs: 120 });
     await expect(shared.test('^(a+)+$', catastrophicInput)).rejects.toBeInstanceOf(RegexAdmissionError);
-    // Shared tester starts a fresh worker after terminating the wedged one.
-    expect(await shared.test('^ok$', 'ok')).toBe(true);
+
+    // Separate recovery check with a one-shot wedged worker and generous timeout so cold Bun Worker respawn never races 120ms under CI load.
+    const RealWorker = globalThis.Worker;
+    const wedgedUrl = URL.createObjectURL(new Blob(['onmessage = () => {};'], { type: 'text/javascript' }));
+    let wedgedOnce = false;
+    class OneShotWedgedWorker extends RealWorker {
+      constructor(scriptURL: string | URL, options?: WorkerOptions) {
+        if (!wedgedOnce) {
+          wedgedOnce = true;
+          super(wedgedUrl, options);
+        } else {
+          super(scriptURL, options);
+        }
+      }
+    }
+    globalThis.Worker = OneShotWedgedWorker as typeof Worker;
+    try {
+      await using recovery = createSharedRegexTester({ operation: 'catastrophic-shared-recovery', timeoutMs: 1_000 });
+      await expect(recovery.test('^wedged$', 'wedged')).rejects.toBeInstanceOf(RegexAdmissionError);
+      // Shared tester starts a fresh healthy worker after terminating the wedged one.
+      expect(await recovery.test('^ok$', 'ok')).toBe(true);
+    } finally {
+      globalThis.Worker = RealWorker;
+      URL.revokeObjectURL(wedgedUrl);
+    }
   });
 
   test('ten concurrent admitRegex instances resolve cleanly in parallel', async () => {

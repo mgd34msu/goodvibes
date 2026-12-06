@@ -1,4 +1,5 @@
 import { type Line, type Cell, createStyledCell } from '@goodvibes/engine/platform/platform/types';
+import { stripAllAnsi } from '@goodvibes/engine/terminal-shell/ansi-sanitize';
 import { UIFactory } from './ui-factory.ts';
 import { expandTabs, getDisplayWidth } from '../utils/terminal-width.ts';
 import { activeTokens } from './theme.ts';
@@ -96,13 +97,14 @@ export function renderDiffView(diffText: string, width: number, filename?: strin
  * measured width.
  */
 function wrapToWidth(text: string, room: number): string[] {
-  const clean = expandTabs(text).replace(/[\u0000-\u001f\u007f]/g, '');
+  const clean = stripAllAnsi(expandTabs(text)).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '');
   if (room <= 0) return [''];
   const pieces: string[] = [];
   let piece = '';
   let used = 0;
   for (const ch of clean) {
-    const cw = Math.max(1, getDisplayWidth(ch));
+    const cw = getDisplayWidth(ch);
+    if (cw <= 0) continue;
     if (used + cw > room && piece !== '') {
       pieces.push(piece);
       piece = '';
@@ -119,7 +121,8 @@ function wrapToWidth(text: string, room: number): string[] {
 function drawText(line: Line, x: number, end: number, text: string, style: { fg: string; bg: string; bold?: boolean }): void {
   let cx = x;
   for (const ch of text) {
-    const cw = Math.max(1, getDisplayWidth(ch));
+    const cw = getDisplayWidth(ch);
+    if (cw <= 0) continue;
     if (cx + cw > end) break;
     line[cx] = createStyledCell(ch, style);
     if (cw === 2) line[cx + 1] = { ...line[cx]!, char: '' };

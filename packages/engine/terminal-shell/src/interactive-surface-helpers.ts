@@ -31,6 +31,7 @@ import {
   type HardwareCursorPosition,
 } from './renderer/inline-renderer.js';
 import { safeTerminalLink } from './ansi-sanitize.js';
+import { sanitizeCellChar } from './renderer/cell-sanitize.js';
 import { downsampleColor, probeTermCaps, type TermColorCaps } from './term-caps.js';
 import { allowTerminalWrite } from './terminal-write.js';
 
@@ -208,15 +209,6 @@ export function createBugDiagnosticsCollector(deps: {
       ...(note ? { extraNotes: note } : {}),
     };
   };
-}
-
-const CELL_CTRL_WHITESPACE_RE = /[\t\n\r]/g;
-const CELL_CTRL_STRIP_RE = /[\x00-\x1f\x7f-\x9f]/g;
-
-/** Sanitize a single grid cell's character payload so it cannot smuggle terminal escapes, newlines, or cursor markers. */
-function sanitizeCellChar(char: string): string {
-  const raw = char || ' ';
-  return raw.replace(CELL_CTRL_WHITESPACE_RE, ' ').replace(CELL_CTRL_STRIP_RE, '');
 }
 
 /**

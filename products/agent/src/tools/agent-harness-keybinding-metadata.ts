@@ -128,7 +128,7 @@ const KEY_NAME_ALIASES: Readonly<Record<string, string>> = { esc: 'escape', retu
 /** The shell matches keys by lowercase logical name, so a combo stored as "G" or "Esc" would never fire. */
 function normalizeKeyName(key: string): string {
   const lower = key.trim().toLowerCase();
-  return KEY_NAME_ALIASES[lower] ?? lower;
+  return Object.hasOwn(KEY_NAME_ALIASES, lower) ? KEY_NAME_ALIASES[lower]! : lower;
 }
 
 function parseComboLabel(value: string): KeyCombo | null {

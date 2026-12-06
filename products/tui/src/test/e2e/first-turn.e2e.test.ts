@@ -92,4 +92,31 @@ describe('first turn', () => {
       expect(typeof result.stopReason).toBe('string');
     } finally { if (child.exitCode === null) child.kill('SIGKILL'); await child.exited; }
   });
+
+  test('headless run --output stream-json emits versioned NDJSON frames and missing prompt exits 2', async () => {
+    const home = ownedHome!;
+    const streamChild = Bun.spawn([resolveBinary(), 'run', '--output', 'stream-json', PROMPT], {
+      cwd: home.workspace, env: isolatedEnv(home, host!.env), stdout: 'pipe', stderr: 'pipe',
+    });
+    try {
+      const [stdout, stderr, exitCode] = await Promise.all([new Response(streamChild.stdout).text(), new Response(streamChild.stderr).text(), streamChild.exited]);
+      expect({ exitCode, stderr: exitCode ? stderr : '' }).toEqual({ exitCode: 0, stderr: '' });
+      const frames = stdout.trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(frames.length).toBeGreaterThanOrEqual(2);
+      for (const frame of frames) expect(frame['schemaVersion']).toBe(1);
+      expect(frames[0]?.['type']).toBe('SESSION');
+      const finalFrame = frames.at(-1);
+      expect(['TURN_RESULT', 'NATIVE_INTAKE_RESULT']).toContain(String(finalFrame?.['type']));
+      expect(finalFrame).toMatchObject({ ok: true, response: REPLY });
+    } finally { if (streamChild.exitCode === null) streamChild.kill('SIGKILL'); await streamChild.exited; }
+
+    const badUsage = Bun.spawn([resolveBinary(), 'run', '--output', 'json'], {
+      cwd: home.workspace, env: isolatedEnv(home, host!.env), stdout: 'pipe', stderr: 'pipe',
+    });
+    try {
+      const [stdout, exitCode] = await Promise.all([new Response(badUsage.stdout).text(), badUsage.exited]);
+      expect(exitCode).toBe(2);
+      expect(JSON.parse(stdout.trim())).toMatchObject({ ok: false, stopReason: 'invalid-input' });
+    } finally { if (badUsage.exitCode === null) badUsage.kill('SIGKILL'); await badUsage.exited; }
+  });
 });

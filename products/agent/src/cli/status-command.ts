@@ -1,4 +1,6 @@
 import { existsSync } from 'node:fs';
+import { cliCommandRefusal } from '@goodvibes/engine/terminal-shell/cli-output';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { readCliModelInUse, readCliProviderSignInFacts, readSavedCliModelInUse } from '@goodvibes/engine/terminal-shell/cli-status-facts';
 import {
   formatAgentSetupPreflight,
@@ -21,7 +23,7 @@ import { inspectCliExternalRuntime } from './external-runtime.ts';
 import { inspectConnectedHostMetrics } from './connected-host-metrics.ts';
 import { DAEMON_STATE_SURFACE_ROOT } from '@goodvibes/engine/platform/platform/daemon/lifecycle-marker';
 import { GOODVIBES_AGENT_SURFACE_ROOT } from '../config/surface.ts';
-import { writeExitingStdoutLine } from '../utils/fatal-boot-write.ts';
+import { writeExitingStdoutLine, writeFatalLine } from '../utils/fatal-boot-write.ts';
 import { readCheckpointRegistrationSetting } from '@goodvibes/engine/platform/platform/config/checkpoint-settings';
 import { resolveCheckpointEligibilitySync } from '../config/workspace-registration.ts';
 
@@ -100,6 +102,20 @@ export async function runOnboardingStatusCommand(runtime: StatusCommandRuntime):
 /** `status` and `doctor`: prints the report and returns the exit code. */
 export async function runStatusCommand(runtime: StatusCommandRuntime): Promise<number> {
   const { cli, configManager, workingDirectory, homeDirectory } = runtime;
+  const optionArgs = optionArgsOf(cli);
+  const literalArgs = cli.literalArgs ?? [];
+  if (cli.command === 'status' && (optionArgs.length > 0 || literalArgs.length > 0)) {
+    const refusal = cliCommandRefusal(cli, 'usage', `Usage: ${cli.binary} status [--json]`);
+    if (cli.flags.outputFormat === 'json') writeExitingStdoutLine(refusal.output);
+    else writeFatalLine(refusal.output);
+    return 2;
+  }
+  if (cli.command === 'doctor' && (!optionArgs.every((arg) => arg === '--strict') || literalArgs.length > 0)) {
+    const refusal = cliCommandRefusal(cli, 'usage', `Usage: ${cli.binary} doctor [--strict] [--json]`);
+    if (cli.flags.outputFormat === 'json') writeExitingStdoutLine(refusal.output);
+    else writeFatalLine(refusal.output);
+    return 2;
+  }
   const shellPaths = createShellPathService({ workingDirectory, homeDirectory });
   const userStorePath = shellPaths.resolveUserPath(DAEMON_STATE_SURFACE_ROOT, 'auth-users.json');
   const bootstrapCredentialPath = shellPaths.resolveUserPath(DAEMON_STATE_SURFACE_ROOT, 'auth-bootstrap.txt');
@@ -159,5 +175,5 @@ export async function runStatusCommand(runtime: StatusCommandRuntime): Promise<n
   };
   const snapshot = buildCliStatusSnapshot(statusOptions);
   writeExitingStdoutLine(renderCliStatus(statusOptions, snapshot));
-  return cli.command === 'doctor' ? resolveDoctorExitCode(snapshot.findings, cli.commandArgs.includes('--strict')) : 0;
+  return cli.command === 'doctor' ? resolveDoctorExitCode(snapshot.findings, optionArgsOf(cli).includes('--strict')) : 0;
 }

@@ -30,7 +30,7 @@ function readPriceNumber(value: unknown): number | undefined {
  */
 export function readModelPriceTable(raw: unknown): ModelPriceTable {
   const record = asRecord(raw);
-  const table: Record<string, ModelPriceEntry> = {};
+  const table: Record<string, ModelPriceEntry> = Object.create(null);
   for (const [key, value] of Object.entries(record)) {
     const entry = asRecord(value);
     const input = readPriceNumber(entry.input);

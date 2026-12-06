@@ -7,10 +7,10 @@ export function normalizeFoundryEndpoint(endpoint: string): string {
     const parsed = new URL(trimmed);
     parsed.search = '';
     parsed.hash = '';
-    const normalizedPath = parsed.pathname.replace(/\/openai(?:$|\/).*/i, '').replace(/\/+$/, '');
+    const normalizedPath = parsed.pathname.replace(/\/openai(?:$|\/).*/i, '').replace(/(?<!\/)\/+$/, '');
     return `${parsed.origin}${normalizedPath && normalizedPath !== '/' ? normalizedPath : ''}`;
   } catch {
-    const withoutQuery = trimmed.replace(/[?#].*$/, '').replace(/\/+$/, '');
+    const withoutQuery = trimmed.replace(/[?#].*$/, '').replace(/(?<!\/)\/+$/, '');
     return withoutQuery.replace(/\/openai(?:$|\/).*/i, '');
   }
 }

@@ -8,11 +8,15 @@ Say "connect my Google account". That is the whole of it.
 
 The agent works out the shortest route on its own: a credential already stored, an OAuth client that only needs your consent, or the gcloud CLI for the project and APIs. It asks you for at most one thing: opening a consent link and approving it. It reports what it is doing at every step, hands you only the pages that must genuinely be yours, and finishes by reading your mail and your calendar to prove the connection works.
 
-Where a step needs a value only you can see, it says how to hand it over, on the Google tab of Mail, calendar and channels (the menu, `Ctrl+G` then `m`): the private calendar address with "calendar by private address" (`l`), and an OAuth client (the id and secret Google shows once when you create it) with "use your client id and secret" (`i`) or "use your client file" (`f`) for the downloaded client JSON. Each goes straight to the encrypted store; a client secret never passes through the model.
+Where a step needs a value only you can see, it says how to hand it over, on the Google tab of Mail, calendar and channels: the private calendar address with "calendar by private address", and an OAuth client (the id and secret Google shows once when you create it) with "use your client id and secret" or "use your client file". Each goes straight to the encrypted store; a client secret never passes through the model.
 
 <details><summary>Self-service equivalents</summary>
 
-These exist for anyone who prefers driving it themselves. They are not the intended route, and nothing in the flow will tell you to press one. On the Google tab: `c` connect (works out the route and connects), `k` check it (what is connected, proven by use), `a` ask for consent again (a fresh consent covering every scope). There is no `/google`.
+These exist for anyone who prefers driving it themselves, on the Google tab of Mail, calendar and channels (in the terminal app, the Agent or the web UI). They are not the intended route, and nothing in the flow will tell you to use one.
+
+- **connect**: work out the route and connect
+- **check it**: what is connected, proven by use
+- **ask for consent again**: a fresh consent covering every scope
 
 </details>
 
@@ -345,7 +349,7 @@ Before it opens, expect a red "Google hasn't verified this app" warning. That is
 
 ## If something goes wrong
 
-**Re-run the command.** Each step first checks what already exists (a stored credential, the Cloud project, the enabled APIs, a consent screen the Google Auth Platform console shows) and skips it, so re-running after fixing something never duplicates work or creates a second project, client, or app password. If you already have a Desktop OAuth client, hand it over with `/google client <client-id> <client-secret>` and only the consent is left.
+**Connect again.** Each step first checks what already exists (a stored credential, the Cloud project, the enabled APIs, a consent screen the Google Auth Platform console shows) and skips it, so connecting again after fixing something never duplicates work or creates a second project, client, or app password. If you already have a Desktop OAuth client, hand it over with "use your client id and secret" on the Google tab and only the consent is left.
 
 **"This browser or app may not be secure"**: Google is refusing the automated browser at sign-in. Sign in by hand in the window that opened, then re-run. The session persists after that.
 

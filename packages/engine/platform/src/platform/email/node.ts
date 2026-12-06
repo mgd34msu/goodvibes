@@ -135,94 +135,206 @@ export function createSmtpTlsSocket(
   });
 }
 
+const MAX_SMTP_RESPONSE_BYTES = 64 * 1024;
+const MAX_SMTP_RESPONSE_LINES = 256;
+
+function isValidEhloHostname(hostname: string): boolean {
+  if (hostname.length === 0) return false;
+  for (let i = 0; i < hostname.length; i += 1) {
+    const code = hostname.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false;
+  }
+  return !/\s/.test(hostname);
+}
+
 /** Connect plain then upgrade via STARTTLS (port 587). */
 export function createSmtpStartTlsSocket(
   host: string,
   port: number,
   timeoutMs: number = SMTP_DEFAULT_TIMEOUT_MS,
 ): Promise<Socket> {
+  if (!isValidEhloHostname(host)) {
+    return Promise.reject(
+      new Error('Invalid SMTP EHLO hostname: must be non-empty and contain no whitespace or control characters.'),
+    );
+  }
   return new Promise<Socket>((resolve, reject) => {
+    let settled = false;
+    let plainBuffer: Buffer = Buffer.alloc(0);
+    let activeDataListener: ((chunk: Buffer | string) => void) | null = null;
+    let upgradedSocket: Socket | null = null;
+
+    const cleanupPlainListeners = (): void => {
+      if (activeDataListener) {
+        plain.off('data', activeDataListener);
+        activeDataListener = null;
+      }
+      plain.off('error', onPlainError);
+      plain.off('close', onPlainClose);
+    };
+
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanupPlainListeners();
+      plainBuffer = Buffer.alloc(0);
+      try {
+        upgradedSocket?.destroy();
+      } catch {
+        // ignore
+      }
+      try {
+        plain.destroy();
+      } catch {
+        // ignore
+      }
+      reject(err);
+    };
+
     const timer = setTimeout(() => {
-      plain.destroy();
-      reject(new Error(`SMTP STARTTLS connect timeout to ${host}:${port}`));
+      fail(new Error(`SMTP STARTTLS connect timeout to ${host}:${port}`));
     }, timeoutMs);
 
-    const plain = netConnect({ host, port }, () => {
-      // Read the 220 greeting, send EHLO, then STARTTLS
-      let buffer = '';
-      plain.setEncoding('utf8');
+    const onPlainError = (err: Error): void => {
+      fail(err);
+    };
 
-      const onGreeting = (chunk: string): void => {
-        buffer += chunk;
-        if (!buffer.includes('\n')) return;
-        plain.off('data', onGreeting);
+    const onPlainClose = (): void => {
+      fail(new Error(`SMTP STARTTLS connection closed unexpectedly to ${host}:${port}`));
+    };
 
-        plain.write(`EHLO ${host}${CRLF}`, 'utf8', () => {
-          let ehloBuffer = '';
-          const onEhlo = (data: string): void => {
-            ehloBuffer += data;
-            // Wait for final 250 line (no dash)
-            if (!/^250 /m.test(ehloBuffer)) return;
-            plain.off('data', onEhlo);
+    const readStageResponse = (): Promise<{ readonly code: number; readonly lines: readonly string[] }> =>
+      new Promise<{ readonly code: number; readonly lines: readonly string[] }>((resolveStage, rejectStage) => {
+        const lines: string[] = [];
+        let responseBytes = 0;
 
-            plain.write(`STARTTLS${CRLF}`, 'utf8', () => {
-              let stBuffer = '';
-              const onStartTls = (data: string): void => {
-                stBuffer += data;
-                if (!stBuffer.includes('\n')) return;
-                plain.off('data', onStartTls);
+        const failStage = (err: Error): void => {
+          if (activeDataListener === onData) {
+            plain.off('data', onData);
+            activeDataListener = null;
+          }
+          rejectStage(err);
+        };
 
-                if (!stBuffer.startsWith('220')) {
-                  clearTimeout(timer);
-                  plain.destroy();
-                  reject(new Error(`STARTTLS rejected: ${stBuffer.trim()}`));
-                  return;
-                }
+        const tryFlush = (): void => {
+          let pos: number;
+          while ((pos = plainBuffer.indexOf(0x0a)) !== -1) {
+            const rawLine = plainBuffer.subarray(0, pos + 1);
+            responseBytes += rawLine.byteLength;
+            plainBuffer = plainBuffer.subarray(pos + 1);
+            if (responseBytes > MAX_SMTP_RESPONSE_BYTES) {
+              failStage(new Error(`SMTP STARTTLS response exceeded ${MAX_SMTP_RESPONSE_BYTES} bytes`));
+              return;
+            }
+            const line = rawLine.toString('utf8').replace(/\r?\n$/, '');
+            lines.push(line);
+            if (lines.length > MAX_SMTP_RESPONSE_LINES) {
+              failStage(new Error(`SMTP STARTTLS response exceeded ${MAX_SMTP_RESPONSE_LINES} lines`));
+              return;
+            }
+            // RFC 5321: XYZ-text (continuation) vs XYZ text or bare XYZ (final)
+            const match = /^(\d{3})(?:([- ])|$)/.exec(line);
+            if (match && match[2] !== '-') {
+              if (activeDataListener === onData) {
+                plain.off('data', onData);
+                activeDataListener = null;
+              }
+              resolveStage({ code: parseInt(match[1] ?? '0', 10), lines });
+              return;
+            }
+          }
+          if (responseBytes + plainBuffer.byteLength > MAX_SMTP_RESPONSE_BYTES) {
+            failStage(new Error(`SMTP STARTTLS response exceeded ${MAX_SMTP_RESPONSE_BYTES} bytes`));
+          }
+        };
 
-                // STARTTLS guard: assert no pipelined data arrived after the 220 reply.
-                // Any bytes beyond the \n of the 220 line indicate a hostile server
-                // injecting data before TLS negotiation begins.
-                const newlineIdx = stBuffer.indexOf('\n');
-                const afterNewline = newlineIdx !== -1 ? stBuffer.slice(newlineIdx + 1) : '';
-                if (afterNewline.length > 0) {
-                  clearTimeout(timer);
-                  plain.destroy();
-                  reject(new Error(
-                    'STARTTLS aborted: server sent data after the 220 response before TLS upgrade. ' +
-                    'This may indicate a STARTTLS injection attack.',
-                  ));
-                  return;
-                }
+        const onData = (chunk: Buffer | string): void => {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+          if (responseBytes + plainBuffer.byteLength + bytes.byteLength > MAX_SMTP_RESPONSE_BYTES) {
+            // Still check whether a complete final line fits inside the limit before failing on trailing bytes.
+            const combined = Buffer.concat([plainBuffer, bytes]);
+            plainBuffer = combined;
+            tryFlush();
+            return;
+          }
+          plainBuffer = Buffer.concat([plainBuffer, bytes]);
+          tryFlush();
+        };
 
-                const upgraded = tlsConnect({
-                  socket: plain,
-                  host,
-                  servername: host,
-                  rejectUnauthorized: true,
-                }, () => {
-                  clearTimeout(timer);
-                  // Greeted before the upgrade: the SMTP sequence sends EHLO next, without waiting for a 220.
-                  resolve(markSmtpGreeted(upgraded as unknown as Socket));
-                });
-                upgraded.once('error', (err: Error) => {
-                  clearTimeout(timer);
-                  reject(err);
-                });
-              };
-              plain.on('data', onStartTls);
-            });
-          };
-          plain.on('data', onEhlo);
+        activeDataListener = onData;
+        plain.on('data', onData);
+        if (plainBuffer.byteLength > 0) {
+          tryFlush();
+        }
+      });
+
+    const writeLine = (line: string): Promise<void> =>
+      new Promise<void>((resolveWrite, rejectWrite) => {
+        plain.write(`${line}${CRLF}`, 'utf8', (err) => {
+          if (err) rejectWrite(err);
+          else resolveWrite();
         });
-      };
+      });
 
-      plain.on('data', onGreeting);
+    const plain = netConnect({ host, port }, () => {
+      void (async () => {
+        const greeting = await readStageResponse();
+        if (greeting.code !== 220) {
+          throw new Error(`SMTP greeting rejected (${greeting.code}): ${greeting.lines.join(' | ')}`);
+        }
+
+        await writeLine(`EHLO ${host}`);
+        const ehlo = await readStageResponse();
+        if (ehlo.code !== 250) {
+          throw new Error(`SMTP EHLO rejected (${ehlo.code}): ${ehlo.lines.join(' | ')}`);
+        }
+
+        await writeLine('STARTTLS');
+        const st = await readStageResponse();
+        if (st.code !== 220) {
+          throw new Error(`STARTTLS rejected: ${st.lines.join(' | ')}`);
+        }
+
+        // STARTTLS guard: assert no pipelined data arrived after the final 220 reply.
+        // Any bytes beyond the \n of the 220 line indicate a hostile server
+        // injecting data before TLS negotiation begins.
+        if (plainBuffer.byteLength > 0) {
+          throw new Error(
+            'STARTTLS aborted: server sent data after the 220 response before TLS upgrade. ' +
+            'This may indicate a STARTTLS injection attack.',
+          );
+        }
+
+        cleanupPlainListeners();
+        if (settled) return;
+
+        const upgraded = tlsConnect({
+          socket: plain,
+          host,
+          servername: host,
+          rejectUnauthorized: true,
+        }, () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          // Greeted before the upgrade: the SMTP sequence sends EHLO next, without waiting for a 220.
+          resolve(markSmtpGreeted(upgraded as unknown as Socket));
+        });
+        upgradedSocket = upgraded as unknown as Socket;
+        upgraded.once('error', (err: Error) => {
+          fail(err);
+        });
+        upgraded.once('close', () => {
+          fail(new Error(`SMTP STARTTLS TLS handshake closed unexpectedly to ${host}:${port}`));
+        });
+      })().catch((err: unknown) => {
+        fail(err instanceof Error ? err : new Error(String(err)));
+      });
     });
 
-    plain.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
+    plain.once('error', onPlainError);
+    plain.once('close', onPlainClose);
   });
 }
 

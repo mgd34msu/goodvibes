@@ -26,8 +26,7 @@
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync, statSync, type BigIntStats } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { homedir } from 'node:os';
-import { resolveGoodVibesDaemonHome } from '../config/goodvibes-home.js';
+import { resolveGoodVibesDaemonHome, resolveGoodVibesHome } from '../config/goodvibes-home.js';
 import { logger } from '../utils/logger.js';
 import { readRecordedProgramHashes, recordInstalledProgramHashes } from './program-hashes.js';
 
@@ -203,7 +202,7 @@ export function recordedPrograms(): Recorded | undefined {
   const folder = installedFolder();
   if (!folder) return undefined;
   if (recordedCache?.folder === folder) return recordedCache.recorded;
-  const daemonHome = resolveGoodVibesDaemonHome(homedir());
+  const daemonHome = resolveGoodVibesDaemonHome(resolveGoodVibesHome());
   let recorded: Recorded | undefined = readRecordedProgramHashes(daemonHome);
   if (!recorded) {
     try {

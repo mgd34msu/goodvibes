@@ -25,6 +25,8 @@ export function adaptBackgroundProcess(record: BackgroundProcess, now: number): 
   else if (record.exitCode !== null && record.exitCode !== 0) state = 'failed';
   else state = 'done';
   const line = lastOutputLine(record.stdout);
+  const rawCwd = 'cwd' in record ? (record as { readonly cwd?: unknown }).cwd : undefined;
+  const projectRoot = typeof rawCwd === 'string' && rawCwd.trim().length > 0 ? rawCwd : undefined;
   return {
     id: record.id,
     kind: 'background-process',
@@ -41,6 +43,7 @@ export function adaptBackgroundProcess(record: BackgroundProcess, now: number): 
     // not tracked), so an unchanged line never looks like fresh activity.
     currentActivity: line ? { kind: 'output-line', text: line, at: record.completedAt ?? record.startTime } : undefined,
     capabilities: { interruptible: false, killable: !record.done, pausable: false, resumable: false, steerable: false },
+    ...(projectRoot !== undefined ? { projectRoot } : {}),
     raw: record,
   };
 }

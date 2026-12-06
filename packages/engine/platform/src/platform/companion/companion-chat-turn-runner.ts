@@ -8,6 +8,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { ConversationManager } from '../core/conversation.js';
+import { currentExecutionModeOwner, type ExecutionModeOwner } from '../gate/execution-context.js';
 import { effectivePermissionMode, type GatePresetName } from '../gate/presets.js';
 import type {
   HostedHarnessEvent,
@@ -19,7 +20,7 @@ import type {
 import { createDaemonHostedHarnessApprovalHandler } from '../hosted-sessions/harness-turn-bridge.js';
 import type { ApprovalRaiser, UserPermissionRuleAccess } from '../runtime/permissions/permission-composition.js';
 import { startTurnForOwnerInput } from '../security/turn-boundary.js';
-import { turnInputParty, withOtherPartyInput, withOwnerInput } from '../security/turn-input-party.js';
+import { turnInputParty, withOtherPartyInput, withOwnerInput, type TurnInputParty } from '../security/turn-input-party.js';
 import { callNeedsProject } from '../workspace/call-needs-project.js';
 import { inChannelWithoutProject } from '../channels/channel-project.js';
 import { HOME_ASSISTANT_SURFACE } from '../channels/builtin/homeassistant.js';
@@ -73,6 +74,9 @@ import {
 } from './companion-chat-manager-state.js';
 import type { CompanionChatSessionStore } from './companion-chat-session-store.js';
 
+const HARNESS_OUTPUT_CAP_CHARS = 64_000;
+const HARNESS_OUTPUT_TRUNCATION_MARKER = `\n[output truncated at ${HARNESS_OUTPUT_CAP_CHARS} characters]`;
+
 export interface CompanionChatTurnRunnerDeps {
   readonly store: CompanionChatSessionStore;
   readonly provider: CompanionLLMProvider;
@@ -109,6 +113,8 @@ export class CompanionChatTurnRunner {
   private readonly runtimeBus: RuntimeEventBus | null;
   private readonly configManager: Pick<ConfigManager, 'get'> | undefined;
   private readonly moveSessionToProject: (sessionId: string, project: string | undefined) => CompanionChatSession;
+  private readonly activeHarnessTurnParty = new Map<string, TurnInputParty>();
+  private readonly activeHarnessTurnModeOwner = new Map<string, ExecutionModeOwner>();
 
   constructor(deps: CompanionChatTurnRunnerDeps) {
     this.store = deps.store;
@@ -373,15 +379,65 @@ export class CompanionChatTurnRunner {
       const configuredDefaultHarness = (this.configManager?.get('provider.harness') as HostedHarnessSelectionId | undefined) ?? 'native';
       const selectedHarness: HostedHarnessSelectionId = session.meta.harness ?? configuredDefaultHarness;
       if (selectedHarness !== 'native') {
+        if (!turnProject) {
+          const placed = await this.placeChat(session, userMsg?.content ?? '', abortSignal);
+          if (abortSignal.aborted) {
+            finalizeCancelled();
+            checkpointUnfinishedTurn('cancelled');
+            return;
+          }
+          if ('refused' in placed) {
+            assistantContent = placed.refused;
+            uncommittedContent = placed.refused;
+            publish({ type: 'turn.delta', sessionId, turnId, delta: placed.refused });
+            history.addAssistantMessage(assistantContent);
+            const now = Date.now();
+            const modelHistory = history.entriesToSave();
+            this.store.recordReply(session, {
+              id: assistantMessageId,
+              sessionId,
+              role: 'assistant',
+              content: assistantContent,
+              attachments: [],
+              createdAt: now,
+              inReplyTo: userMessageId,
+              metadata: { harness: selectedHarness },
+              ...(modelHistory ? { modelHistory } : {}),
+            });
+            const refusedEnvelope: ConversationMessageEnvelope = {
+              sessionId,
+              messageId: assistantMessageId,
+              body: assistantContent,
+              source: 'companion-chat-assistant',
+              timestamp: now,
+              metadata: { harness: selectedHarness },
+            };
+            publish({ type: 'turn.completed', sessionId, turnId, assistantMessageId, envelope: refusedEnvelope });
+            this.store.resolvePendingReply(userMessageId, { messageId: userMessageId, assistantMessageId, response: assistantContent });
+            return;
+          }
+          const previous = environment;
+          turnProject = placed.folder;
+          environment = this.turnEnvironment?.(placed.folder);
+          void previous?.release().catch(() => { /* the own folder's environment stays made */ });
+          toolRegistry = environment?.registry ?? this.toolRegistry;
+          turnHooks = environment ? environment.toolCallHooks ?? null : this.hookDispatcher;
+          const said = `${placed.said}\n\n`;
+          uncommittedContent += said;
+          assistantContent += said;
+          publish({ type: 'turn.delta', sessionId, turnId, delta: said });
+        }
+        let harnessStreamed = false;
         const harnessOutput = await this.executeHostedHarnessTurn({
           session,
           harnessId: selectedHarness,
           promptText: userMsg?.content ?? '',
           turnId,
-          cwd: turnProject ?? this.workingDirectory ?? process.cwd(),
+          cwd: turnProject,
           abortSignal,
           publish,
           onDelta: (delta) => {
+            harnessStreamed = true;
             uncommittedContent += delta;
             assistantContent += delta;
           },
@@ -391,9 +447,9 @@ export class CompanionChatTurnRunner {
           checkpointUnfinishedTurn('cancelled');
           return;
         }
-        if (harnessOutput && assistantContent.length === 0) {
+        if (harnessOutput && !harnessStreamed) {
           uncommittedContent += harnessOutput;
-          assistantContent = harnessOutput;
+          assistantContent += harnessOutput;
           publish({ type: 'turn.delta', sessionId, turnId, delta: harnessOutput });
         }
         history.addAssistantMessage(assistantContent);
@@ -769,123 +825,178 @@ export class CompanionChatTurnRunner {
       this.configManager?.get('behavior.autoApprove') === true,
     );
 
-    let harnessSession: HostedHarnessSession | null = session.harnessSession ?? null;
-    if (harnessSession && session.harnessSessionId === harnessId) {
-      const snap = harnessSession.snapshot();
-      if (snap.state === 'stopped' || snap.state === 'failed') {
+    const turnParty = turnInputParty();
+    const turnModeOwner = currentExecutionModeOwner();
+    this.activeHarnessTurnParty.set(sessionId, turnParty);
+    if (turnModeOwner) this.activeHarnessTurnModeOwner.set(sessionId, turnModeOwner);
+    else this.activeHarnessTurnModeOwner.delete(sessionId);
+
+    try {
+      let harnessSession: HostedHarnessSession | null = session.harnessSession ?? null;
+      if (harnessSession && session.harnessSessionId === harnessId) {
+        const snap = harnessSession.snapshot();
+        if (snap.state === 'stopped' || snap.state === 'failed' || snap.cwd !== cwd) {
+          session.harnessSession = null;
+          session.harnessSessionId = null;
+          await harnessSession.stop().catch(() => {});
+          harnessSession = null;
+        }
+      } else if (harnessSession) {
         session.harnessSession = null;
         session.harnessSessionId = null;
         await harnessSession.stop().catch(() => {});
         harnessSession = null;
       }
-    } else if (harnessSession) {
-      session.harnessSession = null;
-      session.harnessSessionId = null;
-      await harnessSession.stop().catch(() => {});
-      harnessSession = null;
-    }
 
-    if (!harnessSession) {
-      if (abortSignal.aborted || this.store.disposed || session.meta.status === 'closed') {
-        return '';
-      }
-      const approvalHandler = createDaemonHostedHarnessApprovalHandler({
-        sessionId,
-        getPermissionMode: readPermissionMode,
-        permissionManager: this.permissionManager ?? {
-          checkDetailed: async (toolName) => ({
+      if (!harnessSession) {
+        if (abortSignal.aborted || this.store.disposed || session.meta.status === 'closed') {
+          return '';
+        }
+        const approvalHandler = createDaemonHostedHarnessApprovalHandler({
+          sessionId,
+          getPermissionMode: readPermissionMode,
+          permissionManager: this.permissionManager ?? {
+            checkDetailed: async (toolName) => ({
+              approved: false,
+              persisted: false,
+              sourceLayer: 'runtime_mode',
+              reasonCode: 'mode_denied',
+              detail: `Permission manager is unavailable; refusing ${toolName}.`,
+              analysis: {
+                classification: 'hosted-harness:unavailable',
+                riskLevel: 'high',
+                summary: `Refused ${toolName}: no permission manager configured.`,
+                reasons: ['No permission manager is configured for this companion chat session.'],
+              },
+            }),
+          },
+          requestApproval: this.requestApproval ?? (async () => ({
             approved: false,
-            persisted: false,
-            sourceLayer: 'runtime_mode',
-            reasonCode: 'mode_denied',
-            detail: `Permission manager is unavailable; refusing ${toolName}.`,
-            analysis: {
-              classification: 'hosted-harness:unavailable',
-              riskLevel: 'high',
-              summary: `Refused ${toolName}: no permission manager configured.`,
-              reasons: ['No permission manager is configured for this companion chat session.'],
-            },
-          }),
-        },
-        requestApproval: this.requestApproval ?? (async () => ({
-          approved: false,
-          reason: 'No interactive approval broker is attached to this companion chat session.',
-        })),
-        workspaceRoot: cwd,
-        getTurnAbortSignal: () => session.activeTurn?.controller.signal ?? session.abortController.signal,
-        ...(this.userRuleStore !== undefined ? { userRuleStore: this.userRuleStore } : {}),
+            reason: 'No interactive approval broker is attached to this companion chat session.',
+          })),
+          workspaceRoot: cwd,
+          sandboxEnabled: () => this.configManager?.get('sandbox.enabled'),
+          getTurnAbortSignal: () => session.activeTurn?.controller.signal ?? session.abortController.signal,
+          getTurnInputParty: () => (
+            this.activeHarnessTurnParty.get(sessionId)
+              ?? { party: 'other', who: 'an unsolicited harness request outside an active turn' }
+          ),
+          getExecutionModeOwner: () => this.activeHarnessTurnModeOwner.get(sessionId) ?? currentExecutionModeOwner(),
+          ...(this.userRuleStore !== undefined ? { userRuleStore: this.userRuleStore } : {}),
+        });
+
+        const started = await manager.start({
+          harness: harnessId,
+          cwd,
+          title: `Chat ${session.meta.title || sessionId} (${harnessId})`,
+          approvalMode: 'interactive',
+          permissionMode: readPermissionMode(),
+          approvalHandler,
+        });
+
+        const latestMeta = this.store.sessions.get(sessionId)?.meta;
+        const currentHarness: HostedHarnessSelectionId = latestMeta?.harness
+          ?? ((this.configManager?.get('provider.harness') as HostedHarnessSelectionId | undefined) ?? 'native');
+        if (abortSignal.aborted || this.store.disposed || !latestMeta || latestMeta.status === 'closed' || currentHarness !== harnessId) {
+          await started.stop().catch(() => {});
+          if (abortSignal.aborted) return '';
+          throw new Error(`Chat session ${sessionId} changed state while starting harness "${harnessId}".`);
+        }
+        session.harnessSession = started;
+        session.harnessSessionId = harnessId;
+        harnessSession = started;
+      }
+
+      const onAbort = (): void => {
+        void harnessSession?.interrupt().catch(() => false);
+      };
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+      let streamed = '';
+      let streamedTruncated = false;
+      const openSyntheticToolCalls = new Map<string, string[]>();
+      const unsubscribe = harnessSession.subscribe((event: HostedHarnessEvent) => {
+        switch (event.type) {
+          case 'text.delta': {
+            let deltaToEmit = '';
+            if (!streamedTruncated) {
+              const room = HARNESS_OUTPUT_CAP_CHARS - streamed.length;
+              if (room <= 0) {
+                streamedTruncated = true;
+                deltaToEmit = HARNESS_OUTPUT_TRUNCATION_MARKER;
+              } else if (event.text.length <= room) {
+                streamed += event.text;
+                deltaToEmit = event.text;
+              } else {
+                streamed += event.text.slice(0, room);
+                streamedTruncated = true;
+                deltaToEmit = `${event.text.slice(0, room)}${HARNESS_OUTPUT_TRUNCATION_MARKER}`;
+              }
+            }
+            if (deltaToEmit) {
+              onDelta(deltaToEmit);
+              publish({ type: 'turn.delta', sessionId, turnId, delta: deltaToEmit });
+            }
+            break;
+          }
+          case 'tool.started': {
+            let toolCallId = event.toolCallId;
+            if (!toolCallId) {
+              toolCallId = `harness-tool-${randomUUID().slice(0, 8)}`;
+              const queue = openSyntheticToolCalls.get(event.toolName);
+              if (queue) queue.push(toolCallId);
+              else openSyntheticToolCalls.set(event.toolName, [toolCallId]);
+            }
+            publish({
+              type: 'turn.tool_call',
+              sessionId,
+              turnId,
+              toolCallId,
+              toolName: `${event.harnessId}:${event.toolName}`,
+              toolInput: event.summary ? { summary: event.summary } : {},
+            });
+            break;
+          }
+          case 'tool.completed': {
+            let toolCallId = event.toolCallId;
+            if (!toolCallId) {
+              const queue = openSyntheticToolCalls.get(event.toolName);
+              toolCallId = queue?.shift() ?? `harness-tool-${event.toolName}`;
+              if (queue && queue.length === 0) openSyntheticToolCalls.delete(event.toolName);
+            }
+            publish({
+              type: 'turn.tool_result',
+              sessionId,
+              turnId,
+              toolCallId,
+              toolName: `${event.harnessId}:${event.toolName}`,
+              result: event.summary ?? '',
+              isError: !event.ok,
+            });
+            break;
+          }
+          default:
+            break;
+        }
       });
 
-      const started = await manager.start({
-        harness: harnessId,
-        cwd,
-        title: `Chat ${session.meta.title || sessionId} (${harnessId})`,
-        approvalMode: 'interactive',
-        permissionMode: readPermissionMode(),
-        approvalHandler,
-      });
-
-      const latestMeta = this.store.sessions.get(sessionId)?.meta;
-      const currentHarness: HostedHarnessSelectionId = latestMeta?.harness
-        ?? ((this.configManager?.get('provider.harness') as HostedHarnessSelectionId | undefined) ?? 'native');
-      if (abortSignal.aborted || this.store.disposed || !latestMeta || latestMeta.status === 'closed' || currentHarness !== harnessId) {
-        await started.stop().catch(() => {});
-        if (abortSignal.aborted) return '';
-        throw new Error(`Chat session ${sessionId} changed state while starting harness "${harnessId}".`);
+      try {
+        const result = await harnessSession.prompt(promptText);
+        const cappedStreamed = streamedTruncated
+          ? `${streamed}${HARNESS_OUTPUT_TRUNCATION_MARKER}`
+          : streamed;
+        const rawFinalOutput = result.output || cappedStreamed;
+        const alreadyCapped = rawFinalOutput.length === HARNESS_OUTPUT_CAP_CHARS + HARNESS_OUTPUT_TRUNCATION_MARKER.length
+          && rawFinalOutput.endsWith(HARNESS_OUTPUT_TRUNCATION_MARKER);
+        return rawFinalOutput.length > HARNESS_OUTPUT_CAP_CHARS && !alreadyCapped
+          ? `${rawFinalOutput.slice(0, HARNESS_OUTPUT_CAP_CHARS)}${HARNESS_OUTPUT_TRUNCATION_MARKER}`
+          : rawFinalOutput;
+      } finally {
+        unsubscribe();
+        abortSignal.removeEventListener('abort', onAbort);
       }
-      session.harnessSession = started;
-      session.harnessSessionId = harnessId;
-      harnessSession = started;
-    }
-
-    const onAbort = (): void => {
-      void harnessSession?.interrupt().catch(() => false);
-    };
-    abortSignal.addEventListener('abort', onAbort, { once: true });
-    let streamed = '';
-    const unsubscribe = harnessSession.subscribe((event: HostedHarnessEvent) => {
-      switch (event.type) {
-        case 'text.delta':
-          streamed += event.text;
-          onDelta(event.text);
-          publish({ type: 'turn.delta', sessionId, turnId, delta: event.text });
-          break;
-        case 'tool.started': {
-          const toolCallId = event.toolCallId ?? `harness-tool-${randomUUID().slice(0, 8)}`;
-          publish({
-            type: 'turn.tool_call',
-            sessionId,
-            turnId,
-            toolCallId,
-            toolName: `${event.harnessId}:${event.toolName}`,
-            toolInput: event.summary ? { summary: event.summary } : {},
-          });
-          break;
-        }
-        case 'tool.completed': {
-          const toolCallId = event.toolCallId ?? `harness-tool-${event.toolName}`;
-          publish({
-            type: 'turn.tool_result',
-            sessionId,
-            turnId,
-            toolCallId,
-            toolName: `${event.harnessId}:${event.toolName}`,
-            result: event.summary ?? '',
-            isError: !event.ok,
-          });
-          break;
-        }
-        default:
-          break;
-      }
-    });
-
-    try {
-      const result = await harnessSession.prompt(promptText);
-      return result.output || streamed;
     } finally {
-      unsubscribe();
-      abortSignal.removeEventListener('abort', onAbort);
+      this.activeHarnessTurnParty.delete(sessionId);
+      this.activeHarnessTurnModeOwner.delete(sessionId);
     }
   }
 

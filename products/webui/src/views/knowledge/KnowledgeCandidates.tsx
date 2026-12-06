@@ -83,10 +83,13 @@ export function KnowledgeCandidateRows({ query = '', selectedId = null, onSelect
   const undecided = all.filter((c) => isUndecidedCandidate(c.status));
   const decided = all.filter((c) => !isUndecidedCandidate(c.status));
 
+  const rawTotal = candidates.data?.total;
+  const pendingTotal = typeof rawTotal === 'number' && Number.isFinite(rawTotal) && rawTotal >= 0 ? rawTotal : undefined;
+
   return (
     <>
       {undecided.length > 0 && (
-        <RowGroup label="Knowledge candidates" count={undecided.length}>
+        <RowGroup label="Knowledge candidates" count={query.trim() ? undecided.length : (pendingTotal ?? undecided.length)}>
           {undecided.map((c) => <CandidateRow key={c.id} candidate={c} selected={c.id === selectedId} onSelect={onSelect} />)}
         </RowGroup>
       )}

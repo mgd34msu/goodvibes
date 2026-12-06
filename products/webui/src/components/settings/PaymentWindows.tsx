@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { describeCardTransportRefusal, isLivePaymentOperation, canReconcilePaymentOperation, mayCrossWithCardDetails, paymentOperationDescription, type PaymentWindowView, type PaymentOperationView, type PaymentSecurityCodeRequestView } from '@goodvibes/engine/platform/platform/payments/browser';
+import { describeCardEntryRefusal, describeCardTransportRefusal, isLivePaymentOperation, canReconcilePaymentOperation, mayCrossWithCardDetails, paymentOperationDescription, type PaymentWindowView, type PaymentOperationView, type PaymentSecurityCodeRequestView } from '@goodvibes/engine/platform/platform/payments/browser';
 import { cardEntryTransport } from '../../lib/insecure-origin';
+import { CARD_INPUT_GUARDS, mayOfferCardEntryHere, WEBUI_CARD_ENTRY_SURFACE } from '../../lib/payments-cards';
 import { client as platformClient, SAME_ADVANCE_APPROVAL_AGAIN } from '../../lib/goodvibes';
 import { formatError, isDefiniteRefusal } from '../../lib/errors';
 import { minorUnitsToMajorText } from '../../lib/money';
@@ -18,10 +19,16 @@ const ACTIVE_POLL_MS = 2_000;
 /** Payments publish no live event, so a newly opened window still needs a slow look. */
 const IDLE_POLL_MS = 30_000;
 
+export interface PaymentWindowsProps {
+  /** `currency`: payments.currency's live value, the currency an advance approval is given in. */
+  readonly currency?: string;
+  /** Overridable only so a test can drive the refusal path; never passed in app code. */
+  readonly surface?: string;
+}
+
 /** The daemon owns amounts, deadlines and outcomes. This view sends only the
  * exact notice reference selected by an explicit owner click; it never retries. */
-/** `currency`: payments.currency's live value, the currency an advance approval is given in. */
-export function PaymentWindows({ currency = 'USD' }: { readonly currency?: string } = {}) {
+export function PaymentWindows({ currency = 'USD', surface = WEBUI_CARD_ENTRY_SURFACE }: PaymentWindowsProps) {
   const queryClient = useQueryClient();
   const active = useRef<AbortController | null>(null);
   const [pending, setPending] = useState<string | null>(null);
@@ -32,6 +39,8 @@ export function PaymentWindows({ currency = 'USD' }: { readonly currency?: strin
   const [code, setCode] = useState<{ windowId: string; value: string }>({ windowId: '', value: '' });
   const [advance, setAdvance] = useState({ merchantDomain: '', item: '', amount: '' });
   const confirm = useConfirm();
+  const transportOk = mayCrossWithCardDetails(cardEntryTransport());
+  const cardEntryOffered = mayOfferCardEntryHere(surface) && transportOk;
   const identity = useSyncExternalStore(subscribeClientLifetime, () => getClientLifetime().revision, () => 0);
   const windows = useQuery({ queryKey: [...QUERY_KEY, identity], queryFn: ({ signal }) => platformClient.operator.payments.purchase.status(signal),
     refetchInterval: (query) => {
@@ -94,7 +103,7 @@ export function PaymentWindows({ currency = 'USD' }: { readonly currency?: strin
 
   const supplyCode = async (request: PaymentSecurityCodeRequestView) => {
     const typed = code.windowId === request.windowId ? code.value.trim() : '';
-    if (active.current || !/^\d{3,4}$/.test(typed)) return;
+    if (!cardEntryOffered || active.current || !/^\d{3,4}$/.test(typed)) return;
     const controller = new AbortController(); active.current = controller;
     setPending(request.windowId); setMessage('');
     // The code leaves this page once, in this request; it is not kept in the form.
@@ -171,24 +180,39 @@ export function PaymentWindows({ currency = 'USD' }: { readonly currency?: strin
       <h4>Security code needed</h4>
       <p>The approved purchase from {request.merchantDomain} is ready to pay with the card ending {request.cardLast4} and waits for its security code. It is used for this purchase only and kept nowhere. Never send it in a chat.</p>
       <p>Deadline: {new Date(request.deadlineMs).toLocaleString()}</p>
-      {/* The daemon takes a security code only over this machine, TLS or the tailnet; no field is offered elsewhere. */}
-      {!mayCrossWithCardDetails(cardEntryTransport()) ? <p role="alert">{describeCardTransportRefusal()}</p> : <form onSubmit={(event) => { event.preventDefault(); void supplyCode(request); }}>
-        <Field label="Card security code">
-          <Input
-            type="password"
-            inputMode="numeric"
-            autoComplete="off"
-            maxLength={4}
-            pattern="[0-9]{3,4}"
-            value={code.windowId === request.windowId ? code.value : ''}
-            onChange={(event) => setCode({ windowId: request.windowId, value: event.target.value.replace(/\D/g, '') })}
-            disabled={pending !== null}
-          />
-        </Field>
-        <Button type="submit" disabled={pending !== null || code.windowId !== request.windowId || !/^\d{3,4}$/.test(code.value)}>
-          {pending === request.windowId ? 'Sending code…' : 'Hand the code to this purchase'}
-        </Button>
-      </form>}
+      {/* The daemon takes a security code only on an allowed card-entry surface over this machine, TLS or the tailnet; no <form> or type="password" (condition 5). */}
+      {!cardEntryOffered ? (
+        <p role="alert">{transportOk ? describeCardEntryRefusal(surface) : describeCardTransportRefusal()}</p>
+      ) : (
+        <div>
+          <Field label="Card security code">
+            <Input
+              type="text"
+              inputMode="numeric"
+              className="settings-card-concealed"
+              maxLength={4}
+              pattern="[0-9]{3,4}"
+              value={code.windowId === request.windowId ? code.value : ''}
+              onChange={(event) => setCode({ windowId: request.windowId, value: event.target.value.replace(/\D/g, '') })}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  void supplyCode(request);
+                }
+              }}
+              disabled={pending !== null}
+              {...CARD_INPUT_GUARDS}
+            />
+          </Field>
+          <Button
+            type="button"
+            onClick={() => { void supplyCode(request); }}
+            disabled={pending !== null || code.windowId !== request.windowId || !/^\d{3,4}$/.test(code.value)}
+          >
+            {pending === request.windowId ? 'Sending code…' : 'Hand the code to this purchase'}
+          </Button>
+        </div>
+      )}
     </section>)}
     {windows.data?.windows.map(window => <section key={window.windowId} aria-label={`Purchase ${window.purchaseId}`}>
       <h4>{window.kind === 'approval' ? 'Approval required' : 'Purchase veto window'}</h4>

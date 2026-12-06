@@ -460,13 +460,15 @@ resolve_tag() {
   if [ "$tag_requested" = "latest" ]; then
     # GitHub serves the tag in the redirect Location for /releases/latest.
     if command -v curl >/dev/null 2>&1; then
-      redirect=$(curl -fsSI -o /dev/null -w '%{redirect_url}' "https://github.com/$tag_repo/releases/latest") ||
+      redirect=$(curl -fsSI --proto '=https' --connect-timeout 15 --max-time 30 --retry 3 -o /dev/null -w '%{redirect_url}' "https://github.com/$tag_repo/releases/latest") ||
         fail INSTALL_E006 "could not resolve the latest release tag for $tag_repo"
       tag="${redirect##*/}"
-    else
-      redirect=$(wget -q --max-redirect=0 --server-response "https://github.com/$tag_repo/releases/latest" 2>&1 |
-        awk '/Location:/ {print $2}' | tr -d '\r' | head -1)
+    elif command -v wget >/dev/null 2>&1; then
+      redirect=$(wget -q --spider --max-redirect=0 --server-response --timeout=30 --tries=3 "https://github.com/$tag_repo/releases/latest" 2>&1 |
+        awk 'tolower($1) == "location:" { print $2 }' | tr -d '\r' | head -1)
       tag="${redirect##*/}"
+    else
+      fail INSTALL_E004 "need curl or wget"
     fi
     [ -n "$tag" ] || fail INSTALL_E007 "could not resolve the latest release tag for $tag_repo"
     # Another release in the repository (the voice-runtime host, say) can hold
@@ -578,7 +580,7 @@ prepare_daemon_receipt() {
   # The ordinary released Bun prepares metadata in private staging. Older
   # updaters still consume the original descriptor; richer evidence must name
   # precisely the same source and payloads and match the actual staged reader.
-  "$WORKDIR/$_receipt_asset.bun" -e '
+  "$WORKDIR/$_receipt_asset.bun" --no-env-file --config=/dev/null -e '
     try {
       const [primaryFile, readerFile, compiledJson, version, output, packageName] = process.argv.slice(1);
       const primary = JSON.parse(await Bun.file(primaryFile).text());
@@ -3820,7 +3822,7 @@ main() {
             owned_prefix=$(dirname "$(dirname "$linked")")
             if [ -f "$owned_prefix/installation.json" ]; then
               if [ -x "$owned_prefix/current/runtime/bun" ] && [ -f "$owned_prefix/current/uninstall.js" ]; then
-                exec "$owned_prefix/current/runtime/bun" "$owned_prefix/current/uninstall.js" --prefix "$owned_prefix"
+                exec "$owned_prefix/current/runtime/bun" --no-env-file --config=/dev/null "$owned_prefix/current/uninstall.js" --prefix "$owned_prefix"
               fi
               # The installed uninstaller needs only the receipt; the checkout this script runs from has it too.
               owned_checkout=
@@ -3837,7 +3839,7 @@ main() {
               fi
               [ -n "$owned_runtime" ] || fail INSTALL_E122 "The installed uninstaller of $owned_prefix is missing and no Bun was found to run this checkout's copy; nothing was removed. Install Bun (https://bun.sh), then run: bun $owned_checkout/scripts/uninstall.ts --prefix $owned_prefix"
               say "The installed uninstaller of $owned_prefix is missing; removing it with $owned_checkout/scripts/uninstall.ts instead." >&2
-              exec "$owned_runtime" "$owned_checkout/scripts/uninstall.ts" --prefix "$owned_prefix"
+              exec "$owned_runtime" --no-env-file --config=/dev/null "$owned_checkout/scripts/uninstall.ts" --prefix "$owned_prefix"
             fi ;;
         esac
       fi

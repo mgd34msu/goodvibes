@@ -178,6 +178,7 @@ async function fetchSessionSearchPage(
   query: string,
   includeClosed: boolean,
   cursor?: string,
+  signal?: AbortSignal,
 ): Promise<{ sessions: ChatSessionSearchResult[]; nextCursor?: string; hasMore: boolean }> {
   const page = await platformClient.operator.sessions.search({
     query,
@@ -185,7 +186,7 @@ async function fetchSessionSearchPage(
     includeClosed,
     limit: SESSION_SEARCH_LIMIT,
     ...(cursor ? { cursor } : {}),
-  });
+  }, signal);
   return {
     sessions: page.sessions.map(toSessionSearchResult),
     nextCursor: page.nextCursor,
@@ -212,6 +213,7 @@ export function useChatSearch(query: string): UseChatSearchReturn {
   // search is dropped instead of appended.
   const messageGenerationRef = useRef(0);
   const messageParamsRef = useRef({ query: '', includeClosed });
+  const messageLoadMoreAbortRef = useRef<AbortController | null>(null);
 
   // Session-search stage (sessions.search), a separate concern from the
   // message stage above: different backend, its own pagination and lifecycle.
@@ -222,6 +224,7 @@ export function useChatSearch(query: string): UseChatSearchReturn {
   const [isLoadingMoreSessions, setIsLoadingMoreSessions] = useState(false);
   const [loadMoreSessionsError, setLoadMoreSessionsError] = useState<string | undefined>(undefined);
   const sessionSearchAbortRef = useRef<AbortController | null>(null);
+  const sessionLoadMoreAbortRef = useRef<AbortController | null>(null);
   // Tracks the query/includeClosed pair the currently-visible sessionResults were
   // fetched for, so a slow load-more response that lands after the user has
   // already changed the query/toggle is discarded rather than silently applied.
@@ -235,8 +238,12 @@ export function useChatSearch(query: string): UseChatSearchReturn {
   const searchGenerationRef = useRef(0);
 
   useEffect(() => {
+    messageLoadMoreAbortRef.current?.abort();
+    messageLoadMoreAbortRef.current = null;
     messageGenerationRef.current += 1;
     messageParamsRef.current = { query, includeClosed };
+    setIsLoadingMoreResults(false);
+    setLoadMoreResultsError(undefined);
     if (!query.trim()) {
       setResults([]);
       setMessageSearchState('idle');
@@ -251,7 +258,6 @@ export function useChatSearch(query: string): UseChatSearchReturn {
     setMessageSearchState('searching');
     setMessageCursor(undefined);
     setHasMoreResults(false);
-    setLoadMoreResultsError(undefined);
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       void (async () => {
@@ -275,6 +281,8 @@ export function useChatSearch(query: string): UseChatSearchReturn {
     return () => {
       clearTimeout(timer);
       controller.abort();
+      messageLoadMoreAbortRef.current?.abort();
+      messageLoadMoreAbortRef.current = null;
     };
   }, [query, includeClosed]);
 
@@ -282,24 +290,32 @@ export function useChatSearch(query: string): UseChatSearchReturn {
     if (isLoadingMoreResults || !hasMoreResults || !messageCursor) return;
     const requested = messageParamsRef.current;
     const generation = messageGenerationRef.current;
+    messageLoadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    messageLoadMoreAbortRef.current = controller;
     setIsLoadingMoreResults(true);
     setLoadMoreResultsError(undefined);
     void (async () => {
       try {
-        const page = await fetchMessageSearchPage(requested.query, requested.includeClosed, undefined, messageCursor);
-        if (messageGenerationRef.current !== generation) return;
+        const page = await fetchMessageSearchPage(requested.query, requested.includeClosed, controller.signal, messageCursor);
+        if (controller.signal.aborted || messageGenerationRef.current !== generation) return;
         setResults((prev) => [...prev, ...page.results]);
         setMessageCursor(page.nextCursor);
         setHasMoreResults(page.hasMore);
       } catch (error) {
         // A failed further page leaves the matches already shown in place and
         // says why; "Load more" stays offered so the user can try again.
-        if (messageGenerationRef.current !== generation) return;
+        if (controller.signal.aborted || messageGenerationRef.current !== generation) return;
         setLoadMoreResultsError(isNotInvokableError(error)
           ? 'This daemon does not serve message search any more.'
           : `More messages could not be loaded: ${formatError(error)}`);
       } finally {
-        setIsLoadingMoreResults(false);
+        if (messageLoadMoreAbortRef.current === controller) {
+          messageLoadMoreAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && messageGenerationRef.current === generation) {
+          setIsLoadingMoreResults(false);
+        }
       }
     })();
   }, [hasMoreResults, messageCursor, isLoadingMoreResults]);
@@ -311,7 +327,7 @@ export function useChatSearch(query: string): UseChatSearchReturn {
   const runSessionSearch = useCallback(
     async (term: string, closed: boolean, signal: AbortSignal): Promise<void> => {
       try {
-        const page = await fetchSessionSearchPage(term, closed);
+        const page = await fetchSessionSearchPage(term, closed, undefined, signal);
         if (signal.aborted) return;
         setSessionResults(page.sessions);
         setNextCursor(page.nextCursor);
@@ -334,8 +350,11 @@ export function useChatSearch(query: string): UseChatSearchReturn {
 
   useEffect(() => {
     sessionSearchAbortRef.current?.abort();
+    sessionLoadMoreAbortRef.current?.abort();
+    sessionLoadMoreAbortRef.current = null;
     // A fresh search supersedes any in-flight load-more from a prior generation.
     searchGenerationRef.current += 1;
+    setIsLoadingMoreSessions(false);
     setLoadMoreSessionsError(undefined);
 
     if (!query.trim()) {
@@ -362,6 +381,8 @@ export function useChatSearch(query: string): UseChatSearchReturn {
       clearTimeout(timer);
       controller.abort();
       sessionSearchAbortRef.current = null;
+      sessionLoadMoreAbortRef.current?.abort();
+      sessionLoadMoreAbortRef.current = null;
     };
   }, [query, includeClosed, runSessionSearch]);
 
@@ -369,16 +390,19 @@ export function useChatSearch(query: string): UseChatSearchReturn {
     if (isLoadingMoreSessions || !hasMoreSessions || !nextCursor) return;
     const requestedParams = activeSessionParamsRef.current;
     const requestedGeneration = searchGenerationRef.current;
+    sessionLoadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    sessionLoadMoreAbortRef.current = controller;
 
     setIsLoadingMoreSessions(true);
     setLoadMoreSessionsError(undefined);
     void (async () => {
       try {
-        const page = await fetchSessionSearchPage(requestedParams.query, requestedParams.includeClosed, nextCursor);
+        const page = await fetchSessionSearchPage(requestedParams.query, requestedParams.includeClosed, nextCursor, controller.signal);
         // Discard if a FRESH search has begun since this page was requested, even if its
         // params happen to match (query changed away and back), it is a different search
         // with a different backend cursor, so appending this page would mix generations.
-        if (searchGenerationRef.current !== requestedGeneration) {
+        if (controller.signal.aborted || searchGenerationRef.current !== requestedGeneration) {
           return;
         }
         // Belt-and-braces: also discard on a bare param change (a fresh search may not
@@ -394,7 +418,8 @@ export function useChatSearch(query: string): UseChatSearchReturn {
         setHasMoreSessions(page.hasMore);
       } catch (error) {
         // A failure for a superseded request says nothing about the newer search.
-        const superseded = searchGenerationRef.current !== requestedGeneration
+        const superseded = controller.signal.aborted
+          || searchGenerationRef.current !== requestedGeneration
           || activeSessionParamsRef.current.query !== requestedParams.query
           || activeSessionParamsRef.current.includeClosed !== requestedParams.includeClosed;
         if (!superseded && isNotInvokableError(error)) setSessionSearchState('unavailable');
@@ -403,7 +428,12 @@ export function useChatSearch(query: string): UseChatSearchReturn {
         // away what already rendered successfully.
         else if (!superseded) setLoadMoreSessionsError(`More sessions could not be loaded: ${formatError(error)}`);
       } finally {
-        setIsLoadingMoreSessions(false);
+        if (sessionLoadMoreAbortRef.current === controller) {
+          sessionLoadMoreAbortRef.current = null;
+        }
+        if (!controller.signal.aborted && searchGenerationRef.current === requestedGeneration) {
+          setIsLoadingMoreSessions(false);
+        }
       }
     })();
   }, [hasMoreSessions, nextCursor, isLoadingMoreSessions]);

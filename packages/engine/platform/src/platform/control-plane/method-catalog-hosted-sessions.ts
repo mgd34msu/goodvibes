@@ -42,6 +42,7 @@ import {
   methodDescriptor,
   objectSchema,
 } from './method-catalog-shared.js';
+import { PROCESS_ORIGIN_SCHEMA } from './operator-contract-schemas-fleet.js';
 
 /** `kill` | `survive`, see the detach descriptor for what each does. */
 const DETACH_POLICY_SCHEMA: Record<string, unknown> = { type: 'string', enum: ['kill', 'survive'] };
@@ -69,6 +70,7 @@ export const HOSTED_SESSION_RECORD_SCHEMA = objectSchema({
   terminatedReason: STRING_SCHEMA,
   restoredFromDisk: BOOLEAN_SCHEMA,
   originSurface: STRING_SCHEMA,
+  clientOrigin: PROCESS_ORIGIN_SCHEMA,
   owners: arraySchema(STRING_SCHEMA),
   permissionMode: { type: 'string', enum: SESSION_GATE_PRESET_NAMES },
   harness: { type: 'string', enum: [...HOSTED_HARNESS_SELECTION_IDS] },
@@ -99,7 +101,7 @@ export const builtinGatewayHostedSessionMethodDescriptors: readonly GatewayMetho
   methodDescriptor({
     id: 'sessions.hosted.workspaces',
     title: 'Folders a Hosted Session May Use',
-    description: 'The folders sessions.hosted.create accepts as workspaceRoot: the daemon\'s working directory and every registered workspace (a path inside one is accepted too). The same list contract work dispatched into a hosted session is held to. ws-only invoke verb; no REST binding.',
+    description: 'The folders sessions.hosted.create accepts as workspaceRoot: every registered workspace (a path inside one is accepted too). The same list contract work dispatched into a hosted session is held to. ws-only invoke verb; no REST binding.',
     category: 'sessions',
     transport: ['ws'],
     effects: ['sessions.read'],
@@ -110,7 +112,7 @@ export const builtinGatewayHostedSessionMethodDescriptors: readonly GatewayMetho
     id: 'sessions.hosted.create',
     replay: IDEMPOTENCY_KEY_REPLAY,
     title: 'Create a Daemon-Hosted Session',
-    description: 'Compose a full conversation loop INSIDE the daemon for a workspace: the same orchestrator, tool registry and permission gate a terminal runs, hosted here so the conversation does not depend on the client that started it staying open. `workspaceRoot` must be absolute, a relative path would resolve against the daemon\'s own directory, which is never what the caller meant, and must be the daemon\'s working directory or a registered workspace (or inside one); anything else is refused with the allowed folders named (sessions.hosted.workspaces lists them). `modelId` is resolved against this daemon\'s live model registry when given, so an unknown, ambiguous or unselectable id is refused here, 400 MODEL_NOT_FOUND, MODEL_AMBIGUOUS or MODEL_NOT_SELECTABLE, rather than at the first turn; omitted, the session follows the daemon\'s current selection. `detachPolicy` overrides the `hostedSessions.detachPolicy` setting for this session alone. `originSurface` names the app the session is for (`agent`, `tui`, `webui`); its client-owned settings are that app\'s, and with `agent` the session answers as the GoodVibes Agent: the Agent\'s prompt and its tools that need no terminal, the others refused and named. Its operator tools act on this daemon with full operator authority, so `agent` is refused (HOSTED_SURFACE_FORBIDDEN) for a caller that does not hold admin. `initialPrompt` is submitted as the first user message and the call does NOT wait for that turn, watch the `turn` and `tools` event domains filtered on the returned session id. Refused (429 HOSTED_SESSION_LIMIT_REACHED) with the live count and the setting named when `hostedSessions.maxSessions` is already reached. ws-only invoke verb; no REST binding.',
+    description: 'Compose a full conversation loop INSIDE the daemon for a workspace: the same orchestrator, tool registry and permission gate a terminal runs, hosted here so the conversation does not depend on the client that started it staying open. `workspaceRoot` must be absolute, a relative path would resolve against the daemon\'s own directory, which is never what the caller meant, and must be a registered workspace (or inside one); anything else is refused with the allowed folders named (sessions.hosted.workspaces lists them). `modelId` is resolved against this daemon\'s live model registry when given, so an unknown, ambiguous or unselectable id is refused here, 400 MODEL_NOT_FOUND, MODEL_AMBIGUOUS or MODEL_NOT_SELECTABLE, rather than at the first turn; omitted, the session follows the daemon\'s current selection. `detachPolicy` overrides the `hostedSessions.detachPolicy` setting for this session alone. `originSurface` names the app the session is for (`agent`, `tui`, `webui`); its client-owned settings are that app\'s, and with `agent` the session answers as the GoodVibes Agent: the Agent\'s prompt and its tools that need no terminal, the others refused and named. Its operator tools act on this daemon with full operator authority, so `agent` is refused (HOSTED_SURFACE_FORBIDDEN) for a caller that does not hold admin. `initialPrompt` is submitted as the first user message and the call does NOT wait for that turn, watch the `turn` and `tools` event domains filtered on the returned session id. Refused (429 HOSTED_SESSION_LIMIT_REACHED) with the live count and the setting named when `hostedSessions.maxSessions` is already reached. ws-only invoke verb; no REST binding.',
     category: 'sessions',
     transport: ['ws'],
     effects: ['sessions.write'],

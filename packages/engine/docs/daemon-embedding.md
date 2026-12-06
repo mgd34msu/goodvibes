@@ -99,11 +99,13 @@ with its own composition root and its own service unit; a host adopts an
 already-running compatible daemon. Starting an installed but stopped daemon is
 the service manager's job (`platform/runtime/client/daemon-autostart.ts`).
 
-When `daemon.enabled` is true (the default; resolved via
-`resolveDaemonEnabled`), the shared pure decision in
-`decideDaemonAdoption` (`platform/runtime/daemon-adoption-policy.ts`) maps
-a port probe and an identity probe onto one of these outcomes, reported as
-`daemonStatus.mode`:
+Every program uses the daemon (`daemon.enabled` is retired and kept only for
+3.5.0 rollback compatibility, so `resolveDaemonEnabled` always returns `true`;
+use `daemon.connectedHost.enabled: false` to stop dialing any daemon and
+`service.autostart: false` to stop starting the daemon service at login). The
+shared pure decision in `decideDaemonAdoption`
+(`platform/runtime/daemon-adoption-policy.ts`) maps a port probe and an identity
+probe onto one of these outcomes, reported as `daemonStatus.mode`:
 
 - **`external`** (adopt): a compatible GoodVibes daemon answers on the
   configured host/port. The host runs without owning the daemon process.
@@ -117,7 +119,7 @@ a port probe and an identity probe onto one of these outcomes, reported as
   guessing.
 - **`unavailable`**: the port is free and no daemon is running; the reason
   names `goodvibes-daemon install-service`.
-- **`disabled`**: `daemon.enabled` (or the caller's own gate) is false.
+- **`disabled`**: the caller's own gate (such as `daemon.connectedHost.enabled: false`) is false (`daemon.enabled` itself is retired and kept only for 3.5.0 rollback compatibility).
 
 The identity probe sends the shared token only to a process that has proved,
 by answering a challenge, that it already holds the same token and listens on

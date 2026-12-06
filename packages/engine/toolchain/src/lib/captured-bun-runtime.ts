@@ -43,7 +43,7 @@ function ordinaryBun(path: string, version: string, exec: Exec): void {
   // evaluated by an ordinary interpreter, not merely echoed by an app's --version.
   const scratch = mkdtempSync(join(tmpdir(), 'gv-bun-probe-'));
   try {
-    const probe = exec(path, ['--no-env-file', '--no-autoload-bunfig', '--print', 'JSON.stringify({version:Bun.version,platform:process.platform,arch:process.arch})'],
+    const probe = exec(path, ['--no-env-file', '--config=/dev/null', '--print', 'JSON.stringify({version:Bun.version,platform:process.platform,arch:process.arch})'],
       { cwd: scratch, env: { HOME: scratch, TMPDIR: scratch }, timeoutMs: 10_000 });
     if (probe.status !== 0 || probe.stderr.trim() !== '' || probe.stdout.trim() !== JSON.stringify({ version, platform: process.platform, arch: process.arch })) {
       throw new Error(`Bun runtime is not an ordinary ${version} interpreter for this host`);

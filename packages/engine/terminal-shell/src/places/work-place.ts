@@ -20,6 +20,7 @@
  * plan and what each step waits on are detail lines, so a web renderer draws
  * the same declaration with nothing of its own.
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { WORK_AGENT_ACTIONS, WORK_AGENT_LISTS, type WorkAgentItem } from './work-agents-entries.js';
 import { definePlace, type PlaceAction, type PlaceDetailLine, type PlaceFollow, type PlaceItem, type PlaceList } from './place-types.js';
 
@@ -93,8 +94,8 @@ interface UnansweredItem extends PlaceItem {
 
 type Item = WorkItem | ChecklistItem | TaskItem | UnansweredItem | WorkAgentItem;
 
-/** Text from another process, shown on one line: control characters out. */
-const plain = (value: unknown): string => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g, ' ').trim() : '';
+/** Text from another process, shown on one line: ANSI, control, and bidi characters out. */
+const plain = (value: unknown): string => typeof value === 'string' ? stripAllAnsi(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').trim() : '';
 const record = (value: unknown): Readonly<Record<string, unknown>> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const list = (value: unknown): readonly unknown[] => Array.isArray(value) ? value : [];
 
@@ -235,7 +236,7 @@ function planLines(label: string, steps: readonly WorkStep[], work?: WorkItem): 
       : waitsOnAnswer ? 'finished, waits for the answer to its question'
       // A step a failed (or done) work ended with was not stopped by anyone: it ended unfinished with the work.
       : !live && work !== undefined && work.state !== 'stopped' && step.status === 'cancelled' ? 'not finished: it ended with the work'
-      : live && step.status === 'cancelled' ? 'left out' : `${STEP_WORDS[step.status] ?? step.status}${live ? quietWords(step, Date.now()) : ''}`;
+      : live && step.status === 'cancelled' ? 'left out' : `${Object.hasOwn(STEP_WORDS, step.status) ? STEP_WORDS[step.status]! : step.status}${live ? quietWords(step, Date.now()) : ''}`;
     const state = step.status ? `: ${words}` : '';
     return { label: index === 0 ? label : '', text: `${index + 1}. ${step.title}${state}${after.length > 0 ? ` (after ${after.join(', ')})` : ''}` };
   });
@@ -278,7 +279,7 @@ function workDetail(item: Item): readonly PlaceDetailLine[] {
   } else lines.push({ label: 'Plan', text: work.state === 'not-started' ? 'written when it starts' : work.state === 'starting' ? 'being written' : 'no steps recorded', tone: 'muted' });
   if (work.results.length > 0) {
     lines.push({ text: '' });
-    work.results.forEach((result, index) => lines.push({ label: index === 0 ? 'Results' : '', text: `${result.text}: ${RESULT_WORDS[result.status] ?? result.status}` }));
+    work.results.forEach((result, index) => lines.push({ label: index === 0 ? 'Results' : '', text: `${result.text}: ${Object.hasOwn(RESULT_WORDS, result.status) ? RESULT_WORDS[result.status]! : result.status}` }));
   }
   if (work.report) lines.push({ text: '' }, { label: 'Report', text: work.report });
   // Whether its results were checked says something only once it ran (or was carried in); before that there is nothing to check.
@@ -338,14 +339,14 @@ const checklistList: PlaceList<Item> = {
     const entry = item as ChecklistItem;
     return {
       title: entry.title,
-      ...(entry.state === 'pending' ? {} : { right: CHECKLIST_WORDS[entry.state] ?? entry.state }),
+      ...(entry.state === 'pending' ? {} : { right: Object.hasOwn(CHECKLIST_WORDS, entry.state) ? CHECKLIST_WORDS[entry.state]! : entry.state }),
       mark: entry.state === 'done' ? 'ok' : entry.state === 'blocked' || entry.state === 'failed' ? 'attention' : entry.state === 'in_progress' ? 'running' : 'paused',
     };
   },
   detail: (item) => {
     const entry = item as ChecklistItem;
     return [
-      { label: 'State', text: CHECKLIST_WORDS[entry.state] ?? entry.state },
+      { label: 'State', text: Object.hasOwn(CHECKLIST_WORDS, entry.state) ? CHECKLIST_WORDS[entry.state]! : entry.state },
       ...(entry.owner ? [{ label: 'For', text: entry.owner }] : []),
       ...(entry.notes ? [{ label: 'Notes', text: entry.notes }] : []),
     ];
@@ -355,7 +356,7 @@ const checklistList: PlaceList<Item> = {
 function taskRow(item: Item) {
   const task = item as TaskItem;
   return {
-    title: task.title, right: TASK_WORDS[task.state] ?? task.state,
+    title: task.title, right: Object.hasOwn(TASK_WORDS, task.state) ? TASK_WORDS[task.state]! : task.state,
     mark: task.state === 'failed' ? 'attention' as const : task.state === 'running' || task.state === 'queued' ? 'running' as const : task.state === 'blocked' ? 'paused' as const : 'ok' as const,
   };
 }
@@ -367,9 +368,9 @@ const TASK_KIND_WORDS: Readonly<Record<string, string>> = {
 function taskDetail(item: Item): readonly PlaceDetailLine[] {
   const task = item as TaskItem;
   return [
-    { label: 'State', text: TASK_WORDS[task.state] ?? task.state },
+    { label: 'State', text: Object.hasOwn(TASK_WORDS, task.state) ? TASK_WORDS[task.state]! : task.state },
     { label: 'What it is for', text: task.description || task.title },
-    { label: 'Done by', text: TASK_KIND_WORDS[task.taskKind] ?? (task.taskKind || 'not said') },
+    { label: 'Done by', text: Object.hasOwn(TASK_KIND_WORDS, task.taskKind) ? TASK_KIND_WORDS[task.taskKind]! : (task.taskKind || 'not said') },
     ...(task.error ? [{ label: 'What went wrong', text: task.error, tone: 'warning' as const }] : []),
   ];
 }

@@ -123,7 +123,12 @@ const DECLINE = /^(?:no|n|nope|cancel|decline|stop|don't|do not|never mind|never
  * nothing: the message goes on as conversation and the proposal stays pending.
  */
 export function proposalAnswerLiterally(text: string): InboundReading['proposal'] {
-  const word = text.trim().replace(/[.!]+$/, '').trim().toLowerCase();
+  const trimmed = text.trim();
+  let end = trimmed.length;
+  while (end > 0 && (trimmed[end - 1] === '.' || trimmed[end - 1] === '!')) {
+    end -= 1;
+  }
+  const word = trimmed.slice(0, end).trim().toLowerCase();
   if (AGREE.test(word)) return 'approve';
   if (DECLINE.test(word)) return 'reject';
   return 'unsure';

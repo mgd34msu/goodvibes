@@ -297,33 +297,35 @@ export function wireAgentTurnAndSubmission(deps: {
   };
 
   // Companion messages and an activated plan take the composer's path as sent; one refused is held.
-  bindOwnerInput(orchestrator, (text, turnOptions, answered) => {
-    if (remoteConversation.isHostedRoutingActive() && !orchestrator.isTurnInFlight) {
-      ownerTurns.receiveOwnerInput(text, turnOptions, answered, false);
-      return;
-    }
-    void evaluatePreInputSubmitHook({
-      hookDispatcher,
-      sessionId: runtime.sessionId,
-      text,
-      surface: 'agent',
-      delivery: 'turn',
-      notify: (message, level) => systemMessageRouter.high(message, level),
-      notifyOnEmpty: false,
-      render,
-    }).then((outcome) => {
-      if (!outcome.allowed) {
-        answered?.({
-          answer: outcome.emptyRewrite
-            ? 'Input skipped: Pre:input:submit hook rewrote input to empty.'
-            : `Input blocked by Pre:input:submit hook: ${outcome.reason}`,
-          status: 'failed',
-        });
+  unsubs.push(
+    bindOwnerInput(orchestrator, (text, turnOptions, answered) => {
+      if (remoteConversation.isHostedRoutingActive() && !orchestrator.isTurnInFlight) {
+        ownerTurns.receiveOwnerInput(text, turnOptions, answered, false);
         return;
       }
-      ownerTurns.receiveOwnerInput(outcome.text, turnOptions, answered, true);
-    });
-  });
+      void evaluatePreInputSubmitHook({
+        hookDispatcher,
+        sessionId: runtime.sessionId,
+        text,
+        surface: 'agent',
+        delivery: 'turn',
+        notify: (message, level) => systemMessageRouter.high(message, level),
+        notifyOnEmpty: false,
+        render,
+      }).then((outcome) => {
+        if (!outcome.allowed) {
+          answered?.({
+            answer: outcome.emptyRewrite
+              ? 'Input skipped: Pre:input:submit hook rewrote input to empty.'
+              : `Input blocked by Pre:input:submit hook: ${outcome.reason}`,
+            status: 'failed',
+          });
+          return;
+        }
+        ownerTurns.receiveOwnerInput(outcome.text, turnOptions, answered, true);
+      });
+    }),
+  );
 
   return {
     remoteConversation,

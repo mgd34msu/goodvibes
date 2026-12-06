@@ -276,8 +276,8 @@ describe('Daemon child tabs, work-tree bead routing, and status-line agents pill
     views.escape();
     expect(views.focus.current).toEqual({ kind: 'agent', id: 'agent-wrapper-1' });
     const needsYouFrame = views.frame(120)!;
-    expect(needsYouFrame.footer.disabledReason).toBe('Waiting on you in Work — press Ctrl+G w to answer or approve.');
-    expect(needsYouFrame.footer.placeholder).toBe('Waiting on you in Work — press Ctrl+G w to answer or approve.');
+    expect(needsYouFrame.footer.disabledReason).toBe('Waiting on you in Work — open Ctrl+G then m → Work and agents to answer or approve.');
+    expect(needsYouFrame.footer.placeholder).toBe('Waiting on you in Work — open Ctrl+G then m → Work and agents to answer or approve.');
     expect(views.inputDisabled()).toBe(true);
     const steerCallsBefore = steerCalls.length;
     expect(views.steer('yes approve')).toBe(false);
@@ -295,7 +295,7 @@ describe('Daemon child tabs, work-tree bead routing, and status-line agents pill
     };
     expect(handleSessionViewToken(routeState, { type: 'text', value: 'x' })).toBe(true);
     expect(routeState.prompt).toBe('');
-    expect(views.frame(120)!.footer.disabledReason).toBe('Waiting on you in Work — press Ctrl+G w to answer or approve.');
+    expect(views.frame(120)!.footer.disabledReason).toBe('Waiting on you in Work — open Ctrl+G then m → Work and agents to answer or approve.');
 
     // B-6: Clicking top or bottom blank padding rows when scrolled must not click off-screen blocks
     const smallHeight = 6;

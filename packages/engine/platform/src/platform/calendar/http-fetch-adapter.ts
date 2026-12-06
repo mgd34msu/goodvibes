@@ -7,16 +7,22 @@
  */
 
 import type { HttpFetch, HttpRequest, HttpResponse } from './oauth-types.js';
+import { cancelResponseBody, readBoundedResponseJson, readBoundedResponseText } from '../utils/bounded-response.js';
+
+const CALENDAR_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 
 type FetchLike = (url: string, init?: {
   method?: string;
   headers?: Record<string, string>;
   body?: string;
+  redirect?: RequestRedirect;
   signal?: AbortSignal;
 }) => Promise<{
   status: number;
   ok: boolean;
-  headers: { get(name: string): string | null };
+  headers: { get(name: string): string | null; has?(name: string): boolean };
+  body?: ReadableStream<Uint8Array> | null;
+  arrayBuffer?(): Promise<ArrayBuffer>;
   json(): Promise<unknown>;
   text(): Promise<string>;
 }>;
@@ -45,6 +51,7 @@ export function fetchAdapter(
     const signal = req.signal ? AbortSignal.any([req.signal, deadline]) : deadline;
     const res = await impl(req.url, {
       method: req.method,
+      redirect: 'manual',
       signal,
       ...(req.headers ? { headers: { ...req.headers } } : {}),
       ...(req.body !== undefined ? { body: req.body } : {}),
@@ -53,8 +60,9 @@ export function fetchAdapter(
       status: res.status,
       ok: res.ok,
       header: (name: string) => res.headers.get(name),
-      json: () => res.json(),
-      text: () => res.text(),
+      json: () => readBoundedResponseJson(res, CALENDAR_MAX_RESPONSE_BYTES, 'Calendar HTTP'),
+      text: () => readBoundedResponseText(res, CALENDAR_MAX_RESPONSE_BYTES, 'Calendar HTTP'),
+      cancel: () => cancelResponseBody(res),
     };
   };
 }

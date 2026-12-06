@@ -91,8 +91,11 @@ async function exchangeServiceLogin(
       // The body is not echoed: a login endpoint may reflect the submitted credentials.
       throw commandRefusal(`Not signed in: the ${input.target} answered HTTP ${response.status}. Check the address, user name and password, then try again. Nothing was stored.`);
     }
-    const body = (await response.json()) as { token?: unknown };
-    if (typeof body.token !== 'string') {
+    const rawBody: unknown = await response.json();
+    const body = rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
+      ? rawBody as { token?: unknown }
+      : null;
+    if (!body || typeof body.token !== 'string') {
       throw commandRefusal(`Not signed in: the ${input.target}'s answer held no session. Nothing was stored.`);
     }
     if (input.target === 'daemon') {

@@ -49,7 +49,7 @@ import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { sleep } from '../../utils/concurrency.js';
 import { killProcessTree } from './process-tree.js';
-import { EndMarkReader, leftRunningNote, newEndMark, readToEndMark, withEndMark } from './command-end.js';
+import { createCappedSink, EndMarkReader, leftRunningNote, newEndMark, readToEndMark, withEndMark } from './command-end.js';
 import { captureJudgmentPort } from '@goodvibes/engine/errors';
 import { prepareJudgmentResult } from '../../gate/judgment-result.js';
 import type { Outcome } from '@goodvibes/judgment';
@@ -370,7 +370,8 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
     stdio: ['pipe', 'pipe', 'pipe', ...(input.extraStdio ?? [])],
   } as Parameters<typeof Bun.spawn>[1]);
 
-  let transcript = '';
+  const transcriptSink = createCappedSink();
+  const readerAbort = new AbortController();
   let lastDataAt = Date.now();
   let exited = false;
   let timedOut = false;
@@ -426,9 +427,9 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
     try {
       releases.push(await readToEndMark(stream, new EndMarkReader(endMark), (text) => {
         // PTYs emit CRLF; normalize so transcripts and prompt tails are stable.
-        transcript += text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        transcriptSink.append(text.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
         lastDataAt = Date.now();
-      }));
+      }, readerAbort.signal));
     } catch (err: unknown) {
       logger.debug('[ExecInteractive] stream read ended with error', { error: summarizeError(err) });
     }
@@ -446,12 +447,13 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
 
   const brokerPrompt = async (prompt: string, observation?: PendingPromptObservation): Promise<void> => {
     askInFlight = true;
-    const expectedTranscript = transcript;
+    const expectedTotalChars = transcriptSink.totalChars;
+    const expectedTail = transcriptSink.tail;
     let outputArrived = false;
     const assertCurrent = () => {
       policySignal.throwIfAborted();
-      if (!exited && !timedOut && !cancelled && transcript !== expectedTranscript) outputArrived = true;
-      if (exited || timedOut || cancelled || transcript !== expectedTranscript || pendingPromptLine(transcript) !== prompt) throw new Error('Terminal prompt changed before response');
+      if (!exited && !timedOut && !cancelled && (transcriptSink.totalChars !== expectedTotalChars || transcriptSink.tail !== expectedTail)) outputArrived = true;
+      if (exited || timedOut || cancelled || transcriptSink.totalChars !== expectedTotalChars || transcriptSink.tail !== expectedTail || pendingPromptLine(transcriptSink.tail) !== prompt) throw new Error('Terminal prompt changed before response');
     };
     let answer: ExecPromptAnswer | undefined;
     try {
@@ -459,7 +461,7 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
       answer = await executePolicyCheck(() => interaction.requestPromptAnswer!({
         command: cmdStr,
         prompt,
-        recentOutput: transcript.slice(-8000),
+        recentOutput: transcriptSink.tail,
         ...(cwd !== undefined ? { workingDirectory: cwd } : {}),
       }, { signal: policySignal, assertCurrent }), policySignal);
       await executePolicyCheck(() => input.beforeOutput?.(), policySignal);
@@ -546,7 +548,7 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
     while (!exited && !timedOut && !cancelled) {
       await sleep(QUIET_POLL_INTERVAL_MS);
       if (exited || timedOut || cancelled || promptDeclined) continue;
-      if (pendingPrompt !== undefined && transcript.length !== pendingPromptAtLength) pendingPrompt = undefined;
+      if (pendingPrompt !== undefined && transcriptSink.totalChars !== pendingPromptAtLength) pendingPrompt = undefined;
       // While the owner is being asked, their answer is what ends the wait; stopping
       // the run then would throw the answer away.
       if (askInFlight) continue;
@@ -559,14 +561,14 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
         continue;
       }
       if (Date.now() - lastDataAt < quietWindowMs) continue;
-      if (transcript.length === readAtLength || pendingPromptLine(transcript) === null) continue;
-      const readLength = transcript.length;
+      if (transcriptSink.totalChars === readAtLength || pendingPromptLine(transcriptSink.tail) === null) continue;
+      const readLength = transcriptSink.totalChars;
       readAtLength = readLength;
       let prompt: string | null;
       let promptObservation: PendingPromptObservation | undefined;
       try {
         await executePolicyCheck(() => input.beforeOutput?.(), policySignal);
-        const detailed = await readPendingPromptDetailed(cmdStr, transcript.slice(-8000), policySignal);
+        const detailed = await readPendingPromptDetailed(cmdStr, transcriptSink.tail, policySignal);
         prompt = detailed.prompt;
         promptObservation = detailed.observation;
         await executePolicyCheck(() => input.beforeOutput?.(), policySignal);
@@ -576,11 +578,11 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
         await kill();
         return;
       }
-      if (!prompt || transcript.length !== readLength) continue;
+      if (!prompt || transcriptSink.totalChars !== readLength) continue;
       pendingPrompt = prompt;
       pendingPromptAtLength = readLength;
-      if (interaction.requestPromptAnswer && transcript.length !== askedAtLength) {
-        askedAtLength = transcript.length;
+      if (interaction.requestPromptAnswer && transcriptSink.totalChars !== askedAtLength) {
+        askedAtLength = transcriptSink.totalChars;
         void brokerPrompt(prompt, promptObservation);
       }
     }
@@ -590,25 +592,37 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
     readStream(proc.stdout as ReadableStream<Uint8Array>),
     readStream(proc.stderr as ReadableStream<Uint8Array>),
   ]);
-  const exitCode = await proc.exited;
-  exited = true;
-  lifetime.abort();
-  clearTimeout(killTimer);
-  if (signal) signal.removeEventListener('abort', onAbort);
-  // A run that ended by itself is read to its end mark; only a stopped one (no mark: the shell was killed) keeps the
-  // bounded drain, since a terminal process can hold the output past the kill.
-  if (timedOut || cancelled) await Promise.race([io.then(() => undefined, () => undefined), sleep(500)]);
-  else await io.then(() => undefined, () => undefined);
-  const leftRunning = timedOut || cancelled ? null : leftRunningNote(proc.pid);
-  for (const release of releases) release();
+  let exitCode: number;
+  let leftRunning: string | null = null;
+  let stopped = false;
+  try {
+    exitCode = await proc.exited;
+    exited = true;
+    lifetime.abort();
+    clearTimeout(killTimer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+    // A run that ended by itself is read to its end mark; only a stopped one (no mark: the shell was killed) keeps the
+    // bounded drain, since a terminal process can hold the output past the kill.
+    stopped = timedOut || cancelled || promptDeclined || judgmentFailure !== undefined;
+    if (stopped) await Promise.race([io.then(() => undefined, () => undefined), sleep(500)]);
+    else await io.then(() => undefined, () => undefined);
+    leftRunning = stopped ? null : leftRunningNote(proc.pid);
+  } finally {
+    exited = true;
+    lifetime.abort();
+    clearTimeout(killTimer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+    for (const release of releases) release();
+    readerAbort.abort();
+  }
   await watcher;
   if (judgmentFailure !== undefined) throw judgmentFailure;
 
   const duration = Date.now() - startTime;
   const base: ExecCommandResult = {
     cmd: cmdStr,
-    exit_code: timedOut || cancelled ? null : exitCode,
-    stdout: transcript,
+    exit_code: stopped ? null : exitCode,
+    stdout: transcriptSink.text,
     stderr: stoppedForUnansweredPrompt
       ? `Stopped: no timeout_ms was set and the prompt ${JSON.stringify(pendingPrompt)} stayed unanswered (${Math.round((interaction.unansweredPromptLimitMs ?? DEFAULT_UNANSWERED_PROMPT_LIMIT_MS) / 1000)}s with no new output). Answer it by passing input the command can read, or run it again with a timeout_ms.`
       : declinedPrompt
@@ -617,6 +631,7 @@ export async function runInteractiveCommand(input: InteractiveRunInput): Promise
           : `Stopped: the command asked ${JSON.stringify(declinedPrompt.prompt)} and the answer was declined, so nothing was typed.`
         : '',
     success: !timedOut && !cancelled && !promptDeclined && exitCode === 0,
+    ...(transcriptSink.dropped ? { stdout_truncated: true } : {}),
     ...(leftRunning ? { left_running: leftRunning } : {}),
     duration_ms: duration,
     cwd,

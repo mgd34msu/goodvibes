@@ -5,10 +5,13 @@ import {
   useEffect,
   useReducer,
   useRef,
+  useState,
   createElement,
   type ReactNode,
 } from 'react';
 import { motionReduced } from './ui-preferences';
+import { subscribeActiveRoute } from './active-route';
+import { subscribeClientLifetime } from './client-lifetime';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -69,7 +72,8 @@ interface ToastState {
 type ToastAction_Dispatch =
   | { type: 'ADD'; toast: ToastEntry }
   | { type: 'DISMISS'; id: string }
-  | { type: 'PURGE'; id: string };
+  | { type: 'PURGE'; id: string }
+  | { type: 'RESET' };
 
 export function toastReducer(state: ToastState, action: ToastAction_Dispatch): ToastState {
   switch (action.type) {
@@ -101,6 +105,9 @@ export function toastReducer(state: ToastState, action: ToastAction_Dispatch): T
         leavingIds: next,
       };
     }
+    case 'RESET':
+      if (state.toasts.length === 0 && state.history.length === 0 && state.leavingIds.size === 0) return state;
+      return { toasts: [], history: [], leavingIds: new Set<string>() };
     default:
       return state;
   }
@@ -128,11 +135,38 @@ function nextId(): string {
   return `toast-${Date.now()}-${_idCounter}`;
 }
 
-export function ToastProvider({ children }: { children: ReactNode }) {
+const EMPTY_TOASTS: ToastEntry[] = [];
+const EMPTY_HISTORY: readonly ToastRecord[] = [];
+const EMPTY_LEAVING: ReadonlySet<string> = new Set<string>();
+
+export function ToastProvider({ children, signedIn = true }: { children: ReactNode; signedIn?: boolean }) {
   const [state, dispatch] = useReducer(toastReducer, { toasts: [], history: [], leavingIds: new Set<string>() });
+  const [purgeTimers] = useState(() => new Set<ReturnType<typeof setTimeout>>());
+
+  const clearAll = useCallback(() => {
+    for (const timer of purgeTimers) clearTimeout(timer);
+    purgeTimers.clear();
+    dispatch({ type: 'RESET' });
+  }, [purgeTimers]);
+
+  useEffect(() => {
+    if (!signedIn) clearAll();
+  }, [signedIn, clearAll]);
+
+  useEffect(() => {
+    const unsubLifetime = subscribeClientLifetime(clearAll);
+    const unsubRoute = subscribeActiveRoute(clearAll);
+    return () => {
+      unsubLifetime();
+      unsubRoute();
+      for (const timer of purgeTimers) clearTimeout(timer);
+      purgeTimers.clear();
+    };
+  }, [clearAll, purgeTimers]);
 
   const toast = useCallback((options: ToastOptions): string => {
     const id = nextId();
+    if (!signedIn) return id;
     const entry: ToastEntry = {
       ...options,
       id,
@@ -142,15 +176,19 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     };
     dispatch({ type: 'ADD', toast: entry });
     return id;
-  }, []);
+  }, [signedIn]);
 
   const dismiss = useCallback((id: string) => {
     dispatch({ type: 'DISMISS', id });
     // Under reduced motion, skip the exit animation and purge immediately.
     const reducedMotion = motionReduced();
     const delay = reducedMotion ? 0 : TOAST_EXIT_DURATION_MS;
-    setTimeout(() => dispatch({ type: 'PURGE', id }), delay);
-  }, []);
+    const timer = setTimeout(() => {
+      purgeTimers.delete(timer);
+      dispatch({ type: 'PURGE', id });
+    }, delay);
+    purgeTimers.add(timer);
+  }, [purgeTimers]);
 
   /**
    * Dismiss every visible toast, preserving exit animations.
@@ -164,7 +202,16 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   return createElement(
     ToastContext.Provider,
-    { value: { toasts: state.toasts, leavingIds: state.leavingIds, history: state.history, toast, dismiss, dismissAll } },
+    {
+      value: {
+        toasts: signedIn ? state.toasts : EMPTY_TOASTS,
+        leavingIds: signedIn ? state.leavingIds : EMPTY_LEAVING,
+        history: signedIn ? state.history : EMPTY_HISTORY,
+        toast,
+        dismiss,
+        dismissAll,
+      },
+    },
     children,
   );
 }

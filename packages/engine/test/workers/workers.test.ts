@@ -61,4 +61,25 @@ describe('the GoodVibes Cloudflare Worker, as provisioning uploads it', () => {
     expect(res.status).toBe(401);
     expect(arrived).toEqual([]);
   });
+
+  test('the uploaded module runs with redirect:manual + timeout signal and blocks batch prefix spoof or encoded traversal', async () => {
+    arrived.length = 0;
+    const auth = { Authorization: `Bearer ${WORKER_TOKEN}` };
+    const spoofed = await goodvibes('/api/batch-evil', { method: 'GET', headers: auth });
+    expect(spoofed.status).toBe(404);
+    const traversal = await goodvibes('/batch/jobs/%2e%2e%2fcontrol', { method: 'GET', headers: auth });
+    expect(traversal.status).toBe(404);
+    const escape = await goodvibes('/batch/jobs/%2e%2e/%2e%2e/control', { method: 'GET', headers: auth });
+    expect(escape.status).toBe(404);
+    expect(arrived).toEqual([]);
+
+    const ok = await goodvibes('/batch/jobs', {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    expect(ok.status).toBe(201);
+    expect(arrived).toHaveLength(1);
+    expect(arrived[0]?.authorization).toBe(`Bearer ${OPERATOR_TOKEN}`);
+  });
 });

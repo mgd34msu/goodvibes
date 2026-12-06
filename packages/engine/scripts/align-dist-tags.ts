@@ -15,8 +15,8 @@
 // Running it while no publication overlaps is idempotent.
 //
 // Usage:
-//   bun scripts/align-dist-tags.ts            # correct what is wrong
-//   bun scripts/align-dist-tags.ts --dry-run  # report only, change nothing
+//   bun packages/engine/scripts/align-dist-tags.ts            # correct what is wrong
+//   bun packages/engine/scripts/align-dist-tags.ts --dry-run  # report only, change nothing
 
 import {
   type AuthEnv,

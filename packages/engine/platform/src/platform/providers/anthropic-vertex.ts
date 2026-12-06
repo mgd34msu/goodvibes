@@ -21,6 +21,7 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { cancelResponseBody, readBoundedResponseJson } from '../utils/bounded-response.js';
 import type { BaseAnthropic, ClientOptions } from '@anthropic-ai/sdk/client';
 import type * as Resources from '@anthropic-ai/sdk/resources/index';
 import type { AuthClient, GoogleAuth } from 'google-auth-library';
@@ -28,6 +29,7 @@ import { AnthropicMessagesProvider } from './anthropic-messages-provider.js';
 import type { ProviderModelSource } from './interface.js';
 import { listingHttpError, runLiveModelRefresh, type LiveModelDiscoveryResult, type ProviderModelRefreshOptions } from './live-model-discovery.js';
 import { fetchWithTimeout, instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 import { isRecord } from '../utils/record-coerce.js';
 import { loadOptionalDependency } from '../utils/optional-dependency.js';
 
@@ -281,7 +283,10 @@ async function buildAnthropicVertexClientClass(): Promise<AnthropicVertexClientC
         options.body['model'] = undefined;
         const stream = options.body['stream'] ?? false;
         const specifier = stream ? 'streamRawPredict' : 'rawPredict';
-        options.path = `/projects/${this.projectId}/locations/${this.region}/publishers/anthropic/models/${model}:${specifier}`;
+        const safeProjectId = encodeSafePathSegment(this.projectId, 'Vertex projectId');
+        const safeRegion = encodeSafePathSegment(this.region, 'Vertex region');
+        const safeModel = encodeSafePathSegment(model, 'Vertex model');
+        options.path = `/projects/${safeProjectId}/locations/${safeRegion}/publishers/anthropic/models/${safeModel}:${specifier}`;
       }
 
       if (
@@ -294,7 +299,9 @@ async function buildAnthropicVertexClientClass(): Promise<AnthropicVertexClientC
             + 'Set ANTHROPIC_VERTEX_PROJECT_ID, GOOGLE_CLOUD_PROJECT, or GOOGLE_CLOUD_PROJECT_ID.',
           );
         }
-        options.path = `/projects/${this.projectId}/locations/${this.region}/publishers/anthropic/models/count-tokens:rawPredict`;
+        const safeProjectId = encodeSafePathSegment(this.projectId, 'Vertex projectId');
+        const safeRegion = encodeSafePathSegment(this.region, 'Vertex region');
+        options.path = `/projects/${safeProjectId}/locations/${safeRegion}/publishers/anthropic/models/count-tokens:rawPredict`;
       }
 
       return super.buildRequest(options, context);
@@ -388,11 +395,12 @@ async function fetchVertexModelIds(authClient?: Pick<AuthClient, 'getRequestHead
   authHeaders.forEach((value, key) => {
     headers[key] = value;
   });
-  const res = await fetchWithTimeout(url, { headers }, VERTEX_LIVE_FETCH_TIMEOUT_MS, instrumentedFetch);
+  const res = await fetchWithTimeout(url, { headers, redirect: 'manual' }, VERTEX_LIVE_FETCH_TIMEOUT_MS, instrumentedFetch);
   if (!res.ok) {
+    await cancelResponseBody(res);
     throw listingHttpError(`Vertex publisher model listing (${url}) returned ${res.status} ${res.statusText}`, res.status);
   }
-  const body = await res.json() as VertexListPublisherModelsResponse;
+  const body = await readBoundedResponseJson<VertexListPublisherModelsResponse>(res, 16 * 1024 * 1024, 'Vertex publisher models');
   const ids = (body.publisherModels ?? [])
     .map((summary) => {
       if (typeof summary.name !== 'string' || summary.name.length === 0) return null;

@@ -35,7 +35,30 @@ function decodeHtmlEntities(input: string): string {
 }
 
 function stripTags(input: string): string {
-  return decodeHtmlEntities(input.replace(/<[^>]+>/g, ' '));
+  if (!input.includes('<')) return decodeHtmlEntities(input);
+  let out = '';
+  let pos = 0;
+  while (pos < input.length) {
+    const rawLt = input.indexOf('<', pos);
+    if (rawLt === -1) {
+      out += input.slice(pos);
+      break;
+    }
+    const gt = input.indexOf('>', rawLt + 1);
+    if (gt === -1) {
+      out += input.slice(pos);
+      break;
+    }
+    const lt = input.lastIndexOf('<', gt - 1);
+    if (lt + 1 < gt) {
+      out += input.slice(pos, lt);
+      out += ' ';
+    } else {
+      out += input.slice(pos, gt + 1);
+    }
+    pos = gt + 1;
+  }
+  return decodeHtmlEntities(out);
 }
 
 function resolveDomain(url: string): string | undefined {
@@ -86,35 +109,140 @@ function unwrapDuckDuckGoRedirect(rawHref: string): string {
   }
 }
 
+function isAsciiWordCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+function isHtmlSpaceCode(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13) || code === 0xa0;
+}
+
+function findAttrValue(attrs: string, attrsLower: string, name: string): string | undefined {
+  const needle = `${name}=`;
+  let from = 0;
+  while (from < attrsLower.length) {
+    const idx = attrsLower.indexOf(needle, from);
+    if (idx === -1) return undefined;
+    from = idx + needle.length;
+    if (idx > 0 && isAsciiWordCode(attrsLower.charCodeAt(idx - 1))) continue;
+    const quote = attrs[from];
+    if (quote !== '"' && quote !== "'") continue;
+    const end = attrs.indexOf(quote, from + 1);
+    if (end === -1) return undefined;
+    return attrs.slice(from + 1, end);
+  }
+  return undefined;
+}
+
+function extractLeadingRank(html: string, lower: string, start: number, limit: number): number | undefined {
+  let i = start;
+  while (i < limit && isHtmlSpaceCode(html.charCodeAt(i))) i += 1;
+  const digitStart = i;
+  while (i < limit) {
+    const code = html.charCodeAt(i);
+    if (code < 48 || code > 57) break;
+    i += 1;
+  }
+  if (i === digitStart || i >= limit || html.charCodeAt(i) !== 46 /* '.' */) return undefined;
+  const digitEnd = i;
+  i += 1;
+  while (i < limit && isHtmlSpaceCode(html.charCodeAt(i))) i += 1;
+  if (i + 6 > limit || !lower.startsWith('&nbsp;', i)) return undefined;
+  return Number(html.slice(digitStart, digitEnd));
+}
+
 function parseOrganicResults(html: string): WebSearchResult[] {
-  const anchorRe = /<a\b(?=[^>]*class=['"]result-link['"])[^>]*>([\s\S]*?)<\/a>/gi;
-  const matches: Array<{ href: string; titleHtml: string; index: number }> = [];
-  let anchorMatch: RegExpExecArray | null;
-  while ((anchorMatch = anchorRe.exec(html)) !== null) {
-    const tag = anchorMatch[0]! ?? '';
-    const hrefMatch = tag.match(/\bhref=["']([^"']+)["']/i);
+  const lower = html.toLowerCase();
+  const matches: Array<{ href: string; titleHtml: string; index: number; endIndex: number }> = [];
+
+  // Single monotonic pass over tags: every interval [pos..gt] is disjoint, so
+  // unclosed `<a` tags or missing `</a>` terminators scan in strictly O(n) time.
+  let pos = 0;
+  while (pos < html.length) {
+    const rawLt = html.indexOf('<', pos);
+    if (rawLt === -1) break;
+    const gt = html.indexOf('>', rawLt + 1);
+    if (gt === -1) break;
+    const lt = html.lastIndexOf('<', gt - 1);
+    pos = gt + 1;
+
+    if (!lower.startsWith('<a', lt)) continue;
+    if (lt + 2 < gt && isAsciiWordCode(lower.charCodeAt(lt + 2))) continue;
+
+    const attrs = html.slice(lt + 2, gt);
+    const attrsLower = lower.slice(lt + 2, gt);
+    if (findAttrValue(attrs, attrsLower, 'class')?.toLowerCase() !== 'result-link') continue;
+
+    const closeIdx = lower.indexOf('</a>', gt + 1);
+    if (closeIdx === -1) break;
+
     matches.push({
-      href: hrefMatch?.[1] ?? '',
-      titleHtml: anchorMatch[1]! ?? '',
-      index: anchorMatch.index,
+      href: findAttrValue(attrs, attrsLower, 'href') ?? '',
+      titleHtml: html.slice(gt + 1, closeIdx),
+      index: lt,
+      endIndex: closeIdx + 4,
     });
+    pos = closeIdx + 4;
   }
 
   const results: WebSearchResult[] = [];
   for (let i = 0; i < matches.length; i++) {
     const current = matches[i]!;
-    const nextIndex = matches[i + 1]?.index ?? html.length;
-    const segment = html.slice(Math.max(0, current.index - 200), nextIndex);
-    const rankMatch = segment.match(/<td[^>]*valign=["']top["'][^>]*>\s*([0-9]+)\.\s*&nbsp;/i);
-    const snippetMatch = segment.match(/<td[^>]*class=['"]result-snippet['"][^>]*>([\s\S]*?)<\/td>/i);
-    const displayMatch = segment.match(/<span[^>]*class=['"]link-text['"][^>]*>([\s\S]*?)<\/span>/i);
+    const prevEnd = i > 0 ? matches[i - 1]!.endIndex : 0;
+    const segStart = Math.max(prevEnd, current.index - 200);
+    const segEnd = matches[i + 1]?.index ?? html.length;
+    let rank: number | undefined;
+    let snippet: string | undefined;
+    let displayUrl: string | undefined;
+    let noMoreCloseTd = false;
+    let noMoreCloseSpan = false;
+
+    let segPos = segStart;
+    while (segPos < segEnd && (rank === undefined || snippet === undefined || displayUrl === undefined)) {
+      const rawLt = html.indexOf('<', segPos);
+      if (rawLt === -1 || rawLt >= segEnd) break;
+      const gt = html.indexOf('>', rawLt + 1);
+      if (gt === -1 || gt >= segEnd) break;
+      const lt = html.lastIndexOf('<', gt - 1);
+      segPos = gt + 1;
+
+      if (lower.startsWith('<td', lt) && (lt + 3 === gt || !isAsciiWordCode(lower.charCodeAt(lt + 3)))) {
+        const attrs = html.slice(lt + 3, gt);
+        const attrsLower = lower.slice(lt + 3, gt);
+        if (rank === undefined && findAttrValue(attrs, attrsLower, 'valign')?.toLowerCase() === 'top') {
+          rank = extractLeadingRank(html, lower, gt + 1, segEnd);
+        }
+        if (lt >= current.index && snippet === undefined && !noMoreCloseTd && findAttrValue(attrs, attrsLower, 'class')?.toLowerCase() === 'result-snippet') {
+          const closeTd = lower.indexOf('</td>', gt + 1);
+          if (closeTd === -1 || closeTd >= segEnd) {
+            noMoreCloseTd = true;
+          } else {
+            snippet = stripTags(html.slice(gt + 1, closeTd));
+          }
+        }
+      } else if (lt >= current.index && lower.startsWith('<span', lt) && (lt + 5 === gt || !isAsciiWordCode(lower.charCodeAt(lt + 5)))) {
+        if (displayUrl === undefined && !noMoreCloseSpan) {
+          const attrs = html.slice(lt + 5, gt);
+          const attrsLower = lower.slice(lt + 5, gt);
+          if (findAttrValue(attrs, attrsLower, 'class')?.toLowerCase() === 'link-text') {
+            const closeSpan = lower.indexOf('</span>', gt + 1);
+            if (closeSpan === -1 || closeSpan >= segEnd) {
+              noMoreCloseSpan = true;
+            } else {
+              displayUrl = stripTags(html.slice(gt + 1, closeSpan));
+            }
+          }
+        }
+      }
+    }
+
     const resolvedUrl = unwrapDuckDuckGoRedirect(current.href);
     results.push({
-      rank: Number(rankMatch?.[1] ?? results.length + 1),
+      rank: rank ?? results.length + 1,
       url: resolvedUrl,
       title: stripTags(current.titleHtml),
-      snippet: snippetMatch ? stripTags(snippetMatch[1]!) : undefined,
-      displayUrl: displayMatch ? stripTags(displayMatch[1]!) : undefined,
+      snippet,
+      displayUrl,
       domain: resolveDomain(resolvedUrl),
       type: 'organic',
       providerId: 'duckduckgo',

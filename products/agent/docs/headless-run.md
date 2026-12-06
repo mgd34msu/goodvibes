@@ -70,7 +70,7 @@ Every frame carries `schemaVersion` (currently `1`). Consumers should ignore fra
 | `native` | no | The intake state: `status`, `message`, `request`, `result`, `execution`; `nextStep` (`retry`, `resume`, `cancel` or `inspect`: run `--intake-<nextStep>`, with `inspect` meaning `--intake-status`) when an earlier input must be moved forward first; `notSent: true` when this run's own text was not sent because of that earlier input; `hostedTurn` (`state`, `sessionId`, and on `failed` a `failure` with `summary` and `retryable`) when the host runs the reply. |
 | `refusal` | no | Present when the run was refused before it started (`stopReason` `session-open-elsewhere` or `session-not-found`): `code`, `state`, `reason`, `next`. |
 | `recovery` | no | Present when the run restored its session from a crash snapshot: `sessionId`, `applied`, `refusal` (when not applied), `snapshotAt`, `snapshotKept`, `messages`, `turns`, `interruptedTurn` (`prompt` masked and cut at 1000 characters, `toolResults`, `interruptedToolCalls` as `{ callId, tool }`, `partialReply`), `lost`. |
-| `diagnostics` | no | Present when no decision model was in use: `decisionModel` with `inUse: false`, `policy` (the stored "When the decision model is missing or fails" value: `Hybrid` or `Decision Model Only`), `reason` (`not-set` or `unavailable`), `line` (the sentence also printed on stderr) and, when the set model was failing, `failure` (`model`, `what`, `nextStep`). The exit code is what the work earned; a run that finished without the decision model still exits `0`. |
+| `diagnostics` | no | Present when no decision model was in use: `decisionModel` with `inUse: false`, `policy` (the stored "Jev fallback policy" value: `Hybrid`, `Decision Model Only`, or `No Decision Model`), `reason` (`not-set`, `unavailable`, or `selected`), `line` (the sentence also printed on stderr) and, when the set model was failing, `failure` (`model`, `what`, `nextStep`). The exit code is what the work earned; a run that finished without the decision model still exits `0`. |
 
 ### Stream frames
 
@@ -115,6 +115,31 @@ The turn runs in the process of the `run` command (a fresh runtime that exists o
 ## Running one capability by id: `goodvibes-agent do`
 
 `goodvibes-agent find "<what you need>"` names the capabilities that do it, with their ids, inputs and risk; nothing runs. `goodvibes-agent do <capability id> [--input key=value ...]` runs one by id through the connected daemon. A typed `do` is your own act: it carries the machine's token, which is you, so it runs at once in every permission mode (Ask me, Jev decides, Just vibes, YOLO and Plan), whatever the capability does. It never waits on a question, prints no "Waiting for your answer" line for its own act, holds nothing and never exits `3`; it prints what the capability found or did on standard output and exits `0`. A capability that acts on a conversation (clear, compact, undo) is refused in one line, since it runs inside the Agent's open chat; a refusal or failure exits `1`, bad usage `2`. The permission modes decide what a model does, not what you type; `--answer-permissions` belongs to `run`, not to `do`.
+
+## Inspecting and cleaning daemon jobs: `goodvibes-agent ps`
+
+`goodvibes-agent ps` inspects, stops, cleans, and waits for jobs on the connected GoodVibes daemon without auto-starting a stopped daemon (same syntax as `goodvibes ps` and `goodvibes-daemon ps`):
+
+```sh
+goodvibes-agent ps                       # tree view with client-origin provenance
+goodvibes-agent ps --wide --all          # include MODEL, COST, completed and archived jobs
+goodvibes-agent ps --orphaned -q         # job IDs only for piping
+goodvibes-agent ps --watch --json        # NDJSON snapshots every 2s
+goodvibes-agent ps inspect <id-or-prefix>
+goodvibes-agent ps stop <id-or-prefix...> [--no-cascade]
+goodvibes-agent ps clean --dry-run       # preview orphaned/hung jobs (detached protected unless --include-detached)
+goodvibes-agent ps wait <id-or-prefix> --timeout 5m
+```
+
+Every `goodvibes-agent` call stamps `x-goodvibes-client-program: goodvibes-agent` alongside PID, host, and start time so the daemon records where each job started and detects same-host orphaned work cleanly.
+
+## Remote SSH tools and node discovery: `--ssh` and `remote discover`
+
+For interactive sessions (`goodvibes-agent --ssh <target>`), core file and command tools run on the remote SSH host (`[user@]host[:port][:/remote/dir]`) over a zero-install Python3 stdio shim while credentials, memory, Jev, and the local permission gate remain on your local machine (`--ssh` is interactive-only and is refused by non-interactive `run`). Discover SSH (`~/.ssh/config`), Tailscale, and daemon/cluster peers from the command line:
+
+```sh
+goodvibes-agent remote discover [--json]
+```
 
 ## Exit codes
 

@@ -112,7 +112,7 @@ export function decodeUrlState(search: string = window.location.search): AppUrlS
 
   const session = params.get('session') ?? '';
 
-  const filters: Record<string, string> = {};
+  const filters: Record<string, string> = Object.create(null) as Record<string, string>;
   params.forEach((value, key) => {
     if (key.startsWith(FILTER_PREFIX) && key.endsWith(']')) {
       const filterKey = key.slice(FILTER_PREFIX.length, -1);

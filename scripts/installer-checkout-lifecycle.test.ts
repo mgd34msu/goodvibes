@@ -54,20 +54,26 @@ describe('readiness check', () => {
   let server: ReturnType<typeof Bun.serve>;
   let health: { status: number; body: unknown };
   let page: string;
+  let requestedPaths: string[];
   let timing: ReadyTiming;
+  const makeTiming = (): ReadyTiming => {
+    // Time moves only when the code asks for it, so a loop that never sleeps still ends.
+    let clock = 0;
+    return { now: () => (clock += 100), sleep: async () => {}, timeoutMs: 5_000 };
+  };
   const writeToken = (contents: unknown) => atomicWrite(join(options.dataDir, '.goodvibes/daemon/operator-tokens.json'), JSON.stringify(contents));
   beforeEach(() => {
     page = '<html>test</html>'; health = { status: 200, body: { network: { controlPlane: { ready: true } } } };
+    requestedPaths = [];
     server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
       const path = new URL(request.url).pathname;
+      requestedPaths.push(path);
       if (path === '/') return new Response(page);
       if (path === '/api/health' && request.headers.get('authorization') === 'Bearer secret-token') return Response.json(health.body, { status: health.status });
       return new Response('unauthorized', { status: 401 });
     } });
     options.port = server.port!;
-    // Time moves only when the code asks for it, so a loop that never sleeps still ends.
-    let clock = 0;
-    timing = { now: () => (clock += 100), sleep: async () => {}, timeoutMs: 5_000 };
+    timing = makeTiming();
     state = 'active';
     writeToken({ token: 'secret-token' });
   });
@@ -75,6 +81,15 @@ describe('readiness check', () => {
 
   test('succeeds when the service is active, serves the staged WebUI and reports the control plane ready', async () => {
     await ready(options, '<html>test</html>', execute, timing);
+  });
+  test('skips GET / when WebUI serving is left off and checks /api/health directly', async () => {
+    await ready(options, undefined, execute, makeTiming());
+    expect(requestedPaths).toEqual(['/api/health']);
+    // Control: still fails cleanly on unready /api/health without hitting GET /.
+    requestedPaths = [];
+    health = { status: 200, body: { network: { controlPlane: { ready: false } } } };
+    await expect(ready(options, undefined, execute, makeTiming())).rejects.toThrow(/Daemon did not become ready/);
+    expect(requestedPaths.includes('/')).toBe(false);
   });
   test('a stopped service is not ready', async () => {
     state = 'failed';

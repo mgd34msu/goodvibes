@@ -95,6 +95,14 @@ export const COMPANION_CHAT_ROUTES: readonly { readonly method: string; readonly
   { method: 'GET', path: '/api/companion/chat/messages/search' },
 ];
 
+function safeDecodePathSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 export async function dispatchCompanionChatRoutes(
   req: Request,
   context: CompanionChatRouteContext,
@@ -192,7 +200,13 @@ export async function dispatchCompanionChatRoutes(
   // POST|DELETE /api/companion/chat/sessions/:sessionId/queued-messages/:messageId
   const queuedMatch = sub.match(/^queued-messages\/([^/]+)$/);
   if (queuedMatch && (req.method === 'POST' || req.method === 'DELETE')) {
-    const messageId = decodeURIComponent(queuedMatch[1]!);
+    const messageId = safeDecodePathSegment(queuedMatch[1]!);
+    if (messageId === null) {
+      return Response.json(
+        { error: 'Invalid percent-encoding in path parameter', code: 'INVALID_ARGUMENT' },
+        { status: 400 },
+      );
+    }
     return req.method === 'POST'
       ? handleEditQueuedMessage(req, sessionId, messageId, context)
       : handleDeleteQueuedMessage(sessionId, messageId, context);
@@ -201,7 +215,15 @@ export async function dispatchCompanionChatRoutes(
   // DELETE /api/companion/chat/sessions/:sessionId/messages/:messageId/attachments/:artifactId
   const attachmentMatch = sub.match(/^messages\/([^/]+)\/attachments\/([^/]+)$/);
   if (attachmentMatch && req.method === 'DELETE') {
-    return handleRemoveAttachment(sessionId, decodeURIComponent(attachmentMatch[1]!), decodeURIComponent(attachmentMatch[2]!), context);
+    const messageId = safeDecodePathSegment(attachmentMatch[1]!);
+    const artifactId = safeDecodePathSegment(attachmentMatch[2]!);
+    if (messageId === null || artifactId === null) {
+      return Response.json(
+        { error: 'Invalid percent-encoding in path parameter', code: 'INVALID_ARGUMENT' },
+        { status: 400 },
+      );
+    }
+    return handleRemoveAttachment(sessionId, messageId, artifactId, context);
   }
 
   // GET /api/companion/chat/sessions/:sessionId/events

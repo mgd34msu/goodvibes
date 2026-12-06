@@ -29,5 +29,8 @@ export function agentCompletionTable(binary = 'goodvibes-agent'): CompletionTabl
 }
 
 /** `goodvibes-agent completion <shell>`: bash, zsh or fish; any other name is refused with exit 2. */
-export const renderCompletion = (args: readonly string[], binary = 'goodvibes-agent'): CompletionCommandResult =>
-  runCompletionCommand(args, agentCompletionTable(binary));
+export const renderCompletion = (
+  args: readonly string[],
+  binary = 'goodvibes-agent',
+  literalArgs?: readonly string[],
+): CompletionCommandResult => runCompletionCommand(args, agentCompletionTable(binary), literalArgs);

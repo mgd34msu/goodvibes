@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { isClientLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from '../lib/client-lifetime';
+import { getActiveRoute, subscribeActiveRoute } from '../lib/active-route';
+import { isRouteAndLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from '../lib/client-lifetime';
 import { hasSignInSync, client as platformClient } from '../lib/goodvibes';
 import { formatError, isDefiniteRefusal, serializeError } from '../lib/errors';
 import { asRecord } from '../lib/object';
@@ -43,14 +44,15 @@ const inFlight = new Map<string, Promise<Outcome>>();
 
 export function useContractCancellation(lifetime: ClientLifetime, id: string) {
   const client = useQueryClient();
-  const flightKey = `${lifetime.revision}:${id}`;
+  const [route] = useState(getActiveRoute);
+  const flightKey = `${lifetime.revision}:${route}:${id}`;
   // Read at render, so a flight that settles before the effect below runs is still joined.
   const flightAtRender = inFlight.get(flightKey);
   const [phase, setPhase] = useState<Phase>(() => flightAtRender ? 'pending' : 'idle');
   const [detail, setDetail] = useState<string | undefined>(undefined);
   const mounted = useRef(true);
   const abortRef = useRef<AbortController | undefined>(undefined);
-  const current = () => isClientLifetimeCurrent(lifetime) && hasSignInSync();
+  const current = () => isRouteAndLifetimeCurrent(lifetime, route) && hasSignInSync();
 
   const show = (next: Phase, text?: string) => {
     if (!mounted.current || !current()) return;
@@ -60,15 +62,17 @@ export function useContractCancellation(lifetime: ClientLifetime, id: string) {
 
   useEffect(() => {
     mounted.current = true;
-    // A new account must not adopt this one's answer; leaving the pane lets a sent cancel finish.
-    const unsubscribe = subscribeClientLifetime(() => abortRef.current?.abort());
+    // A new account or route must not adopt this one's answer; leaving the pane lets a sent cancel finish.
+    const abortInFlight = () => abortRef.current?.abort();
+    const unsubscribeLifetime = subscribeClientLifetime(abortInFlight);
+    const unsubscribeRoute = subscribeActiveRoute(abortInFlight);
     // A pane opened while this contract's cancel is in flight (sent from an
     // earlier pane) starts as pending and shows that cancel's answer when it comes.
     const flight = flightAtRender ?? inFlight.get(flightKey);
     if (flight) void flight.then((outcome) => show(outcome.phase, outcome.detail));
-    return () => { mounted.current = false; unsubscribe(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- the flight is keyed by lifetime.revision and id
-  }, [lifetime, id]);
+    return () => { mounted.current = false; unsubscribeLifetime(); unsubscribeRoute(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the flight is keyed by lifetime.revision, route, and id
+  }, [lifetime, route, id]);
 
   async function request(abort: AbortController): Promise<Outcome> {
     const timer = setTimeout(() => abort.abort(), RESPONSE_DEADLINE_MS);

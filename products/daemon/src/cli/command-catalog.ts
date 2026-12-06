@@ -24,7 +24,15 @@
  * actually does, and the engine refuses everything else.
  */
 import { catalogFlagArity, catalogFlagsForCommand, resolveCatalogCommand } from '@goodvibes/engine/terminal-shell/cli-catalog-types';
-import type { CliCatalog, CliFlagKind, CommandFlagSpec, CommandSpec, EngineParseResult, RejectedFlagSpec } from '@goodvibes/engine/terminal-shell';
+import {
+  PS_COMMAND_OPTIONS,
+  type CliCatalog,
+  type CliFlagKind,
+  type CommandFlagSpec,
+  type CommandSpec,
+  type EngineParseResult,
+  type RejectedFlagSpec,
+} from '@goodvibes/engine/terminal-shell';
 import type { DaemonCliFlags } from './types.ts';
 import { SERVICE_STATUS_QUERY, WEBUI_BINDING_QUERY } from './machine-contracts.ts';
 import { CAPABILITY_CLI_HELP } from '@goodvibes/engine/terminal-shell/capability-cli-help';
@@ -44,6 +52,7 @@ export type DaemonCommand =
   | 'find'
   | 'pair'
   | 'sessions'
+  | 'ps'
   | 'mcp'
   | 'config'
   | 'update'
@@ -631,6 +640,47 @@ export const DAEMON_COMMANDS: readonly DaemonCommandSpec[] = [
     subcommands: ['list', 'kill'],
   },
   {
+    name: 'ps',
+    aliases: [],
+    summary: 'List, inspect, stop, wait for, or clean daemon jobs.',
+    usage: 'goodvibes-daemon ps [list|inspect <id>|stop <id...>|clean|wait <id>] [OPTIONS]',
+    detail: [
+      'Inspect and manage jobs running on a GoodVibes daemon (agents, contracts,',
+      'workflows, schedules, triggers, watchers, and background processes) with',
+      'client-origin provenance (program, PID, and host).',
+      '',
+      '  ps [list] [filters]        tree view of active jobs (default)',
+      '    --all, -a                include completed and archived jobs',
+      '    --flat                   flat tabular rows without tree connectors',
+      '    --wide, -w               also show MODEL and COST columns',
+      '    -q, --quiet              print matching job IDs only (for piping)',
+      '    --orphaned               only jobs whose same-host client exited',
+      '    --hung, --stalled        only stalled/quiet jobs (not awaiting approval)',
+      '    --project <dir>          filter by project name or path',
+      '    --kind <kind>            filter by job kind (agent, contract, ...)',
+      '    --machine <host>         filter by origin or daemon hostname',
+      '    --sort elapsed|cost|state|id',
+      '    --watch [seconds]        refresh live (default 2s; NDJSON with --json)',
+      '  ps inspect <id-or-prefix>  detailed report for one job',
+      '  ps stop <id-or-prefix...> [--no-cascade]',
+      '                             stop one or more jobs (cascades by default)',
+      '  ps clean [--dry-run] [--orphaned] [--hung|--stalled] [--stalled-for <dur>]',
+      '           [--project <dir>] [--kind <kind>] [--include-detached]',
+      '                             stop orphaned and/or hung jobs; detached jobs stay',
+      '                             protected unless --include-detached is set',
+      '  ps wait <id-or-prefix> [--timeout <dur>]',
+      '                             wait until a job ends (exit 0 done, 1 failed,',
+      '                             124 timed out)',
+      '',
+      'Talks to a running daemon over the same --host/--port/--token convention',
+      '`status` uses; --json gives a scriptable answer.',
+    ],
+    flags: [JSON_FLAG, ...REMOTE_TARGET_FLAGS],
+    options: PS_COMMAND_OPTIONS,
+    passthrough: false,
+    subcommands: ['list', 'inspect', 'stop', 'clean', 'wait'],
+  },
+  {
     name: 'mcp',
     aliases: [],
     summary: 'Serve the operator surface of a running daemon to an MCP client over stdio.',
@@ -690,8 +740,7 @@ export const DAEMON_COMMANDS: readonly DaemonCommandSpec[] = [
       '                       own settings file rather than the shared one. A credential',
       '                       key is never written as plain text: it is stored in the',
       '                       secret store and the settings file keeps a reference.',
-      'config unset <key>     remove the global, daemon and shared value of one setting. A',
-      '                       project settings value is untouched and can still apply.',
+      'config unset <key>     remove the global, daemon and shared value of one setting.',
       '',
       'Values are read and written on this machine\'s settings files directly, so this',
       'works whether or not a daemon is running. A running daemon picks up most',
@@ -825,7 +874,7 @@ export const DAEMON_COMMANDS: readonly DaemonCommandSpec[] = [
     name: 'webui',
     aliases: [],
     summary: 'Serve the browser operator surface from this daemon.',
-    usage: 'goodvibes-daemon webui enable|disable|status|https [--bundle-dir <dir>] [--lan|--loopback] [--https [--certificate local-authority|own-files|lets-encrypt] [--domain <name>] [--cert-file <path> --key-file <path>]] [--json]',
+    usage: 'goodvibes-daemon webui enable|disable|status|https [--bundle-dir <dir>] [--lan|--loopback] [--https [--certificate local-authority|own-files|lets-encrypt] [--domain <name>] [--cert-file <path> --key-file <path>]] [--https-tailscale] [--json]',
     detail: [
       'The web UI is a built bundle of static files served by the daemon\'s own',
       'control-plane listener, on the same origin as the API; so the URL to open is',
@@ -846,19 +895,21 @@ export const DAEMON_COMMANDS: readonly DaemonCommandSpec[] = [
       'controlPlane.enabled on so other devices are served, --loopback takes the',
       'binding back, and both are stated in the receipt.',
       '',
-      'The secure address (Settings, General, Secure address in every program) for',
+      'The secure address (Settings, Network & Devices, Secure address in every program) for',
       'scripts: `enable --lan --https` turns the https listener on beside the plain',
       'one; --certificate picks what it serves: local-authority (GoodVibes\' own,',
       'installed once on each phone from /lan-https), own-files (--cert-file and',
       '--key-file, checked before anything is written), or lets-encrypt (--domain;',
       'the daemon asks Let\'s Encrypt with the Cloudflare token it already has:',
       'cloudflare.apiTokenRef, CLOUDFLARE_API_TOKEN or the stored secret; no token',
-      'is ever taken on the command line). `https status` and `https off',
-      '[--forget-certificate]` read and stop it.',
+      'is ever taken on the command line). `enable --lan --https-tailscale` publishes',
+      'over Tailscale Serve using Tailscale\'s own HTTPS certificate. `https status`',
+      'and `https off [--forget-certificate]` read and stop it.',
     ],
     flags: [],
     passthroughFlags: [
       { tokens: ['--https'], takesValue: false, summary: 'With enable --lan: also serve the web UI over https on your network.' },
+      { tokens: ['--https-tailscale'], takesValue: false, summary: 'With enable --lan: publish the web UI over https via Tailscale Serve.' },
       { tokens: ['--certificate'], takesValue: true, summary: 'With --https: local-authority, own-files or lets-encrypt.' },
       { tokens: ['--domain'], takesValue: true, summary: 'With --certificate lets-encrypt: the name under a domain you own that phones open.' },
       { tokens: ['--cert-file'], takesValue: true, summary: 'With --certificate own-files: the certificate with its chain (PEM).' },

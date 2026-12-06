@@ -80,7 +80,7 @@ export const CHATS_PROJECT: CapabilityDefinition<object> = {
 
 export const CHATS_AUTOMATIC_FOLDER: CapabilityDefinition<object> = {
   capability: { id: 'chats.automatic-folder', group: 'system', home: 'daemon', repeat: 'safe' },
-  actionId: 'automatic-folder', label: 'Folder for automatic projects', word: 'automatic-folder',
+  actionId: 'automatic-folder', label: 'Auto projects folder', word: 'automatic-folder',
   inputs: [{ id: 'folder', label: 'Folder', help: 'Where a chat that has no project is given its own (one folder per chat inside it)', kind: 'path',
     freeTextReason: 'a folder on this computer', workFolder: false, required: { default: '', defaultMeans: '~/goodvibes-projects' }, typed: { position: 1 } }],
   sentence: 'A chat that has no project is given its own inside {folder} from now on, until you change it; the projects made already stay where they are.',

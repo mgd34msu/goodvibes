@@ -13,6 +13,7 @@
  * show where the runs stand). Nothing waits on a clock.
  */
 import { subscribeDaemonEventFrames, type DaemonFrameChange } from '@goodvibes/engine/platform/platform/runtime/client';
+import { stripAllAnsi } from './ansi-sanitize.js';
 
 /** The id prefix of a crossing's LIST_CHANGED `spending` notice (runtime/cost/model-usage.ts says the same). */
 const ALERT_PASSED = 'alert-passed:';
@@ -33,7 +34,9 @@ function alertText(answer: unknown): string | undefined {
   const alert = data !== null && typeof data === 'object' ? (data as { alert?: unknown }).alert : undefined;
   if (alert === null || typeof alert !== 'object') return undefined;
   const { passed, text } = alert as { passed?: unknown; text?: unknown };
-  return passed === true && typeof text === 'string' && text.trim() !== '' ? text.replace(/[\x00-\x1f\x7f-\x9f]+/g, ' ').trim() : undefined;
+  return passed === true && typeof text === 'string' && text.trim() !== ''
+    ? stripAllAnsi(text).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim()
+    : undefined;
 }
 
 /** Follow the daemon's spending alert for this program; returns the stop. */

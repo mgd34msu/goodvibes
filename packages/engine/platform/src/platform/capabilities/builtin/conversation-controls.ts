@@ -303,7 +303,7 @@ export const SESSION_COMPACTION_RESTORE: CapabilityDefinition<RecordServices> = 
       label: 'Snapshot',
       help: 'A compaction number (#1, 1), "latest", or snapshot id (cmp_...)',
       kind: 'text',
-      freeTextReason: 'a compaction number, "latest", or snapshot id from /session compactions',
+      freeTextReason: 'a compaction number, "latest", or snapshot id from the Sessions place (Record tab)',
       required: { default: 'latest', defaultMeans: 'the most recent pre-compaction snapshot' },
       typed: { position: 1 },
     },

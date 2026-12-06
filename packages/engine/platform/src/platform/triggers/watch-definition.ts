@@ -6,6 +6,7 @@
  * the web UI's sheet calls before it creates the trigger.
  */
 import { normalizeEverySchedule } from '../automation/schedules.js';
+import { TriggerDefinitionError, validateRegexSource } from './validation.js';
 
 /** "Watch for something" values by input id (a command's words one per line). */
 export type WatchValues = Readonly<Record<string, string | undefined>>;
@@ -18,7 +19,12 @@ export class WatchValuesError extends Error {
 
 /** A trigger id from its name: lower case, dashes, at most 40 characters. */
 export function triggerSlug(name: string): string {
-  const base = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
+  const dashed = name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  let start = 0;
+  let end = dashed.length;
+  while (start < end && dashed.charCodeAt(start) === 45 /* '-' */) start += 1;
+  while (end > start && dashed.charCodeAt(end - 1) === 45 /* '-' */) end -= 1;
+  const base = dashed.slice(start, end).slice(0, 40);
   return base || 'trigger';
 }
 
@@ -51,11 +57,20 @@ export function watchDefinitionFromValues(values: WatchValues, grant: WatchGrant
       if (!command) throw new WatchValuesError('Give the command to start. Nothing was made.');
       spec = { kind: 'on-exit', command, ...(args.length > 0 ? { args } : {}) };
       break;
-    case 'prints':
+    case 'prints': {
       if (!command) throw new WatchValuesError('Give the command to keep running. Nothing was made.');
-      try { new RegExp(values.match ?? ''); } catch { throw new WatchValuesError(`"${values.match ?? ''}" is not a pattern a line can match. Nothing was made.`); }
+      if (!values.match?.trim()) throw new WatchValuesError('Give a pattern to match each line against. Nothing was made.');
+      try {
+        validateRegexSource(values.match, 'match');
+      } catch (error) {
+        if (error instanceof TriggerDefinitionError) {
+          throw new WatchValuesError(`"${values.match}" is not a pattern a line can match (${error.message}). Nothing was made.`);
+        }
+        throw error;
+      }
       spec = { kind: 'stream', command, ...(args.length > 0 ? { args } : {}), match: { kind: 'regex', pattern: values.match } };
       break;
+    }
     case 'page':
       if (!/^https?:\/\//i.test(values.url ?? '')) throw new WatchValuesError('A web address starts with https:// (or http://). Nothing was made.');
       spec = { kind: 'condition', probe: { kind: 'http', url: values.url, capture: 'body' }, extract: { kind: 'raw' }, rule: { kind: 'change' }, intervalMs: interval() };

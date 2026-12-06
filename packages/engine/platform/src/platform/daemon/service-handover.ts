@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
 
 /** Accepted means the manager accepted a job, never that its replacement is healthy. */
 export interface ServiceHandoverOutcome {
@@ -58,7 +59,7 @@ export function createServiceCommandRunner(spawnChild: typeof spawn = spawn): Se
       finish({ status: 'unknown', detail: 'command cancelled before completion was observed' });
     };
     try {
-      child = spawnChild(argv[0]!, argv.slice(1), { stdio: ['ignore', 'ignore', 'pipe'] });
+      child = spawnChild(argv[0]!, argv.slice(1), { stdio: ['ignore', 'ignore', 'pipe'], env: inheritedEnvWithoutCredentials() });
       child.stderr?.setEncoding('utf8');
       child.stderr?.on('data', (chunk: string) => {
         stderr = (stderr + chunk).slice(-STDERR_TAIL_BYTES);

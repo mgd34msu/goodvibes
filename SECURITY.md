@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---------|-----------|
-| Latest published minor line (currently 3.3.x) | :white_check_mark: |
+| Latest published minor line | :white_check_mark: |
 | Earlier minor or major lines | :x: |
 
 Security fixes land in the latest published minor line. Earlier lines are not patched; upgrade to the latest release to receive security updates.
@@ -16,15 +16,22 @@ the upstream dependency range has not yet moved but a compatible fixed package i
 available. Current non-vendored overrides are declared in the root
 `package.json`:
 
-- `fast-xml-parser@5.7.1` for the AWS XML builder path
-- `google-auth-library@10.6.2` for Cloudflare/Wrangler transitive auth tooling
-- `minimatch@^10.2.5` for source-workspace installs
-- `fast-uri@^3.1.5` to avoid `GHSA-v39h-62p7-jpjc` in AJV consumers used by release tooling
-- `esbuild@0.28.1` to close `GHSA-gv7w-rqvm-qjhr` (RCE via missing binary integrity verification in the Deno module path)
+- `zod@4.6.6` to close `GHSA-mrhx-c7xc-m3w5` across Zod 4 consumers (including `eslint-plugin-react-hooks` and the vendored Bash server); also a direct dependency at the same version
+- `fast-xml-parser@5.7.1` pinned to the audited 5.x parser release used by transitive Google/Cloud tooling
+- `google-auth-library@10.6.2` pinned to an audited release for Cloudflare/Wrangler transitive auth tooling
+- `minimatch@^11.0.1` to close `GHSA-g3hv-75wg-m249` (denial of service via globparts amplification; no fixed 10.x release) across API Extractor, ESLint, `typescript-eslint`, and `eslint-plugin-jsx-a11y`
+- `fast-uri@^3.1.9` to close `GHSA-w74x-v6f9-j3xg` and `GHSA-wjr9-j795-jxcr` (scheme spoofing and host confusion) and `GHSA-xhq7-xmqj-769h` and `GHSA-333x-w4r6-6crp` across AJV consumers used by ESLint and API Extractor
+- `esbuild@0.28.1` to close `GHSA-gv7w-rqvm-qjhr` (RCE via missing binary integrity verification in the Deno module path) across transitive Wrangler 4.x consumers
 - `form-data@4.0.6` to close `GHSA-hmw2-7cc7-3qxx` (CRLF injection via unescaped multipart field/file names)
-- `ws@8.21.0` to close `GHSA-96hv-2xvq-fx4p` (memory-exhaustion DoS from tiny fragments)
-- `undici@^7.29.0` to close `GHSA-vmh5-mc38-953g`, `GHSA-vxpw-j846-p89q`, and `GHSA-hm92-r4w5-c3mj` (TLS bypass, WebSocket DoS, SOCKS5 routing); also a direct dependency at the same version, not only a transitive override
-- `tar@^7.5.16`, `brace-expansion@^5.0.9`, `sharp@^0.35.0`, and `ip-address@^10.4.0`, later additions to the same override table for transitive advisory remediation; `brace-expansion` and `ip-address` are also direct dependencies at the same pinned version. See the `overridesRationale` field in the root `package.json` for the per-package justification on file; a package listed here without a corresponding `overridesRationale` entry is pinned as a precaution and does not yet have a recorded rationale.
+- `ws@8.23.0` to close `GHSA-96hv-2xvq-fx4p` and `GHSA-37g9-w4hg-h9qr` (memory-exhaustion DoS from tiny fragments and unbounded automatic pong responses)
+- `undici@^7.30.1` to close `GHSA-xjj6-f33q-929c` (unhandled body-stream error crashing fetch callers) on the compatible 7.x line; also a direct dependency at the same version
+- `tar@^8.0.5` to close `GHSA-25mm-r35j-6hgm` (`node-tar` `UnpackSync` `PEND`/`UNPEND` imbalance on failing entries); also a direct engine dependency
+- `cross-spawn@^7.1.0` to close `GHSA-ghv9-86vm-4v8m` (Windows batch command injection) across transitive ESLint consumers
+- `sharp@^0.35.5` to close `GHSA-wq5f-xc86-pv6w` (librsvg `CVE-2026-96889`, patched in `sharp-libvips` 1.3.4 / librsvg 2.63.2) across Miniflare/Wrangler consumers
+- `ip-address@^10.7.4` to close `GHSA-rxp7-6hxx-x8q5` (quadratic-time IPv6 zone identifier matching ahead of the length limit); also a direct dependency at the same version
+- `brace-expansion@^5.0.9`, also a direct dependency at the same pinned version
+
+See the `overridesRationale` field in the root `package.json` for the recorded per-package justification on file for every advisory-remediation override above (`brace-expansion@^5.0.9` is pinned alongside the direct dependency as a precaution without a separate `overridesRationale` entry).
 
 The engine's optional `simple-git` is pinned to 4.0.2, which requires the patched
 `@simple-git/argv-parser@2.0.1`. This closes `GHSA-x6jw-m9v5-85vh`,
@@ -47,7 +54,7 @@ handled as a graph-level vendor patch: `vendor/bash-language-server` copies the
 upstream `bash-language-server@5.6.0` package and changes
 `dependencies.editorconfig` to `3.0.2`, whose dependency range resolves to the
 fixed `minimatch@~10.2.4` line (the root `overrides.minimatch` separately pins
-`^10.2.5` for source-workspace installs). Release staging rewrites the published engine
+`^11.0.1` for source-workspace installs). Release staging rewrites the published engine
 dependency to `file:vendor/bash-language-server` and projects its runtime leaves
 into the installable engine manifest, because npm does not install dependencies
 of that linked directory. Explicit Bash zod/tree-sitter aliases preserve the
@@ -85,19 +92,20 @@ not inherit dependency-package overrides:
 ```json
 {
   "overrides": {
-    "ajv": "8.18.0",
+    "brace-expansion": "^5.0.9",
+    "cross-spawn": "^7.1.0",
     "esbuild": "0.28.1",
-    "fast-uri": "^3.1.5",
+    "fast-uri": "^3.1.9",
     "fast-xml-parser": "5.7.1",
     "form-data": "4.0.6",
     "google-auth-library": "10.6.2",
-    "minimatch": "^10.2.5",
-    "undici": "^7.29.0",
-    "ws": "8.21.0",
-    "tar": "^7.5.16",
-    "brace-expansion": "^5.0.9",
-    "sharp": "^0.35.0",
-    "ip-address": "^10.4.0"
+    "ip-address": "^10.7.4",
+    "minimatch": "^11.0.1",
+    "sharp": "^0.35.5",
+    "tar": "^8.0.5",
+    "undici": "^7.30.1",
+    "ws": "8.23.0",
+    "zod": "4.6.6"
   }
 }
 ```

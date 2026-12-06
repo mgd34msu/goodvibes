@@ -233,7 +233,7 @@ function refusedWithoutDecision(input: SafetyInput, failure: unknown): SafetyOut
   const why = failure instanceof Error ? failure.message : String(failure);
   return {
     result: buildPermissionResult(false, false, 'safety_check', 'jev_defer', input.policyResult.analysis, {
-      detail: `Not run: the decision model could not decide this call (${why}), and "When the decision model is missing or fails" is set to Decision Model Only. Fix the decision model, or choose Hybrid for "When the decision model is missing or fails" in the decision model settings to have such calls decided without it.`,
+      detail: `Not run: the decision model could not decide this call (${why}), and "Jev fallback policy" is set to Decision Model Only. Fix the decision model, or choose Hybrid for "Jev fallback policy" in the decision model settings to have such calls decided without it.`,
     }),
   };
 }

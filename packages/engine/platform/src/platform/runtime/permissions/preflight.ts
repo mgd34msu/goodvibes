@@ -1,4 +1,5 @@
 import type { GoodVibesConfig, DeepReadonly } from '../../config/index.js';
+import { effectivePermissionMode } from '../../gate/presets.js';
 import type { PolicyLintFinding } from './lint.js';
 import type { McpServerRole, McpTrustMode } from '../mcp/types.js';
 
@@ -56,11 +57,17 @@ export function buildPolicyPreflightReview(params: {
     });
   }
 
-  if (params.config.permissions.mode === 'allow-all') {
+  const autoApprove = params.config.behavior?.autoApprove === true;
+  if (effectivePermissionMode(params.config.permissions.mode, autoApprove) === 'yolo') {
+    const modeLabel = params.config.permissions.mode === 'allow-all'
+      ? 'allow-all'
+      : autoApprove && params.config.permissions.mode !== 'yolo'
+        ? `${String(params.config.permissions.mode)} (autoApprove enabled)`
+        : 'yolo';
     issues.push({
       severity: 'error',
       source: 'runtime',
-      message: 'Permission mode is allow-all.',
+      message: `Permission mode is ${modeLabel}.`,
       detail: 'All runtime permission checks are bypassed for local tools.',
     });
   }

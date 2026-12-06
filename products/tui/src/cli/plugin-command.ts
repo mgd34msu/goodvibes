@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { discoverPlugins, getPluginDirectories, PluginManager } from '@goodvibes/engine/platform/platform/plugins';
@@ -6,6 +6,8 @@ import { validateManifestV2 } from '@/runtime/index.ts';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { formatRefusal, RefusalError } from '@goodvibes/engine/errors';
 import type { CliCommandOutput, CliCommandRuntime } from '@goodvibes/engine/terminal-shell';
+import { stripAllAnsi } from '@goodvibes/engine/terminal-shell/ansi-sanitize';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { handlePluginBundlesCommand } from '@goodvibes/engine/terminal-shell/plugin-bundles-command';
 import { installPluginFromGitSpec } from '@goodvibes/engine/terminal-shell/plugin-git-install';
 import { pluginTrustConfirmation, runPluginTrustSubcommand, type PluginTrustControls } from '@goodvibes/engine/terminal-shell/plugin-trust-command';
@@ -22,6 +24,13 @@ import { GOODVIBES_TUI_SURFACE_ROOT } from '../config/surface.ts';
 // no second manifest schema is defined here.
 // ---------------------------------------------------------------------------
 
+const UNTRUSTED_CLI_CTRL_AND_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+
+/** Strip ANSI/VT500 escape sequences, C0/C1 controls, and Unicode bidi overrides from untrusted CLI fields. */
+function sanitizeCliText(raw: string): string {
+  return stripAllAnsi(raw).replace(UNTRUSTED_CLI_CTRL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+}
+
 interface PluginValidation {
   readonly ok: boolean;
   readonly path: string;
@@ -30,26 +39,26 @@ interface PluginValidation {
   readonly manifestVersion?: string;
 }
 
-/** A base directory whose standard plugin folders do not exist, so discoverPlugins
- * only considers the target's parent (passed via additionalDirectories). */
-function isolatedBase(): string {
-  return join(tmpdir(), '__goodvibes_plugin_validate_isolate__');
-}
-
-function validatePluginDirectory(dirPath: string): PluginValidation {
-  const resolved = resolve(dirPath);
+function validatePluginDirectory(dirPath: string, workingDirectory?: string): PluginValidation {
+  const resolved = workingDirectory ? resolve(workingDirectory, dirPath) : resolve(dirPath);
   if (!existsSync(resolved)) {
     return { ok: false, path: resolved, reasons: ['directory not found.'] };
   }
   const manifestPath = join(resolved, 'manifest.json');
 
   // Authoritative verdict: the real classic loader's discovery scan.
-  const base = isolatedBase();
-  const discovered = discoverPlugins({
-    cwd: base,
-    homeDir: base,
-    additionalDirectories: [dirname(resolved)],
-  });
+  // Use a unique private temp directory so standard plugin folders do not exist and cannot be shadowed.
+  const base = mkdtempSync(join(tmpdir(), 'goodvibes-plugin-validate-'));
+  let discovered: ReturnType<typeof discoverPlugins>;
+  try {
+    discovered = discoverPlugins({
+      cwd: base,
+      homeDir: base,
+      additionalDirectories: [dirname(resolved)],
+    });
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
   const match = discovered.find((plugin) => resolve(plugin.pluginDir) === resolved);
   if (match) {
     return {
@@ -68,11 +77,19 @@ function validatePluginDirectory(dirPath: string): PluginValidation {
     return { ok: false, path: resolved, reasons };
   }
   let manifest: unknown;
+  let fd: number | undefined;
   try {
-    manifest = JSON.parse(readFileSync(manifestPath, 'utf-8'));
+    fd = openSync(manifestPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    if (!fstatSync(fd).isFile()) {
+      reasons.push('manifest.json is not a regular file.');
+      return { ok: false, path: resolved, reasons };
+    }
+    manifest = JSON.parse(readFileSync(fd, 'utf-8'));
   } catch (error) {
     reasons.push(`manifest.json is not valid JSON; ${summarizeError(error)}`);
     return { ok: false, path: resolved, reasons };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
   const fieldReason = validateManifestV2(manifest);
   if (fieldReason) {
@@ -96,30 +113,30 @@ interface PluginPlacement {
 
 function pluginPlacement(pluginDir: string, runtime: CliCommandRuntime): PluginPlacement {
   const searchDirectories = getPluginDirectories({ cwd: runtime.workingDirectory, homeDir: runtime.homeDirectory }).map((dir) => resolve(dir));
-  return { searched: searchDirectories.includes(dirname(resolve(pluginDir))), searchDirectories };
+  return { searched: searchDirectories.includes(dirname(resolve(runtime.workingDirectory, pluginDir))), searchDirectories };
 }
 
 function placementLines(placement: PluginPlacement, name: string | undefined): string[] {
   if (!placement.searched) {
     return [
-      `  NOT LOADED  no app loads a plugin from this folder: plugins are read only from folders directly inside ${placement.searchDirectories.join(' or ')}.`,
+      `  NOT LOADED  no app loads a plugin from this folder: plugins are read only from folders directly inside ${placement.searchDirectories.map(sanitizeCliText).join(' or ')}.`,
       '  Move the folder into one of them, then enable it.',
     ];
   }
-  return [`  next: a plugin starts disabled. In the terminal app or the Agent, switch ${name ?? 'it'} on: o on it in the Plugins tab of Tools and extensions (no restart needed).`];
+  return [`  next: a plugin starts disabled. In the terminal app or the Agent, switch ${name ? sanitizeCliText(name) : 'it'} on: o on it in the Plugins tab of Tools and extensions (no restart needed).`];
 }
 
 function renderValidation(result: PluginValidation, json: boolean, placement: PluginPlacement): CliCommandOutput {
   if (json) {
     return { output: JSON.stringify({ ...result, loadedFromHere: placement.searched, searchDirectories: placement.searchDirectories }, null, 2), exitCode: result.ok ? 0 : 1 };
   }
-  const lines = ['GoodVibes plugin validation', `  path: ${result.path}`];
+  const lines = ['GoodVibes plugin validation', `  path: ${sanitizeCliText(result.path)}`];
   if (result.ok) {
-    lines.push(`  PASS  ${result.manifestName} v${result.manifestVersion}: the plugin loader accepts this manifest and entry.`);
+    lines.push(`  PASS  ${sanitizeCliText(result.manifestName ?? '')} v${sanitizeCliText(result.manifestVersion ?? '')}: the plugin loader accepts this manifest and entry.`);
     lines.push(...placementLines(placement, result.manifestName));
   } else {
     lines.push('  FAIL  the plugin loader rejects this directory:');
-    for (const reason of result.reasons) lines.push(`    - ${reason}`);
+    for (const reason of result.reasons) lines.push(`    - ${sanitizeCliText(reason)}`);
   }
   return { output: lines.join('\n'), exitCode: result.ok ? 0 : 1 };
 }
@@ -134,11 +151,18 @@ export function init(api) {
 }
 `;
 
-function handlePluginInit(runtime: CliCommandRuntime): CliCommandOutput {
+function usageRefusal(usage: string, json: boolean): CliCommandOutput {
+  return {
+    output: json ? JSON.stringify({ ok: false, code: 'usage', error: usage }, null, 2) : usage,
+    exitCode: 2,
+  };
+}
+
+function handlePluginInit(runtime: CliCommandRuntime, initArgs: readonly string[]): CliCommandOutput {
   const json = runtime.cli.flags.outputFormat === 'json';
-  const name = runtime.cli.commandArgs[1];
+  const name = initArgs[0];
   if (!name) {
-    return { output: 'Usage: goodvibes plugin init <name> [directory]', exitCode: 2 };
+    return usageRefusal('Usage: goodvibes plugin init <name> [directory]', json);
   }
   // The same rule the loader applies, checked before anything is written so a
   // scaffold is never created that the loader would then ignore.
@@ -147,13 +171,13 @@ function handlePluginInit(runtime: CliCommandRuntime): CliCommandOutput {
     return {
       output: json
         ? JSON.stringify({ ok: false, reason: nameProblem }, null, 2)
-        : `Cannot create the plugin: ${nameProblem}.`,
+        : `Cannot create the plugin: ${sanitizeCliText(nameProblem)}.`,
       exitCode: 2,
     };
   }
-  const dirArg = runtime.cli.commandArgs[2];
+  const dirArg = initArgs[1];
   const targetDir = dirArg
-    ? resolve(dirArg)
+    ? resolve(runtime.workingDirectory, dirArg)
     : join(runtime.workingDirectory, '.goodvibes', 'plugins', name);
   const manifestPath = join(targetDir, 'manifest.json');
   const placement = pluginPlacement(targetDir, runtime);
@@ -161,7 +185,7 @@ function handlePluginInit(runtime: CliCommandRuntime): CliCommandOutput {
     return {
       output: json
         ? JSON.stringify({ ok: false, path: targetDir, reason: 'a plugin already exists here' }, null, 2)
-        : `A plugin already exists at ${targetDir} (manifest.json present). Choose another name or directory.`,
+        : `A plugin already exists at ${sanitizeCliText(targetDir)} (manifest.json present). Choose another name or directory.`,
       exitCode: 1,
     };
   }
@@ -180,13 +204,13 @@ function handlePluginInit(runtime: CliCommandRuntime): CliCommandOutput {
     return {
       output: json
         ? JSON.stringify({ ok: false, path: targetDir, reason: summarizeError(error) }, null, 2)
-        : `Failed to scaffold plugin at ${targetDir}; ${summarizeError(error)}`,
+        : `Failed to scaffold plugin at ${sanitizeCliText(targetDir)}; ${sanitizeCliText(summarizeError(error))}`,
       exitCode: 1,
     };
   }
 
   // Prove the freshly scaffolded plugin passes our own validation path.
-  const validation = validatePluginDirectory(targetDir);
+  const validation = validatePluginDirectory(targetDir, runtime.workingDirectory);
   if (json) {
     return {
       output: JSON.stringify({ ok: validation.ok, path: targetDir, created: ['manifest.json', 'index.js'], validation, loadedFromHere: placement.searched, searchDirectories: placement.searchDirectories }, null, 2),
@@ -194,11 +218,11 @@ function handlePluginInit(runtime: CliCommandRuntime): CliCommandOutput {
     };
   }
   const lines = [
-    `Scaffolded plugin "${name}" at ${targetDir}`,
+    `Scaffolded plugin "${sanitizeCliText(name)}" at ${sanitizeCliText(targetDir)}`,
     '  created: manifest.json, index.js',
     validation.ok
       ? '  validation: PASS; the plugin loader accepts this manifest and entry.'
-      : `  validation: FAIL; ${validation.reasons.join('; ')}`,
+      : `  validation: FAIL; ${validation.reasons.map(sanitizeCliText).join('; ')}`,
     ...(validation.ok ? placementLines(placement, name) : []),
   ];
   return { output: lines.join('\n'), exitCode: validation.ok ? 0 : 1 };
@@ -210,7 +234,8 @@ function handlePluginInit(runtime: CliCommandRuntime): CliCommandOutput {
  * No plugin is loaded; the tier goes to the trust file every app shares, and
  * each app applies it the next time it starts the plugin.
  */
-async function handlePluginTrustCli(runtime: CliCommandRuntime, args: readonly string[]): Promise<CliCommandOutput> {
+async function handlePluginTrustCli(runtime: CliCommandRuntime, args: readonly string[], confirmed: boolean): Promise<CliCommandOutput> {
+  const json = runtime.cli.flags.outputFormat === 'json';
   const goodvibesHome = join(runtime.homeDirectory, '.goodvibes');
   const stateFilePath = join(goodvibesHome, GOODVIBES_TUI_SURFACE_ROOT, 'plugins.json');
   const manager = new PluginManager({
@@ -237,56 +262,180 @@ async function handlePluginTrustCli(runtime: CliCommandRuntime, args: readonly s
     setPublisherKey: () => ({ ok: false, error: 'save a publisher key from the terminal or agent app: k on the plugin in the Plugins tab of Tools and extensions' }),
   };
   const question = pluginTrustConfirmation(controls, args);
-  if (question && !runtime.cli.flags.yes) {
-    return { output: `${question.title.replace(/\?$/, '')}: not done. ${question.detail}\nRun the same line with --yes to confirm it.`, exitCode: 2 };
+  if (question && !confirmed) {
+    const error = `${question.title.replace(/\?$/, '')}: not done. ${question.detail}\nRun the same line with --yes to confirm it.`;
+    return {
+      output: json
+        ? JSON.stringify({ ok: false, code: 'confirmation_required', title: question.title, detail: question.detail, error }, null, 2)
+        : error,
+      exitCode: 2,
+    };
   }
   const lines: string[] = [];
   try {
     const handled = await runPluginTrustSubcommand(controls, args, (text) => lines.push(text));
-    if (!handled) return { output: 'Usage: goodvibes plugin trust <name> <untrusted|limited|trusted> [note] | verify <name> | capabilities <name>', exitCode: 2 };
+    if (!handled) {
+      return usageRefusal('Usage: goodvibes plugin trust <name> <untrusted|limited|trusted> [note] | verify <name> | capabilities <name>', json);
+    }
   } catch (error) {
     if (!(error instanceof RefusalError)) throw error;
-    return { output: formatRefusal(error.refusal).split('/plugin ').join('goodvibes plugin '), exitCode: error.refusal.code === 'USAGE' ? 2 : 1 };
+    const text = formatRefusal(error.refusal).split('/plugin ').join('goodvibes plugin ');
+    return {
+      output: json
+        ? JSON.stringify({
+            ok: false,
+            code: error.refusal.code,
+            state: error.refusal.state,
+            reason: error.refusal.reason,
+            next: error.refusal.next.map((step) => step.split('/plugin ').join('goodvibes plugin ')),
+            error: text,
+          }, null, 2)
+        : text,
+      exitCode: error.refusal.code === 'USAGE' ? 2 : 1,
+    };
   }
-  return { output: lines.join('\n'), exitCode: 0 };
+  const text = lines.join('\n');
+  return {
+    output: json ? JSON.stringify({ ok: true, subcommand: args[0], target: args[1], lines, output: text }, null, 2) : text,
+    exitCode: 0,
+  };
+}
+
+interface ParsedPluginOptionArgs {
+  readonly positionals: readonly string[];
+  readonly firstPositionalIndex: number;
+  readonly yes: boolean;
+  readonly ref: string | undefined;
+  readonly sha256: string | undefined;
+  readonly error: string | undefined;
+}
+
+function parsePluginOptionArgs(optionArgs: readonly string[]): ParsedPluginOptionArgs {
+  const positionals: string[] = [];
+  let firstPositionalIndex = -1;
+  let yes = false;
+  let ref: string | undefined;
+  let sha256: string | undefined;
+  for (let i = 0; i < optionArgs.length; i += 1) {
+    const token = optionArgs[i]!;
+    if (token === '--yes' || token === '-y') {
+      yes = true;
+      continue;
+    }
+    if (token === '--ref' || token.startsWith('--ref=')) {
+      if (ref !== undefined) {
+        return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--ref may only be given once.' };
+      }
+      if (token === '--ref') {
+        const next = optionArgs[i + 1];
+        if (next === undefined || next.length === 0 || next.startsWith('-')) {
+          return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--ref requires a value.' };
+        }
+        ref = next;
+        i += 1;
+      } else {
+        const val = token.slice('--ref='.length);
+        if (val.length === 0) {
+          return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--ref requires a value.' };
+        }
+        ref = val;
+      }
+      continue;
+    }
+    if (token === '--sha256' || token.startsWith('--sha256=')) {
+      if (sha256 !== undefined) {
+        return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--sha256 may only be given once.' };
+      }
+      if (token === '--sha256') {
+        const next = optionArgs[i + 1];
+        if (next === undefined || next.length === 0 || next.startsWith('-')) {
+          return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--sha256 requires a value.' };
+        }
+        sha256 = next;
+        i += 1;
+      } else {
+        const val = token.slice('--sha256='.length);
+        if (val.length === 0) {
+          return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--sha256 requires a value.' };
+        }
+        sha256 = val;
+      }
+      continue;
+    }
+    if (token.startsWith('-') && token !== '-') {
+      return { positionals, firstPositionalIndex, yes, ref, sha256, error: `Unknown option: ${sanitizeCliText(token)}` };
+    }
+    if (firstPositionalIndex < 0) firstPositionalIndex = i;
+    positionals.push(token);
+  }
+  return { positionals, firstPositionalIndex, yes, ref, sha256, error: undefined };
 }
 
 export async function handlePluginCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
   const json = runtime.cli.flags.outputFormat === 'json';
-  const [sub] = runtime.cli.commandArgs;
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  const parsed = parsePluginOptionArgs(optionArgs);
+  if (parsed.error) {
+    return usageRefusal(parsed.error, json);
+  }
+  const { positionals: preLiteralPositionals, firstPositionalIndex } = parsed;
+  const [sub, ...restPositionals] = preLiteralPositionals;
+  const positionals = [...restPositionals, ...literalArgs];
+  const confirmed = runtime.cli.flags.yes || parsed.yes;
   if (sub === 'init') {
-    return handlePluginInit(runtime);
+    if (parsed.yes || parsed.ref !== undefined || parsed.sha256 !== undefined || positionals.length < 1 || positionals.length > 2) {
+      return usageRefusal('Usage: goodvibes plugin init <name> [directory]', json);
+    }
+    return handlePluginInit(runtime, positionals);
   }
   if (sub === 'validate') {
-    const target = runtime.cli.commandArgs[1];
-    if (!target) {
-      return { output: 'Usage: goodvibes plugin validate <path>', exitCode: 2 };
+    if (parsed.yes || parsed.ref !== undefined || parsed.sha256 !== undefined || positionals.length !== 1) {
+      return usageRefusal('Usage: goodvibes plugin validate <path>', json);
     }
-    return renderValidation(validatePluginDirectory(target), json, pluginPlacement(target, runtime));
+    const target = positionals[0]!;
+    return renderValidation(validatePluginDirectory(target, runtime.workingDirectory), json, pluginPlacement(target, runtime));
   }
   if (sub === 'install') {
-    const spec = runtime.cli.commandArgs.slice(1).find((a) => !a.startsWith('-'));
-    if (!spec) {
-      return { output: 'Usage: goodvibes plugin install git:<url>[@ref] [--yes]', exitCode: 2 };
+    if (parsed.sha256 !== undefined) {
+      return usageRefusal(
+        '--sha256 is only supported by "goodvibes plugin bundles install"; "goodvibes plugin install" does not accept --sha256.',
+        json,
+      );
+    }
+    if (positionals.length !== 1) {
+      return usageRefusal('Usage: goodvibes plugin install git:<url>[@ref] [--ref <ref>] [--yes]', json);
     }
     return installPluginFromGitSpec({
-      spec,
+      spec: positionals[0]!,
+      ...(parsed.ref !== undefined ? { ref: parsed.ref } : {}),
       binary: 'goodvibes',
-      confirmed: runtime.cli.flags.yes || runtime.cli.commandArgs.includes('-y') || runtime.cli.commandArgs.includes('--yes'),
+      confirmed,
       json,
       homeDirectory: runtime.homeDirectory,
     });
   }
   if (sub === 'bundles') {
-    return handlePluginBundlesCommand(runtime, runtime.cli.commandArgs.slice(1), {
+    const bundlesOptionArgs = [
+      ...optionArgs.slice(0, firstPositionalIndex),
+      ...optionArgs.slice(firstPositionalIndex + 1),
+    ];
+    const bundlesArgs = literalArgs.length > 0 ? [...bundlesOptionArgs, '--', ...literalArgs] : bundlesOptionArgs;
+    return handlePluginBundlesCommand(runtime, bundlesArgs, {
       binary: 'goodvibes',
-      confirmed: runtime.cli.flags.yes || runtime.cli.commandArgs.includes('-y') || runtime.cli.commandArgs.includes('--yes'),
+      confirmed: runtime.cli.flags.yes,
       // No /marketplace command: the script form of the capability (a person has "roll back" on Tools and extensions, Installed).
-      rollbackHint: (receipt) => `goodvibes do marketplace.rollback --input kind=${receipt.kind} --input entry=${receipt.entry.id} --input scope=${receipt.scope}`,
+      rollbackHint: (receipt) => `goodvibes do marketplace.rollback --input kind=${sanitizeCliText(receipt.kind)} --input entry=${sanitizeCliText(receipt.entry.id)} --input scope=${sanitizeCliText(receipt.scope)}`,
     });
   }
   if (sub === 'trust' || sub === 'verify' || sub === 'capabilities') {
-    return handlePluginTrustCli(runtime, runtime.cli.commandArgs);
+    if (parsed.ref !== undefined || parsed.sha256 !== undefined) {
+      return usageRefusal('Usage: goodvibes plugin trust <name> <untrusted|limited|trusted> [note] | verify <name> | capabilities <name>', json);
+    }
+    if ((sub === 'verify' || sub === 'capabilities') && (parsed.yes || positionals.length !== 1)) {
+      return usageRefusal(`Usage: goodvibes plugin ${sub} <name>`, json);
+    }
+    return handlePluginTrustCli(runtime, [sub, ...positionals], confirmed);
   }
-  return { output: 'Usage: goodvibes plugin [init <name> [directory]|validate <path>|install git:<url>[@ref] [--yes]|bundles browse|install|uninstall|list|trust <name> <tier>|verify <name>|capabilities <name>]', exitCode: 2 };
+  return usageRefusal('Usage: goodvibes plugin [init <name> [directory]|validate <path>|install git:<url>[@ref] [--ref <ref>] [--yes]|bundles browse|install|uninstall|list|trust <name> <tier>|verify <name>|capabilities <name>]', json);
 }

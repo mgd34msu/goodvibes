@@ -2,6 +2,8 @@ import { assertDeliveryCurrent, runDeliveryPublication, type DeliveryLifetime } 
 import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
+import { isCloudMetadataAddress } from '../runtime/network/destination.js';
 import { HttpStatusError } from '@goodvibes/engine/errors';
 
 const DEFAULT_HOME_ASSISTANT_TIMEOUT_MS = 15_000;
@@ -74,7 +76,7 @@ export class HomeAssistantIntegration {
   }
 
   async getState(entityId: string): Promise<HomeAssistantStateRecord | null> {
-    const payload = await this.requestJson(`/api/states/${encodeURIComponent(entityId)}`, {
+    const payload = await this.requestJson(`/api/states/${encodeSafePathSegment(entityId, 'Home Assistant entity id')}`, {
       auth: true,
       notFoundAsNull: true,
     });
@@ -92,7 +94,7 @@ export class HomeAssistantIntegration {
     readonly serviceData?: Record<string, unknown> | undefined;
     readonly returnResponse?: boolean | undefined;
   }): Promise<unknown> {
-    const path = `/api/services/${encodeURIComponent(input.domain)}/${encodeURIComponent(input.service)}`
+    const path = `/api/services/${encodeSafePathSegment(input.domain, 'Home Assistant service domain')}/${encodeSafePathSegment(input.service, 'Home Assistant service name')}`
       + (input.returnResponse ? '?return_response' : '');
     return this.requestJson(path, {
       auth: true,
@@ -102,7 +104,7 @@ export class HomeAssistantIntegration {
   }
 
   async fireEvent(eventType: string, eventData: Record<string, unknown> = {}, lifetime: DeliveryLifetime = {}): Promise<unknown> {
-    return this.requestJson(`/api/events/${encodeURIComponent(eventType)}`, {
+    return this.requestJson(`/api/events/${encodeSafePathSegment(eventType, 'Home Assistant event type')}`, {
       auth: true,
       method: 'POST',
       body: eventData,
@@ -141,7 +143,10 @@ export class HomeAssistantIntegration {
     } = {},
   ): Promise<unknown> {
     const response = await this.request(path, options);
-    if (options.notFoundAsNull && response.status === 404) return null;
+    if (options.notFoundAsNull && response.status === 404) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
     const text = await readResponseTextWithinLimit(response, this.maxResponseBytes);
     if (!response.ok) {
       throw new HttpStatusError(`Home Assistant HTTP ${response.status}${text ? `: ${text.slice(0, 500)}` : ''}`, { status: response.status });
@@ -187,12 +192,18 @@ export class HomeAssistantIntegration {
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
       ...(options.auth && this.accessToken ? { Authorization: `Bearer ${this.accessToken}` } : {}),
     };
-    if (/^[a-z][a-z0-9+\-.]*:/i.test(path)) {
+    if (/^[a-z][a-z0-9+\-.]*:/i.test(path) || path.startsWith('//')) {
       throw new Error(`Absolute path not allowed in Home Assistant request: ${path}`);
     }
+    const baseParsed = new URL(`${this.baseUrl}/`);
+    const targetUrl = new URL(path.replace(/^\/+/, ''), baseParsed);
+    if (targetUrl.origin !== baseParsed.origin || !targetUrl.pathname.startsWith(baseParsed.pathname)) {
+      throw new Error(`Home Assistant request path escapes base URL: ${path}`);
+    }
     assertDeliveryCurrent(options.lifetime ?? {});
-    return runDeliveryPublication(options.lifetime ?? {}, () => instrumentedFetch(new URL(path, `${this.baseUrl}/`).toString(), {
+    return runDeliveryPublication(options.lifetime ?? {}, () => instrumentedFetch(targetUrl.toString(), {
       method: options.method ?? 'GET',
+      redirect: 'manual',
       headers,
       ...(options.body ? { body: JSON.stringify(options.body) } : {}),
       signal: options.lifetime?.signal
@@ -214,10 +225,16 @@ export function normalizeHomeAssistantBaseUrl(value: string): string {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new Error('Home Assistant base URL must use http or https.');
   }
-  url.pathname = url.pathname.replace(/\/+$/, '');
+  if (url.username || url.password) {
+    throw new Error('Home Assistant base URL must not include credentials.');
+  }
+  if (isCloudMetadataAddress(url.hostname)) {
+    throw new Error('Home Assistant base URL must not target a cloud metadata address.');
+  }
+  url.pathname = url.pathname.replace(/(?<!\/)\/+$/, '');
   url.search = '';
   url.hash = '';
-  return url.toString().replace(/\/+$/, '');
+  return url.toString().replace(/(?<!\/)\/+$/, '');
 }
 
 function isHomeAssistantState(value: unknown): value is HomeAssistantStateRecord {
@@ -234,22 +251,33 @@ function isHomeAssistantService(value: unknown): value is HomeAssistantServiceRe
 }
 
 async function readResponseTextWithinLimit(response: Response, maxBytes: number): Promise<string> {
-  const contentLength = Number.parseInt(response.headers.get('content-length') ?? '0', 10);
-  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    if (response.body) await cancelHomeAssistantBody(response.body, 'Response content-length exceeds limit');
-    throw new Error(`Home Assistant response too large: ${contentLength} bytes`);
+  if (!response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const contentLength = Number(rawLength);
+      if (!Number.isSafeInteger(contentLength) || contentLength > maxBytes) {
+        if (response.body) await cancelHomeAssistantBody(response.body, 'Response content-length exceeds limit');
+        throw new Error(`Home Assistant response too large: ${contentLength} bytes`);
+      }
+    }
   }
   if (!response.body) return '';
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let total = 0;
   let text = '';
+  let completed = false;
+  let cancelled = false;
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (done) {
+        completed = true;
+        break;
+      }
       total += value.byteLength;
       if (total > maxBytes) {
+        cancelled = true;
         await cancelHomeAssistantReader(reader, 'Response too large');
         throw new Error(`Home Assistant response exceeded ${maxBytes} bytes`);
       }
@@ -258,6 +286,9 @@ async function readResponseTextWithinLimit(response: Response, maxBytes: number)
     text += decoder.decode();
     return text;
   } finally {
+    if (!completed && !cancelled) {
+      await cancelHomeAssistantReader(reader, 'Response stream aborted');
+    }
     reader.releaseLock();
   }
 }

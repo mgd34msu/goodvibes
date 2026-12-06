@@ -11,6 +11,7 @@ import { ProjectIndex } from '../../state/project-index.js';
 import type { CodeIntelligence } from '../../intelligence/facade.js';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
+import { resolveAndValidatePath } from '../../utils/path-safety.js';
 import { describeUnexpectedToolError } from '../input-projection.js';
 import {
   paginateFiles,
@@ -121,7 +122,32 @@ export class ReadTool implements Tool {
     }
     if (tokenBudget !== undefined) {
       assertCurrent();
-      const pages = paginateFiles(allFiles, tokenBudget, this.projectIndex.baseDir, allowOutsideProject);
+      let canReadForPagination: ((resolvedPath: string) => boolean) | undefined;
+      if (this.capturedReadAccess) {
+        const access = this.capturedReadAccess;
+        const admittedPaths = new Map<string, boolean>();
+        const checkPath = async (candidate: string): Promise<void> => {
+          if (admittedPaths.has(candidate)) return;
+          const allowed = await this.readAllowed(access, candidate);
+          assertCurrent();
+          admittedPaths.set(candidate, allowed);
+        };
+        for (const f of allFiles) {
+          assertCurrent();
+          const lexicalPath = resolve(this.projectIndex.baseDir, f.path);
+          await checkPath(lexicalPath);
+          if (admittedPaths.get(lexicalPath) === true) {
+            try {
+              const validated = resolveAndValidatePath(f.path, this.projectIndex.baseDir, allowOutsideProject);
+              await checkPath(validated);
+            } catch {
+              // Invalid or escaping paths fail closed inside paginateFiles with est = 0.
+            }
+          }
+        }
+        canReadForPagination = (candidate: string): boolean => admittedPaths.get(candidate) === true;
+      }
+      const pages = paginateFiles(allFiles, tokenBudget, this.projectIndex.baseDir, allowOutsideProject, canReadForPagination);
       const totalPages = Math.max(1, pages.length);
       if (page > totalPages) {
         return { success: false, output: '', error: `page ${page} is past the last page: this batch has ${totalPages} page${totalPages === 1 ? '' : 's'} at token_budget ${tokenBudget}. Nothing was read.` };

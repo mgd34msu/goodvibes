@@ -235,10 +235,11 @@ export function createRemoteConversationRouter(
     if (disposed || !hostedId || !hostedConnection || !sameNativeRemoteConnection(hostedConnection, connection)) throw new HostedExecutionModeError('The active hosted execution owner is unavailable or changed.');
     return { id: hostedId, connection: hostedConnection };
   };
+  const noRedirectFetch: typeof fetch = ((input, init) => (options.fetchImpl ?? globalThis.fetch)(input, { ...init, redirect: 'error' })) as typeof fetch;
   const refreshExecutionMode = async (): Promise<void> => {
     const owner = currentModeOwner();
     const revision = ++modeObservation;
-    const operator = createOperatorApiClient({ baseUrl: owner.connection.baseUrl, authToken: owner.connection.token, fetchImpl: options.fetchImpl ?? globalThis.fetch });
+    const operator = createOperatorApiClient({ baseUrl: owner.connection.baseUrl, authToken: owner.connection.token, fetchImpl: noRedirectFetch });
     try {
       const reply = await operator.invoke('sessions.permissionMode.get', { sessionId: owner.id });
       const current = currentModeOwner();
@@ -264,7 +265,7 @@ export function createRemoteConversationRouter(
     modeObservation++;
     hostedMode = undefined;
     options.requestRender();
-    const operator = createOperatorApiClient({ baseUrl: owner.connection.baseUrl, authToken: owner.connection.token, fetchImpl: options.fetchImpl ?? globalThis.fetch });
+    const operator = createOperatorApiClient({ baseUrl: owner.connection.baseUrl, authToken: owner.connection.token, fetchImpl: noRedirectFetch });
     let pendingApproval: string | undefined;
     try {
       // Only from the person's own choice of mode: their request, with this program's call context and the registration
@@ -369,7 +370,7 @@ export function createRemoteConversationRouter(
     // Stream deltas arrive as increments between resync points. Every frame
     // passes this before any filtering, so the text it hands out is whole.
     const streamText = createStreamTextAssembler();
-    const close = await transport.openRawServerSentEventStream(options.fetchImpl ?? globalThis.fetch, streamUrl, {
+    const close = await transport.openRawServerSentEventStream(noRedirectFetch, streamUrl, {
       // The platform parses id: before dispatching its event. After terminal release
       // or replacement, buffered frames no longer advance this watch's cursor.
       onEventId: (id: string) => { if (ownsWatch()) streamPositions.set(positionKey, id); },

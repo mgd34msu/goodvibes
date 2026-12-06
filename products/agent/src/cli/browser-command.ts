@@ -17,6 +17,8 @@
  * trip to a model.
  */
 import { createAgentBrowserTool, BROWSER_TOOL_ACTIONS } from '@goodvibes/engine/terminal-shell/agent-turn/browser-tool';
+import { cliCommandRefusal } from '@goodvibes/engine/terminal-shell/cli-output';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { agentBrowserProfileRoot, agentBrowserScreenshotRoot, agentBrowserToolBackend, shutdownAgentBrowserSessions } from '../runtime/agent-browser.ts';
 import type { CliCommandOutput } from './types.ts';
 import type { CliCommandRuntime } from './management.ts';
@@ -33,19 +35,45 @@ const USAGE = [
   `Actions: ${BROWSER_TOOL_ACTIONS.join(', ')}`,
 ].join('\n');
 
-/** `--arg key=value` pairs, for actions this command does not spell out. */
-function readRawArgs(rest: readonly string[]): Record<string, unknown> {
-  const args: Record<string, unknown> = {};
-  for (let index = 0; index < rest.length; index += 1) {
-    if (rest[index] !== '--arg') continue;
-    const pair = rest[index + 1] ?? '';
+/** `--arg key=value` / `--arg=key=value` pairs and non-flag positionals, for actions this command runs. */
+export function parseBrowserRest(
+  optionRest: readonly string[],
+  literalArgs: readonly string[],
+): { readonly rawArgs: Record<string, unknown>; readonly positional: readonly string[]; readonly invalidArgs: readonly string[] } {
+  const rawArgs: Record<string, unknown> = {};
+  const positional: string[] = [];
+  const invalidArgs: string[] = [];
+  const assignPair = (pair: string, rawToken: string): void => {
     const split = pair.indexOf('=');
-    if (split <= 0) continue;
-    const key = pair.slice(0, split);
+    const key = split > 0 ? pair.slice(0, split) : '';
+    if (split <= 0 || key.trim().length === 0) {
+      invalidArgs.push(rawToken);
+      return;
+    }
     const raw = pair.slice(split + 1);
-    args[key] = raw === 'true' ? true : raw === 'false' ? false : Number.isFinite(Number(raw)) && raw.trim() !== '' ? Number(raw) : raw;
+    rawArgs[key] = raw === 'true' ? true : raw === 'false' ? false : Number.isFinite(Number(raw)) && raw.trim() !== '' ? Number(raw) : raw;
+  };
+  for (let index = 0; index < optionRest.length; index += 1) {
+    const token = optionRest[index]!;
+    if (token === '--arg') {
+      const pair = optionRest[index + 1];
+      if (pair === undefined) {
+        invalidArgs.push(token);
+      } else {
+        assignPair(pair, pair);
+        index += 1;
+      }
+      continue;
+    }
+    if (token.startsWith('--arg=')) {
+      assignPair(token.slice('--arg='.length), token);
+      continue;
+    }
+    if (token.startsWith('-') && token !== '-') continue;
+    positional.push(token);
   }
-  return args;
+  positional.push(...literalArgs);
+  return { rawArgs, positional, invalidArgs };
 }
 
 function parsePayload(text: string): unknown {
@@ -76,6 +104,74 @@ function renderStatus(payload: Record<string, unknown>): string {
   ].join('\n');
 }
 
+export type BrowserCommandResolution =
+  | { readonly kind: 'output'; readonly result: CliCommandOutput }
+  | {
+      readonly kind: 'execute';
+      readonly action: string;
+      readonly args: Record<string, unknown>;
+      readonly readNavigateArgs?: Record<string, unknown>;
+    };
+
+/** Pure option/action resolution for `goodvibes-agent browser`, shared by execution and tests. */
+export function resolveBrowserCommandPlan(
+  optionArgs: readonly string[],
+  literalArgs: readonly string[],
+): BrowserCommandResolution {
+  if (optionArgs.includes('--help') || optionArgs.includes('-h')) {
+    return { kind: 'output', result: { output: USAGE, exitCode: 0 } };
+  }
+  const { rawArgs, positional: preLiteralPositionals, invalidArgs } = parseBrowserRest(optionArgs, []);
+  if (invalidArgs.length > 0) {
+    return {
+      kind: 'output',
+      result: {
+        output: `Malformed --arg value${invalidArgs.length === 1 ? '' : 's'}: ${invalidArgs.join(', ')}. Expected --arg key=value.\n\n${USAGE}`,
+        exitCode: 2,
+      },
+    };
+  }
+  if (preLiteralPositionals.length === 0 && literalArgs.length > 0) {
+    return { kind: 'output', result: { output: USAGE, exitCode: 2 } };
+  }
+  const [rawAction, ...restPositionals] = preLiteralPositionals;
+  const action = (rawAction ?? 'status').toLowerCase();
+  if (action === 'help') {
+    return { kind: 'output', result: { output: USAGE, exitCode: 0 } };
+  }
+  const positional = [...restPositionals, ...literalArgs];
+  const visible = optionArgs.includes('--visible');
+  const repair = optionArgs.includes('--repair');
+  const url = positional[0] ?? (typeof rawArgs['url'] === 'string' ? rawArgs['url'] : '');
+  const headless = visible ? false : (typeof rawArgs['headless'] === 'boolean' ? rawArgs['headless'] : true);
+
+  if ((action === 'open' || action === 'navigate') && !url) {
+    return { kind: 'output', result: { output: `browser ${action} needs a URL.\n\n${USAGE}`, exitCode: 2 } };
+  }
+  if (action === 'read' && !url) {
+    return { kind: 'output', result: { output: `browser read needs a URL.\n\n${USAGE}`, exitCode: 2 } };
+  }
+
+  switch (action) {
+    case 'status':
+      return { kind: 'execute', action, args: { action: 'status' } };
+    case 'provision':
+      return { kind: 'execute', action, args: { ...rawArgs, action: 'provision', ...(repair ? { repair: true } : {}) } };
+    case 'open':
+    case 'navigate':
+      return { kind: 'execute', action, args: { ...rawArgs, action: 'navigate', url, headless } };
+    case 'read':
+      return {
+        kind: 'execute',
+        action,
+        readNavigateArgs: { ...rawArgs, action: 'navigate', url, headless },
+        args: { ...rawArgs, action: 'read_text' },
+      };
+    default:
+      return { kind: 'execute', action, args: { ...rawArgs, action } };
+  }
+}
+
 /**
  * Runs one browser tool action and prints the result.
  *
@@ -84,11 +180,16 @@ function renderStatus(payload: Record<string, unknown>): string {
  * this call launched are ever closed.
  */
 export async function handleBrowserCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
-  const [rawAction, ...rest] = runtime.cli.commandArgs;
-  const action = (rawAction ?? 'status').toLowerCase();
-  if (action === 'help' || action === '--help' || action === '-h') {
-    return { output: USAGE, exitCode: 0 };
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  const plan = resolveBrowserCommandPlan(optionArgs, literalArgs);
+  if (plan.kind === 'output') {
+    if (plan.result.exitCode === 2) {
+      return cliCommandRefusal(runtime.cli, 'usage', plan.result.output);
+    }
+    return plan.result;
   }
+  const { action, args, readNavigateArgs } = plan;
 
   const home = runtime.homeDirectory;
   const tool = createAgentBrowserTool({
@@ -103,39 +204,15 @@ export async function handleBrowserCommand(runtime: CliCommandRuntime): Promise<
     readAccess: async () => true,
   });
 
-  const positional = rest.filter((entry) => !entry.startsWith('--'));
-  const visible = rest.includes('--visible');
-  const args: Record<string, unknown> = (() => {
-    switch (action) {
-      case 'status':
-        return { action: 'status' };
-      case 'provision':
-        return { action: 'provision', ...(rest.includes('--repair') ? { repair: true } : {}) };
-      case 'open':
-      case 'navigate':
-        return { action: 'navigate', url: positional[0] ?? '', headless: !visible };
-      case 'read':
-        return { action: 'read_text', ...readRawArgs(rest) };
-      default:
-        return { action, ...readRawArgs(rest) };
-    }
-  })();
-
-  if ((action === 'open' || action === 'navigate') && !args['url']) {
-    return { output: `browser ${action} needs a URL.\n\n${USAGE}`, exitCode: 2 };
-  }
-
   try {
     // `read` opens the page first, so a single command proves the whole path.
-    if (action === 'read') {
-      const url = positional[0] ?? '';
-      if (!url) return { output: `browser read needs a URL.\n\n${USAGE}`, exitCode: 2 };
-      const opened = await tool.execute({ action: 'navigate', url, headless: !visible });
-      if (!opened.success) return { output: opened.error ?? 'navigate failed', exitCode: 1 };
+    if (readNavigateArgs) {
+      const opened = await tool.execute(readNavigateArgs);
+      if (!opened.success) return cliCommandRefusal(runtime.cli, 'browser_failed', opened.error ?? 'navigate failed');
     }
     const result = await tool.execute(args);
     if (!result.success) {
-      return { output: result.error ?? `browser ${action} failed`, exitCode: 1 };
+      return cliCommandRefusal(runtime.cli, 'browser_failed', result.error ?? `browser ${action} failed`);
     }
     const payload = parsePayload(result.output ?? '');
     if (runtime.cli.flags.outputFormat === 'json') {

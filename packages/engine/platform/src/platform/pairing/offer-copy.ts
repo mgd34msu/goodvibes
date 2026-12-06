@@ -140,7 +140,7 @@ export function pairingReadySteps(origin: string, offers: readonly PairingHandof
     // The daemon's own LAN certificate (daemon/lan-https): the phone trusts it once before the https address opens.
     ...(certificatePage ? [{ state: 'next' as const, text: `On the phone, open ${certificatePage} and install the GoodVibes certificate (once per phone; the page says how on iPhone and Android, and how to remove it).` }] : []),
     { state: 'next', text: 'Scan the code below with the phone\'s camera; it opens the web app already signed in.',
-      detail: `(If the phone cannot open it, it must be on the same network as ${host} with no firewall between, or reach it through Tailscale: Settings, Network, Tailscale in the web app on this computer.)` },
+      detail: `(If the phone cannot open it, it must be on the same network as ${host} with no firewall between, or reach it through Tailscale: Settings, Network & Devices, Tailscale in the web app on this computer.)` },
     { state: 'then', text: offers.length > 0
       ? `In the web app, accept or decline each offer: ${offers.map((kind) => PAIRING_OFFER_COPY[kind].title).join(', ')}.`
       : 'Nothing else: the phone is paired once the web app opens.' },

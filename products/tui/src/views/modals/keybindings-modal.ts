@@ -94,13 +94,17 @@ class KeybindingsModalSurface implements ConfigModalSurface {
       rows.push(headerRow(`sc:t:${n++}`, title));
       for (const [key, desc] of entries) rows.push(infoRow(`sc:${n++}`, `${key.padEnd(20)} ${desc}`));
     };
-    category('Navigation', [['Up / Down', 'Scroll / history recall'], ['PageUp / PageDn', 'Scroll by full page'], ['Home / End', 'Jump to start / end of line'], [kb('search'), 'Search conversation'], ['n / N (search)', 'Next / previous match'], ['Mouse wheel', 'Scroll the conversation']]);
-    category('Editing', [['Enter', 'Submit message'], ['Shift+Enter', 'Insert newline'], ['@', 'Open file picker'], ['/', 'Slash command mode'], [kb('paste'), 'Paste (image priority)'], [`${kb('undo')} / ${kb('redo')}`, 'Undo / redo'], [kb('clear-prompt'), 'Clear prompt'], [kb('delete-word'), 'Delete word backward'], [kb('kill-line'), 'Kill to end of line']]);
-    category('Actions', [['Tab', 'Collapse/expand block'], [kb('bookmark'), 'Bookmark block'], [kb('block-copy'), 'Copy block to clipboard'], [kb('block-save'), 'Save block to file'], [kb('copy-selection'), 'Copy selection'], ['?', 'Help overlay'], [`${kb('clear-cancel')} x2`, 'Exit']]);
-    category('Views', [[kb('command-palette'), 'Command palette: every command and view'], [`F2 / ${kb('open-agents')}`, 'Agents'], [`${kb('open-menu')}, Money`, 'Spending: this conversation\'s context, tokens and cost'],['/changes', 'Changes: files, diff, review'], [kb('open-notifications'), 'Open the notices (the status bar counts the unread ones)'],['Esc', 'Close the top modal (one level)']]);
-    // Named keys (Enter, Tab, F2, ?, Esc, arrows, n/N) are fixed in the input
-    // routes; every chord above comes from the live bindings, overrides included.
-    rows.push(infoRow(`sc:${n++}`, 'Named keys such as Enter, Tab, F2, ? and Esc are fixed; every other key above is your current binding.', { fg: MODAL_TONES.dim }));
+    category('Navigation', [[`${kb('move-up')} / ${kb('move-down')}`, 'Scroll / history recall'], [`${kb('scroll-page-up')} / ${kb('scroll-page-down')}`, 'Scroll by full page'], ['Home / End', 'Jump to start / end of line'], [kb('search'), 'Search conversation'], ['n / N (search)', 'Next / previous match'], ['Mouse wheel', 'Scroll the conversation']]);
+    category('Editing', [[kb('choose'), 'Submit message'], ['Shift+Enter', 'Insert newline'], ['@', 'Open file picker'], ['/', 'Slash command mode'], [kb('paste'), 'Paste (image priority)'], [`${kb('undo')} / ${kb('redo')}`, 'Undo / redo'], [kb('clear-prompt'), 'Clear prompt'], [kb('delete-word'), 'Delete word backward'], [kb('kill-line'), 'Kill to end of line']]);
+    category('Actions', [[kb('next-field'), 'Collapse/expand block'], [kb('bookmark'), 'Bookmark block'], [kb('block-copy'), 'Copy block to clipboard'], [kb('block-save'), 'Save block to file'], [kb('copy-selection'), 'Copy selection'], ['?', 'Help overlay'], [`${kb('clear-cancel')} x2`, 'Exit']]);
+    const openAgentsCombos = km.getAll().find((e) => e.action === 'open-agents')?.combos ?? [];
+    const openAgentsLabel = openAgentsCombos.length > 0
+      ? openAgentsCombos.map((c) => km.formatCombo(c)).join(', ')
+      : '(unbound)';
+    category('Views', [[kb('command-palette'), 'Command palette: every command and view'], [openAgentsLabel, 'Agents'], [`${kb('open-menu')}, Money`, 'Spending: this conversation\'s context, tokens and cost'], ['/changes', 'Changes: files, diff, review'], [kb('open-notifications'), 'Open the notices (the status bar counts the unread ones)'], [kb('back'), 'Close the top modal (one level)']]);
+    // Only context-literal keys (Shift+Enter, Home/End, @, /, ?, n/N) are fixed in
+    // the input routes; every other key above comes from the live bindings, overrides included.
+    rows.push(infoRow(`sc:${n++}`, 'Only Shift+Enter, Home/End, @, /, ?, and n/N are fixed; every other key above is your current binding.', { fg: MODAL_TONES.dim }));
     const allBindings = km.getAll().map((entry) => [entry.combos.length > 0 ? entry.combos.map((combo) => km.formatCombo(combo)).join(', ') : '(unbound)', entry.description] as const);
     category('All Bindings (live)', allBindings);
     return { id: 'shortcuts', label: 'Shortcuts', rows, emptyText: 'No shortcuts recorded.' };

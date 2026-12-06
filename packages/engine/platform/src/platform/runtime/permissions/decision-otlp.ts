@@ -255,6 +255,7 @@ async function postOtlp(
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(config.headers ?? {}) },
         body: JSON.stringify(payload),
+        redirect: 'manual',
         signal: controller.signal,
       }),
     );

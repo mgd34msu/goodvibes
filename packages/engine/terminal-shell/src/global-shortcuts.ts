@@ -73,7 +73,7 @@ export function handleGlobalShortcutToken<State extends GlobalShortcutState>(
   return runGlobalShortcutAction(state, state.keybindingsManager.lookup(token), policy, viewportHeight);
 }
 
-/** Rows a page scroll moves when the caller does not know the viewport (a leader sequence). */
+/** Rows a page scroll moves when the caller does not know the viewport height. */
 const DEFAULT_PAGE_ROWS = 20;
 
 /**
@@ -106,6 +106,10 @@ export function runGlobalShortcutAction<State extends GlobalShortcutState>(
 
     case 'copy-selection':
       state.handleCopy();
+      return true;
+
+    case 'clear-cancel':
+      state.handleCtrlC();
       return true;
 
     case 'screen-clear':

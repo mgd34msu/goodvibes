@@ -189,9 +189,9 @@ function methodInputWithSecretsHidden(entry: CapabilityEntry, values: Readonly<R
     if (spec.startsWith('=') || !secret.has(spec.split(':')[0]!)) continue;
     const parts = field.split('.');
     let parent: Record<string, unknown> | undefined = shown;
-    for (const part of parts.slice(0, -1)) parent = parent && typeof parent[part] === 'object' && parent[part] !== null ? parent[part] as Record<string, unknown> : undefined;
+    for (const part of parts.slice(0, -1)) parent = parent && Object.hasOwn(parent, part) && typeof parent[part] === 'object' && parent[part] !== null ? parent[part] as Record<string, unknown> : undefined;
     const last = parts.at(-1)!;
-    if (parent && parent[last] !== undefined) parent[last] = hide(parent[last], parts);
+    if (parent && Object.hasOwn(parent, last) && parent[last] !== undefined) parent[last] = hide(parent[last], parts);
   }
   return { shown, leaves };
 }

@@ -2,16 +2,24 @@
  * Shared helpers, input normalization, environment assembly, output truncation,
  * expectation checking, and progress-file management for the exec tool runtime.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, writeFileSync } from 'node:fs';
 import { appendFile, rm } from 'node:fs/promises';
 import { join, resolve, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
+import { resolveWritablePath } from '../../utils/path-safety.js';
+import { turnWritesNoFile } from './containment.js';
 import type { OverflowHandler } from '../shared/overflow.js';
 import { DEFAULT_CEILING_TOKENS } from '../../runtime/tools/output-policy.js';
 import type { ExecInput, ExecCommandInput, ExecCommandResult } from './schema.js';
 import { MAX_CAPTURE_CHARS } from './captured-exec.js';
+import {
+  appendCapped as appendCappedWithLimit,
+  createCappedSink as createCappedSinkWithLimit,
+  type CappedSink,
+  type CaptureSink,
+} from './command-end.js';
 import { SANDBOX_RUNTIME_BIN } from './sandbox-runtimes.js';
 import { stripDynamicLinkerEnv } from '../../runtime/sandbox/backend.js';
 import { withModelCommandMark } from './model-command-mark.js';
@@ -32,16 +40,14 @@ export const MAX_PARALLEL_EXEC_COMMANDS = 3;
  */
 export const POST_STOP_DRAIN_GRACE_MS = 500;
 
-export interface CaptureSink {
-  text: string;
-  dropped: boolean;
-}
+export type { CaptureSink, CappedSink };
 
 export function appendCapped(sink: CaptureSink, chunk: string): void {
-  const room = MAX_CAPTURE_CHARS - sink.text.length;
-  if (room <= 0) { sink.dropped = true; return; }
-  if (chunk.length > room) { sink.text += chunk.slice(0, room); sink.dropped = true; return; }
-  sink.text += chunk;
+  appendCappedWithLimit(sink, chunk, MAX_CAPTURE_CHARS);
+}
+
+export function createCappedSink(maxChars: number = MAX_CAPTURE_CHARS, tailWindowChars = 8_000): CappedSink {
+  return createCappedSinkWithLimit(maxChars, tailWindowChars);
 }
 
 /**
@@ -246,13 +252,47 @@ function getProgressFilePath(workingDirectory: string, id: string): string {
   return join(getProgressDirectory(workingDirectory), `${id}-progress.txt`);
 }
 
+function isSymlinkPath(candidate: string): boolean {
+  try {
+    return lstatSync(candidate).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function assertSafeProgressDir(workingDirectory: string): void {
+  const gvDir = join(workingDirectory, OVERFLOW_SUBDIR[0]);
+  const overflowDir = getProgressDirectory(workingDirectory);
+  if (isSymlinkPath(gvDir) || isSymlinkPath(overflowDir)) {
+    throw new Error('Refused to write exec progress file through a symbolic link');
+  }
+}
+
+function resolveSafeProgressFilePath(workingDirectory: string, id: string): string {
+  assertSafeProgressDir(workingDirectory);
+  const candidate = getProgressFilePath(workingDirectory, id);
+  if (isSymlinkPath(candidate)) {
+    throw new Error('Refused to write exec progress file through a symbolic link');
+  }
+  return resolveWritablePath(candidate, workingDirectory);
+}
+
 export interface ProgressFile {
   /** The file, once it exists; undefined before an automatic file is due or when it could not be created. */
   readonly path: string | undefined;
   append(chunk: string): void;
+  /** Disarms the automatic-creation timer synchronously; safe to call multiple times or after finish. */
+  cancel(): void;
   /** Writes the closing line, waits for queued appends, and removes an automatic file. */
   finish(line: string, keep: boolean): Promise<void>;
 }
+
+const NOOP_PROGRESS_FILE: ProgressFile = {
+  get path() { return undefined; },
+  append() {},
+  cancel() {},
+  async finish() {},
+};
 
 /**
  * The progress file of one command. One the caller asked for (`progress: true`)
@@ -263,14 +303,17 @@ export interface ProgressFile {
  * cannot be written costs the caller the progress file, never the command.
  */
 export function openProgressFile(cmdStr: string, workingDirectory: string, requested: boolean, outputSoFar: () => string): ProgressFile {
+  if (turnWritesNoFile()) return NOOP_PROGRESS_FILE;
   let path: string | undefined;
   let queue: Promise<void> = Promise.resolve();
   const startedAt = new Date().toISOString();
   const create = (): void => {
-    const filePath = getProgressFilePath(workingDirectory, `${Date.now()}-${randomUUID().slice(0, 8)}`);
+    if (turnWritesNoFile()) return;
     try {
-      mkdirSync(getProgressDirectory(workingDirectory), { recursive: true });
-      writeFileSync(filePath, `# Progress: ${cmdStr}\n# Started: ${startedAt}\n${outputSoFar()}`);
+      const filePath = resolveSafeProgressFilePath(workingDirectory, `${Date.now()}-${randomUUID().slice(0, 8)}`);
+      mkdirSync(getProgressDirectory(workingDirectory), { recursive: true, mode: 0o700 });
+      assertSafeProgressDir(workingDirectory);
+      writeFileSync(filePath, `# Progress: ${cmdStr}\n# Started: ${startedAt}\n${outputSoFar()}`, { encoding: 'utf-8', mode: 0o600 });
       path = filePath;
     } catch (err) {
       logger.warn('exec progress file: could not create it; running without one', { error: summarizeError(err) });
@@ -292,6 +335,7 @@ export function openProgressFile(cmdStr: string, workingDirectory: string, reque
   return {
     get path() { return path; },
     append: (chunk) => enqueue((filePath) => appendFile(filePath, chunk)),
+    cancel: () => { clearTimeout(autoTimer); },
     async finish(line, keep) {
       clearTimeout(autoTimer);
       enqueue((filePath) => appendFile(filePath, line));

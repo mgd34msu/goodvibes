@@ -674,7 +674,7 @@ function scanEnvironmentReads(): Map<string, Set<string>> {
     /process\.env\[\s*['"`]([A-Z_][A-Z0-9_]*)['"`]\s*\]/g,
     /Bun\.env\.([A-Z_][A-Z0-9_]*)/g,
     /(?<!delete )\benv\??\.(?:\[\s*['"`])?([A-Z][A-Z0-9_]{2,})\b/g,
-    /\benv\[\s*['"`]([A-Z][A-Z0-9_]{2,})['"`]\s*\]/g,
+    /(?<!delete )\benv\[\s*['"`]([A-Z][A-Z0-9_]{2,})['"`]\s*\]/g,
     /\b(?!\w*[Ee]nvelope)\w*[Ee]nv\w*\(\s*['"`]([A-Z][A-Z0-9_]{2,})['"`]/g,
     /\b\w*(?:_ENV|_ENV_VAR|_ENV_NAME|Env|EnvVar|EnvName)\s*[:=]\s*['"`]([A-Z][A-Z0-9_]{2,})['"`]/g,
     // A credential source tagged as the environment: { kind: 'env', name: 'X' } (either field first).
@@ -1208,7 +1208,7 @@ async function errorKindsSection(): Promise<string> {
   const body = errorBodySchema(knownErrorCodes(contract.operator.methods));
   const undescribed: string[] = [];
   renderProperties(body as Schema, 0, out, undescribed);
-  for (const field of undescribed) missingDescriptions.add(`error body field ${field} (scripts/openapi-shared.ts errorBodySchema)`);
+  for (const field of undescribed) missingDescriptions.add(`error body field ${field} (packages/engine/scripts/openapi-shared.ts errorBodySchema)`);
   out.push('', '### Categories and kinds', '', 'A failure has a `category` and a `kind`. The categories marked "on the wire" are the values the `category` field of an error body can hold. The `kind` is never sent: a client computes it from the category. The category `contract` is a client\'s own (a reply that broke the operator contract) and is never sent either.', '', '| Category | Kind | Category on the wire |', '| --- | --- | --- |');
   for (const category of categories) out.push(`| ${code(category)} | ${code(kindOf(category))} | yes |`);
   out.push(`| ${code('contract')} | ${code(new errors.GoodVibesError('probe', { category: 'contract' }).kind)} | no (client only) |`);
@@ -2141,8 +2141,7 @@ function buildTinyOrientationSheet(
   fullBytes: number,
 ): string {
   const topSections = sections
-    .filter((s) => s.level <= 2)
-    .slice(0, 20)
+    .filter((s) => s.level === 1)
     .map((s) => `- ${s.heading} (~${s.estTokens} tok)`);
   return [
     `# GoodVibes v${RELEASE} — Tiny Orientation Sheet`,
@@ -2155,13 +2154,13 @@ function buildTinyOrientationSheet(
     '- `goodvibes-agent` — Autonomous operator Agent (`goodvibes-agent run` for headless runs)',
     '- `goodvibes-daemon` — Local background daemon (sessions, approvals, channels, contracts, WebUI)',
     '- `goodvibes docs [query]` — Fetch targeted task-sized slices from docs/llms-full.txt',
-    '- `goodvibes do <capability-id>` / `goodvibes find <need>` — Discover and run daemon capabilities (`setup.status`, `plugin.*`, `sessions.*`, `bundle.*`)',
+    '- `goodvibes do <capability-id>` / `goodvibes find <need>` — Discover and run daemon capabilities (`setup.status`, `plugin.*`, `session.*`, `bundle.*`)',
     '',
     '## Essential Slash Commands (TUI & Agent)',
     '- `/tree` (`show` | `goto <node>` | `label <node> <text>` | `labels`) — Navigate & branch the v3 DAG session tree without losing history',
     '- `/resume`, `/fork` — Resume saved sessions or continue in a copy',
     '- `/reload` — Live-reload plugins, skills, prompt templates, custom themes, and hooks',
-    '- `/bug [note]` — Package a secret-scrubbed diagnostic zip archive',
+    '- `/bug bundle [note]` — Package a secret-scrubbed diagnostic zip archive',
     '- `!<cmd>` (with model context) / `!!<cmd>` (no model context) — Shell passthrough',
     '- `Enter` while busy steers the active turn; `Alt+Enter` queues a follow-up message',
     '',
@@ -2172,7 +2171,7 @@ function buildTinyOrientationSheet(
     '- Hooks (`Pre:llm:chat`, `Pre:tool:*`, `Post:tool:*`, `Pre:compact:*`, `Pre:input:*`, `Pre:shell:*`, `Pre:branch:*`) and scoped `PluginAPI` (`registerHook`, `registerVirtualModel`, `registerPanel`, `ui.*`)',
     '- Skills: `.goodvibes/skills/`, `.agents/skills/` (workspace + ancestors + `~/.agents/skills/`), `/skill:<name>`',
     '- Prompt templates: `.goodvibes/templates/*.md` invoked as `/<name>` with `$1`, `$@`, `${1:-default}`, `{{var}}`',
-    '- Exit codes: `docs/exit-codes.md` (0 ok, 1 error, 2 usage/refusal, 124 timeout, 130 cancelled)',
+    '- Exit codes: `docs/exit-codes.md` (0 ok, 1 error/refusal, 2 invalid usage, 3 unsettled/do-not-retry or stopped service, 124 timeout, 130 cancelled)',
     '',
     '## Top-Level Sections in docs/llms-full.txt',
     ...topSections,

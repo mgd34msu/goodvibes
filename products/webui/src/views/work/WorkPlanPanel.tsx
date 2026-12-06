@@ -55,8 +55,8 @@ const STATUS_OPTIONS: readonly { value: WorkPlanTaskStatus; label: string }[] = 
 // A status this build does not know (a newer daemon) is shown as written.
 const LABELS: Readonly<Record<string, string | undefined>> = STATUS_LABEL;
 const TONES: Readonly<Record<string, StatusTone | undefined>> = STATUS_TONE;
-const statusLabel = (status: WorkPlanTaskStatus): string => LABELS[status] ?? status;
-const statusTone = (status: WorkPlanTaskStatus): StatusTone => TONES[status] ?? 'idle';
+const statusLabel = (status: WorkPlanTaskStatus): string => (Object.hasOwn(LABELS, status) ? LABELS[status] : undefined) ?? status;
+const statusTone = (status: WorkPlanTaskStatus): StatusTone => (Object.hasOwn(TONES, status) ? TONES[status] : undefined) ?? 'idle';
 
 type Counts = Readonly<Record<KnownStatus | 'total', number>>;
 

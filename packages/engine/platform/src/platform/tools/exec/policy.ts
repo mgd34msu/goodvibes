@@ -105,12 +105,21 @@ export function sandboxWorkspaceRefusal(
  */
 export function backgroundContainmentRefusal(policy: ExecRunPolicy, cmdStr: string): ExecCommandResult | null {
   const containment = containmentForTurn(policy.containment);
-  if (containment?.posture !== 'required') return null;
+  const sandboxActive = policy.sandbox?.featureEnabled === true && policy.sandbox.config.enabled === true;
+  if (containment?.posture !== 'required' && !sandboxActive) return null;
+  if (containment?.posture === 'required') {
+    return refusedResult(
+      cmdStr,
+      'Command refused: a background command cannot run inside the exec boundary '
+      + '(the boundary dies with this tool call, which would defeat the detach), and this '
+      + `session requires containment, ${containment.reason}\n`
+      + 'Run it in the foreground or with `until`, or report what you would need instead.',
+    );
+  }
   return refusedResult(
     cmdStr,
-    'Command refused: a background command cannot run inside the exec boundary '
-    + '(the boundary dies with this tool call, which would defeat the detach), and this '
-    + `session requires containment, ${containment.reason}\n`
-    + 'Run it in the foreground, or report what you would need instead.',
+    'Command refused: a background command cannot run inside the exec sandbox '
+    + '(the sandbox boundary dies with this tool call, which would defeat the detach), and the exec sandbox is enabled.\n'
+    + 'Run it in the foreground or use `until` instead.',
   );
 }

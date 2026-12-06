@@ -223,13 +223,14 @@ self.addEventListener('fetch', (event) => {
 self.addEventListener('push', (event) => {
   let payload;
   try {
-    payload = event.data ? event.data.json() : {};
+    const parsed = event.data ? event.data.json() : {};
+    payload = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
   } catch {
     payload = { title: 'GoodVibes', body: event.data ? event.data.text() : '' };
   }
   const title = typeof payload.title === 'string' && payload.title ? payload.title : 'GoodVibes';
   const body = typeof payload.body === 'string' ? payload.body : '';
-  const data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+  const data = payload.data && typeof payload.data === 'object' && !Array.isArray(payload.data) ? payload.data : {};
   // For an approval, offer Allow/Deny action buttons. Platforms without
   // notification-action support ignore this field and just show the body (a tap
   // still deep-links to the approvals list), an honest graceful degrade. The
@@ -371,13 +372,16 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const target = linkForNotification(event.notification.data || {}, event.action);
   event.waitUntil(
-    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async (clientList) => {
       // Prefer focusing an already-open window and navigating it, so a tap does
       // not stack a second copy of the app.
       for (const client of clientList) {
         if ('focus' in client) {
-          client.focus();
-          if ('navigate' in client) client.navigate(target).catch(() => undefined);
+          const focused = Promise.resolve(client.focus()).catch(() => undefined);
+          const navigated = 'navigate' in client
+            ? Promise.resolve(client.navigate(target)).catch(() => undefined)
+            : Promise.resolve(undefined);
+          await Promise.all([focused, navigated]);
           return undefined;
         }
       }

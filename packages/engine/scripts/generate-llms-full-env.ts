@@ -40,6 +40,9 @@ export const ENV_SCAN_SHELL_FILES: readonly string[] = ['scripts/install.sh', 's
 export const ENV_SCAN_IGNORED: Readonly<Record<string, string>> = {
   GIT_OBJECT_DIRECTORY: 'set for a child git process, never read',
   GIT_ALTERNATE_OBJECT_DIRECTORIES: 'set for a child git process, never read',
+  GIT_COMMON_DIR: 'external git variable stripped from child git processes, never read',
+  GIT_INDEX_FILE: 'external git variable stripped from child git processes, never read',
+  GIT_WORK_TREE: 'external git variable stripped from child git processes, never read',
   PORT: 'text of a project template the tools check, not read by GoodVibes',
   DOCKER_HOST: 'set for a child docker process from a remote runner\'s settings, never read',
   BITWARDENCLI_APPDATA_DIR: 'set for the Bitwarden CLI from storage.secretProviders settings, never read',
@@ -193,7 +196,7 @@ export const ENV_CATALOG: readonly EnvEntry[] = [
   { name: 'SEARXNG_BASE_URL', readBy: 'every program', does: 'The SearXNG instance web search uses; required for the SearXNG backend unless a `searxng` service entry gives `baseUrl`.' },
   { name: 'BW_SESSION', readBy: 'every program', does: 'The unlocked Bitwarden session passed to the Bitwarden CLI when a `bitwarden` or `vaultwarden` secret reference is read and `storage.secretProviders.bitwarden.sessionEnv` names no other variable.' },
   { name: 'BWS_ACCESS_TOKEN', readBy: 'every program', does: 'The Bitwarden Secrets Manager access token passed to the `bws` CLI when no other variable is named in its setting.' },
-  { name: 'GITHUB_TOKEN', readBy: 'goodvibes', does: 'The GitHub token `/share` uses to upload a session as a gist when no `github` service entry is stored.' },
+  { name: 'GITHUB_TOKEN', readBy: 'goodvibes, goodvibes-daemon', does: 'The GitHub token `session.upload` (`u` on a session in the Sessions place) uses to upload a session as a secret gist, and that the daemon uses to post GitHub webhook replies, when no `github` service entry is stored.' },
   { name: 'OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', readBy: 'every program', does: 'The user-owned OpenTelemetry collector address traces are exported to when `telemetry.otelMode` is `remote-export`.' },
   { name: 'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT', readBy: 'every program', does: 'The user-owned OpenTelemetry collector address OTLP/HTTP JSON `v1/metrics` (live runtime metrics and span-derived token/cost counters) are exported to when `telemetry.otelMode` is `remote-export`. When unset, metrics go to `<OTEL_EXPORTER_OTLP_ENDPOINT>/v1/metrics` or `<telemetry.otlpEndpoint>/v1/metrics`.' },
   { name: 'OTEL_EXPORTER_OTLP_LOGS_ENDPOINT', readBy: 'every program', does: 'The user-owned OpenTelemetry collector address redacted OTLP/HTTP JSON `v1/logs` records are exported to when `telemetry.otelMode` is `remote-export`. Also enabled when `telemetry.otlpLogsEnabled` is true with a collector endpoint configured.' },
@@ -255,9 +258,9 @@ export const ENV_CATALOG: readonly EnvEntry[] = [
 
   // Installer
   { name: 'GOODVIBES_VERSION', readBy: 'installer', does: 'The release `install.sh` installs, such as `v3.5.0`; `latest` when unset. The uninstaller without a receipt fetches that release\'s script.' },
-  { name: 'GOODVIBES_DAEMON_VERSION', readBy: 'installer', does: 'The daemon release to install, when it should differ from `GOODVIBES_VERSION`.' },
-  { name: 'GOODVIBES_AGENT_VERSION', readBy: 'installer', does: 'The Agent release to install, when it should differ from `GOODVIBES_VERSION`.' },
-  { name: 'GOODVIBES_WEBUI_VERSION', readBy: 'installer', does: 'The web UI release to install, when it should differ from `GOODVIBES_VERSION`.' },
+  { name: 'GOODVIBES_DAEMON_VERSION', readBy: 'installer', does: 'Legacy per-product daemon release variable; must match `GOODVIBES_VERSION` or `install.sh` refuses with `INSTALL_E008`.' },
+  { name: 'GOODVIBES_AGENT_VERSION', readBy: 'installer', does: 'Legacy per-product Agent release variable; must match `GOODVIBES_VERSION` or `install.sh` refuses with `INSTALL_E008`.' },
+  { name: 'GOODVIBES_WEBUI_VERSION', readBy: 'installer', does: 'Legacy per-product web UI release variable; must match `GOODVIBES_VERSION` or `install.sh` refuses with `INSTALL_E008`.' },
   { name: 'GOODVIBES_INSTALL_DIR', readBy: 'installer', does: 'Where `install.sh` puts the commands; `~/.local/bin` when unset. `--bin-dir` does the same.' },
   { name: 'GOODVIBES_AGENT', readBy: 'installer', does: '`0` skips installing Agent.' },
   { name: 'GOODVIBES_WEBUI', readBy: 'installer', does: '`0` skips installing the web UI.' },
@@ -270,6 +273,9 @@ export const ENV_CATALOG: readonly EnvEntry[] = [
   { name: 'GOODVIBES_UNINSTALL', readBy: 'installer', does: '`1` makes `install.sh` remove the installed programs and services instead of installing; user data is kept. `--uninstall` does the same.' },
   { name: 'GOODVIBES_INSTALL_SH_LIB', readBy: 'installer', does: '`1` loads `install.sh` as a library of functions without running an install.', internal: true },
   { name: 'GOODVIBES_SUITE_RUNTIME', readBy: 'every program', does: 'The private Bun and Node a checkout installation ships; its command wrappers set it, and the browser tools use those runtimes before the ones on `PATH`.', internal: true },
+  { name: 'GOODVIBES_OFFLINE_CACHE', readBy: 'Nix package launcher', does: 'Path to an existing local Bun package cache directory used by the Nix flake launcher (`flake.nix`) for offline-safe cache hydration (`--cache-dir` pinned to the local cache with fail-closed loopback `--registry` and proxy settings) when `node_modules` is not pre-bundled. Fails fast if set to a path that does not exist.', readIndirectly: true },
+  { name: 'GOODVIBES_ALLOW_RUNTIME_INSTALL', readBy: 'Nix package launcher', does: '`1` opts in explicitly to a one-time runtime `bun install --frozen-lockfile` fetch in the Nix flake launcher (`flake.nix`) when no bundled `node_modules` or offline cache is available; off (`0`) by default.', readIndirectly: true },
+  { name: 'GOODVIBES_NIX_PACKAGE', readBy: 'Nix package launcher', does: 'Set to `1` by the Nix flake `makeWrapper` binaries (`goodvibes`, `goodvibes-agent`, `goodvibes-daemon`) to mark a Nix-packaged launch.', internal: true },
 
   // Set by GoodVibes for its own processes
   { name: 'GOODVIBES_LAUNCH_UPDATED_FROM', readBy: 'goodvibes', does: 'Set on the restarted terminal app after a launch-time update, carrying the version it updated from.', internal: true },

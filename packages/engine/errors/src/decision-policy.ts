@@ -1,6 +1,6 @@
 /**
  * Runtime-neutral policy facts. The platform owns configuration and operation scopes.
- * The stored values of `judgment.policy` ("When the decision model is missing or fails", its released label), shown
+ * The stored values of `judgment.policy` ("Jev fallback policy"), shown
  * by their own names as released: `Hybrid` (the default), `Decision Model Only` and `No Decision Model`.
  */
 export type DecisionModelPolicy = 'Decision Model Only' | 'Hybrid' | 'No Decision Model';
@@ -152,7 +152,7 @@ export function runDecisionOrClassic<T>(decision: () => Promise<T>, classic: (fa
  */
 export function decisionModelFailingLine(failure: Pick<DecisionModelFailureState, 'model' | 'what' | 'nextStep'>, policy: DecisionModelPolicy): string {
   const then = policy === 'Decision Model Only'
-    ? 'so a tool call it cannot decide is refused and every other decision takes its fallback until it answers again (you chose Decision Model Only for "When the decision model is missing or fails"; Hybrid would decide such calls without it)'
+    ? 'so a tool call it cannot decide is refused and every other decision takes its fallback until it answers again (you chose Decision Model Only for "Jev fallback policy"; Hybrid would decide such calls without it)'
     : 'so work continues without it until it answers again';
   const step = failure.nextStep.trim().replace(/\.$/, '');
   return `The decision model ${failure.model} is not answering (${failure.what}), ${then}; to fix it, ${step.charAt(0).toLowerCase()}${step.slice(1)}.`;

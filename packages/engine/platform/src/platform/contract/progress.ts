@@ -37,13 +37,16 @@ export function findRegressions(unit: Pick<ContractUnit, 'criteria'>, verdicts: 
   return regressions;
 }
 
-/** How many times each criterion has gone from met to unmet across its readings. */
-export function regressionCounts(unit: Pick<ContractUnit, 'criteria'>): Map<string, number> {
+/** How many times each criterion has gone from met to unmet across its readings (optionally limited to `checkIds`). */
+export function regressionCounts(unit: Pick<ContractUnit, 'criteria'>, checkIds?: ReadonlySet<string>): Map<string, number> {
   const counts = new Map<string, number>();
   for (const criterion of unit.criteria) {
+    const readings = checkIds === undefined
+      ? criterion.readings
+      : criterion.readings.filter((reading) => checkIds.has(reading.checkId));
     let count = 0;
-    criterion.readings.forEach((reading, index) => {
-      const previous = criterion.readings[index - 1];
+    readings.forEach((reading, index) => {
+      const previous = readings[index - 1];
       if (reading.verdict === 'unmet' && reading.outcome === 'act' && previous?.verdict === 'met' && previous.outcome === 'act') count += 1;
     });
     if (count > 0) counts.set(criterion.id, count);
@@ -114,31 +117,56 @@ export function detectStall(
   regressions: readonly Regression[],
   limits: StallLimits,
 ): StallReason | null {
-  const counts = regressionCounts(unit);
-  for (const regression of regressions) counts.set(regression.criterionId, (counts.get(regression.criterionId) ?? 0) + 1);
-  const twice = [...counts].filter(([, count]) => count >= 2).map(([id]) => id);
-  if (twice.length > 0) return { kind: 'double-regression', criterionIds: twice };
+  // An explicit amendment or a prior stall (which handed off to a fresh worker or
+  // retry) starts a new correction round so the replacement worker gets its own
+  // nudge budget, double-regression tracking, and non-progress streak instead of
+  // instant-stalling on check #1.
+  let roundStart = 0;
+  let hasRoundReset = current.trigger === 'owner-amend';
+  if (hasRoundReset) {
+    roundStart = unit.checks.length;
+  } else {
+    for (let index = unit.checks.length - 1; index >= 0; index -= 1) {
+      const check = unit.checks[index]!;
+      if (check.result === 'stall') {
+        roundStart = index + 1;
+        hasRoundReset = true;
+        break;
+      }
+      if (check.trigger === 'owner-amend') {
+        roundStart = index;
+        hasRoundReset = true;
+        break;
+      }
+    }
+  }
+  const roundChecks = unit.checks.slice(roundStart);
+  const roundCheckIds = new Set(roundChecks.map((check) => check.id));
 
-  if (limits.maxNudgesPerUnit > 0 && unit.nudges.length >= limits.maxNudgesPerUnit) return { kind: 'nudge-limit', nudges: unit.nudges.length };
+  if (regressions.length > 0) {
+    const counts = regressionCounts(unit, hasRoundReset ? roundCheckIds : undefined);
+    const regressedNow = new Set<string>();
+    for (const regression of regressions) {
+      regressedNow.add(regression.criterionId);
+      counts.set(regression.criterionId, (counts.get(regression.criterionId) ?? 0) + 1);
+    }
+    const twice = [...regressedNow].filter((id) => (counts.get(id) ?? 0) >= 2);
+    if (twice.length > 0) return { kind: 'double-regression', criterionIds: twice };
+  }
+
+  const roundNudges = hasRoundReset
+    ? unit.nudges.filter((nudge) => roundCheckIds.has(nudge.checkId)).length
+    : unit.nudges.length;
+  if (limits.maxNudgesPerUnit > 0 && roundNudges >= limits.maxNudgesPerUnit) return { kind: 'nudge-limit', nudges: roundNudges };
 
   const judged = unit.criteria.filter(criterion => criterion.disposition === 'judged');
-  const settled = unit.checks.filter(check => check.trigger !== 'turn-end'
+  const settled = roundChecks.filter(check => check.trigger !== 'turn-end'
     && judged.every(criterion => criterion.readings.some(reading => reading.checkId === check.id)))
     .map(check => standingOf(unit, check));
   if (current.trigger !== 'turn-end') settled.push(current);
   let run = 0;
   if (settled.length > 0) {
-    // An explicit amendment or a prior stall (which handed off to a fresh worker)
-    // starts a new correction round so the replacement worker receives its own
-    // nudges instead of instant-stalling on its very first check.
-    let roundStart = 0;
-    for (let index = settled.length - 1; index > 0; index -= 1) {
-      if (settled[index]!.trigger === 'owner-amend' || settled[index - 1]!.result === 'stall') {
-        roundStart = index;
-        break;
-      }
-    }
-    const first = settled[roundStart]!;
+    const first = settled[0]!;
     let bestMet = new Set(first.met);
     let minFailingGates = first.failingGates;
     let minQualityProblems = first.qualityProblems;
@@ -146,7 +174,7 @@ export function detectStall(
     // Count a check as progress only when it strictly improves over this round's
     // high-water standing, so oscillating values (e.g. qualityProblems 1 -> 0 -> 1 -> 0)
     // cannot infinitely reset the consecutive non-progress streak.
-    for (let index = roundStart + 1; index < settled.length; index += 1) {
+    for (let index = 1; index < settled.length; index += 1) {
       const standing = settled[index]!;
       let improved = false;
       if (isStrictSuperset(standing.met, bestMet)) {

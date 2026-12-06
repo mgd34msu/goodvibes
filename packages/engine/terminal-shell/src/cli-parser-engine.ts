@@ -574,10 +574,10 @@ export function optionArgsOf(cli: { readonly commandArgs: readonly string[]; rea
  * `commandArgs` with the `--` put back before the literal words, for a handler
  * that reads its options itself and stops at `--` (the engine consumes the
  * marker, so without it a literal `--yes` would read as the option). With no
- * literal words, or no words before them, it is `commandArgs` unchanged.
+ * literal words, it is `commandArgs` unchanged.
  */
 export function commandArgsWithLiteralMarker(cli: { readonly commandArgs: readonly string[]; readonly literalArgs?: readonly string[] | undefined }): readonly string[] {
   const options = optionArgsOf(cli);
   const literal = cli.literalArgs ?? [];
-  return literal.length === 0 || options.length === 0 ? cli.commandArgs : [...options, '--', ...literal];
+  return literal.length === 0 ? cli.commandArgs : [...options, '--', ...literal];
 }

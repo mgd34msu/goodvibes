@@ -16,7 +16,8 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { UtteranceAudioArtifact } from '@goodvibes/engine/platform/platform/voice/capture';
 import type { WakeRuntimeSettings } from '@goodvibes/engine/platform/platform/voice/wake/runtime';
 import { client as platformClient } from '../goodvibes';
-import { getClientLifetime } from '../client-lifetime';
+import { subscribeActiveRoute } from '../active-route';
+import { getClientLifetime, subscribeClientLifetime } from '../client-lifetime';
 import type { OperatorMethodOutput } from '../goodvibes';
 import {
   createBrowserModelSetLoader,
@@ -83,6 +84,13 @@ export function setWakeSttProviderId(providerId: string | undefined): void {
   wakeSttProviderId = providerId;
 }
 
+const resetWakeForIdentityChange = (): void => {
+  wakeSttProviderId = undefined;
+  void wakeHost.resetForIdentityChange();
+};
+subscribeClientLifetime(resetWakeForIdentityChange);
+subscribeActiveRoute(resetWakeForIdentityChange);
+
 /** The host's speech-to-text dependency: the same request dictation sends. */
 export function transcribeWakeArtifact(artifact: UtteranceAudioArtifact): Promise<string> {
   return transcribeArtifact(artifact, wakeSttProviderId);
@@ -131,20 +139,20 @@ function ensureDaemonDeps(): void {
  * draft. Pass it from the view that owns a composer; omit it and the host still
  * listens and still records the transcript in its own state.
  */
-export function useWakeHost(onTranscript?: WakeTranscriptSink): WakeHostState {
-  const { settings } = useWakeSettings();
+export function useWakeHost(enabled = true, onTranscript?: WakeTranscriptSink): WakeHostState {
+  const { settings } = useWakeSettings(enabled);
   const state = useWakeState();
-  const { availability } = useVoiceStatus();
+  const { availability } = useVoiceStatus(enabled);
   ensureDaemonDeps();
 
-  const sttProviderId = availability.defaultSttProviderId;
+  const sttProviderId = enabled ? availability.defaultSttProviderId : undefined;
   useEffect(() => {
     setWakeSttProviderId(sttProviderId);
   }, [sttProviderId]);
 
   useEffect(() => {
-    void wakeHost.applySettings(settings);
-  }, [settings]);
+    void wakeHost.applySettings(enabled ? settings : null);
+  }, [enabled, settings]);
 
   useEffect(() => {
     if (!onTranscript) return undefined;
@@ -155,6 +163,7 @@ export function useWakeHost(onTranscript?: WakeTranscriptSink): WakeHostState {
   // changed, or when this tab comes back into focus; the indicator's "Listen again" does
   // the same at once.
   useEffect(() => {
+    if (!enabled) return undefined;
     const again = () => { if (wakeHost.getState().phase === 'latched') wakeHost.clearLatch(); };
     const onVisible = () => { if (document.visibilityState === 'visible') again(); };
     window.addEventListener('focus', again);
@@ -166,7 +175,7 @@ export function useWakeHost(onTranscript?: WakeTranscriptSink): WakeHostState {
       document.removeEventListener('visibilitychange', onVisible);
       devices?.removeEventListener?.('devicechange', again);
     };
-  }, []);
+  }, [enabled]);
 
   return state;
 }

@@ -65,7 +65,7 @@ export function dropNestedSecretInputs(callId: string): void {
 function leafAt(value: unknown, path: readonly string[]): unknown {
   let node = value;
   for (const part of path) {
-    if (!isRecord(node)) return undefined;
+    if (!isRecord(node) || !Object.hasOwn(node, part)) return undefined;
     node = node[part];
   }
   return node;
@@ -77,13 +77,18 @@ function withLeaves(payload: Record<string, unknown>, leaves: readonly SecretInp
   for (const leaf of leaves) {
     let node: Record<string, unknown> = copy;
     for (const part of leaf.path.slice(0, -1)) {
+      if (part === '__proto__' || part === 'constructor' || part === 'prototype' || !Object.hasOwn(node, part)) {
+        throw new ToolInputProjectionError('binding-changed');
+      }
       const next = node[part];
       if (!isRecord(next)) throw new ToolInputProjectionError('binding-changed');
       node = next;
     }
     const last = leaf.path.at(-1)!;
     // The request carries the hidden form exactly where the value goes, or nothing is sent.
-    if (node[last] !== leaf.shown) throw new ToolInputProjectionError('binding-changed');
+    if (last === '__proto__' || last === 'constructor' || last === 'prototype' || !Object.hasOwn(node, last) || node[last] !== leaf.shown) {
+      throw new ToolInputProjectionError('binding-changed');
+    }
     node[last] = leaf.value;
   }
   return copy;

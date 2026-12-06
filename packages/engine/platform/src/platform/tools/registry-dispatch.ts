@@ -346,7 +346,10 @@ export async function executePrepared(
       return value;
     };
     const mode = currentExecutionMode() ?? registryPermissionOwners.get(registry)?.getMode();
-    const invoke = () => executingContext.run(proof ? { proof, options: executionOptions } : undefined, execute);
+    const invoke = () => runAsOwnerDirectedCall(
+      isOwnerDirectedAdmission(assertAdmissionCurrent),
+      () => executingContext.run(proof ? { proof, options: executionOptions } : undefined, execute),
+    );
     const assertModeCurrent = proof ? () => {
       if (!proof?.active) throw new ToolInputProjectionError('stale');
       proof.assertCurrent();

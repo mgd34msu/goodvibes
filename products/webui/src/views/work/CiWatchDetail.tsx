@@ -13,6 +13,7 @@ import { client as platformClient } from '../../lib/goodvibes';
 import type { OperatorMethodOutput } from '../../lib/goodvibes';
 import { queryKeys } from '../../lib/queries';
 import { formatError, isMethodUnavailableError } from '../../lib/errors';
+import { safeHttpUrl } from '../../lib/safe-url';
 import { useToast } from '../../lib/toast';
 import { useConfirm } from '../../components/ui/ConfirmDialog';
 import { DetailPane, DetailSection, Facts } from '../../components/data-view/DataView';
@@ -60,13 +61,14 @@ export function CiReportDetail({ report }: { report: CiReport }) {
           {report.jobs.map((job, index) => {
             const word = job.conclusion ?? job.status;
             const tone: StatusTone = job.conclusion === 'success' ? 'ok' : job.conclusion ? 'bad' : 'live';
+            const jobHref = safeHttpUrl(job.url);
             return (
               <Row
                 key={`${job.name}-${index}`}
                 leading={<StatusDot tone={tone} />}
                 title={job.name}
                 meta={[word, job.continueOnError ? 'continue-on-error' : ''].filter(Boolean).join(' · ')}
-                trailing={job.url ? <a href={job.url} target="_blank" rel="noreferrer" className="work-link">Details</a> : undefined}
+                trailing={jobHref ? <a href={jobHref} target="_blank" rel="noreferrer noopener" className="work-link">Details</a> : undefined}
               />
             );
           })}

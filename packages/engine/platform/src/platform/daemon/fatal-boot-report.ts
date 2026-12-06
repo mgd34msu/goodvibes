@@ -69,6 +69,8 @@ function ownValue(value: unknown, key: string): unknown {
 const MAX_CAUSE_DEPTH = 4;
 const MAX_AGGREGATE_ERRORS = 3;
 const MAX_SUMMARY_CHARS = 1_000;
+const MAX_RAW_SUMMARY_CHARS = MAX_SUMMARY_CHARS * 2;
+const MAX_STACK_CHARS = 8_192;
 
 interface FailureDescription {
   /** Each link of the chain, outermost first, masked for credentials, then the next step. */
@@ -115,13 +117,47 @@ function bunLoadMessageText(value: unknown): string | undefined {
   }
 }
 
+function stripTrailingDots(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '.') end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function nextCrOrLf(value: string, from: number): number {
+  const lf = value.indexOf('\n', from);
+  const cr = value.indexOf('\r', from);
+  if (lf === -1) return cr;
+  if (cr === -1) return lf;
+  return cr < lf ? cr : lf;
+}
+
+function collapseLineBreaksToSpace(value: string): string {
+  const first = nextCrOrLf(value, 0);
+  if (first === -1) return value;
+  const out: string[] = [];
+  let cursor = 0;
+  let brk = first;
+  while (brk !== -1) {
+    let wsStart = brk;
+    while (wsStart > cursor && /\s/.test(value[wsStart - 1]!)) wsStart -= 1;
+    if (wsStart > cursor) out.push(value.slice(cursor, wsStart));
+    let wsEnd = brk + 1;
+    while (wsEnd < value.length && /\s/.test(value[wsEnd]!)) wsEnd += 1;
+    out.push(' ');
+    cursor = wsEnd;
+    brk = nextCrOrLf(value, cursor);
+  }
+  if (cursor < value.length) out.push(value.slice(cursor));
+  return out.join('');
+}
+
 /** One link's own text: a refusal's reason, or the error's own message (data properties only). */
 function linkText(value: unknown): string | undefined {
   if (typeof value === 'string') return value;
   const loading = bunLoadMessageText(value);
   if (loading !== undefined) return loading;
   const carried = readRefusal(value);
-  if (carried) return carried.reason.replace(/\.+$/, '');
+  if (carried) return stripTrailingDots(carried.reason);
   const message = ownValue(value, 'message');
   return typeof message === 'string' && message.length > 0 ? message : undefined;
 }
@@ -133,7 +169,7 @@ function linkText(value: unknown): string | undefined {
  * pairing links) by the one local masking pass; paths stay readable because
  * the report is read on this machine.
  */
-function describeFailure(error: unknown): FailureDescription {
+function describeFailure(error: unknown, includeStack = true): FailureDescription {
   const parts: string[] = [];
   let next: string | undefined;
   let name: string | undefined;
@@ -152,22 +188,28 @@ function describeFailure(error: unknown): FailureDescription {
     if (current instanceof Error && current.name !== 'Error' && current.name !== 'RefusalError') name = current.name;
     const ownCode = ownValue(current, 'code');
     if ((typeof ownCode === 'string' && /^E[A-Z0-9_]{2,30}$/.test(ownCode)) || typeof ownCode === 'number') code = String(ownCode);
-    const ownStack = ownValue(current, 'stack');
+    const ownStack = includeStack ? ownValue(current, 'stack') : undefined;
     if (typeof ownStack === 'string') stack = ownStack;
     current = typeof current === 'string' ? undefined : ownValue(current, 'cause');
   }
   let summary = parts.length > 0 ? parts.join(': ') : 'the daemon could not continue';
   const cause = [name, code].filter((value): value is string => value !== undefined);
   if (cause.length > 0) summary += ` (${cause.join(' ')})`;
-  // Masked first, then one bounded line: the service journal shows a line per write.
-  summary = redactDiagnosticText(maskPairingCredential(summary), { anonymize: false }).replace(/\s*[\r\n]+\s*/g, ' ');
-  if (summary.length > MAX_SUMMARY_CHARS) summary = `${summary.slice(0, MAX_SUMMARY_CHARS)}…`;
+  // Bound raw length with headroom for secrets spanning MAX_SUMMARY_CHARS, mask first
+  // (preserving line structure for multiline secret patterns), then collapse to one line.
+  const truncatedRaw = summary.length > MAX_RAW_SUMMARY_CHARS;
+  const boundedSummary = truncatedRaw ? summary.slice(0, MAX_RAW_SUMMARY_CHARS) : summary;
+  summary = collapseLineBreaksToSpace(redactDiagnosticText(maskPairingCredential(boundedSummary), { anonymize: false }));
+  if (summary.length > MAX_SUMMARY_CHARS || truncatedRaw) {
+    summary = `${summary.slice(0, MAX_SUMMARY_CHARS)}…`;
+  }
   if (next !== undefined) summary += `. ${next}`;
+  const boundedStack = stack !== undefined && stack.length > MAX_STACK_CHARS ? stack.slice(0, MAX_STACK_CHARS) : stack;
   return {
     summary,
     ...(name === undefined ? {} : { name }),
     ...(code === undefined ? {} : { code }),
-    ...(stack === undefined ? {} : { stack: redactDiagnosticText(maskPairingCredential(stack), { anonymize: false }) }),
+    ...(boundedStack === undefined ? {} : { stack: redactDiagnosticText(maskPairingCredential(boundedStack), { anonymize: false }) }),
   };
 }
 
@@ -176,7 +218,7 @@ function describeFailure(error: unknown): FailureDescription {
  * next step. Daemon commands print it too, so a failed command says why.
  */
 export function describeFatalFailure(error: unknown): string {
-  try { return describeFailure(error).summary; } catch { return 'the daemon could not continue'; }
+  try { return describeFailure(error, false).summary; } catch { return 'the daemon could not continue'; }
 }
 
 /**

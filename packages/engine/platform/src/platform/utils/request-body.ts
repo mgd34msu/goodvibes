@@ -58,12 +58,26 @@ function payloadTooLargeResponse(maxBytes: number): Response {
   return Response.json({ error: `Payload exceeds the ${maxBytes}-byte limit.` }, { status: 413 });
 }
 
+/**
+ * Parse a request's `Content-Length` strictly as a non-negative base-10 integer.
+ * Returns `null` when `Transfer-Encoding` is present or when the header is
+ * missing, negative, comma-separated, or contains non-digit characters, forcing
+ * callers onto the bounded streaming path.
+ */
+export function parseStrictContentLength(req: Request): number | null {
+  if (req.headers.has('transfer-encoding')) return null;
+  const raw = req.headers.get('content-length')?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
 export async function readTextBodyWithinLimit(
   req: Request,
   maxBytes = DEFAULT_MAX_REQUEST_BODY_BYTES,
 ): Promise<string | Response> {
-  const contentLength = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
-  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+  const strictLength = parseStrictContentLength(req);
+  if (strictLength !== null && strictLength > maxBytes) {
     await drainBody(req.body);
     return payloadTooLargeResponse(maxBytes);
   }
@@ -73,9 +87,9 @@ export async function readTextBodyWithinLimit(
   // of no declared length (its size known only as it arrives): bun keeps a request whose body was read through a
   // reader alive for good when that body is not off the wire (a request the daemon makes in process), so every such
   // call would be kept.
-  if (req.headers.has('content-length') && Number.isFinite(contentLength) && contentLength <= maxBytes) {
+  if (strictLength !== null && strictLength <= maxBytes) {
     const text = await req.text();
-    return Buffer.byteLength(text) > maxBytes ? payloadTooLargeResponse(maxBytes) : text;
+    return Buffer.byteLength(text, 'utf8') > maxBytes ? payloadTooLargeResponse(maxBytes) : text;
   }
   const reader = req.body.getReader();
   const decoder = new TextDecoder();

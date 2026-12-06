@@ -71,7 +71,7 @@ export function wrapper(options: Options, name: typeof COMMANDS[number], arch = 
   // the suite's own needs; PATH stays the user's, so project commands run with
   // the runtimes the user's shell resolves.
   const pinRelease = `goodvibes_release=$(CDPATH= cd ${quote(current)} && pwd -P)\n`;
-  if (name === 'goodvibes-uninstall') return `${header}${pinRelease}exec "$goodvibes_release/runtime/bun" "$goodvibes_release/uninstall.js" --prefix ${quote(options.prefix)} "$@"\n`;
+  if (name === 'goodvibes-uninstall') return `${header}${pinRelease}exec "$goodvibes_release/runtime/bun" --no-env-file --config=/dev/null "$goodvibes_release/uninstall.js" --prefix ${quote(options.prefix)} "$@"\n`;
   const product = name === 'goodvibes' ? 'tui' : name === 'goodvibes-agent' ? 'agent' : 'daemon';
   return `${header}if [ -f ${quote(join(options.dataDir, 'environment'))} ]; then\n  set -a\n  . ${quote(join(options.dataDir, 'environment'))}\n  set +a\nfi\n${pinRelease}export GOODVIBES_HOME=${quote(options.dataDir)}\nexport GOODVIBES_DAEMON_HOME=${quote(join(options.dataDir, '.goodvibes/daemon'))}\nexport GOODVIBES_SUITE_RUNTIME="$goodvibes_release/runtime"\nexec "$goodvibes_release/${product}/${name}-linux-${arch}" "$@"\n`;
 }
@@ -111,7 +111,7 @@ function readWebuiState(execute: Run, daemon: string, dataDir: string): { serve:
   }
   return { serve: parsed.serve, bundleDir: parsed.bundleDir };
 }
-export async function ready(options: Options, html: string, execute: Run, timing: ReadyTiming = REAL_TIMING): Promise<void> {
+export async function ready(options: Options, html: string | undefined, execute: Run, timing: ReadyTiming = REAL_TIMING): Promise<void> {
   const environmentToken = environmentDaemonToken(options, execute);
   const deadline = timing.now() + timing.timeoutMs;
   while (timing.now() < deadline) {
@@ -119,8 +119,12 @@ export async function ready(options: Options, html: string, execute: Run, timing
     if (state === 'failed' || state === 'inactive') throw new Error(`Daemon stopped during startup. Inspect: journalctl --user -u ${serviceUnit(options)}`);
     if (state === 'active') {
       try {
-        const response = await fetch(`http://127.0.0.1:${options.port}/`, { signal: AbortSignal.timeout(1500), redirect: 'error' });
-        if (response.ok && await response.text() === html) {
+        let webuiReady = html === undefined;
+        if (!webuiReady) {
+          const response = await fetch(`http://127.0.0.1:${options.port}/`, { signal: AbortSignal.timeout(1500), redirect: 'error' });
+          webuiReady = response.ok && await response.text() === html;
+        }
+        if (webuiReady) {
           const tokenPath = join(options.dataDir, '.goodvibes/daemon/operator-tokens.json');
           const token = environmentToken ?? (JSON.parse(readFileSync(tokenPath, 'utf8')) as { token?: unknown }).token;
           if (typeof token === 'string') {
@@ -135,7 +139,8 @@ export async function ready(options: Options, html: string, execute: Run, timing
     }
     await timing.sleep(500);
   }
-  throw new Error(`Daemon/WebUI did not become ready in ${Math.round(timing.timeoutMs / 1000)} seconds. Inspect: journalctl --user -u ${serviceUnit(options)}`);
+  const target = html === undefined ? 'Daemon' : 'Daemon/WebUI';
+  throw new Error(`${target} did not become ready in ${Math.round(timing.timeoutMs / 1000)} seconds. Inspect: journalctl --user -u ${serviceUnit(options)}`);
 }
 export async function build(root: string, execute: Run): Promise<string> {
   const git = (...args: string[]) => execute('git', args, { cwd: root, capture: true });
@@ -439,7 +444,7 @@ export async function install(options: Options, hooks: InstallHooks = {}): Promi
         execute('systemctl', ['--user', 'daemon-reload']);
         execute('systemctl', ['--user', 'enable', serviceUnit(options)]);
         execute('systemctl', ['--user', 'restart', serviceUnit(options)]);
-        await (hooks.ready ?? ready)(options, readFileSync(join(release, 'webui/index.html'), 'utf8'), execute);
+        await (hooks.ready ?? ready)(options, webuiLeftOff ? undefined : readFileSync(join(release, 'webui/index.html'), 'utf8'), execute);
         // Nothing is paired: the terminal app and the Agent on this machine connect with the machine's own token (the daemon's
         // operator token in the data folder), so they need no key of their own. What this step does is name the workspace to the
         // daemon as a project and read that the daemon is ready for work; a failure here rolls the install back, as released.

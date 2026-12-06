@@ -19,6 +19,8 @@ export type {
   ObservedSteerChannel,
   ObservedLiveness,
   ProcessObserved,
+  ProcessOrigin,
+  FleetDaemonInfo,
   ProcessControlFailure,
   ProcessNode,
   FleetSnapshot,

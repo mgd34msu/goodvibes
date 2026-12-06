@@ -95,7 +95,7 @@ function sessionOnly(action: ActionData, input: InputData, value: string): strin
 export function initialValues(action: ActionData, prefill: Readonly<Record<string, string>>): Record<string, string> {
   const values: Record<string, string> = {};
   for (const input of action.inputs) {
-    if (prefill[input.id] !== undefined) { values[input.id] = prefill[input.id]!; continue; }
+    if (Object.hasOwn(prefill, input.id) && prefill[input.id] !== undefined) { values[input.id] = prefill[input.id]!; continue; }
     if (input.required === true) continue;
     const usual = input.required.default;
     // The usual choice when the browser can make it; else the first one it can.
@@ -111,7 +111,7 @@ export function shownValues(action: ActionData, values: Readonly<Record<string, 
   const out: Record<string, string> = {};
   for (const input of action.inputs) {
     if (!shownInBrowser(input, values)) continue;
-    const value = values[input.id];
+    const value = Object.hasOwn(values, input.id) ? values[input.id] : undefined;
     if (value !== undefined && value !== '') out[input.id] = value;
   }
   return out;
@@ -136,18 +136,20 @@ function ListBlank({ input, values, onChange, onLabel, placeholder }: {
   // The method that returns the list's rows, as the daemon describes the input (capabilities.list `listOperator`);
   // the generated data only for an action the daemon has not described.
   const described = (input as { readonly listOperator?: (typeof COMMAND_ACTIONS.lists)[string] }).listOperator;
-  const operator = described ?? (list ? COMMAND_ACTIONS.lists[list.list] : undefined);
-  const earlier = list?.dependsOn ? { [list.dependsOn]: values[list.dependsOn] ?? '' } : {};
-  const ready = list?.dependsOn ? Boolean(values[list.dependsOn]) : true;
+  const operator = described ?? (list && Object.hasOwn(COMMAND_ACTIONS.lists, list.list) ? COMMAND_ACTIONS.lists[list.list] : undefined);
+  const depValue = list?.dependsOn && Object.hasOwn(values, list.dependsOn) ? values[list.dependsOn] : undefined;
+  const earlier = list?.dependsOn ? { [list.dependsOn]: depValue ?? '' } : {};
+  const ready = list?.dependsOn ? Boolean(depValue) : true;
+  const project = lastChosenProject() ?? '';
   const rows = useQuery({
-    queryKey: ['command-actions', 'list', list?.list ?? '', JSON.stringify(earlier)],
+    queryKey: ['command-actions', 'list', list?.list ?? '', JSON.stringify(earlier), project],
     enabled: ready && operator !== undefined && 'method' in operator,
     queryFn: async () => {
       if (!operator || !('method' in operator)) return [];
       return rowsFromOutput(operator.rows, await invokeNamed(operator.method, withChosenProject(operator.method, listOperatorInput(operator.input, earlier))), earlier);
     },
   });
-  const value = values[input.id] ?? '';
+  const value = (Object.hasOwn(values, input.id) ? values[input.id] : undefined) ?? '';
   const chosen = rows.data?.find((row) => row.value === value)?.label;
   useEffect(() => { onLabel(chosen); }, [chosen, onLabel]);
   if (!operator || !('method' in operator) || (list?.allowOther && (rows.data?.length ?? 0) === 0)) {
@@ -169,7 +171,7 @@ export function Blank({ action, input, values, onChange, onLabel, current }: {
   readonly action: ActionData; readonly input: InputData; readonly values: Readonly<Record<string, string>>;
   readonly onChange: (value: string) => void; readonly onLabel: (label: string | undefined) => void; readonly current?: string | undefined;
 }) {
-  const value = values[input.id] ?? '';
+  const value = (Object.hasOwn(values, input.id) ? values[input.id] : undefined) ?? '';
   const help = input.required === true ? input.help : `${input.help}. Usual: ${input.required.defaultMeans}.`;
   const placeholder = current ? `Now: ${current}` : undefined;
   if (Array.isArray(input.choices)) {
@@ -304,7 +306,7 @@ export function ActionSheet({ open, onClose, command, action: actionId, prefill 
     let setter = labelSetters.get(id);
     if (!setter) {
       setter = (label) => setLabels((now) => {
-        if (now[id] === label) return now;
+        if ((Object.hasOwn(now, id) ? now[id] : undefined) === label) return now;
         const next = { ...now };
         if (label === undefined) delete next[id]; else next[id] = label;
         return next;
@@ -361,24 +363,25 @@ export function ActionSheet({ open, onClose, command, action: actionId, prefill 
     const out: Record<string, string> = { ...sent, ...labels };
     const lastsBy = found && typeof found.action.lasts === 'object' ? found.action.lasts.byInput : undefined;
     for (const input of found?.action.inputs ?? []) {
-      if (!Array.isArray(input.choices) || input.id === lastsBy || sent[input.id] === undefined) continue;
-      const choice = input.choices.find((entry) => entry.value === sent[input.id]);
+      const sentValue = Object.hasOwn(sent, input.id) ? sent[input.id] : undefined;
+      if (!Array.isArray(input.choices) || input.id === lastsBy || sentValue === undefined) continue;
+      const choice = input.choices.find((entry) => entry.value === sentValue);
       // Inside the sentence a caption loses its capital ("An image" → "an image"), as the terminal programs say it.
       if (choice) out[input.id] = /^[A-Z][a-z]+ [a-z]/.test(choice.label) ? `${choice.label.charAt(0).toLowerCase()}${choice.label.slice(1)}` : choice.label;
     }
     return out;
   }, [found, sent, labels]);
   // An input supplied from context (the program asking) is the person's to name here: required, with no default.
-  const missing = shown.filter((input) => (input.required === true || namedByCaller(input)) && !values[input.id]);
+  const missing = shown.filter((input) => (input.required === true || namedByCaller(input)) && !(Object.hasOwn(values, input.id) && values[input.id]));
   if (!found) return null;
   const shape = asActionShape(found.action);
   const terminalOnly = 'terminalOnly' in found.action.operator ? found.action.operator.terminalOnly : undefined;
-  const blocked = shown.map((input) => sessionOnly(found.action, input, values[input.id] ?? '')).find(Boolean);
+  const blocked = shown.map((input) => sessionOnly(found.action, input, (Object.hasOwn(values, input.id) ? values[input.id] : undefined) ?? '')).find(Boolean);
   const risk = effectiveRisk(shape, sent);
   const needsCheck = operator?.preview !== undefined && !fresh;
   const disabled = terminalOnly !== undefined || blocked !== undefined || missing.length > 0 || run.isPending || check.isPending;
   const set = (id: string) => (value: string) => setValues((now) => ({ ...now, [id]: value }));
-  const blank = (input: InputData) => <Blank key={input.id} action={found.action} input={input} values={values} onChange={set(input.id)} onLabel={labelFor(input.id)} current={current[input.id]} />;
+  const blank = (input: InputData) => <Blank key={input.id} action={found.action} input={input} values={values} onChange={set(input.id)} onLabel={labelFor(input.id)} current={Object.hasOwn(current, input.id) ? current[input.id] : undefined} />;
   return (
     <Dialog
       open={open}

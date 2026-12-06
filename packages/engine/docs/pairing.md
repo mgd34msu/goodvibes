@@ -45,8 +45,10 @@ What makes pairing distinct is how that token is provisioned. Instead of a user 
 | Storage location | `<surfaceRoot>/control-plane/pairing-tokens.json` | `<daemonHomeDir>/operator-tokens.json` |
 
 A presented bearer token is checked against per-device pairing tokens first, then the legacy
-shared token (after a revocation, only the replacement the daemon wrote), then user sessions. Both a per-device token and the
-legacy shared token carry full operator authority, identically to the bootstrap token.
+shared token (after a revocation, only the replacement the daemon wrote), then user sessions. The
+legacy shared token carries full operator authority identically to the bootstrap token, and a
+per-device pairing token does too unless it was minted with a narrowing `scopes` list that does
+not include `'*'`.
 
 ### Persistent tokens
 
@@ -475,15 +477,19 @@ Two things are true about plain http on the LAN:
 2. Browsers gate a few capabilities on a *secure context* (https, or the
    localhost loopback): **service worker or PWA install, push notifications,
    and the microphone**. On plain http over the LAN these are unavailable.
-   the daemon reports each one in the pairing/posture contract
+   The daemon reports each one in the pairing/posture contract
    (`pairing.posture.get`, and the `posture` field of `pairing.handoff.create`)
-   so surfaces show a "needs https, available via tailscale" label instead of
-   a dead button. Localhost keeps all three.
+   so surfaces show a "needs https: set up a secure address in Settings,
+   Network & Devices, Secure address (...)" label instead of a dead button.
+   Localhost keeps all three.
 
-**Full PWA needs TLS, and TLS on a home network is your responsibility.** The
-daemon never mints certificates and never provisions its own CA. If you
-already run real TLS (a reverse proxy with a real certificate), that works
-as-is via the daemon HTTP policy's TLS configuration.
+**Full PWA needs HTTPS, and the daemon supports four ways to provide it** under
+`Settings → Network & Devices → Secure address` (or `goodvibes-daemon webui enable --lan --https` / `--https-tailscale`):
+`lets-encrypt` (automatic ACME certificate for a domain you own), `own-files`
+(your own PEM certificate chain and key, or a reverse proxy with real TLS),
+`tailscale` (`tailscale serve` using Tailscale's own HTTPS certificates), and
+`local-authority` (GoodVibes' own local certificate authority, installed once on
+each phone from `/lan-https`).
 
 **Tailscale is the recommended path.** Encrypted access and a real https URL
 with zero certificate handling on your side. Worked example:
@@ -531,9 +537,9 @@ model:
 ### TUI: Pair something, A phone or another device
 
 In the TUI, the Devices and network place (Ctrl+G, m) has Pair something on every tab; choosing A phone or another
-device opens the device-pairing modal: a QR of the `#pair=<token>` deep link plus the offer set. A script or a model
-reaches the same capability as `devices.pair`; it runs only in the program holding the conversation, and only when
-the owner presses it.
+device opens the device-pairing modal: a QR of the `#pair=<token>` deep link plus the offer set. The capability is
+`devices.pair`; it runs only in the program holding the conversation (refused by `goodvibes do` and to a model as the
+owner's own act). Scripts use `goodvibes pair`, `goodvibes-daemon pair`, or `goodvibes host pair`.
 
 The token the modal shows is an offer: no device is added until one uses it, and an unused
 offer stops working after 15 minutes. Reopening the modal shows the same offer while it is
@@ -652,7 +658,7 @@ For realtime events, open a WebSocket to:
 ws://<daemon-host>:<port>/api/control-plane/ws
 ```
 
-with the same `Authorization: Bearer <token>` header (or as a query parameter if the WebSocket client library does not support custom headers).
+with the same `Authorization: Bearer <token>` header on the upgrade request (or an authenticated `goodvibes_session` cookie from same-origin browser login; tokens are never accepted as query parameters).
 
 Event envelopes arrive as JSON-serialized `SerializedEventEnvelope` objects. The schema is exported as `SerializedEventEnvelopeSchema` from `@goodvibes/engine/platform/contracts`.
 

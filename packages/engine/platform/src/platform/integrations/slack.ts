@@ -8,6 +8,74 @@ import { fetchWithTimeout } from '../utils/fetch-with-timeout.js';
 import { HttpStatusError } from '@goodvibes/engine/errors';
 import { parseRetryAfterMs } from '@goodvibes/engine/transport-http/http-core';
 
+const MAX_SLACK_ERROR_TEXT_BYTES = 64 * 1024;
+const MAX_SLACK_JSON_BYTES = 4 * 1024 * 1024;
+
+async function readBoundedSlackText(response: Response, maxBytes: number, mode: 'truncate' | 'throw'): Promise<string> {
+  if (mode === 'throw' && !response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`Slack response exceeded the ${maxBytes}-byte limit.`);
+      }
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      if (mode === 'throw') throw new Error(`Slack response exceeded the ${maxBytes}-byte limit.`);
+      return new TextDecoder().decode(bytes.subarray(0, maxBytes));
+    }
+    return new TextDecoder().decode(bytes);
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      if (totalBytes + value.byteLength > maxBytes) {
+        if (mode === 'throw') {
+          cancelled = true;
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`Slack response exceeded the ${maxBytes}-byte limit.`);
+        }
+        const remaining = maxBytes - totalBytes;
+        if (remaining > 0) {
+          text += decoder.decode(value.subarray(0, remaining), { stream: true });
+        }
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      totalBytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
+
+async function readBoundedSlackJson<T>(response: Response): Promise<T> {
+  const raw = await readBoundedSlackText(response, MAX_SLACK_JSON_BYTES, 'throw');
+  return JSON.parse(raw) as T;
+}
+
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
@@ -58,7 +126,7 @@ function botUserIdsOf(body: Record<string, unknown>): string[] {
 
 /** The user ids a Slack message mentions, from Slack's `<@U123>` or `<@U123|name>` markup. */
 export function slackMentionedUserIds(text: string): string[] {
-  return [...text.matchAll(/<@([A-Z0-9]+)(?:\|[^>]*)?>/gi)].map((match) => match[1]!.toUpperCase());
+  return [...text.matchAll(/<@([A-Z0-9]+)(?:\|[^<>]*)?>/gi)].map((match) => match[1]!.toUpperCase());
 }
 
 export type SlackEvent = SlackSlashCommand | SlackInteraction | SlackEventCallback;
@@ -232,12 +300,13 @@ export class SlackIntegration {
         'Content-Type': 'application/x-www-form-urlencoded',
       },
       body,
+      redirect: 'manual',
     });
     if (!res.ok) {
-      const err = await res.text();
+      const err = await readBoundedSlackText(res, MAX_SLACK_ERROR_TEXT_BYTES, 'truncate').catch(() => '');
       throw new HttpStatusError(`SlackIntegration.exchangeOAuthCode failed (${res.status}): ${err}`, { status: res.status });
     }
-    return await res.json() as SlackOAuthExchangeResult;
+    return await readBoundedSlackJson<SlackOAuthExchangeResult>(res);
   }
 
   async listConversations(options: {
@@ -419,12 +488,13 @@ export class SlackIntegration {
         Authorization: `Bearer ${token}`,
       },
       body,
+      redirect: 'manual',
     });
     if (!res.ok) {
-      const err = await res.text();
+      const err = await readBoundedSlackText(res, MAX_SLACK_ERROR_TEXT_BYTES, 'truncate').catch(() => '');
       throw new HttpStatusError(`SlackIntegration.${method} failed (${res.status}): ${err}`, { status: res.status });
     }
-    return await res.json() as T;
+    return await readBoundedSlackJson<T>(res);
   }
 
   // -------------------------------------------------------------------------
@@ -451,17 +521,18 @@ export class SlackIntegration {
         Authorization: `Bearer ${this.botToken}`,
       },
       body: JSON.stringify(payload),
+      redirect: 'manual',
       ...(lifetime.signal ? { signal: lifetime.signal } : {}),
     }));
     if (!res.ok) {
-      const err = await res.text();
+      const err = await readBoundedSlackText(res, MAX_SLACK_ERROR_TEXT_BYTES, 'truncate').catch(() => '');
       // A 429 carries the wait Slack names, which the caller's retry honours.
       const retryAfterMs = parseRetryAfterMs(res.headers);
       throw new HttpStatusError(`SlackIntegration.postMessage failed (${res.status}): ${err}`, {
         status: res.status, ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
       });
     }
-    const data = (await res.json()) as { ok: boolean; error?: string };
+    const data = await readBoundedSlackJson<{ ok: boolean; error?: string }>(res);
     if (data?.ok !== true) {
       const code = data?.error ?? 'unknown';
       // Slack answered and posted nothing; the answer's status says so to the
@@ -490,10 +561,11 @@ export class SlackIntegration {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      redirect: 'manual',
       ...(lifetime.signal ? { signal: lifetime.signal } : {}),
     }));
     if (!res.ok) {
-      const err = await res.text();
+      const err = await readBoundedSlackText(res, MAX_SLACK_ERROR_TEXT_BYTES, 'truncate').catch(() => '');
       const retryAfterMs = parseRetryAfterMs(res.headers);
       throw new HttpStatusError(`SlackIntegration.postWebhook failed (${res.status}): ${err}`, {
         status: res.status, ...(retryAfterMs === undefined ? {} : { retryAfterMs }),

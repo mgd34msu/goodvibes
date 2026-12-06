@@ -37,12 +37,21 @@ export function parseOperatorCommandArgs(
       const raw = token.slice(2);
       const equalIndex = raw.indexOf('=');
       if (equalIndex >= 0) {
-        flags.set(raw.slice(0, equalIndex), raw.slice(equalIndex + 1));
+        const flagKey = raw.slice(0, equalIndex);
+        booleanFlags.delete(flagKey);
+        flags.set(flagKey, raw.slice(equalIndex + 1));
         continue;
       }
       const key = raw;
       const next = args[index + 1];
-      if (next !== undefined && !neverValued.has(key) && (valued.has(key) || !next.startsWith('--'))) {
+      if (valued.has(key)) {
+        if (next !== undefined && !next.startsWith('--')) {
+          booleanFlags.delete(key);
+          flags.set(key, next);
+          index += 1;
+        }
+      } else if (next !== undefined && !neverValued.has(key) && !next.startsWith('--')) {
+        booleanFlags.delete(key);
         flags.set(key, next);
         index += 1;
       } else {
@@ -57,6 +66,7 @@ export function parseOperatorCommandArgs(
 }
 
 export function operatorFlagValue(parsed: ParsedOperatorCommandArgs, key: string): string | undefined {
+  if (parsed.booleanFlags.has(key)) return undefined;
   const value = parsed.flags.get(key)?.trim();
   return value ? value : undefined;
 }
@@ -74,8 +84,11 @@ export function operatorRequiredFlag(parsed: ParsedOperatorCommandArgs, key: str
 export function operatorParseIntFlag(parsed: ParsedOperatorCommandArgs, key: string, usage: string): number | undefined {
   const value = operatorFlagValue(parsed, key);
   if (value === undefined) return undefined;
-  const parsedNumber = Number.parseInt(value, 10);
-  if (!Number.isFinite(parsedNumber)) throw new Error(`${usage}\n--${key} must be a number.`);
+  if (!/^\d+$/.test(value)) throw new Error(`${usage}\n--${key} must be a positive integer.`);
+  const parsedNumber = Number(value);
+  if (!Number.isSafeInteger(parsedNumber) || parsedNumber <= 0) {
+    throw new Error(`${usage}\n--${key} must be a positive integer.`);
+  }
   return parsedNumber;
 }
 
@@ -85,6 +98,9 @@ export function parseIdentityPairs(raw: string | undefined): readonly { readonly
   return raw.split(',').map((entry) => entry.trim()).filter(Boolean).map((entry) => {
     const index = entry.indexOf(':');
     if (index < 0) throw new Error(`Invalid --identity entry "${entry}"; expected channel:value.`);
-    return { channel: entry.slice(0, index).trim(), value: entry.slice(index + 1).trim() };
+    const channel = entry.slice(0, index).trim();
+    const value = entry.slice(index + 1).trim();
+    if (!channel || !value) throw new Error(`Invalid --identity entry "${entry}"; expected channel:value.`);
+    return { channel, value };
   });
 }

@@ -64,7 +64,7 @@ export async function setupPostureCatalogStatus(context: CommandContext, options
     // a place, the capability setup.<topic> (a provider of your own is Models and providers' provider.add).
     setupTopics: Object.values(SETUP_TOPICS).map((topic) => (topic.word === 'add-provider'
       ? { label: topic.label, control: 'Models and providers, n', capability: 'provider.add' }
-      : topic.word in SETUP_PLACE_TOPICS
+      : Object.hasOwn(SETUP_PLACE_TOPICS, topic.word)
         ? { label: topic.label, control: 'System, Setup' }
         : { label: topic.label, control: 'System, Setup', capability: `setup.${topic.word}` })),
     capabilities: capabilities.length,

@@ -103,14 +103,14 @@ export function executionStatusLine(snapshot: NativeWorkExecutionSnapshot): stri
   const progress = snapshot.progress;
   if (progress?.status === "passed") {
     if (settlement?.state === "failed")
-      return `Finished, but the result did not pass its final check: ${settlement.reason ? SETTLEMENT_REASONS[settlement.reason] : "the check failed"}.`;
+      return `Finished, but the result did not pass its final check: ${settlement.reason && Object.hasOwn(SETTLEMENT_REASONS, settlement.reason) ? SETTLEMENT_REASONS[settlement.reason] : "the check failed"}.`;
     return "Finished. Checking the result.";
   }
   if (progress?.status === "failed") return "The work failed.";
   if (progress?.status === "cancelled") return "Cancelled. Anything already done stays done.";
   if (progress?.status === "awaiting-owner") return "Waiting for you: the work has a question. Open it from the Work list to answer.";
   if (!progress) return "Started.";
-  const words = RUNNER_WORDS[progress.status] ?? "Working";
+  const words = (Object.hasOwn(RUNNER_WORDS, progress.status) ? RUNNER_WORDS[progress.status] : undefined) ?? "Working";
   const steps = progress.units.total > 0 ? `: ${progress.units.passed} of ${progress.units.total} steps done` : "";
   return `${words}${steps}${progress.retrying ? " (waiting to reconnect)" : ""}.`;
 }

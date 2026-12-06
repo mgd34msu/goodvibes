@@ -9,14 +9,13 @@ The GoodVibes TUI is part of the GoodVibes suite. Install released binaries with
 the [release installer](../../../docs/installation.md)
 (`curl -fsSL https://goodvibes.sh/install.sh | sh`, Linux or macOS, no build tools
 needed), or build and install from a checkout with
-`scripts/install-from-checkout.sh` (Linux x64/arm64 with glibc, supplies Bun and
-Node when needed, and requires a TypeSafe key for Jev). Run either as your normal
+`scripts/install-from-checkout.sh` (Linux x64/arm64 with glibc; supplies Bun and
+Node when needed; no TypeSafe key is required to install). Run either as your normal
 user. Both install the TUI with the daemon, Agent and WebUI; npm installs do not
 install this workspace.
 
-The checkout installer pairs the local TUI with the daemon and registers a project
-workspace; after the release installer the TUI and the daemon on this machine need no pairing. For a daemon on another machine, pair from the TUI in Devices and network (Ctrl+G, m opens the menu): Pair something, This program with its daemon, with the sign-in code your own screen shows (see
-[host pairing](host-pairing.md)). Launch `goodvibes` from that directory, then configure a conversation provider below.
+Neither installer pairs the local TUI: the local TUI and Agent connect to this machine's daemon using the machine's operator token in the data directory. When a service is installed, the checkout installer also registers the `--workspace` project directory with the daemon and verifies daemon intake readiness (rolling back on failure). For a daemon on another machine, pair from the TUI in Devices and network (Ctrl+G, m opens the menu): Pair something, This program with its daemon, with the sign-in code your own screen shows (see
+[host pairing](host-pairing.md)). Launch `goodvibes` from your project directory, then configure a conversation provider below.
 Jev credentials and conversation-provider credentials serve different purposes.
 Use `goodvibes --version` and `goodvibes-daemon --version` to inspect the installed
 products. Updates and data-preserving uninstall use the installer you installed with.
@@ -185,14 +184,14 @@ The specific files worth knowing:
 | Path | What it holds |
 | --- | --- |
 | `~/.goodvibes/tui/settings.json` | Global settings |
-| `.goodvibes/tui/settings.json` | Project settings overriding the global layer |
+| `.goodvibes/settings.json` | Project settings overriding the global layer |
 | `~/.goodvibes/tui/secrets.enc` or `.goodvibes/tui/secrets.enc` | Encrypted secrets, global or per project |
 | `~/.goodvibes/goodvibes.secrets.json` | Compatibility secrets read by older suite components |
 | `~/.goodvibes/tui/services.json` | The service registry (a project's file adds only services naming keys in your store) |
 | `~/.goodvibes/daemon` | The daemon's own home and state directory |
 | `~/.goodvibes/tui/providers/*.json` | Custom provider definitions, hot-reloaded |
-| `.goodvibes/tui/automation-jobs.json` | Scheduled and automation jobs |
-| `.goodvibes/tui/repl-history.json` | REPL history |
+| `~/.goodvibes/tui/automation-jobs.json` | Scheduled and automation jobs (daemon-owned in the home tree) |
+| `~/.goodvibes/tui/input-history.json` | Composer input history (REPL runs use unlinked per-run journals under `~/.goodvibes/repl-history/`) |
 | `~/.goodvibes/tui/keybindings.json` | Keybinding overrides |
 | `.goodvibes/agents/*.md` | Agent archetypes |
 | `.goodvibes/mcp.json` | MCP server config |

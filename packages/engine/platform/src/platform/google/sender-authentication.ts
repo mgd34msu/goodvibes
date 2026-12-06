@@ -54,9 +54,21 @@ export interface SenderAuthenticationChecks {
 }
 
 /** The methods worth surfacing. Others in the header are ignored. */
-const METHODS = ['dkim', 'spf', 'dmarc'] as const;
+type SenderAuthenticationMethod = 'dkim' | 'spf' | 'dmarc';
 
-type SenderAuthenticationMethod = (typeof METHODS)[number];
+/**
+ * Leading RFC 8601 `methodspec` at the start of a `;`-separated `resinfo`
+ * clause: `[CFWS] method [CFWS "/" CFWS version] [CFWS] "=" [CFWS] result`.
+ * Anchored at clause start so trailing `reasonspec` / `propspec` tokens can
+ * never match as a method verdict.
+ */
+const METHOD_CLAUSE_RE = /^\s*(dkim|spf|dmarc)(?:\s*\/\s*\d+)?\s*=\s*([a-z0-9-]+)(?=$|\s)/i;
+
+function toMethod(raw: string): SenderAuthenticationMethod | undefined {
+  const lower = raw.toLowerCase();
+  if (lower === 'dkim' || lower === 'spf' || lower === 'dmarc') return lower;
+  return undefined;
+}
 
 /**
  * Map an RFC 8601 result keyword onto the three outcomes the display layer
@@ -75,6 +87,65 @@ function readResult(keyword: string): SenderProtocolResult {
     return 'fail';
   }
   return 'none';
+}
+
+/**
+ * Strip RFC 5322 comments (including nested comments and `\`-escaped characters
+ * inside comments) and mask balanced `"..."` quoted strings outside comments
+ * to `""` in a single linear O(N) pass.
+ *
+ * Returns `null` (fail-closed) when a comment or quoted string is unclosed, so
+ * unbalanced syntax can neither spoof a trailing pass nor swallow a trailing
+ * fail behind an earlier pass.
+ */
+function stripRfc5322CommentsAndQuotes(value: string): string | null {
+  const out: string[] = [];
+  let depth = 0;
+  let i = 0;
+  while (i < value.length) {
+    const ch = value[i]!;
+    if (depth === 0) {
+      if (ch === '"') {
+        let j = i + 1;
+        let closed = false;
+        while (j < value.length) {
+          if (value[j] === '\\' && j + 1 < value.length) {
+            j += 2;
+            continue;
+          }
+          if (value[j] === '"') {
+            closed = true;
+            break;
+          }
+          j += 1;
+        }
+        if (!closed) return null;
+        out.push('""');
+        i = j + 1;
+        continue;
+      }
+      if (ch === '(') {
+        depth = 1;
+        out.push(' ');
+        i += 1;
+        continue;
+      }
+      out.push(ch);
+      i += 1;
+    } else {
+      if (ch === '\\' && i + 1 < value.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === '(') {
+        depth += 1;
+      } else if (ch === ')') {
+        depth -= 1;
+      }
+      i += 1;
+    }
+  }
+  return depth === 0 ? out.join('') : null;
 }
 
 /**
@@ -98,17 +169,24 @@ export function parseAuthenticationResults(headerValue: string): SenderAuthentic
 
   if (typeof headerValue !== 'string' || headerValue.trim().length === 0) return checks;
 
-  // RFC 8601 comments are free text: a "(was dkim=pass earlier)" in one must
-  // not be read as a result.
-  const withoutComments = headerValue.replace(/\([^()]*\)/g, ' ');
+  // RFC 8601 comments and quoted strings are free text / opaque values:
+  // `(was dkim=pass earlier)`, `smtp.mailfrom="x dkim=pass"@evil.example`, or
+  // `reason="rejected; dkim=pass"` must never split clauses or match as results.
+  const stripped = stripRfc5322CommentsAndQuotes(headerValue);
+  if (stripped === null) return checks;
 
-  for (const method of METHODS) {
-    // `dkim=pass`, `dkim = pass`, `dkim=pass (good signature)`. The first
-    // occurrence of each method wins; a repeated method later in the same
-    // header does not get to overwrite it.
-    const match = new RegExp(`(?:^|[;\\s])${method}\\s*=\\s*([a-z]+)`, 'i').exec(withoutComments);
-    if (match?.[1] === undefined) continue;
-    checks[method] = readResult(match[1]);
+  // Each RFC 8601 `resinfo` clause is `;`-delimited and opens with its single
+  // `methodspec` (`method[/version]=result`). Checking only the clause-leading
+  // `methodspec` handles both `authserv-id; dkim=pass` and bare `dkim=pass`
+  // while ignoring all trailing `reasonspec` and `propspec` tokens. The first
+  // occurrence of each method wins; a repeated method later in the same header
+  // does not overwrite it.
+  for (const clause of stripped.split(';')) {
+    const match = METHOD_CLAUSE_RE.exec(clause);
+    if (match?.[1] === undefined || match[2] === undefined) continue;
+    const method = toMethod(match[1]);
+    if (method === undefined || checks[method] !== undefined) continue;
+    checks[method] = readResult(match[2]);
   }
 
   return checks;
@@ -117,13 +195,20 @@ export function parseAuthenticationResults(headerValue: string): SenderAuthentic
 /**
  * The authserv-id that opens an `Authentication-Results` value, lower-cased:
  * the text before the first `;`, without comments and without the optional
- * version number. Empty when the value has no authserv-id (it opens with a
- * result such as `spf=pass`).
+ * RFC 8601 `authres-version` integer. Empty when the value has no authserv-id
+ * (it opens with a result such as `spf=pass`) or has malformed/unbalanced syntax.
  */
 export function readAuthservId(headerValue: string): string {
-  const head = headerValue.replace(/\([^()]*\)/g, ' ').split(';', 1)[0] ?? '';
-  const id = head.trim().split(/\s+/, 1)[0] ?? '';
-  return id.includes('=') ? '' : id.toLowerCase();
+  if (typeof headerValue !== 'string' || headerValue.trim().length === 0) return '';
+  const stripped = stripRfc5322CommentsAndQuotes(headerValue);
+  if (stripped === null) return '';
+  const head = stripped.split(';', 1)[0] ?? '';
+  const tokens = head.trim().split(/\s+/).filter((token) => token.length > 0);
+  if (tokens.length === 0 || tokens.length > 2) return '';
+  if (tokens.length === 2 && !/^\d+$/.test(tokens[1]!)) return '';
+  const id = tokens[0]!;
+  if (id.includes('=') || id.includes('"')) return '';
+  return id.toLowerCase();
 }
 
 /**

@@ -2734,6 +2734,45 @@ Schema blocks below are emitted directly from the synced contract JSON and may c
         "originSurface": {
           "type": "string"
         },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "owners": {
           "type": "array",
           "items": {

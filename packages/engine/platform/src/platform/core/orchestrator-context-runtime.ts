@@ -381,7 +381,7 @@ export async function checkContextWindowPreflight(
       failedPreflightCompaction.set(deps.conversation, deps.conversation.workRevision);
       // A failed compaction ends the turn only when the request cannot be sent as it is.
       reportCompactionFailure(deps, turnId, compactErr, 'auto', 'structured', fits
-        ? 'The request is sent as it is, since it still fits the model\'s context window; compaction is not tried again until the conversation changes. To free room, run /compact, start a fresh conversation with /clear, or set "Shorten the conversation when context is this full" to 0 in /settings open to turn auto-compact off.'
+        ? 'The request is sent as it is, since it still fits the model\'s context window; compaction is not tried again until the conversation changes. To free room, run /compact, start a fresh conversation with /clear, or set "Compaction strategy" (behavior.compactionStrategy) to off in /settings open behavior.compactionStrategy to turn auto-compact off.'
         : 'The request does not fit the model\'s context window, so it was not sent. Run /compact, start a fresh conversation with /clear, or switch to a model with a larger window with /model.',
       fits ? 'warning' : 'error');
       if (deps.hookDispatcher) {

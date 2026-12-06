@@ -62,16 +62,17 @@ be read, rather than showing an empty page.
 
 ## Settings
 
-Settings is a dialog with seven pages (General, Account, Models and providers,
-Voice, Notifications, Memory, Permissions) and a search box. Models and
-providers shows the current model new chats use and each provider's sign-in
+Settings is a dialog with twelve pages (Look & Feel, Models & Routing, Safety & Sandbox,
+Tools & Agents, Sessions & History, Memory & Profile, Voice & Audio, Channels & Mail,
+Schedules & Alerts, Network & Devices, Payments & Spend, Daemon & Telemetry) and a search box.
+Models & Routing shows the current model new chats use and each provider's sign-in
 state. A provider whose sign-in expired carries a Sign in again button that
 signs it in again from the web app, and a provider can be given an API key
-there (Add API key). Permissions opens with the
+there (Add API key). Safety & Sandbox opens with the
 four permission modes as cards. The chip at the right of the header says what
 is in force and what you chose, and opens that page.
 
-![Settings on Models and providers: the current model sample-model-1 with Change, then the provider list: openai marked Sign-in expired with Sign in again and Add API key buttons, Sample signed in with 1 model, and the other providers Not set up with Add API key](assets/screenshots/settings-models.png)
+![Settings on Models & Routing: the current model sample-model-1 with Change, then the provider list: openai marked Sign-in expired with Sign in again and Add API key buttons, Sample signed in with 1 model, and the other providers Not set up with Add API key](assets/screenshots/settings-models.png)
 
 ## Account menu
 
@@ -95,7 +96,7 @@ message shows Copy with its word and keeps the rest under More.
 
 ## GoodVibes Neon
 
-GoodVibes Neon is an opt-in theme, turned on under Settings, General or from the
+GoodVibes Neon is an opt-in theme, turned on under Settings, Look & Feel or from the
 account menu. It never replaces a theme you chose.
 
 ![The new-chat screen in GoodVibes Neon: the same greeting, composer and starting points on a near-black page with cyan outlines and a purple header](assets/screenshots/theme-neon.png)

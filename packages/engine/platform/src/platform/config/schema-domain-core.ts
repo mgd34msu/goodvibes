@@ -269,7 +269,7 @@ export const coreHeadConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
     label: 'Reduce motion',
     appliesWhen: 'now',
     type: 'boolean',
-    description: 'Stops the terminal programs\' moving parts: the working spinner shows a still mark and an elapsed time, and running rows stop spinning. Answers still arrive as they are written unless "Show answers as they are written" is off',
+    description: 'Stops the terminal programs\' moving parts: the working spinner shows a still mark and an elapsed time, and running rows stop spinning. Answers still arrive as they are written unless "Stream responses" is off',
   },
   {
     key: 'display.mouseCapture',

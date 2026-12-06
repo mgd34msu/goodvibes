@@ -32,7 +32,7 @@ Then run `goodvibes-agent`. When no model is ready, it runs the same three-step 
 
 <img src="docs/assets/model-picker.png" alt="The model picker, titled Models › Main chat › Model list, with Main chat selected and Other jobs (optional) beside it. Under a search field reading only models you can use · 1 of 2 and the filters ctrl+t price: any, ctrl+k needs: any, ctrl+a usable only, ctrl+b sort: off and ctrl+g by: provider, rt-1 is listed under not described by the catalog, marked tools and not in the catalog. The detail pane names its provider rtfake, says it is not described by the model catalog and is usable as a text model, and lists what it serves, its status configured, its sign-in and 200k context. The footer keys read move, select, tab next job, ctrl+f pin, ctrl+r refresh catalog and space context cap." width="900">
 
-**Isolated by design.** Agent Knowledge is its own segment. Agent only talks to `/api/goodvibes-agent/knowledge/*` and never falls back to another product's knowledge store. Named Agent profiles (`goodvibes-agent profiles create ...`) give you separate, isolated config, sessions, memory, and personas per household, project, or role.
+**Shared knowledge, isolated profiles.** Agent accesses the daemon's single shared knowledge store (`knowledge-wiki.sqlite`, with any legacy `knowledge-agent.sqlite` carried over once) through `/api/goodvibes-agent/knowledge/*` and never falls back to alternate knowledge routes. Named Agent profiles (`goodvibes-agent profiles create ...`) give you separate, isolated config, sessions, memory, and personas per household, project, or role.
 
 ---
 
@@ -46,7 +46,7 @@ Each row links to the page that documents it; the full list, including the pairi
 | Connected host | The one required daemon dependency, its knowledge routes, override env vars, product-boundary rules | [connected-host.md](docs/connected-host.md) |
 | Providers and routing | Provider/model visibility, local provider definitions, the local model cookbook | [providers-and-routing.md](docs/providers-and-routing.md) |
 | Tools and commands | The places, slash commands, CLI mirrors, model-tool catalog, settings and keybinding writes | [tools-and-commands.md](docs/tools-and-commands.md) |
-| Knowledge, artifacts, and multimodal | Isolated Agent Knowledge, document/image/media artifacts, ingest and review routes | [knowledge-artifacts-and-multimodal.md](docs/knowledge-artifacts-and-multimodal.md) |
+| Knowledge, artifacts, and multimodal | Agent Knowledge (backed by the daemon's single shared `knowledge-wiki.sqlite` store), document/image/media artifacts, ingest and review routes | [knowledge-artifacts-and-multimodal.md](docs/knowledge-artifacts-and-multimodal.md) |
 | Channels, remote access, and API | Slack, Discord, Telegram, Matrix, webhook, and other configured channels; setup/triage/delivery; companion pairing; the operator method catalog | [channels-remote-and-api.md](docs/channels-remote-and-api.md) |
 | Voice and live TTS | Spoken playback, TTS/STT provider setup | [voice-and-live-tts.md](docs/voice-and-live-tts.md) |
 | Google setup | The generated step-by-step runbook for connecting Gmail and Google Calendar (also shown by "the written steps" on the Google tab of Mail, calendar and channels), plus which OAuth scopes the integration requests and why | [google-setup-runbook.md](../../packages/engine/docs/google-setup-runbook.md), [google-scope-strategy.md](docs/google-scope-strategy.md) |
@@ -60,7 +60,7 @@ Full index: [docs/README.md](docs/README.md).
 Settings live in a layered `settings.json`, editable through the settings screen (`/settings`) or by hand:
 
 - global: `~/.goodvibes/agent/settings.json`
-- project: `.goodvibes/agent/settings.json`
+- project: `.goodvibes/settings.json`
 
 A few keys worth knowing up front:
 

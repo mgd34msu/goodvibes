@@ -37,45 +37,32 @@
  * co-located case.
  */
 
-import { createRelayClient, type RelayClient } from '@goodvibes/engine/transport-realtime';
-import { clearStoredRelayPairing, getStoredRelayPairing, type RelayPairingPayload } from './relay-pairing';
+import { createRelayClient, type RelayClient, type RelayClientOptions } from '@goodvibes/engine/transport-realtime';
+import {
+  clearHeldBearerSync,
+  getClientLifetime,
+  isClientLifetimeCurrent,
+  subscribeClientLifetime,
+} from './client-lifetime';
+import {
+  clearStoredRelayPairing,
+  getStoredRelayPairing,
+  getStoredRelayPairingKey,
+  relayPairingKey,
+  subscribeRelayPairingChange,
+} from './relay-pairing';
 import { STEP_UP_ASSERTION_HEADER } from './stepup';
 import { resolveStepUp } from './stepup-prompter';
+import {
+  getActiveRoute,
+  notifyActiveRouteListeners,
+  setActiveRoute,
+  setActiveRouteSilently,
+  subscribeActiveRoute,
+  type ConnectionRoute,
+} from './active-route';
 
-export type ConnectionRoute = 'direct' | 'relay';
-
-// ---------------------------------------------------------------------------
-// Route store, a tiny module-level pub/sub. Plain (non-React) code, like
-// routedFetch below, reads the snapshot directly; React reads it reactively via
-// useSyncExternalStore in useDaemonHealth.
-//
-// A route is transport, not identity: flipping it re-opens the live streams (their
-// hooks depend on the route) and lets in-flight requests finish or fail on their own.
-// It never bumps the client lifetime, so drafts, attachments and the query cache
-// survive a device moving between its home network and the relay. A page starts on
-// the direct route: the relay pairing is held in memory only (relay-pairing.ts), so a
-// reload has no relay to start on.
-// ---------------------------------------------------------------------------
-
-let activeRoute: ConnectionRoute = 'direct';
-const listeners = new Set<() => void>();
-
-/** Current active route: 'direct' until the relay answers where the direct route does not. */
-export function getActiveRoute(): ConnectionRoute {
-  return activeRoute;
-}
-
-/** Switch the active route. A no-op notify-wise if unchanged (avoids extra renders). */
-export function setActiveRoute(route: ConnectionRoute): void {
-  if (activeRoute === route) return;
-  activeRoute = route;
-  for (const listener of listeners) listener();
-}
-
-export function subscribeActiveRoute(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+export { getActiveRoute, setActiveRoute, subscribeActiveRoute, type ConnectionRoute } from './active-route';
 
 // ---------------------------------------------------------------------------
 // Relay client, lazy singleton over the stored pairing. Rebuilt if the stored
@@ -84,9 +71,12 @@ export function subscribeActiveRoute(listener: () => void): () => void {
 
 let client: RelayClient | null = null;
 let clientForPairingKey: string | null = null;
+let relayClientFactory: (options: RelayClientOptions) => RelayClient = createRelayClient;
 
-function pairingKey(pairing: RelayPairingPayload): string {
-  return `${pairing.relayUrl}|${pairing.rid}|${pairing.daemonPublicKey}|${pairing.code}`;
+/** Test seam: replace the relay client factory (pass null to restore the real `createRelayClient`). */
+export function setRelayClientFactoryForTest(factory: ((options: RelayClientOptions) => RelayClient) | null): void {
+  closeRelayClient();
+  relayClientFactory = factory ?? createRelayClient;
 }
 
 /** Get (creating if needed) the relay client for the currently-stored pairing, or null if none is stored. */
@@ -99,10 +89,10 @@ export function getRelayClient(): RelayClient | null {
     clientForPairingKey = null;
     return null;
   }
-  const key = pairingKey(pairing);
+  const key = relayPairingKey(pairing);
   if (client && clientForPairingKey === key) return client;
   if (client) client.close();
-  client = createRelayClient({ pairing });
+  client = relayClientFactory({ pairing });
   clientForPairingKey = key;
   return client;
 }
@@ -124,9 +114,12 @@ export function closeRelayClient(): void {
  * socket to a daemon the operator meant to leave.
  */
 export function unpairRelay(): void {
+  const routeChanged = setActiveRouteSilently('direct');
   clearStoredRelayPairing();
+  clearHeldBearerSync();
   closeRelayClient();
-  setActiveRoute('direct');
+  lastAnsweredRoute = null;
+  if (routeChanged) notifyActiveRouteListeners();
 }
 
 /**
@@ -135,11 +128,13 @@ export function unpairRelay(): void {
  * failure (no pairing stored, handshake failure, relay unreachable, timeout).
  */
 export async function probeRelayReachability(): Promise<boolean> {
+  const startPairingKey = getStoredRelayPairingKey();
+  if (!startPairingKey) return false;
   const relayClient = getRelayClient();
   if (!relayClient) return false;
   try {
     await relayClient.connect();
-    return relayClient.ready;
+    return relayClient.ready && getStoredRelayPairingKey() === startPairingKey;
   } catch {
     return false;
   }
@@ -155,6 +150,10 @@ export type DirectProbe = () => Promise<{ ok: boolean; latencyMs: number | null 
 
 let lastAnsweredRoute: ConnectionRoute | null = null;
 
+subscribeRelayPairingChange(() => {
+  lastAnsweredRoute = null;
+});
+
 /**
  * Find a route to the daemon. With no relay pairing this is the direct probe alone.
  * With one, the direct probe runs alone only while direct is the route that answered
@@ -165,19 +164,30 @@ let lastAnsweredRoute: ConnectionRoute | null = null;
  * the relay on the next probe.
  */
 export async function probeConnection(probeDirect: DirectProbe, onRelayReady?: () => void): Promise<ConnectionProbeResult> {
-  if (!getStoredRelayPairing()) {
+  const startPairingKey = getStoredRelayPairingKey();
+  if (!startPairingKey) {
     const direct = await probeDirect();
     return { route: direct.ok ? 'direct' : null, latencyMs: direct.latencyMs };
   }
-  if (activeRoute === 'direct' && lastAnsweredRoute === 'direct') {
+  const sameRelayPairing = (): boolean => getStoredRelayPairingKey() === startPairingKey;
+  if (getActiveRoute() === 'direct' && lastAnsweredRoute === 'direct') {
     const direct = await probeDirect();
     if (direct.ok) return { route: 'direct', latencyMs: direct.latencyMs };
-    lastAnsweredRoute = (await probeRelayReachability()) ? 'relay' : null;
-    return { route: lastAnsweredRoute, latencyMs: null };
+    if (!sameRelayPairing()) {
+      lastAnsweredRoute = null;
+      return { route: null, latencyMs: null };
+    }
+    const relayOk = await probeRelayReachability();
+    if (relayOk && sameRelayPairing()) {
+      lastAnsweredRoute = 'relay';
+      return { route: 'relay', latencyMs: null };
+    }
+    lastAnsweredRoute = null;
+    return { route: null, latencyMs: null };
   }
   let directSettled = false;
   const relay = probeRelayReachability().then((ok) => {
-    if (ok && !directSettled) {
+    if (ok && !directSettled && sameRelayPairing()) {
       setActiveRoute('relay');
       onRelayReady?.();
     }
@@ -189,8 +199,13 @@ export async function probeConnection(probeDirect: DirectProbe, onRelayReady?: (
     lastAnsweredRoute = 'direct';
     return { route: 'direct', latencyMs: direct.latencyMs };
   }
-  lastAnsweredRoute = (await relay) ? 'relay' : null;
-  return { route: lastAnsweredRoute, latencyMs: null };
+  const relayOk = await relay;
+  if (relayOk && sameRelayPairing()) {
+    lastAnsweredRoute = 'relay';
+    return { route: 'relay', latencyMs: null };
+  }
+  lastAnsweredRoute = null;
+  return { route: null, latencyMs: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -264,6 +279,13 @@ function withAssertion(
  * the caller sees the honest outcome.
  */
 async function relayFetchWithStepUp(relayClient: RelayClient, input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const startLifetime = getClientLifetime();
+  const startPairingKey = getStoredRelayPairingKey();
+  const stillValid = (): boolean =>
+    getActiveRoute() === 'relay'
+    && isClientLifetimeCurrent(startLifetime)
+    && getStoredRelayPairingKey() === startPairingKey;
+
   // Apply RequestInit once, before either dispatch consumes a native Request body.
   const effectiveRequest = input instanceof Request
     ? new Request(input, init?.signal === null ? { ...init, signal: new AbortController().signal } : init)
@@ -279,25 +301,70 @@ async function relayFetchWithStepUp(relayClient: RelayClient, input: RequestInfo
   signal?.throwIfAborted();
   const satisfiable = await isStepUpSatisfiable(first);
   signal?.throwIfAborted();
-  if (!satisfiable) return first;
+  if (!satisfiable || !stillValid()) return first;
 
-  const assertion = await resolveStepUp({ method: requestMethod(requestInput, requestInit), path: requestPath(requestInput),
-    ...(signal === undefined ? {} : { signal }) });
+  // Abort the interactive ceremony if the caller aborts OR the route, pairing, or client lifetime changes.
+  const ceremonyController = new AbortController();
+  const onCallerAbort = () => ceremonyController.abort(signal?.reason);
+  const onContextChange = () => {
+    if (!stillValid()) ceremonyController.abort(new DOMException('Relay context changed', 'AbortError'));
+  };
+  signal?.addEventListener('abort', onCallerAbort, { once: true });
+  const unsubRoute = subscribeActiveRoute(onContextChange);
+  const unsubLifetime = subscribeClientLifetime(onContextChange);
+  const unsubPairing = subscribeRelayPairingChange(onContextChange);
+  let assertion: string | null;
+  try {
+    onContextChange();
+    assertion = await resolveStepUp({
+      method: requestMethod(requestInput, requestInit),
+      path: requestPath(requestInput),
+      signal: ceremonyController.signal,
+    });
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (!stillValid()) return first;
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', onCallerAbort);
+    unsubRoute();
+    unsubLifetime();
+    unsubPairing();
+  }
   signal?.throwIfAborted();
-  if (!assertion) return first; // no prompter / cancelled / unsupported, surface the 401 honestly
+  if (!assertion || !stillValid()) return first; // no prompter / cancelled / context changed, surface the 401 honestly
   return withAssertion(relayClient, requestInput, requestInit, retryRequest, assertion, signal);
+}
+
+/** True when a fetch call carries an `Authorization` header (allowed only on the encrypted relay tunnel). */
+function hasAuthorizationHeader(input: RequestInfo | URL, init: RequestInit | undefined): boolean {
+  if (init?.headers !== undefined && new Headers(init.headers).has('authorization')) return true;
+  return input instanceof Request && input.headers.has('authorization');
 }
 
 /**
  * The fetch implementation the platform client dispatches every call through. Routes to
- * the relay's tunneled fetch when the active route is 'relay'; otherwise behaves
- * exactly like the platform's native fetch (the pre-relay default).
+ * the relay's tunneled fetch when the active route is 'relay'; otherwise dispatches over
+ * native fetch (direct route uses HttpOnly cookies only and never sends Bearer headers).
  */
 function routedFetchImpl(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  if (activeRoute !== 'relay') return globalThis.fetch(input, init);
+  if (getActiveRoute() !== 'relay') {
+    if (hasAuthorizationHeader(input, init)) {
+      return Promise.reject(Object.assign(
+        new Error('Refusing to send an Authorization header over the direct route.'),
+        { status: 0, category: 'network' },
+      ));
+    }
+    return globalThis.fetch(input, init);
+  }
 
   const relayClient = getRelayClient();
-  if (!relayClient) return globalThis.fetch(input, init);
+  if (!relayClient) {
+    return Promise.reject(Object.assign(
+      new Error('Relay connection is unavailable: no relay pairing is stored.'),
+      { status: 0, category: 'network' },
+    ));
+  }
   return relayFetchWithStepUp(relayClient, input, init);
 }
 

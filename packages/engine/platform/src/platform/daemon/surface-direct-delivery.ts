@@ -30,7 +30,10 @@ import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { readNtfyTopics, resolveSurfaceSecret } from '../channels/builtin/surface-secrets.js';
 import { postToPublicWebhook, validatePublicWebhookUrl } from '../utils/url-safety.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
 import type { HostResolver } from '../runtime/network/destination.js';
+
+const SLACK_RESPONSE_URL_TIMEOUT_MS = 15_000;
 import { webAppLink } from './web-app-link.js';
 import type { PendingSurfaceReply } from './types.js';
 
@@ -78,15 +81,31 @@ export async function deliverSurfaceProgress(
     if (pending.responseUrl) {
       // A response URL arrives with the inbound request, so it is held to the
       // webhook rules: https, resolved, every answer checked, pinned, no redirects.
-      await postToPublicWebhook(pending.responseUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          response_type: 'in_channel',
-          text: `Progress for ${pending.agentId}: ${progress.slice(0, 180)}`,
-        }),
-      }, { resolveHost: deps.resolveHost });
-      return;
+      try {
+        const res = await postToPublicWebhook(pending.responseUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(SLACK_RESPONSE_URL_TIMEOUT_MS),
+          body: JSON.stringify({
+            response_type: 'in_channel',
+            text: `Progress for ${pending.agentId}: ${progress.slice(0, 180)}`,
+          }),
+        }, { resolveHost: deps.resolveHost });
+        try {
+          if (!res.ok) {
+            throw new Error(`Slack responseUrl returned HTTP ${res.status}`);
+          }
+          return;
+        } finally {
+          await cancelResponseBody(res);
+        }
+      } catch (error: unknown) {
+        if (!pending.channelId) throw error;
+        logger.warn('Slack progress responseUrl delivery failed; posting to channel', {
+          channelId: pending.channelId,
+          error: summarizeError(error),
+        });
+      }
     }
     if (!pending.channelId) throw new Error('Slack progress was not sent: the reply has no response URL and no channel id');
     await slack.postMessage(pending.channelId, `Progress for ${pending.agentId}: ${progress.slice(0, 180)}`);
@@ -135,15 +154,31 @@ export async function deliverSlackAgentReply(
   const slack = new SlackIntegration(webhookUrl ?? undefined, botToken ?? undefined);
   if (pending.responseUrl) {
     // Held to the webhook rules: https, resolved, every answer checked, pinned, no redirects.
-    await postToPublicWebhook(pending.responseUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        response_type: 'in_channel',
-        blocks: slack.formatAgentResult(pending.agentId, pending.task, message),
-      }),
-    }, { resolveHost: deps.resolveHost });
-    return;
+    try {
+      const res = await postToPublicWebhook(pending.responseUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(SLACK_RESPONSE_URL_TIMEOUT_MS),
+        body: JSON.stringify({
+          response_type: 'in_channel',
+          blocks: slack.formatAgentResult(pending.agentId, pending.task, message),
+        }),
+      }, { resolveHost: deps.resolveHost });
+      try {
+        if (!res.ok) {
+          throw new Error(`Slack responseUrl returned HTTP ${res.status}`);
+        }
+        return;
+      } finally {
+        await cancelResponseBody(res);
+      }
+    } catch (error: unknown) {
+      if (!pending.channelId) throw error;
+      logger.warn('Slack reply responseUrl delivery failed; posting to channel', {
+        channelId: pending.channelId,
+        error: summarizeError(error),
+      });
+    }
   }
   if (!pending.channelId) throw new Error('Slack reply was not sent: the reply has no response URL and no channel id');
   await slack.postMessage(pending.channelId, message, slack.formatAgentResult(pending.agentId, pending.task, message));
@@ -238,10 +273,17 @@ export async function deliverWebhookAgentReply(
     headers.set('X-Goodvibes-Webhook-Secret', secret);
   }
   // Resolved, every answer checked, pinned to a checked address (utils/url-safety.ts).
-  await postToPublicWebhook(validation.url, {
+  const res = await postToPublicWebhook(validation.url, {
     method: 'POST',
     headers,
     signal: AbortSignal.timeout(timeoutMs),
     body,
   }, { resolveHost: deps.resolveHost });
+  try {
+    if (!res.ok) {
+      throw new Error(`Webhook reply delivery failed: HTTP ${res.status}`);
+    }
+  } finally {
+    await cancelResponseBody(res);
+  }
 }

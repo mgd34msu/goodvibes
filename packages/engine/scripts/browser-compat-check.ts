@@ -37,6 +37,34 @@ const RUNTIME_NEUTRAL_SUBPATHS = [
   './transport-realtime',
 ];
 
+/**
+ * Subpaths whose name ends in `/browser` but are Node-only host modules rather
+ * than browser-runtime entry points (`platform/src/platform/browser/index.ts`
+ * is the Playwright/CDP browser-automation capability).
+ */
+const NODE_ONLY_BROWSER_SUBPATHS: ReadonlySet<string> = new Set([
+  './platform/platform/browser',
+]);
+
+function isBrowserRuntimeSubpath(key: string): boolean {
+  if (NODE_ONLY_BROWSER_SUBPATHS.has(key)) return false;
+  return key === './platform/browser'
+    || key.startsWith('./platform/browser/')
+    || key.endsWith('/browser');
+}
+
+/**
+ * Union the curated runtime-neutral list with every browser-runtime subpath
+ * declared in the engine's exports map so new browser entry points are guarded
+ * automatically without manual list maintenance.
+ */
+export function runtimeNeutralSubpaths(
+  engineExports: Readonly<Record<string, unknown>>,
+): readonly string[] {
+  const discovered = Object.keys(engineExports).filter(isBrowserRuntimeSubpath);
+  return [...new Set([...RUNTIME_NEUTRAL_SUBPATHS, ...discovered])].sort();
+}
+
 /** The condition the built output is published under; the source condition is dropped at release. */
 const BUILD_CONDITION = 'import';
 
@@ -159,9 +187,14 @@ function defaultRead(path: string): string | undefined {
 if (import.meta.main) {
   const packages = workspacePackages();
   const resolvePackage = exportsResolver(packages);
-  const engineName = (JSON.parse(readFileSync(join(ENGINE_ROOT, 'package.json'), 'utf8')) as { name: string }).name;
+  const manifest = JSON.parse(readFileSync(join(ENGINE_ROOT, 'package.json'), 'utf8')) as {
+    name: string;
+    exports: Record<string, unknown>;
+  };
+  const engineName = manifest.name;
+  const subpaths = runtimeNeutralSubpaths(manifest.exports);
   const problems: string[] = [];
-  for (const subpath of RUNTIME_NEUTRAL_SUBPATHS) {
+  for (const subpath of subpaths) {
     const specifier = subpath === '.' ? engineName : `${engineName}${subpath.slice(1)}`;
     const resolved = resolvePackage(specifier);
     if (resolved === undefined || 'error' in resolved) {
@@ -182,5 +215,5 @@ if (import.meta.main) {
     for (const problem of problems) console.error(`  ${problem}`);
     process.exit(1);
   }
-  console.log(`browser/runtime-neutral check passed: ${RUNTIME_NEUTRAL_SUBPATHS.length} entries reach no Node-only import, following relative and workspace package imports`);
+  console.log(`browser/runtime-neutral check passed: ${subpaths.length} entries reach no Node-only import, following relative and workspace package imports`);
 }

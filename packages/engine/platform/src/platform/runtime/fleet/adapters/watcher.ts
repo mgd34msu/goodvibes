@@ -63,6 +63,7 @@ export function adaptWatcher(record: WatcherRecord, now: number): ProcessNode {
       ? { kind: 'phase', text: statusText, at: record.lastHeartbeatAt ?? record.source.createdAt }
       : undefined,
     capabilities: { interruptible: false, killable: alive, pausable: false, resumable: false, steerable: false },
+    origin: { program: 'watcher', detached: true },
     raw: record,
   };
 }

@@ -119,11 +119,18 @@ export class AddressRateLimiter {
   allow(addr: string, now: number = Date.now()): boolean {
     const cutoff = now - RATE_WINDOW_MS;
     const list = (this.hits.get(addr) ?? []).filter((t) => t > cutoff);
-    // Re-insert so the map stays ordered by most recent activity.
-    this.hits.delete(addr);
     const allowed = list.length < this.perMinute;
-    if (allowed) list.push(now);
-    this.hits.set(addr, list);
+    if (allowed) {
+      list.push(now);
+      // Re-insert at the tail so the map stays ordered by newest recorded hit.
+      this.hits.delete(addr);
+      this.hits.set(addr, list);
+    } else if (list.length > 0) {
+      // Update in place without disturbing insertion order past fresher entries.
+      this.hits.set(addr, list);
+    } else {
+      this.hits.delete(addr);
+    }
     this.trim(cutoff);
     return allowed;
   }
@@ -211,7 +218,13 @@ export class RelayHub {
     const pipeId = toBase64Url(pipeIdBytes);
     this.pipes.set(pipeId, { rid, client, daemon: daemon.socket, pipeIdBytes });
     daemon.pipes.add(pipeId);
-    daemon.socket.send(encodeControlFrame({ t: 'pipe-open', pipe: pipeId }));
+    try {
+      daemon.socket.send(encodeControlFrame({ t: 'pipe-open', pipe: pipeId }));
+    } catch {
+      this.pipes.delete(pipeId);
+      daemon.pipes.delete(pipeId);
+      return 'daemon-offline';
+    }
     this.logger.info('relay pipe opened', { rid, pipe: pipeId, pipes: this.pipes.size });
     return { pipeId, pipeIdBytes };
   }
@@ -220,19 +233,29 @@ export class RelayHub {
   _clientToDaemon(pipeId: PipeId, payload: Uint8Array<ArrayBuffer>): boolean {
     const pipe = this.pipes.get(pipeId);
     if (!pipe) return false;
-    pipe.daemon.send(framePipePayload(pipe.pipeIdBytes, payload));
-    return true;
+    try {
+      pipe.daemon.send(framePipePayload(pipe.pipeIdBytes, payload));
+      return true;
+    } catch {
+      this._closePipe(pipeId, 'client', 'daemon-disconnected');
+      return false;
+    }
   }
 
   /** @internal Forward an opaque daemon frame ([pipeId][payload]) to the right client. */
-  _daemonToClient(frame: Uint8Array<ArrayBuffer>): boolean {
+  _daemonToClient(frame: Uint8Array<ArrayBuffer>, daemon: RelayServerSocket): boolean {
     const split = unframePipePayload(frame);
     if (!split) return false;
     const pipeId = toBase64Url(split.pipeId.slice());
     const pipe = this.pipes.get(pipeId);
-    if (!pipe) return false;
-    pipe.client.send(split.payload.slice());
-    return true;
+    if (!pipe || pipe.daemon !== daemon) return false;
+    try {
+      pipe.client.send(split.payload.slice());
+      return true;
+    } catch {
+      this._closePipe(pipeId, 'daemon', 'client-disconnected');
+      return false;
+    }
   }
 
   /**
@@ -244,7 +267,7 @@ export class RelayHub {
     if (!split) return;
     const pipeId = toBase64Url(split.pipeId.slice());
     if (this.pipes.get(pipeId)?.daemon !== daemon) return;
-    daemon.send(errorFrame('capacity', `Data frame exceeds the relay message-size cap of ${this.limits.maxMessageBytes} bytes; send it in fragments.`, pipeId));
+    try { daemon.send(errorFrame('capacity', `Data frame exceeds the relay message-size cap of ${this.limits.maxMessageBytes} bytes; send it in fragments.`, pipeId)); } catch { /* socket already closed */ }
     this._closePipe(pipeId, 'both', 'frame-too-large');
   }
 
@@ -262,21 +285,28 @@ export class RelayHub {
     this.pipes.delete(pipeId);
     this.daemons.get(pipe.rid)?.pipes.delete(pipeId);
     const closeFrame = encodeControlFrame(reason !== undefined ? { t: 'pipe-close', pipe: pipeId, reason } : { t: 'pipe-close', pipe: pipeId });
-    if (notify === 'client' || notify === 'both') pipe.client.send(closeFrame);
-    if (notify === 'daemon' || notify === 'both') pipe.daemon.send(closeFrame);
+    if (notify === 'client' || notify === 'both') {
+      try { pipe.client.send(closeFrame); } catch { /* socket already closed */ }
+    }
+    if (notify === 'daemon' || notify === 'both') {
+      try { pipe.daemon.send(closeFrame); } catch { /* socket already closed */ }
+    }
   }
 
   /** @internal Remove the registration `socket` holds for `rid` and close all its pipes. */
   _unregister(rid: RendezvousId, socket: RelayServerSocket): void {
     const daemon = this.daemons.get(rid);
     if (!daemon || daemon.socket !== socket) return;
-    for (const pipeId of [...daemon.pipes]) {
+    this.daemons.delete(rid);
+    const pipeIds = [...daemon.pipes];
+    daemon.pipes.clear();
+    for (const pipeId of pipeIds) {
       const pipe = this.pipes.get(pipeId);
       this.pipes.delete(pipeId);
-      pipe?.client.send(encodeControlFrame({ t: 'pipe-close', pipe: pipeId, reason: 'daemon-disconnected' }));
-      pipe?.client.close(1001, 'daemon-disconnected');
+      if (!pipe) continue;
+      try { pipe.client.send(encodeControlFrame({ t: 'pipe-close', pipe: pipeId, reason: 'daemon-disconnected' })); } catch { /* socket already closed */ }
+      try { pipe.client.close(1001, 'daemon-disconnected'); } catch { /* socket already closed */ }
     }
-    this.daemons.delete(rid);
     this.logger.info('relay daemon unregistered', { rid, daemons: this.daemons.size });
   }
 }
@@ -307,7 +337,9 @@ export class RelayConnection {
       return;
     }
     if (frame.t === 'prove' && this.role === 'proving') {
-      void this.onProve(frame);
+      void this.onProve(frame).catch(() => {
+        if (!this.closed) this.fail('unauthorized', 'Registration proof failed.');
+      });
       return;
     }
     if (frame.t === 'connect' && this.role === 'unknown') {
@@ -316,7 +348,7 @@ export class RelayConnection {
     }
     if (frame.t === 'ping' && (this.role === 'daemon' || this.role === 'client')) {
       // Endpoints ask this so a path that died without a close is noticed.
-      this.socket.send(encodeControlFrame({ t: 'pong', n: frame.n }));
+      try { this.socket.send(encodeControlFrame({ t: 'pong', n: frame.n })); } catch { /* socket already closed */ }
       return;
     }
     if (frame.t === 'pipe-close' && this.role === 'daemon') {
@@ -336,12 +368,14 @@ export class RelayConnection {
       return;
     }
     if (this.role === 'client' && this.pipeId) {
-      if (!this.hub._clientToDaemon(this.pipeId, bytes)) this.socket.close(1011, 'pipe-gone');
+      if (!this.hub._clientToDaemon(this.pipeId, bytes)) {
+        try { this.socket.close(1011, 'pipe-gone'); } catch { /* socket already closed */ }
+      }
       return;
     }
     if (this.role === 'daemon') {
-      if (!this.hub._daemonToClient(bytes)) {
-        // Unknown/closed pipe, ignore silently (client may have just left).
+      if (!this.hub._daemonToClient(bytes, this.socket)) {
+        // Unknown/closed pipe, or not owned by this daemon socket; ignore silently.
       }
       return;
     }
@@ -373,7 +407,7 @@ export class RelayConnection {
     this.role = 'proving';
     this.rid = rid;
     this.nonce = challenge.nonce;
-    this.socket.send(encodeControlFrame(challenge));
+    try { this.socket.send(encodeControlFrame(challenge)); } catch { /* socket already closed */ }
   }
 
   private async onProve(proof: RelayProveFrame): Promise<void> {
@@ -392,7 +426,12 @@ export class RelayConnection {
       return;
     }
     this.role = 'daemon';
-    this.socket.send(encodeControlFrame({ t: 'registered', rid, maxMessageBytes: this.hub.maxMessageBytes }));
+    try {
+      this.socket.send(encodeControlFrame({ t: 'registered', rid, maxMessageBytes: this.hub.maxMessageBytes }));
+    } catch {
+      this.hub._unregister(rid, this.socket);
+      try { this.socket.close(1011, 'send-failed'); } catch { /* socket already closed */ }
+    }
   }
 
   private onConnect(protocol: number, rid: RendezvousId): void {
@@ -412,11 +451,16 @@ export class RelayConnection {
     this.role = 'client';
     this.rid = rid;
     this.pipeId = result.pipeId;
-    this.socket.send(encodeControlFrame({ t: 'connected', pipe: result.pipeId, maxMessageBytes: this.hub.maxMessageBytes }));
+    try {
+      this.socket.send(encodeControlFrame({ t: 'connected', pipe: result.pipeId, maxMessageBytes: this.hub.maxMessageBytes }));
+    } catch {
+      this.hub._closePipe(result.pipeId, 'daemon', 'client-disconnected');
+      try { this.socket.close(1011, 'send-failed'); } catch { /* socket already closed */ }
+    }
   }
 
   private fail(code: RelayErrorCode, message: string): void {
-    this.socket.send(errorFrame(code, message));
-    this.socket.close(1008, code);
+    try { this.socket.send(errorFrame(code, message)); } catch { /* socket already closed */ }
+    try { this.socket.close(1008, code); } catch { /* socket already closed */ }
   }
 }

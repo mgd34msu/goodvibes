@@ -21,6 +21,7 @@
 import { randomUUID } from 'node:crypto';
 import { summarizeError } from '../utils/error-display.js';
 import { loadOptionalDependency } from '../utils/optional-dependency.js';
+import { formatHarnessCommandValue } from './approval-router.js';
 import {
   buildConciseHarnessAppendPrompt,
   isRateLimitOrQuotaError,
@@ -184,8 +185,10 @@ function classifyClaudeToolKind(toolName: string): HostedHarnessApprovalKind {
 }
 
 function summarizeClaudeToolRequest(toolName: string, input: Readonly<Record<string, unknown>>): string {
-  const command = input['command'];
-  if (typeof command === 'string' && command.trim()) {
+  const command = formatHarnessCommandValue(input['command'])
+    ?? formatHarnessCommandValue(input['cmd'])
+    ?? formatHarnessCommandValue(input['argv']);
+  if (command !== undefined) {
     return `${toolName}: ${command.trim().slice(0, 160)}`;
   }
   const filePath = input['file_path'] ?? input['path'];
@@ -246,6 +249,12 @@ export function buildClaudeQueryOptions(input: {
 }
 
 const PROGRESS_TAIL_CHARS = 400;
+const OUTPUT_CAP_CHARS = 64_000;
+
+function capTurnOutput(text: string): string {
+  if (text.length <= OUTPUT_CAP_CHARS) return text;
+  return `${text.slice(0, OUTPUT_CAP_CHARS)}\n[output truncated at ${OUTPUT_CAP_CHARS} characters]`;
+}
 
 function extractStreamTextDelta(message: ClaudeSdkMessage): string | null {
   if (message.type !== 'stream_event' || !message.event) return null;
@@ -287,7 +296,8 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
   private progressAt: number | undefined;
   private turnCount = 0;
   private threadId: string | undefined;
-  private pendingApproval: HostedHarnessApprovalRequest | undefined;
+  private readonly pendingApprovals = new Map<string, HostedHarnessApprovalRequest>();
+  private approvalSeq = 0;
   private error: { readonly stage: HostedHarnessErrorStage; readonly message: string } | undefined;
   private sdk: ClaudeAgentSdkModule | null = null;
   private activeQuery: ClaudeSdkQueryHandle | null = null;
@@ -348,6 +358,7 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
   }
 
   snapshot(): HostedHarnessSessionSnapshot {
+    const pendingApproval = this.pendingApprovals.values().next().value;
     const title = this.options.title ?? `${this.harness.title}: ${this.options.cwd}`;
     return {
       id: this.id,
@@ -366,7 +377,7 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
       maxTurns: this.maxTurns,
       ...(this.options.model !== undefined ? { model: this.options.model } : {}),
       ...(this.threadId !== undefined ? { threadId: this.threadId } : {}),
-      ...(this.pendingApproval !== undefined ? { pendingApproval: this.pendingApproval } : {}),
+      ...(pendingApproval !== undefined ? { pendingApproval } : {}),
       ...(this.error !== undefined ? { error: this.error } : {}),
     };
   }
@@ -410,7 +421,8 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
         cwd: this.options.cwd,
         ...(callbackOptions.decisionReason !== undefined ? { reason: callbackOptions.decisionReason } : {}),
       };
-      this.pendingApproval = request;
+      const approvalKey = `${requestId}:${++this.approvalSeq}`;
+      this.pendingApprovals.set(approvalKey, request);
       if (this.state === 'running') {
         this.state = 'awaiting-approval';
       }
@@ -428,10 +440,8 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
       } catch (error) {
         decision = { approved: false, reason: summarizeError(error) };
       } finally {
-        if (this.pendingApproval?.requestId === requestId) {
-          this.pendingApproval = undefined;
-        }
-        if (this.state === 'awaiting-approval') {
+        this.pendingApprovals.delete(approvalKey);
+        if (this.pendingApprovals.size === 0 && this.state === 'awaiting-approval') {
           this.state = 'running';
         }
       }
@@ -497,6 +507,7 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
     });
 
     let streamedText = '';
+    let streamedTruncated = false;
     let finalText = '';
     let stopReason: string | undefined;
 
@@ -511,7 +522,17 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
 
         const delta = extractStreamTextDelta(message);
         if (delta) {
-          streamedText += delta;
+          if (!streamedTruncated) {
+            const room = OUTPUT_CAP_CHARS - streamedText.length;
+            if (room <= 0) {
+              streamedTruncated = true;
+            } else if (delta.length <= room) {
+              streamedText += delta;
+            } else {
+              streamedText += delta.slice(0, room);
+              streamedTruncated = true;
+            }
+          }
           this.progress = ((this.progress ?? '') + delta).slice(-PROGRESS_TAIL_CHARS);
           this.progressAt = this.now();
           this.emit({
@@ -527,7 +548,7 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
         if (message.type === 'assistant') {
           const assistantText = extractAssistantText(message);
           if (assistantText && !streamedText) {
-            finalText = assistantText;
+            finalText = capTurnOutput(assistantText);
             this.progress = assistantText.slice(-PROGRESS_TAIL_CHARS);
             this.progressAt = this.now();
           }
@@ -574,13 +595,15 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
           }
 
           if (typeof message.result === 'string' && message.result.length > 0) {
-            finalText = message.result;
+            finalText = capTurnOutput(message.result);
           }
           stopReason = message.subtype ?? 'end_turn';
         }
       }
 
-      const output = streamedText || finalText;
+      const output = streamedText
+        ? (streamedTruncated ? `${streamedText}\n[output truncated at ${OUTPUT_CAP_CHARS} characters]` : streamedText)
+        : finalText;
       if (!this.isStopped()) {
         this.state = 'idle';
       }
@@ -621,7 +644,7 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
     } finally {
       this.activeQuery = null;
       this.activeTurnAbort = null;
-      this.pendingApproval = undefined;
+      this.pendingApprovals.clear();
     }
   }
 
@@ -656,7 +679,7 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
     if (this.state === 'stopped') return;
     this.state = 'stopped';
     this.completedAt = this.now();
-    this.pendingApproval = undefined;
+    this.pendingApprovals.clear();
     try {
       await this.activeQuery?.interrupt?.();
     } catch {

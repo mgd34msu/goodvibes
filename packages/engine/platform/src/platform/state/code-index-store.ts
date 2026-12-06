@@ -57,7 +57,7 @@ import { DirectoryWalk } from '../utils/walk-dir.js';
  * never waits on an in-flight build.
  */
 import { dirname, relative } from 'node:path';
-import { mkdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, statSync } from 'node:fs';
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import { createRequire } from 'node:module';
 import { loadSqliteVecExtension, SqliteVecPlatformUnsupportedError } from './sqlite-vec-loader.js';
@@ -238,8 +238,9 @@ export class CodeIndexStore {
     this.error = undefined;
     this.platformLimitReason = undefined;
     try {
-      if (this.dbPath !== ':memory:') {
-        mkdirSync(dirname(this.dbPath), { recursive: true });
+      if (this.dbPath !== ':memory:' && !this.dbPath.startsWith('file::memory:')) {
+        mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 });
+        if (!existsSync(this.dbPath)) closeSync(openSync(this.dbPath, 'a', 0o600));
       }
       this.db = new (bunSqliteDatabase())(this.dbPath);
       const opened = this.db;

@@ -93,7 +93,7 @@ export async function activateSettingsEntry(host: SettingsActionHost, entry: Scr
   const refused = settingRefusal(host, entry);
   if (refused) { host.setMessage(refused); return; }
   if (entry.flag) { await setFeatureEnabled(writer, entry.flag, entry.flag.state !== 'enabled', entry); return; }
-  const choice = SETTINGS_CHOICE_ACTIONS[setting.key];
+  const choice = Object.hasOwn(SETTINGS_CHOICE_ACTIONS, setting.key) ? SETTINGS_CHOICE_ACTIONS[setting.key] : undefined;
   if (choice) { openSettingsChoiceAction(host.pickerHost(), choice); return; }
   if (setting.key === 'provider.decisionRouter') {
     openDecisionRouterSettings(buildPickerContext(host.pickerHost()) as unknown as DecisionRouterPickerContext, () => { host.readValues(); host.redraw(); });
@@ -169,7 +169,7 @@ export async function adjustSettingsSelection(host: SettingsActionHost, directio
   if (entry.flag) { await setFeatureEnabled(host.writerHost(), entry.flag, direction === 'right', entry); return; }
   const key = entry.setting.key;
   // Rows whose value is chosen in a list or a picker are changed on Enter, not stepped over.
-  if (SETTINGS_CHOICE_ACTIONS[key] !== undefined || key === 'provider.decisionRouter'
+  if (Object.hasOwn(SETTINGS_CHOICE_ACTIONS, key) || key === 'provider.decisionRouter'
     || key === 'tts.provider' || key === 'tts.voice' || key === 'display.theme' || key === 'daemon.timezone') return;
   const adjusted = adjustedSettingValue(entry.setting, entry.currentValue, direction, 1);
   if (adjusted && JSON.stringify(adjusted.value) !== JSON.stringify(entry.currentValue)) {

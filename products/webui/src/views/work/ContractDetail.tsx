@@ -6,10 +6,13 @@ import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
 import { useContractDetail } from '../../hooks/useContracts';
 import { nonEmpty } from '../../lib/non-empty';
 import { errorCode, formatError, isMethodUnavailableError } from '../../lib/errors';
-import { DetailPane, SkeletonRows } from '../../components/data-view/DataView';
+import { DetailPane, Facts, SkeletonRows } from '../../components/data-view/DataView';
 import { Button } from '../../components/ui/Button';
 import { ContractTree } from './ContractTree';
-import { collectContractAgentIds, selectChildAgentNodes, type WorkRunLiveSummary } from './WorkLiveActivity';
+import { formatOrigin, readOriginRecord } from './ProcessDetail';
+import { collectContractAgentIds, mergeContractOrigin, selectChildAgentNodes, type WorkRunLiveSummary } from './WorkLiveActivity';
+
+export { mergeContractOrigin };
 
 export function ContractDetail({ id, lifetime, live, onClose, onOpenProcess, allFleetNodes, childNodes, workRun, onOpenItem }: {
   id: string;
@@ -33,6 +36,16 @@ export function ContractDetail({ id, lifetime, live, onClose, onOpenProcess, all
   const resolvedChildNodes = allFleetNodes
     ? selectChildAgentNodes(allFleetNodes, { contractId: id, agentIds: collectContractAgentIds(contract, workRun) })
     : childNodes;
+  const contractFleetNode = allFleetNodes?.find((node) => node.id === `contract:${id}` || node.id === id);
+  const contractRecord = contract as Record<string, unknown> | undefined;
+  const contractOrigin = readOriginRecord(contractRecord?.clientOrigin ?? contractRecord?.origin);
+  const fleetOrigin = (contractFleetNode ? readOriginRecord((contractFleetNode as Record<string, unknown>).origin) : undefined) ?? workRun?.origin;
+  const mergedOrigin = mergeContractOrigin(contractOrigin, fleetOrigin);
+  const contractWithOrigin = contract && mergedOrigin
+    ? ({ ...contract, clientOrigin: mergedOrigin, origin: mergedOrigin } as unknown as typeof contract)
+    : contract;
+  // Only render a standalone fallback fact when the contract failed to load or is missing (never while loading).
+  const fallbackOriginLabel = !contract && !query.isPending ? formatOrigin(fleetOrigin) : '';
   const cancellable = contract && !['passed', 'failed', 'cancelled'].includes(contract.status);
   // A failed read or a newly terminal record withdraws an unsubmitted intent.
   const { dismiss } = cancellation;
@@ -80,7 +93,8 @@ export function ContractDetail({ id, lifetime, live, onClose, onOpenProcess, all
             {' '}<Button size="sm" variant="ghost" onClick={() => void refresh()}>Retry contract</Button>
           </p>
         )}
-        {contract && <ContractTree contract={contract} childNodes={resolvedChildNodes} workRun={workRun} onOpenItem={onOpenItem} onShowInputFiles={() => setShowInputFiles(true)} />}
+        {fallbackOriginLabel && <Facts items={[{ label: 'Started from', value: fallbackOriginLabel }]} />}
+        {contractWithOrigin && <ContractTree contract={contractWithOrigin} childNodes={resolvedChildNodes} workRun={workRun} onOpenItem={onOpenItem} onShowInputFiles={() => setShowInputFiles(true)} />}
       </DetailPane>
     </>
   );

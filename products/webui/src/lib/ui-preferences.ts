@@ -1,17 +1,20 @@
 import { useEffect, useState } from 'react';
-import { accountKey } from './account-storage';
+import { accountKey, accountStorage } from './account-storage';
+import { subscribeActiveRoute } from './active-route';
 import { subscribeClientLifetime } from './client-lifetime';
 
 /** Kept for the person signed in (account-storage.ts): another person's choices and consents are never read. */
 export const WEBUI_PREFERENCES_KEY = 'goodvibes.webui.preferences' as const;
 export const WEBUI_PREFERENCES_EVENT = 'goodvibes:webui-preferences';
 
-// Another person signed in (or nobody is): their own preferences, read and applied again.
+// Another person signed in (or nobody is), or the active route switched: their own preferences, read and applied again.
 if (typeof window !== 'undefined') {
-  subscribeClientLifetime(() => {
+  const refresh = (): void => {
     unpersisted = null;
     window.dispatchEvent(new CustomEvent(WEBUI_PREFERENCES_EVENT, { detail: readWebUiPreferences() }));
-  });
+  };
+  subscribeClientLifetime(refresh);
+  subscribeActiveRoute(refresh);
 }
 
 export interface WebUiPreferences {
@@ -133,18 +136,15 @@ export function chooseCodeBlockWrap(wrap: boolean): WebUiPreferences {
 
 type PreferenceKey = keyof WebUiPreferences;
 
-function storageAvailable(): boolean {
-  return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
-}
-
 /** The last value storage refused to keep; readers prefer it so the change event does not revert it. */
 let unpersisted: WebUiPreferences | null = null;
 
 export function readWebUiPreferences(): WebUiPreferences {
   if (unpersisted !== null) return unpersisted;
-  if (!storageAvailable()) return DEFAULT_WEBUI_PREFERENCES;
+  const storage = accountStorage();
+  if (!storage) return DEFAULT_WEBUI_PREFERENCES;
   try {
-    const stored = window.localStorage.getItem(accountKey(WEBUI_PREFERENCES_KEY));
+    const stored = storage.getItem(accountKey(WEBUI_PREFERENCES_KEY));
     if (!stored) return DEFAULT_WEBUI_PREFERENCES;
     const parsed = JSON.parse(stored) as Partial<WebUiPreferences>;
     return {
@@ -167,12 +167,17 @@ export function readWebUiPreferences(): WebUiPreferences {
 
 export function writeWebUiPreference<Key extends PreferenceKey>(key: Key, value: WebUiPreferences[Key]): WebUiPreferences {
   const next = { ...readWebUiPreferences(), [key]: value };
-  if (storageAvailable()) {
-    try {
-      window.localStorage.setItem(accountKey(WEBUI_PREFERENCES_KEY), JSON.stringify(next));
-      unpersisted = null;
-    } catch {
-      // The preference still applies for this session, it just is not remembered.
+  if (typeof window !== 'undefined') {
+    const storage = accountStorage();
+    if (storage) {
+      try {
+        storage.setItem(accountKey(WEBUI_PREFERENCES_KEY), JSON.stringify(next));
+        unpersisted = null;
+      } catch {
+        // The preference still applies for this session, it just is not remembered.
+        unpersisted = next;
+      }
+    } else {
       unpersisted = next;
     }
     window.dispatchEvent(new CustomEvent(WEBUI_PREFERENCES_EVENT, { detail: next }));

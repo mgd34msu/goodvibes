@@ -19,6 +19,8 @@
  */
 import type React from 'react';
 import { createElement, useCallback, useSyncExternalStore } from 'react';
+import { subscribeActiveRoute } from '../lib/active-route';
+import { subscribeClientLifetime } from '../lib/client-lifetime';
 
 export type AnnouncePoliteness = 'polite' | 'assertive';
 
@@ -162,9 +164,13 @@ export function useAnnouncer(): AnnouncerHandle {
 export function _resetAnnouncerStore(): void {
   if (_politeTimer !== null) { clearTimeout(_politeTimer); _politeTimer = null; }
   if (_assertiveTimer !== null) { clearTimeout(_assertiveTimer); _assertiveTimer = null; }
+  if (_state.polite === '' && _state.assertive === '') return;
   _state = { polite: '', assertive: '' };
   _listeners.forEach((fn) => fn());
 }
+
+subscribeClientLifetime(_resetAnnouncerStore);
+subscribeActiveRoute(_resetAnnouncerStore);
 
 /** @internal Direct access to the store snapshot. Only for tests. */
 export { _getSnapshot as _announcerSnapshot, _subscribe as _announcerSubscribe };

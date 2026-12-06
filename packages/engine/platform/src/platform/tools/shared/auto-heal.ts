@@ -33,6 +33,7 @@
 import { existsSync } from 'node:fs';
 import { writeFile, readFile, unlink } from 'node:fs/promises';
 import { basename, dirname, join, extname, resolve } from 'node:path';
+import { createSafeBunTranspiler } from '../../utils/safe-bun-transpiler.js';
 import { randomBytes } from 'node:crypto';
 import { captureJudgmentPort, JudgmentPortMissingError, type JudgmentPortCapture } from '@goodvibes/engine/errors';
 import { isClassicOperation } from '../../runtime/decision-policy.js';
@@ -408,7 +409,7 @@ export class AutoHealer {
     if (['.js', '.ts', '.jsx', '.tsx', '.mjs', '.cjs'].includes(ext)) {
       const loader = (ext === '.mjs' || ext === '.cjs') ? 'js' : ext.slice(1) as 'ts' | 'tsx' | 'js' | 'jsx';
       try {
-        new Bun.Transpiler({ loader }).transformSync(after);
+        createSafeBunTranspiler({ loader }).transformSync(after);
       } catch {
         return false;
       }

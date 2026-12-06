@@ -45,8 +45,8 @@ by hosts that expose Home Assistant.
 |---|---:|---|
 | `surfaces.homeassistant.enabled` | `false` | Enables Home Assistant ingress and delivery. |
 | `surfaces.homeassistant.instanceUrl` | `""` | Home Assistant base URL, for example `http://homeassistant.local:8123`. |
-| `surfaces.homeassistant.accessToken` | `""` | Home Assistant long-lived access token or `goodvibes://` secret URI for daemon-to-HA REST calls. |
-| `surfaces.homeassistant.webhookSecret` | `""` | Shared secret required on HA-to-daemon webhook calls. |
+| `surfaces.homeassistant.accessToken` | `""` | `goodvibes://secrets/...` reference to the Home Assistant long-lived access token for daemon-to-HA REST calls (literal tokens in direct settings writes are refused with `CONFIG_SECRET_LITERAL`; store via `credentials.set`, the settings UI, or `goodvibes-daemon config set`). |
+| `surfaces.homeassistant.webhookSecret` | `""` | `goodvibes://secrets/...` reference to the shared secret required on HA-to-daemon webhook calls (literal values in direct settings writes are refused with `CONFIG_SECRET_LITERAL`; store via `credentials.set`, the settings UI, or `goodvibes-daemon config set`). |
 | `surfaces.homeassistant.defaultConversationId` | `"goodvibes"` | Default conversation/route id for Home Assistant-originated prompts. |
 | `surfaces.homeassistant.deviceId` | `"goodvibes-daemon"` | Stable daemon device identifier presented to Home Assistant setup flows. |
 | `surfaces.homeassistant.deviceName` | `"GoodVibes Daemon"` | Display name for the daemon device. |

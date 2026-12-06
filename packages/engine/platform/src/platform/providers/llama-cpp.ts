@@ -24,6 +24,7 @@ import { mapLlamaCppStopReason } from './stop-reason-maps.js';
 import { summarizeError } from '../utils/error-display.js';
 import { getErrorStatus, normalizeProviderError } from './provider-error.js';
 import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, readBoundedResponseJson, readBoundedResponseText } from '../utils/bounded-response.js';
 import {
   extractTextToolCalls,
   fromOpenAIToolCalls,
@@ -220,6 +221,7 @@ export class LlamaCppProvider implements LLMProvider {
     try {
       response = await this.nativeFetch(this.nativeChatUrl, {
         method: 'POST',
+        redirect: 'manual',
         headers: { ...buildHeaders(this.apiKey, this.defaultHeaders), ...request.headers },
         body: JSON.stringify(body),
         ...(params.signal !== undefined ? { signal: params.signal } : {}),
@@ -234,8 +236,9 @@ export class LlamaCppProvider implements LLMProvider {
 
     let payload: LlamaCppChatCompletion;
     try {
-      payload = await response.json() as LlamaCppChatCompletion;
+      payload = await readBoundedResponseJson<LlamaCppChatCompletion>(response, 16 * 1024 * 1024, 'llama.cpp chat');
     } catch (err: unknown) {
+      await cancelResponseBody(response);
       throw new ProviderError(
         `llama.cpp chat returned invalid JSON: ${summarizeError(err)}`,
         {
@@ -326,7 +329,7 @@ function isStreamedToolsRefusal(error: unknown): boolean {
 }
 
 function deriveLlamaCppChatUrl(baseURL: string): string {
-  const trimmed = baseURL.replace(/\/+$/, '');
+  const trimmed = baseURL.replace(/(?<!\/)\/+$/, '');
   if (trimmed.endsWith('/chat/completions')) return trimmed;
   if (trimmed.endsWith('/v1')) return `${trimmed}/chat/completions`;
   return `${trimmed}/v1/chat/completions`;
@@ -411,7 +414,10 @@ async function buildHttpError(
   operation: string,
   phase: string,
 ): Promise<ProviderError> {
-  const text = await response.text();
+  const text = await readBoundedResponseText(response, 64 * 1024, prefix).catch(async () => {
+    await cancelResponseBody(response);
+    return '';
+  });
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>;
     const error = toRecord(parsed.error);

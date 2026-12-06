@@ -50,6 +50,14 @@ const terminal = (result: NativeIntakeResult) =>
 const sameBinding = (left: NativeIntakeBrowserBinding, right: NativeIntakeBrowserBinding) =>
   left.endpoint === right.endpoint && left.projectId === right.projectId && left.principalId === right.principalId;
 
+const scopeMatches = (granted: string, required: string): boolean =>
+  granted === "*" ||
+  granted === required ||
+  (granted.length > 2 && granted.endsWith(":*") && required.startsWith(granted.slice(0, -1)));
+
+const hasScope = (scopes: unknown, required: string): boolean =>
+  Array.isArray(scopes) && scopes.some((granted) => typeof granted === "string" && scopeMatches(granted, required));
+
 /** A selected browser identity is a fence, never a native authority grant. */
 export async function openNativeIntake(
   lifetime: ClientLifetime,
@@ -112,7 +120,7 @@ export async function openNativeIntake(
         authority === "turn"
           ? ["read:work-ledger", "write:work-ledger", "write:sessions"]
           : ["read:work-ledger", authority === "execution" ? "write:fleet" : "write:work-ledger"]
-      ).every((scope) => auth.scopes.includes("*") || auth.scopes.includes(scope))
+      ).every((scope) => hasScope(auth.scopes, scope))
     ) {
       const feature =
         // Said to a person: what they were doing, never the transport's name.
@@ -120,15 +128,15 @@ export async function openNativeIntake(
       throw Object.assign(
         new Error(
           auth.authenticated
-            ? `${feature} needs full access, and this browser's sign-in or pairing does not have it. Sign in with full access, or pair this browser again with full access (Settings, Devices and pairing), then try again.`
-            : `${feature} needs this browser signed in: sign in with your name and password, or pair this browser (Settings, Devices and pairing), then try again.`
+            ? `${feature} needs full access, and this browser's sign-in or pairing does not have it. Sign in with full access, or pair this browser again with full access (Settings, Network & Devices (Devices & cluster)), then try again.`
+            : `${feature} needs this browser signed in: sign in with your name and password, or pair this browser (Settings, Network & Devices (Devices & cluster)), then try again.`
         ),
         { code: "PAIRED_OWNER_REQUIRED" }
       );
     }
     const diffScope = selectedDiff?.kind === "session" ? "read:sessions" : selectedDiff ? "read:checkpoints" : undefined;
-    if (diffScope && !auth.scopes.includes("*") && !auth.scopes.includes(diffScope))
-      throw new Error(`Sending a chosen change needs access to read ${diffScope === "read:sessions" ? "conversations" : "checkpoints"}, and this browser does not have it. Pair it again with full access (Settings, Devices and pairing).`);
+    if (diffScope && !hasScope(auth.scopes, diffScope))
+      throw new Error(`Sending a chosen change needs access to read ${diffScope === "read:sessions" ? "conversations" : "checkpoints"}, and this browser does not have it. Pair it again with full access (Settings, Network & Devices (Devices & cluster)).`);
     const project = await platformClient.operator.invoke("workLedger.project", {}, current);
     check();
     current.throwIfAborted();

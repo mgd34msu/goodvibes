@@ -76,7 +76,7 @@ export interface GmailMcpLayout {
 
 /** Build the gmail-mcp paths under an explicit home directory. */
 export function gmailMcpLayout(homeDirectory: string): GmailMcpLayout {
-  const root = `${homeDirectory.replace(/\/+$/, '')}/.gmail-mcp`;
+  const root = `${homeDirectory.replace(/(?<!\/)\/+$/, '')}/.gmail-mcp`;
   return {
     clientFile: `${root}/gcp-oauth.keys.json`,
     // Two shapes exist in the wild; the first file in this order that holds a usable token wins.

@@ -135,7 +135,7 @@ const OSC_7577_SAFE_TOKEN = /^[A-Za-z0-9_./:=+-]+$/;
  */
 export function buildOsc7577ResumeSequence(argv: readonly string[]): string {
   const safeArgs = argv
-    .map((arg) => arg.replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim())
+    .map((arg) => arg.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '').trim())
     .filter((arg) => arg.length > 0)
     .map((arg) => (OSC_7577_SAFE_TOKEN.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`));
   if (safeArgs.length === 0) return '';

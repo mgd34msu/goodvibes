@@ -263,7 +263,9 @@ function firstCommand(text: string | undefined, explicit?: string): string {
   if (!text) return '';
   const word = text.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? '';
   if (!/^[/!]\S/.test(word)) return '';
-  return word.startsWith('/') ? word.replace(/@\S*$/, '') : word;
+  if (!word.startsWith('/')) return word;
+  const at = word.indexOf('@');
+  return at === -1 ? word : word.slice(0, at);
 }
 
 function commandAllowed(command: string, allowedCommands: readonly string[]): boolean {

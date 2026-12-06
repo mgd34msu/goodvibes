@@ -63,6 +63,7 @@ export function adaptSchedule(entry: ScheduleEntry, now: number = Date.now()): P
     costState: 'unpriced',
     ...(activity ? { currentActivity: activity } : {}),
     capabilities: { interruptible: false, killable: true, pausable: entry.enabled, resumable: !entry.enabled, steerable: false },
+    origin: { program: 'schedule', detached: true },
     raw: entry,
   };
 }

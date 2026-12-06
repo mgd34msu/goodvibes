@@ -55,12 +55,17 @@ function settingOn(configGet: ConfigGet, setting: HostBooleanSetting): boolean {
 const BEL = '\x07';
 
 /**
- * Build an OSC 9 desktop-notification sequence. Control characters in the
- * message are collapsed to spaces so they cannot terminate the sequence early
- * or corrupt the terminal, and the text is length-capped defensively.
+ * Build an OSC 9 desktop-notification sequence. Control characters (C0/C1) and
+ * bidi overrides in the message are stripped (with whitespace controls normalized
+ * to spaces) so they cannot terminate the sequence early, inject follow-up
+ * terminal escapes, or spoof text direction; the text is length-capped defensively.
  */
 export function buildOsc9(message: string): string {
-  const safe = message.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 200);
+  const safe = message
+    .replace(/[\t\n\r]/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim()
+    .slice(0, 200);
   return `\x1b]9;${safe}${BEL}`;
 }
 

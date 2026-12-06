@@ -208,7 +208,7 @@ function namespaceOf(key: string): string {
 export function groupLabelForNamespace(namespace: string): string {
   // categoryLabelForKey applies CATEGORY_LABELS with a titleCase fallback; a
   // namespace with no special-case maps to a Title Case of itself.
-  if (namespace in CATEGORY_LABELS) return CATEGORY_LABELS[namespace];
+  if (Object.hasOwn(CATEGORY_LABELS, namespace)) return CATEGORY_LABELS[namespace]!;
   return categoryLabelForKey(`${namespace}.x`);
 }
 
@@ -390,7 +390,9 @@ const APPLIES_WHEN_WORDS: Readonly<Record<NonNullable<ConfigFieldModel['appliesW
 
 /** When a change to the setting takes effect, in a sentence; '' when the engine does not declare it. */
 export function appliesWhenWords(field: Pick<ConfigFieldModel, 'appliesWhen'>): string {
-  return field.appliesWhen ? APPLIES_WHEN_WORDS[field.appliesWhen] : '';
+  return field.appliesWhen && Object.hasOwn(APPLIES_WHEN_WORDS, field.appliesWhen)
+    ? APPLIES_WHEN_WORDS[field.appliesWhen]
+    : '';
 }
 
 function unitMatches(unit: FeatureUnitModel, words: readonly string[]): boolean {

@@ -1,4 +1,5 @@
 import { cliCommandDone, cliCommandRefusal, yesNo, formatJsonOrText, type CliCommandOutput } from './cli-output.js';
+import { optionArgsOf } from './cli-parser-engine.js';
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
 import {
   formatProviderModel,
@@ -15,7 +16,11 @@ import type { formatProviderAuthRoute as ProviderAuthRouteFormatter } from '@goo
 const MODEL_LISTING_LIMIT = 200;
 
 export interface CliProviderRuntime {
-  readonly cli: { readonly commandArgs: readonly string[]; readonly flags: { readonly outputFormat?: string | undefined } };
+  readonly cli: {
+    readonly commandArgs: readonly string[];
+    readonly literalArgs?: readonly string[] | undefined;
+    readonly flags: { readonly outputFormat?: string | undefined };
+  };
   readonly configManager: Pick<ConfigManager, 'get' | 'setDynamic'>;
 }
 export interface CliProviderServices {
@@ -118,8 +123,29 @@ export function createCliProviderViews<Runtime extends CliProviderRuntime, Servi
   }
   async function renderProviders(runtime: Runtime): Promise<CliCommandOutput> {
     const usage = (text: string): CliCommandOutput => cliCommandRefusal(runtime.cli, 'usage', text);
+    const providersUsage = `Usage: ${policy.binary(runtime)} providers [list|current|inspect <provider>|use <provider> [modelRegistryKey]]`;
+    const optionArgs = optionArgsOf(runtime.cli);
+    const literalArgs = runtime.cli.literalArgs ?? [];
+    if (optionArgs.length === 0 && literalArgs.length > 0) {
+      return usage(providersUsage);
+    }
+    if (optionArgs.some((arg) => arg.startsWith('--'))) {
+      return usage(providersUsage);
+    }
+    const [sub = 'list', ...optionRest] = optionArgs;
+    const rest = [...optionRest, ...literalArgs];
+    if (sub === 'list') {
+      if (rest.length > 0) return usage(`Usage: ${policy.binary(runtime)} providers list`);
+    } else if (sub === 'current') {
+      if (rest.length > 0) return usage(`Usage: ${policy.binary(runtime)} providers current`);
+    } else if (sub === 'inspect' || sub === 'show') {
+      if (rest.length !== 1 || !rest[0]!.trim()) return usage(`Usage: ${policy.binary(runtime)} providers inspect <provider>`);
+    } else if (sub === 'use' || sub === 'set') {
+      if (rest.length < 1 || rest.length > 2 || !rest[0]!.trim()) return usage(`Usage: ${policy.binary(runtime)} providers use <provider> [modelRegistryKey]`);
+    } else {
+      return usage(providersUsage);
+    }
     return await withRuntimeServices(runtime, async (services): Promise<CliCommandOutput> => {
-      const [sub = 'list', ...rest] = runtime.cli.commandArgs;
       const snapshots = await listProviderRuntimeSnapshots(
         services.providerRegistry,
         policy.enrichModelFamilies ? {} : { modelFamilyEnrichment: 'none' },
@@ -175,11 +201,18 @@ export function createCliProviderViews<Runtime extends CliProviderRuntime, Servi
               `Provider ${provider} lists no models here. Nothing was changed. Name its model: ${policy.binary(runtime)} providers use ${provider} <model>`,
               [`${policy.binary(runtime)} providers use ${provider} <model>`]);
           }
-          runtime.configManager.setDynamic('provider.model', formatProviderModel(provider, requestedModel));
-          return cliCommandDone(providerReceipt(provider, requestedModel, false));
+          const modelKey = formatProviderModel(provider, requestedModel);
+          runtime.configManager.setDynamic('provider.model', modelKey);
+          return cliCommandDone(formatJsonOrText(runtime.cli)(
+            { ok: true, action: 'use', provider, model: modelKey, knownInCatalog: false },
+            providerReceipt(provider, requestedModel, false),
+          ));
         }
         runtime.configManager.setDynamic('provider.model', selected.registryKey);
-        return cliCommandDone(providerReceipt(selected.provider, selected.registryKey, true));
+        return cliCommandDone(formatJsonOrText(runtime.cli)(
+          { ok: true, action: 'use', provider: selected.provider, model: selected.registryKey, knownInCatalog: true },
+          providerReceipt(selected.provider, selected.registryKey, true),
+        ));
       }
       if (sub === 'inspect' || sub === 'show') {
         const provider = rest[0];
@@ -242,8 +275,35 @@ export function createCliProviderViews<Runtime extends CliProviderRuntime, Servi
 
   async function renderModels(runtime: Runtime): Promise<CliCommandOutput> {
     const usage = (text: string): CliCommandOutput => cliCommandRefusal(runtime.cli, 'usage', text);
+    const modelsUsage = `Usage: ${policy.binary(runtime)} models [list [filter]|current|use <registryKey>|pin <registryKey>|unpin <registryKey>|pinned|recent${policy.syntheticCatalog ? '|chains [filter]' : ''}]`;
+    const optionArgs = optionArgsOf(runtime.cli);
+    const literalArgs = runtime.cli.literalArgs ?? [];
+    if (optionArgs.length === 0 && literalArgs.length > 0) {
+      return usage(modelsUsage);
+    }
+    if (optionArgs.some((arg) => arg.startsWith('--'))) {
+      return usage(modelsUsage);
+    }
+    const [subOrFilter, ...optionRest] = optionArgs;
+    const rest = [...optionRest, ...literalArgs];
+    if (subOrFilter === 'current') {
+      if (rest.length > 0) return usage(`Usage: ${policy.binary(runtime)} models current`);
+    } else if (subOrFilter === 'pinned') {
+      if (rest.length > 0) return usage(`Usage: ${policy.binary(runtime)} models pinned`);
+    } else if (subOrFilter === 'recent') {
+      if (rest.length > 0) return usage(`Usage: ${policy.binary(runtime)} models recent`);
+    } else if (subOrFilter === 'use' || subOrFilter === 'set') {
+      if (rest.length !== 1 || !rest[0]!.trim()) return usage(`Usage: ${policy.binary(runtime)} models use <registryKey>`);
+    } else if (subOrFilter === 'pin' || subOrFilter === 'unpin') {
+      if (rest.length !== 1 || !rest[0]!.trim()) return usage(`Usage: ${policy.binary(runtime)} models ${subOrFilter} <registryKey>`);
+    } else if (policy.syntheticCatalog && (subOrFilter === 'chain' || subOrFilter === 'chains')) {
+      if (rest.length > 1) return usage(`Usage: ${policy.binary(runtime)} models chains [filter]`);
+    } else if (subOrFilter === 'list') {
+      if (rest.length > 1) return usage(`Usage: ${policy.binary(runtime)} models list [filter]`);
+    } else if (subOrFilter !== undefined && rest.length > 0) {
+      return usage(modelsUsage);
+    }
     return await withRuntimeServices(runtime, async (services): Promise<CliCommandOutput> => {
-      const [subOrFilter, ...rest] = runtime.cli.commandArgs;
       const reading = readCurrentModel(services.providerRegistry);
       const current = reading.model?.registryKey;
       const providerSnapshots = await listProviderRuntimeSnapshots(
@@ -312,15 +372,20 @@ export function createCliProviderViews<Runtime extends CliProviderRuntime, Servi
           const provider = canonicalKey.slice(0, canonicalKey.indexOf(':'));
           runtime.configManager.setDynamic('provider.model', canonicalKey);
           await services.favoritesStore.recordUsage(canonicalKey);
-          return cliCommandDone(modelReceipt('selected', canonicalKey, false, provider));
+          return cliCommandDone(formatJsonOrText(runtime.cli)(
+            { ok: true, action: 'use', model: canonicalKey, provider, knownInCatalog: false },
+            modelReceipt('selected', canonicalKey, false, provider),
+          ));
         }
         runtime.configManager.setDynamic('provider.model', model.registryKey);
         await services.favoritesStore.recordUsage(model.registryKey);
-        return cliCommandDone(modelReceipt('selected', model.registryKey, true));
+        return cliCommandDone(formatJsonOrText(runtime.cli)(
+          { ok: true, action: 'use', model: model.registryKey, provider: model.provider, knownInCatalog: true },
+          modelReceipt('selected', model.registryKey, true),
+        ));
       }
       if (subOrFilter === 'pin' || subOrFilter === 'unpin') {
-        const modelKey = rest[0];
-        if (!modelKey) return usage(`Usage: ${policy.binary(runtime)} models ${subOrFilter} <registryKey>`);
+        const modelKey = rest[0]!;
         if (subOrFilter === 'pin') {
           const known = services.providerRegistry
             .getSelectableModels()
@@ -332,7 +397,10 @@ export function createCliProviderViews<Runtime extends CliProviderRuntime, Servi
           }
           await services.favoritesStore.pinModel(modelKey);
         } else await services.favoritesStore.unpinModel(modelKey);
-        return cliCommandDone(modelReceipt(subOrFilter === 'pin' ? 'pinned' : 'unpinned', modelKey, true));
+        return cliCommandDone(formatJsonOrText(runtime.cli)(
+          { ok: true, action: subOrFilter, model: modelKey },
+          modelReceipt(subOrFilter === 'pin' ? 'pinned' : 'unpinned', modelKey, true),
+        ));
       }
       if (subOrFilter === 'pinned') {
         const pinned = await services.favoritesStore.getPinned();

@@ -2,11 +2,9 @@
 
 Shared terminal-shell plumbing for GoodVibes daemon front-ends. Two front-ends drive a full-screen terminal UI over the same daemon runtime, and they must keep a specific slice of that runtime wiring **identical**. When copies of it drift, real defects ship. This package is the single home for that slice, so each front-end consumes one implementation instead of maintaining a parallel copy.
 
-## Install
+## Getting it
 
-```sh
-npm install @goodvibes/engine
-```
+`@goodvibes/engine` is consumed as a workspace dependency (`"@goodvibes/engine": "workspace:*"`) from a release-tag checkout of this repository (npm publishing is opt-in via `PUBLISH_NPM=true`); see [Getting started](../docs/getting-started.md#install) and [Getting it](../README.md#getting-it).
 
 ## What belongs here
 

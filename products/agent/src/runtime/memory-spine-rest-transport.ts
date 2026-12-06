@@ -67,7 +67,7 @@ function deadlineFetch(verb: string, timeoutMs: number): typeof fetch {
     try {
       const parent = init?.signal ?? (input instanceof Request ? input.signal : undefined);
       const signal = parent ? AbortSignal.any([parent, deadline.signal]) : deadline.signal;
-      return await awaitMemoryOperation(() => fetch(input, { ...init, signal }), { signal });
+      return await awaitMemoryOperation(() => fetch(input, { ...init, redirect: 'error', signal }), { signal });
     } finally {
       clearTimeout(timer);
     }

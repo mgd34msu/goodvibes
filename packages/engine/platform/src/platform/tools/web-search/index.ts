@@ -48,6 +48,10 @@ export function createWebSearchTool(service: WebSearchService): Tool {
       try {
         const output = signal
           ? await Promise.race([search, new Promise<never>((_, reject) => {
+            if (signal.aborted) {
+              reject(signal.reason ?? new Error('Web search was cancelled.'));
+              return;
+            }
             onAbort = () => reject(signal.reason ?? new Error('Web search was cancelled.'));
             signal.addEventListener('abort', onAbort, { once: true });
           })])

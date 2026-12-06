@@ -366,6 +366,10 @@ export function createHeadlessPermissionInput(options: HeadlessPermissionInputOp
   const onEnd = (): void => {
     if (ended) return;
     ended = true;
+    buffer += decoder.decode();
+    const trailing = buffer.trim();
+    buffer = '';
+    if (trailing.length > 0 && trailing.length <= MAX_LINE_CHARS) handleLine(trailing);
     for (const callId of [...pending.keys()]) settle(callId, refuse(callId, 'The input stream ended before this call was answered.'));
   };
 

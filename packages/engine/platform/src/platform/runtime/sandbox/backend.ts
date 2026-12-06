@@ -130,6 +130,13 @@ const BLOCKED_AUTO_BIND_SUBTREES = [
   '/boot',
   '/System',
   '/Library',
+  '/mnt',
+  '/media',
+  '/Volumes',
+  '/srv',
+  '/home',
+  '/Users',
+  '/var/home',
 ];
 
 const SENSITIVE_HOME_SUBDIRS_FOR_AUTOBIND = [
@@ -167,7 +174,8 @@ const MAX_SPECIAL_NODE_SCAN_ENTRIES = 1024;
 const INSTALL_ROOT_RUNTIME_SUBDIRS = ['run', 'var', 'tmp', 'sockets'];
 const INSTALL_ROOT_SAFE_TOOLCHAIN_SUBDIRS = ['bin', 'lib', 'lib64', 'libexec', 'share', 'include'];
 const INSTALL_ROOT_STRICT_SUBDIRS = new Set(['bin', 'libexec']);
-const TRUSTED_SYSTEM_TOOLCHAIN_PREFIXES = ['/opt/homebrew', '/usr/local', '/nix/store', '/usr'];
+const TRUSTED_OPT_TOOLCHAIN_PREFIXES = ['/opt/homebrew', '/opt/local'];
+const TRUSTED_SYSTEM_TOOLCHAIN_PREFIXES = ['/opt/homebrew', '/opt/local', '/usr/local', '/nix/store', '/gnu/store', '/usr'];
 
 /**
  * Breadth-first scan for Unix sockets, FIFOs, and device nodes so shallow
@@ -247,13 +255,15 @@ function installRoot(executable: string, home: string): string {
 /**
  * The host paths a program needs to start inside the boundary that the
  * boundary does not already provide: the install root of the executable (and
- * of its link target), and every absolute path argument (a script or a data
- * directory). Bound read-only. A program on the system paths needs none.
+ * of its link target), and absolute path arguments that fall inside a trusted
+ * system toolchain prefix (`TRUSTED_SYSTEM_TOOLCHAIN_PREFIXES`) or a synthetic
+ * temp sibling directory alongside an isolated test `$HOME`. Bound read-only.
+ * A program on the system paths needs none.
  *
- * Paths inside `$HOME` (or symlinks leading into `$HOME`), ancestors of `$HOME`
- * (such as `/home` or `/Users`), isolated runtime/virtual roots (`/run`, `/proc`,
- * `/dev`, `/sys`), and exact root/temp roots (`/`, `/tmp`, `/var/tmp`) are
- * never auto-bound.
+ * Arbitrary host directories, paths inside `$HOME` (or symlinks leading into
+ * `$HOME`), ancestors of `$HOME` (such as `/home` or `/Users`), isolated
+ * runtime/virtual roots (`/run`, `/proc`, `/dev`, `/sys`), and exact root/temp
+ * roots (`/`, `/tmp`, `/var/tmp`) are never auto-bound.
  */
 export function programReadOnlyPaths(command: string, args: readonly string[], workspaceRoot: string, home: string = homedir()): string[] {
   const paths = new Set<string>();
@@ -273,25 +283,47 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
     }
     return resolvedWorkspaceReal;
   };
+  const syntheticTempRoots = (() => {
+    const roots = new Set<string>(ISOLATED_TEMP_ROOTS);
+    const hostTmp = resolve(tmpdir());
+    roots.add(hostTmp);
+    try { roots.add(realpathSync(hostTmp)); } catch { /* ignore */ }
+    return [...roots];
+  })();
+  const isSyntheticTempSibling = (candidate: string): boolean => {
+    const homeCandidates = [resolvedHomeLexical, realHome()];
+    return homeCandidates.some((homePath) => {
+      const homeParent = dirname(homePath);
+      return syntheticTempRoots.some((tmpRoot) =>
+        within(candidate, tmpRoot)
+        && homeParent !== tmpRoot
+        && within(homePath, tmpRoot)
+        && within(candidate, homeParent),
+      );
+    });
+  };
+  const isAllowedArgAutoBindDir = (candidate: string): boolean =>
+    TRUSTED_SYSTEM_TOOLCHAIN_PREFIXES.some((prefix) => within(candidate, prefix))
+    || isSyntheticTempSibling(candidate);
   const isBlockedCandidate = (candidate: string): boolean => {
     if (BLOCKED_AUTO_BIND_EXACT.has(candidate)) return true;
+    const inWorkspace = within(candidate, resolvedWorkspaceLexical) || within(candidate, realWorkspace());
     if (BLOCKED_AUTO_BIND_SUBTREES.some((root) => within(candidate, root))) return true;
+    // Never auto-bind arbitrary `/opt/...` trees; allow only explicitly trusted toolchain prefixes.
+    if (!inWorkspace && within(candidate, '/opt') && !TRUSTED_OPT_TOOLCHAIN_PREFIXES.some((prefix) => within(candidate, prefix))) {
+      return true;
+    }
     // Never bind `$HOME` itself or any ancestor of `$HOME` (e.g. `/home`, `/Users`).
     if (within(resolvedHomeLexical, candidate) || within(realHome(), candidate)) return true;
     // Never auto-bind inside `$HOME` unless inside the workspace.
     const inHome = within(candidate, resolvedHomeLexical) || within(candidate, realHome());
-    const inWorkspace = within(candidate, resolvedWorkspaceLexical) || within(candidate, realWorkspace());
     if (inHome && !inWorkspace) return true;
     // Never auto-bind host `/tmp` or `/var/tmp` subtrees (which would punch through
     // bubblewrap's `--tmpfs /tmp` and expose tmux/X11/ssh-agent/egress sockets),
     // except inside a dedicated synthetic home parent created by unit tests.
     for (const tmpRoot of ISOLATED_TEMP_ROOTS) {
       if (within(candidate, tmpRoot) && !inWorkspace) {
-        const homeParent = dirname(resolvedHomeLexical);
-        const allowSyntheticSibling = homeParent !== tmpRoot
-          && within(resolvedHomeLexical, tmpRoot)
-          && within(candidate, homeParent);
-        if (!allowSyntheticSibling) return true;
+        if (!isSyntheticTempSibling(candidate)) return true;
       }
     }
     // Reject symlinked targets (and ancestors of targets) of strictly sensitive `$HOME` directories.
@@ -414,7 +446,9 @@ export function programReadOnlyPaths(command: string, args: readonly string[], w
       const st = statSync(target);
       // Never auto-bind Unix sockets, FIFOs, or device nodes.
       if (!st.isDirectory() && !st.isFile()) continue;
-      add(st.isDirectory() ? target : dirname(target));
+      const bindDir = st.isDirectory() ? target : dirname(target);
+      if (!isAllowedArgAutoBindDir(bindDir)) continue;
+      add(bindDir);
     } catch { /* unreadable: the program reports it */ }
   }
   return [...paths];
@@ -583,10 +617,13 @@ export function executeSandboxCommand(
     throw error;
   }
   const [program, ...programArgs] = wrapper.length > 0 ? [...wrapper, command, ...args] : [command, ...args];
+  const SANDBOX_EXEC_OUTPUT_CAP_CHARS = 4 * 1024 * 1024;
   // Asynchronous so a slow command does not freeze the caller's event loop (the terminal UI).
   return new Promise((resolveResult) => {
     let stdout = '';
     let stderr = '';
+    let stdoutTruncated = false;
+    let stderrTruncated = false;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (status: number | null): void => {
@@ -594,7 +631,13 @@ export function executeSandboxCommand(
       settled = true;
       if (timer !== undefined) clearTimeout(timer);
       cleanupSeatbeltTmp();
-      resolveResult(Object.freeze({ status, stdout, stderr }));
+      const finalStdout = stdoutTruncated
+        ? `${stdout}\n[output truncated at ${SANDBOX_EXEC_OUTPUT_CAP_CHARS} characters]`
+        : stdout;
+      const finalStderr = stderrTruncated
+        ? `${stderr}\n[output truncated at ${SANDBOX_EXEC_OUTPUT_CAP_CHARS} characters]`
+        : stderr;
+      resolveResult(Object.freeze({ status, stdout: finalStdout, stderr: finalStderr }));
     };
     const mergedEnv = {
       ...baseEnv,
@@ -630,10 +673,23 @@ export function executeSandboxCommand(
     };
     // A timed-out command is killed and reported with no exit status.
     timer = setTimeout(() => { killTree(); finish(null); }, options.timeoutMs ?? 5000);
+    (timer as unknown as { unref?: () => void }).unref?.();
     child.stdout?.setEncoding('utf-8');
     child.stderr?.setEncoding('utf-8');
-    child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
-    child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
+    child.stdout?.on('data', (chunk: string) => {
+      if (stdoutTruncated) return;
+      const room = SANDBOX_EXEC_OUTPUT_CAP_CHARS - stdout.length;
+      if (room <= 0) { stdoutTruncated = true; return; }
+      if (chunk.length <= room) { stdout += chunk; }
+      else { stdout += chunk.slice(0, room); stdoutTruncated = true; }
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      if (stderrTruncated) return;
+      const room = SANDBOX_EXEC_OUTPUT_CAP_CHARS - stderr.length;
+      if (room <= 0) { stderrTruncated = true; return; }
+      if (chunk.length <= room) { stderr += chunk; }
+      else { stderr += chunk.slice(0, room); stderrTruncated = true; }
+    });
     child.stdin?.on('error', () => { /* the command exited before reading its input */ });
     child.on('error', (error) => { stderr = stderr || error.message; cleanupSeatbeltTmp(); finish(null); });
     child.on('close', (code) => { cleanupSeatbeltTmp(); finish(code); });

@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, readSync, lstatSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readSync, lstatSync, readdirSync } from 'node:fs';
 import { basename, relative } from 'node:path';
 import type { ContentPart } from '@goodvibes/engine/platform/platform/providers';
 import { logger, summarizeError, resolveAndValidatePath, requireDefined } from '@goodvibes/engine/platform/platform/utils';
@@ -89,11 +89,15 @@ export function imageMediaType(bytes: Buffer): string | undefined {
  * its name) is handed to `attachImage` and its marker returned; any other file
  * that is not UTF-8 text is refused: its bytes never reach the model as text.
  */
+/** Opening without blocking: a FIFO named by a reference is refused after its fstat, not waited on. */
+const OPEN_REFERENCE_FLAGS = fsConstants.O_RDONLY | fsConstants.O_NONBLOCK;
 /** Whether the file at a referenced path is an image, read from its first bytes only. */
 export function isImageFile(resolvedPath: string): boolean {
     let fd: number | undefined;
     try {
-        fd = openSync(resolvedPath, 'r');
+        fd = openSync(resolvedPath, OPEN_REFERENCE_FLAGS);
+        if (!fstatSync(fd).isFile())
+            return false;
         const head = Buffer.alloc(12);
         return imageMediaType(head.subarray(0, readSync(fd, head, 0, 12, 0))) !== undefined;
     }
@@ -117,8 +121,6 @@ function readHead(fd: number, length: number): Buffer {
     }
     return buffer.subarray(0, filled);
 }
-/** Opening without blocking: a FIFO named by a reference is refused after its fstat, not waited on. */
-const OPEN_REFERENCE_FLAGS = fsConstants.O_RDONLY | fsConstants.O_NONBLOCK;
 function readReferencedFile(resolvedPath: string, attachImage: AttachReferencedImage): { readonly kind: 'text'; readonly text: string; readonly bytes: number; readonly partial: boolean } | { readonly kind: 'image'; readonly marker: string } {
     // One open serves the type check, the size check and the read, so nothing is read before both checks.
     const fd = openSync(resolvedPath, OPEN_REFERENCE_FLAGS);
@@ -350,11 +352,14 @@ export function registerPaste(state: PasteRegistryState, content: string, projec
         }
     }
     if (IMAGE_EXTENSIONS.some(ext => trimmed.toLowerCase().endsWith(ext))) {
+        let fd: number | undefined;
         try {
             const resolvedPath = resolveAndValidatePath(trimmed, projectRoot);
-            // An oversize image stays a plain pasted path instead of being read into memory.
-            if (existsSync(resolvedPath) && statSync(resolvedPath).size <= MAX_IMAGE_ATTACH_BYTES) {
-                const data = readFileSync(resolvedPath);
+            fd = openSync(resolvedPath, OPEN_REFERENCE_FLAGS);
+            const stat = fstatSync(fd);
+            // A non-regular file (FIFO, device, directory) or oversize image stays a plain pasted path instead of hanging or loading into memory.
+            if (stat.isFile() && stat.size <= MAX_IMAGE_ATTACH_BYTES) {
+                const data = readHead(fd, stat.size);
                 const base64 = data.toString('base64');
                 const ext = trimmed.slice(trimmed.lastIndexOf('.'));
                 const mediaType = mediaTypeFromExt(ext);
@@ -366,6 +371,10 @@ export function registerPaste(state: PasteRegistryState, content: string, projec
         }
         catch (err) {
             logger.debug('registerPaste: could not read image file path', { err });
+        }
+        finally {
+            if (fd !== undefined)
+                closeSync(fd);
         }
     }
     // Terminals transmit the line breaks inside a bracketed paste as \r (the

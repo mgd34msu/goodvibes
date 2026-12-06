@@ -248,7 +248,12 @@ function extendedParamValue(params: SNode[], wanted: string): string {
       const ch = text.charAt(at);
       const hex = text.slice(at + 1, at + 3);
       if (ch === '%' && /^[0-9a-f]{2}$/i.test(hex)) { bytes.push(parseInt(hex, 16)); at += 2; continue; }
-      for (const byte of Buffer.from(ch, 'utf8')) bytes.push(byte);
+      const code = text.charCodeAt(at);
+      const isSurrogatePair = code >= 0xd800 && code <= 0xdbff && at + 1 < text.length
+        && text.charCodeAt(at + 1) >= 0xdc00 && text.charCodeAt(at + 1) <= 0xdfff;
+      const unit = isSurrogatePair ? text.slice(at, at + 2) : ch;
+      if (isSurrogatePair) at += 1;
+      for (const byte of Buffer.from(unit, 'utf8')) bytes.push(byte);
     }
   }
   const decoder = charset === '' || /^(?:utf-?8|us-ascii|ascii)$/.test(charset) ? new TextDecoder('utf-8') : legacyCharsetDecoder(charset);
@@ -380,7 +385,11 @@ function decodeQuotedPrintable(raw: string): Buffer {
     // The socket already decoded UTF-8, so a character above 0x7f here came
     // from an 8-bit body; re-encode it rather than truncating it to one byte.
     if (code > 0x7f) {
-      for (const byte of Buffer.from(ch, 'utf8')) bytes.push(byte);
+      const isSurrogatePair = code >= 0xd800 && code <= 0xdbff && i + 1 < joined.length
+        && joined.charCodeAt(i + 1) >= 0xdc00 && joined.charCodeAt(i + 1) <= 0xdfff;
+      const unit = isSurrogatePair ? joined.slice(i, i + 2) : ch;
+      if (isSurrogatePair) i += 1;
+      for (const byte of Buffer.from(unit, 'utf8')) bytes.push(byte);
       continue;
     }
     bytes.push(code);
@@ -443,10 +452,77 @@ export function decodeTextPart(raw: string, encoding: string, charset: string): 
 // ---------------------------------------------------------------------------
 
 const FETCH_START = /^\* \d+ FETCH \(/;
-/** `BODY[..]` or `BODY.PEEK[..]`, with an optional `<partial>` suffix. */
-const SECTION_MARKER = /BODY(?:\.PEEK)?\[[^\]]*\](?:<[^>]*>)?[ \t]*/;
+const FETCH_LINE_PREFIX = /^\* \d+ FETCH /i;
 /** The line that closes a FETCH response: `)`, or `UID 42)` on some servers. */
 const RESPONSE_END = /^\s*(?:UID \d+\s*)?\)\s*$/;
+
+/**
+ * Linear O(N) extraction of the parenthesized FLAGS list from an untagged
+ * `* <seq> FETCH ... FLAGS (...)` response line.
+ */
+export function extractFetchFlags(line: string): string | undefined {
+  const prefix = FETCH_LINE_PREFIX.exec(line);
+  if (!prefix) return undefined;
+  const flagsPattern = /(?<![A-Za-z0-9_])FLAGS \(/gi;
+  flagsPattern.lastIndex = prefix[0].length;
+  const match = flagsPattern.exec(line);
+  if (!match) return undefined;
+  const start = match.index + match[0].length;
+  const close = line.indexOf(')', start);
+  if (close === -1) return undefined;
+  return line.slice(start, close);
+}
+
+/**
+ * Linear O(N) matcher for `BODY[..]` or `BODY.PEEK[..]`, with an optional
+ * `<partial>` suffix and trailing horizontal whitespace. Returns the index
+ * immediately after the marker, or -1 if absent.
+ */
+function findBodySectionMarkerEnd(line: string): number {
+  let cursor = 0;
+  while (cursor < line.length) {
+    const bodyIdx = line.indexOf('BODY', cursor);
+    if (bodyIdx === -1) return -1;
+    let pos = bodyIdx + 4;
+    if (line.startsWith('.PEEK', pos)) pos += 5;
+    if (line[pos] !== '[') {
+      cursor = bodyIdx + 4;
+      continue;
+    }
+    const closeBracket = line.indexOf(']', pos + 1);
+    if (closeBracket === -1) return -1;
+    pos = closeBracket + 1;
+    if (line[pos] === '<') {
+      const closeAngle = line.indexOf('>', pos + 1);
+      if (closeAngle !== -1) pos = closeAngle + 1;
+    }
+    while (pos < line.length && (line[pos] === ' ' || line[pos] === '\t')) pos += 1;
+    return pos;
+  }
+  return -1;
+}
+
+/** Linear O(N) check matching `/BODY\[[^\]]*\](?:<\d+>)?\s*$/i`. */
+function endsWithBodySection(syntax: string): boolean {
+  let end = syntax.length;
+  while (end > 0 && /\s/.test(syntax[end - 1]!)) end -= 1;
+  if (end === 0) return false;
+  if (syntax[end - 1] === '>') {
+    let pos = end - 2;
+    let digits = 0;
+    while (pos >= 0 && syntax.charCodeAt(pos) >= 48 && syntax.charCodeAt(pos) <= 57) {
+      pos -= 1;
+      digits += 1;
+    }
+    if (digits === 0 || pos < 0 || syntax[pos] !== '<') return false;
+    end = pos;
+  }
+  if (end === 0 || syntax[end - 1] !== ']') return false;
+  let open = end - 2;
+  while (open >= 0 && syntax[open] !== '[' && syntax[open] !== ']') open -= 1;
+  if (open < 4 || syntax[open] !== '[') return false;
+  return syntax.slice(open - 4, open).toUpperCase() === 'BODY';
+}
 
 /** True when the server actually returned a message for the fetch. */
 export function hasFetchResponse(lines: readonly (string | ImapFetchFrame)[]): boolean {
@@ -470,7 +546,7 @@ export function hasFetchResponse(lines: readonly (string | ImapFetchFrame)[]): b
 export function extractFetchSectionBytes(frames: readonly ImapFetchFrame[]): Uint8Array | null {
   const response = parseFetchResponses(frames)[0];
   if (response === undefined || response.parseError !== null) return null;
-  const literalFrame = frames.find((frame) => frame.literalBytes !== undefined && /BODY\[[^\]]*\](?:<\d+>)?\s*$/i.test(frame.syntax));
+  const literalFrame = frames.find((frame) => frame.literalBytes !== undefined && endsWithBodySection(frame.syntax));
   if (literalFrame?.literalBytes !== undefined) return literalFrame.literalBytes;
   const value = fetchSection(response, () => true);
   if (value === null || value === '') return null;
@@ -490,8 +566,8 @@ export function extractFetchSection(lines: readonly (string | ImapFetchFrame)[])
   if (startIndex === -1) return null;
 
   const first = textLines[startIndex] ?? '';
-  const marker = SECTION_MARKER.exec(first);
-  let head = marker === null ? '' : first.slice(marker.index + marker[0].length);
+  const markerEnd = findBodySectionMarkerEnd(first);
+  let head = markerEnd === -1 ? '' : first.slice(markerEnd);
 
   if (head.startsWith('"')) {
     return readQuoted(head, 0).value;

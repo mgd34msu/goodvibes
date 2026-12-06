@@ -7,7 +7,7 @@ import {
   summarizeWorkPlanEdit,
   type ProjectWorkPlan,
 } from '../../knowledge/project-planning/work-plan.js';
-import type { ProjectWorkPlanMutationResult, ProjectWorkPlanTask } from '../../knowledge/project-planning/types.js';
+import type { ProjectWorkPlanCounts, ProjectWorkPlanMutationResult, ProjectWorkPlanTask } from '../../knowledge/project-planning/types.js';
 import { WORK_PLAN_TOOL_SCHEMA, type WorkPlanToolInput } from './schema.js';
 
 /** The slice of the project work plan the tool uses. */
@@ -50,6 +50,26 @@ function changed(edit: Pick<ProjectWorkPlanMutationResult, 'counts' | 'reclaimed
   return JSON.stringify({ ...result, plan: summarizeWorkPlanEdit(edit) });
 }
 
+function countsOf(tasks: readonly ProjectWorkPlanTask[]): ProjectWorkPlanCounts {
+  let pending = 0;
+  let in_progress = 0;
+  let blocked = 0;
+  let done = 0;
+  let failed = 0;
+  let cancelled = 0;
+  for (const task of tasks) {
+    switch (task.status) {
+      case 'pending': pending++; break;
+      case 'in_progress': in_progress++; break;
+      case 'blocked': blocked++; break;
+      case 'done': done++; break;
+      case 'failed': failed++; break;
+      case 'cancelled': cancelled++; break;
+    }
+  }
+  return { total: tasks.length, pending, in_progress, blocked, done, failed, cancelled };
+}
+
 /**
  * The model's checklist is the project work plan: the same task rows the user
  * sees in the work plan view (/work-plan), that contracts link to and that the
@@ -60,12 +80,52 @@ export function createWorkPlanTool(store: WorkPlanToolStore, options: WorkPlanTo
   /** Whether this call's conversation may see and change `task` (see `perConversation`). */
   const ours = (task: ProjectWorkPlanTask, sessionId: string | undefined): boolean =>
     options.perConversation !== true || task.sessionId === undefined || task.sessionId === sessionId;
-  /** Refuses a change of another conversation's item, by its id, before anything is changed. */
-  const othersItem = async (id: string): Promise<string | undefined> => {
-    if (options.perConversation !== true) return undefined;
-    const sessionId = options.resolveSessionId?.();
-    const task = (await store.snapshot({})).tasks.find((one) => one.taskId === id);
-    return task && !ours(task, sessionId) ? `Work plan not changed: item ${id} is another conversation's.` : undefined;
+  /** Format a mutation response using conversation-scoped counts when `perConversation` is on. */
+  const changedForConversation = async (
+    edit: Pick<ProjectWorkPlanMutationResult, 'counts' | 'reclaimedTaskIds'>,
+    result: Record<string, unknown>,
+    sessionId: string | undefined,
+    previousVisibleIds?: ReadonlySet<string>,
+  ): Promise<string> => {
+    if (options.perConversation !== true) return changed(edit, result);
+    const visible = (await store.snapshot({})).tasks.filter((task) => ours(task, sessionId));
+    const reclaimedTaskIds = edit.reclaimedTaskIds?.filter((id) => previousVisibleIds?.has(id) ?? false);
+    return changed(
+      {
+        counts: countsOf(visible),
+        ...(reclaimedTaskIds && reclaimedTaskIds.length > 0 ? { reclaimedTaskIds } : {}),
+      },
+      result,
+    );
+  };
+  /**
+   * Resolve a task id or unique prefix against ONLY tasks visible to this
+   * conversation when `perConversation` is on, so prefix matching never reaches
+   * or discloses another conversation's items.
+   */
+  const resolveVisibleTaskId = async (
+    id: string,
+    sessionId: string | undefined,
+  ): Promise<
+    | { readonly ok: true; readonly taskId: string; readonly previousVisibleIds?: ReadonlySet<string> | undefined }
+    | { readonly ok: false; readonly error: string }
+  > => {
+    if (options.perConversation !== true) return { ok: true, taskId: id };
+    const visible = (await store.snapshot({})).tasks.filter((task) => ours(task, sessionId));
+    const previousVisibleIds = new Set(visible.map((task) => task.taskId));
+    const exact = visible.find((task) => task.taskId === id);
+    if (exact) return { ok: true, taskId: exact.taskId, previousVisibleIds };
+    const prefixMatches = visible.filter((task) => task.taskId.startsWith(id));
+    if (prefixMatches.length === 1) {
+      return { ok: true, taskId: prefixMatches[0]!.taskId, previousVisibleIds };
+    }
+    if (prefixMatches.length > 1) {
+      return {
+        ok: false,
+        error: `Work plan not changed: ambiguous work plan item prefix "${id}" matches ${prefixMatches.length} items (${prefixMatches.map((task) => task.taskId).join(', ')}).`,
+      };
+    }
+    return { ok: false, error: `Unknown work plan item: ${id}` };
   };
   return {
     definition: {
@@ -106,6 +166,9 @@ export function createWorkPlanTool(store: WorkPlanToolStore, options: WorkPlanTo
             if (!title) return { success: false, error: 'add requires "title".' };
             if (input.status !== undefined && !isWorkPlanTaskStatus(input.status)) return { success: false, error: `Unknown status "${input.status}". Use one of: ${WORK_PLAN_TASK_STATUSES.join(', ')}.` };
             const sessionId = options.resolveSessionId?.();
+            const previousVisibleIds = options.perConversation === true
+              ? new Set((await store.snapshot({})).tasks.filter((task) => ours(task, sessionId)).map((task) => task.taskId))
+              : undefined;
             const result = await store.add(title, {
               source: SOURCE,
               ...(input.status ? { status: input.status } : {}),
@@ -113,7 +176,7 @@ export function createWorkPlanTool(store: WorkPlanToolStore, options: WorkPlanTo
               ...(text(input.notes) ? { notes: text(input.notes) } : {}),
               ...(sessionId ? { sessionId } : {}),
             });
-            return { success: true, output: changed(result, itemView(result.task)) };
+            return { success: true, output: await changedForConversation(result, itemView(result.task), sessionId, previousVisibleIds) };
           }
           case 'update': {
             const id = text(input.id);
@@ -123,31 +186,34 @@ export function createWorkPlanTool(store: WorkPlanToolStore, options: WorkPlanTo
             const owner = typeof input.owner === 'string' ? input.owner : undefined;
             const notes = typeof input.notes === 'string' ? input.notes : undefined;
             if (!title && owner === undefined && notes === undefined) return { success: false, error: 'update requires at least one of "title", "owner" or "notes". Nothing was changed.' };
-            const refusedUpdate = await othersItem(id);
-            if (refusedUpdate) return { success: false, error: refusedUpdate };
-            const result = await store.update(id, {
+            const sessionId = options.resolveSessionId?.();
+            const resolved = await resolveVisibleTaskId(id, sessionId);
+            if (!resolved.ok) return { success: false, error: resolved.error };
+            const result = await store.update(resolved.taskId, {
               ...(title ? { title } : {}),
               ...(owner !== undefined ? { owner } : {}),
               ...(notes !== undefined ? { notes } : {}),
             });
-            return { success: true, output: changed(result, itemView(result.task)) };
+            return { success: true, output: await changedForConversation(result, itemView(result.task), sessionId, resolved.previousVisibleIds) };
           }
           case 'set_status': {
             const id = text(input.id);
             if (!id) return { success: false, error: 'set_status requires "id".' };
             if (!isWorkPlanTaskStatus(input.status)) return { success: false, error: `set_status requires "status", one of: ${WORK_PLAN_TASK_STATUSES.join(', ')}.` };
-            const refusedStatus = await othersItem(id);
-            if (refusedStatus) return { success: false, error: refusedStatus };
-            const result = await store.setStatus(id, input.status);
-            return { success: true, output: changed(result, itemView(result.task)) };
+            const sessionId = options.resolveSessionId?.();
+            const resolved = await resolveVisibleTaskId(id, sessionId);
+            if (!resolved.ok) return { success: false, error: resolved.error };
+            const result = await store.setStatus(resolved.taskId, input.status);
+            return { success: true, output: await changedForConversation(result, itemView(result.task), sessionId, resolved.previousVisibleIds) };
           }
           case 'remove': {
             const id = text(input.id);
             if (!id) return { success: false, error: 'remove requires "id".' };
-            const refusedRemove = await othersItem(id);
-            if (refusedRemove) return { success: false, error: refusedRemove };
-            const result = await store.remove(id);
-            return { success: true, output: changed(result, { removed: result.deletedTask.taskId, title: result.deletedTask.title }) };
+            const sessionId = options.resolveSessionId?.();
+            const resolved = await resolveVisibleTaskId(id, sessionId);
+            if (!resolved.ok) return { success: false, error: resolved.error };
+            const result = await store.remove(resolved.taskId);
+            return { success: true, output: await changedForConversation(result, { removed: result.deletedTask.taskId, title: result.deletedTask.title }, sessionId, resolved.previousVisibleIds) };
           }
           case 'clear_completed': {
             if (options.perConversation === true) {

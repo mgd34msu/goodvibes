@@ -57,6 +57,12 @@ export interface TargetCheckDeps {
   readonly acceptedSources: WeakMap<ContractRun, AcceptedSource>;
 }
 
+interface TargetRefusalTracker {
+  negativeDecided: boolean;
+  recordedCheck: TargetReading | null | undefined;
+  failure: unknown;
+}
+
 /**
  * Reads one group or deliverable check: the decision model's judgment, or,
  * with none in use or when the set one cannot judge it, the code check
@@ -64,8 +70,23 @@ export interface TargetCheckDeps {
  */
 export function readTarget(deps: TargetCheckDeps, run: ContractRun, input: TargetCheckInput): Promise<TargetReading | null> {
   const checks = input.checks.length;
+  const tracker: TargetRefusalTracker = { negativeDecided: false, recordedCheck: undefined, failure: undefined };
   return judgedOrNot(input.scope === 'group' ? COMPLETION_SITES.group : COMPLETION_SITES.deliverable,
-    () => readTargetWithModel(deps, run, input), (notJudged) => {
+    async () => {
+      try {
+        return await readTargetWithModel(deps, run, input, tracker);
+      } catch (error) {
+        if (tracker.negativeDecided || tracker.recordedCheck !== undefined) tracker.failure = error;
+        throw error;
+      }
+    }, (notJudged) => {
+      // Never splice out an authoritative Jev refusal or fall back to readTargetWithoutModel
+      // once a negative verdict or refusal check has already been produced.
+      if (tracker.negativeDecided || tracker.recordedCheck !== undefined) {
+        if (tracker.failure !== undefined) throw tracker.failure;
+        if (tracker.recordedCheck !== undefined) return tracker.recordedCheck;
+        throw new Error(`Authoritative target refusal cannot fall back to unjudged check${notJudged ? `: ${notJudged}` : ''}`);
+      }
       // A reading that stopped part way left no check of its own: the code check is this one.
       input.checks.splice(checks);
       return readTargetWithoutModel(deps, run, input, notJudged);
@@ -177,7 +198,7 @@ async function readTargetWithoutModel(deps: TargetCheckDeps, run: ContractRun, i
  * `baseline`, gates in the contract's tree, and the judge. The criteria get
  * their readings and the check is recorded on `checks`.
  */
-async function readTargetWithModel(deps: TargetCheckDeps, run: ContractRun, input: TargetCheckInput): Promise<TargetReading | null> {
+async function readTargetWithModel(deps: TargetCheckDeps, run: ContractRun, input: TargetCheckInput, tracker: TargetRefusalTracker): Promise<TargetReading | null> {
   const { context, acceptedSources } = deps;
   const config = () => readContractConfig(context.configManager);
   const { contract } = run;
@@ -258,6 +279,9 @@ async function readTargetWithModel(deps: TargetCheckDeps, run: ContractRun, inpu
   let judgment = await readFulfillment();
   assertOwnedContractSource(contract);
   if (run.terminal) { judgment.recordAction('discarded: the contract already ended'); return null; }
+  const hasFulfillmentRefusal = () => criterionVerdict(judgment.goal) !== 'met'
+    || judgment.criteria.some(reading => criterionVerdict(reading) !== 'met');
+  if (hasFulfillmentRefusal()) tracker.negativeDecided = true;
   let answerReview: FinalAnswerReviewReceipt | undefined;
   let goalProof: GoalObligationProof | undefined;
   let goalFinding: CompletionFinding | undefined;
@@ -272,22 +296,27 @@ async function readTargetWithModel(deps: TargetCheckDeps, run: ContractRun, inpu
       outputOwnerForCurrentAnswer, outputDigestForCurrentAnswer,
       onNativeRefusal: (receipt) => {
         answerReview = receipt;
-        return recordTargetCheck();
+        tracker.negativeDecided = true;
+        const recorded = recordTargetCheck();
+        tracker.recordedCheck = recorded;
+        return recorded;
       },
     });
     if (reviewed === null) return null;
     answerReview = reviewed.answerReview;
     recordedCheck = reviewed.recordedCheck;
+    if (!answerReview.passed) tracker.negativeDecided = true;
+    if (recordedCheck !== undefined) tracker.recordedCheck = recordedCheck;
   }
   // The separate content review did not exist during the initial requirements
   // assessment. Reassess with its genuine receipt, never by overriding a
   // reading or retrying an identical evidence basis until it happens to pass.
-  if (answerReview?.passed && (criterionVerdict(judgment.goal) !== 'met'
-    || judgment.criteria.some(reading => criterionVerdict(reading) !== 'met'))) {
+  if (answerReview?.passed && hasFulfillmentRefusal()) {
     judgment.recordAction('requirements require reassessment with the completed independent content review');
     context.setLivePhase?.(run, 'Re-checking deliverables with Jev');
     judgment = await readFulfillment(answerReview, judgment);
     effectiveGoal = judgment.goal;
+    tracker.negativeDecided = hasFulfillmentRefusal();
   }
   if (answerReview?.passed && judgedCriteria.length > 0 && judgment.criteria.every(reading => criterionVerdict(reading) === 'met')
     && input.criteria.filter(criterion => criterion.disposition === 'met-by-structure').every(criterion => criterion.status === 'met')
@@ -302,6 +331,8 @@ async function readTargetWithModel(deps: TargetCheckDeps, run: ContractRun, inpu
     goalProof = checkedGoal.goalProof;
     effectiveGoal = checkedGoal.effectiveGoal;
     goalFinding = checkedGoal.goalFinding;
+    tracker.negativeDecided = !goalProof.passed || criterionVerdict(effectiveGoal) !== 'met'
+      || judgment.criteria.some(reading => criterionVerdict(reading) !== 'met');
   }
   // Only a deliverable otherwise ready for publication needs this distinct
   // original-source assessment. Units continue to judge their assigned goal.
@@ -317,6 +348,7 @@ async function readTargetWithModel(deps: TargetCheckDeps, run: ContractRun, inpu
     });
     if (coverage === null) return null;
     originalObligations = coverage;
+    if (!coverage.passed) tracker.negativeDecided = true;
   }
   return recordedCheck === undefined ? recordTargetCheck() : recordedCheck === null ? null
     : { ...recordedCheck, output: targetOutput() };

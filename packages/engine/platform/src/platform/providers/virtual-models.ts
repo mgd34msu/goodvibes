@@ -13,6 +13,7 @@ import type {
 import {
   chatWithDecisionRoute,
   isInsideRoutingScope,
+  runInsideRoutingScope,
 } from './decision-router.js';
 import { resolveEffortForModelSurface } from './reasoning-effort-surface.js';
 import type { ModelDefinition } from './registry-types.js';
@@ -176,7 +177,7 @@ export class VirtualModelProvider implements LLMProvider {
     let stateMutated = false;
 
     const userTurns = input.messages.filter((m) => m.role === 'user').length;
-    const decision = await def.route({
+    const decision = await runInsideRoutingScope(() => def.route({
       virtualModelId: canonicalId,
       messages: input.messages,
       turnNumber: Math.max(1, userTurns),
@@ -189,7 +190,7 @@ export class VirtualModelProvider implements LLMProvider {
       },
       availableModels: () => this.host.listModels(),
       ...(input.signal ? { signal: input.signal } : {}),
-    });
+    }));
 
     input.signal?.throwIfAborted();
     input.assertCurrent?.();
@@ -198,19 +199,24 @@ export class VirtualModelProvider implements LLMProvider {
       routeState = { ...decision.routeState };
       stateMutated = true;
     }
-    if (stateMutated) {
-      writeState?.(def.id, routeState, sessionId);
-    }
 
     const resolved = this.host.resolveTarget({
       provider: decision.provider,
       model: decision.model,
     });
-    if (resolved.provider instanceof VirtualModelProvider) {
-      throw new Error(`Virtual model "${def.id}" cannot route to another virtual model ("${decision.provider}:${decision.model}").`);
+    if (
+      resolved.provider instanceof VirtualModelProvider
+      || resolved.provider.name === 'decision-router'
+      || typeof resolved.provider.prepareRoute === 'function'
+    ) {
+      throw new Error(`Virtual model "${canonicalId}" cannot route to another virtual model ("${decision.provider}:${decision.model}").`);
     }
 
     const effort = resolveEffortForModelSurface(decision.reasoningEffort, resolved.model);
+
+    if (stateMutated) {
+      writeState?.(canonicalId, routeState, sessionId);
+    }
 
     const assertCurrent = (): void => {
       input.signal?.throwIfAborted();
@@ -222,8 +228,8 @@ export class VirtualModelProvider implements LLMProvider {
       model: resolved.model,
       effort,
       info: {
-        category: def.id,
-        resolvedCategory: decision.reason ?? def.id,
+        category: canonicalId,
+        resolvedCategory: decision.reason ?? canonicalId,
         provider: resolved.provider.name,
         model: resolved.model.id,
         ...(decision.reasoningEffort ? { requestedEffort: decision.reasoningEffort } : {}),

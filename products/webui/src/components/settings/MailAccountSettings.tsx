@@ -96,10 +96,10 @@ function mailStatus(error: unknown, ok: boolean): SurfaceStatus {
   return { state: 'error', label: STATE_LABEL.error, detail: formatError(error) };
 }
 
-/** Where on this page mail is set up: the Surfaces settings of Devices and pairing. */
-const MAIL_SETUP_HERE = 'No mail account is set up. Fill in Mail server, Mail account and Mail password in Surfaces, under Devices and pairing on this page, and your inbox shows up here.';
-const MAIL_PASSWORD_HERE = 'The mail server refused the saved password: replace Mail password in Surfaces, under Devices and pairing on this page.';
-const CALENDAR_SETUP_HERE = 'No calendar is set up, so new events are kept on this computer only. Fill in Calendar server, Calendar account and Calendar password in Surfaces, under Devices and pairing on this page, to use a CalDAV calendar.';
+/** Where on this page mail is set up: the Surfaces settings under Channels & Mail above on this page. */
+const MAIL_SETUP_HERE = 'No mail account is set up. Fill in Mail server, Mail account and Mail password in Surfaces, under Channels & Mail above on this page, and your inbox shows up here.';
+const MAIL_PASSWORD_HERE = 'The mail server refused the saved password: replace Mail password in Surfaces, under Channels & Mail above on this page.';
+const CALENDAR_SETUP_HERE = 'No calendar is set up, so new events are kept on this computer only. Fill in Calendar server, Calendar account and Calendar password in Surfaces, under Channels & Mail above on this page, to use a CalDAV calendar.';
 
 /**
  * Calendar status from the calendar surface's own error helpers. Kept separate from
@@ -130,14 +130,14 @@ function calendarStatus(error: unknown, setUp: boolean | undefined): SurfaceStat
     return {
       state: 'needs-setup',
       label: STATE_LABEL['needs-setup'],
-      detail: 'Add the calendar address and account below, and the password goes to the daemon so the agent and terminal use it too.',
+      detail: 'Add the calendar address and account in Surfaces, under Channels & Mail above on this page, and the password goes to the daemon so the agent and terminal use it too.',
     };
   }
   if (isCalendarAuthFailedError(error)) {
     return {
       state: 'auth-failed',
       label: STATE_LABEL['auth-failed'],
-      detail: 'The calendar server refused the saved password, so replace it below.',
+      detail: 'The calendar server refused the saved password, so replace it in Surfaces, under Channels & Mail above on this page.',
     };
   }
   return { state: 'error', label: STATE_LABEL.error, detail: formatError(error) };
@@ -214,7 +214,7 @@ export function MailAccountSettings() {
     <SettingsBlock
       testId="mail-account-settings"
       title="Mail & calendar accounts"
-      description="Both are set up in the settings below. The daemon holds the account and its password, so it keeps working with this browser closed, and the terminal and the agent use the same one. Nothing secret is sent to or stored in this browser."
+      description="Both are set up in the settings on this page. The daemon holds the account and its password, so it keeps working with this browser closed, and the terminal and the agent use the same one. Nothing secret is sent to or stored in this browser."
     >
       <ul className="gv-rows" aria-label="Account status">
         <SurfaceRow

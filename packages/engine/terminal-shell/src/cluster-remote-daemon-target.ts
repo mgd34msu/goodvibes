@@ -49,7 +49,14 @@ import { deriveControlPlaneBaseUrl, parseDaemonOrigin, readConnectedDaemonOrigin
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
 import { readOperatorTokenFile } from '@goodvibes/engine/platform/platform/workspace/daemon-home';
 import { readConnectedDaemonToken, readDaemonSessionToken } from '@goodvibes/engine/platform/platform/runtime/client/daemon-credentials';
-import { classifyDaemonOrigin, proveDaemonOrigin } from '@goodvibes/engine/platform/platform/runtime/client/daemon-target-resolver';
+import { classifyDaemonOrigin, isThisMachineHost, proveDaemonOrigin } from '@goodvibes/engine/platform/platform/runtime/client/daemon-target-resolver';
+import {
+  CALL_CLIENT_HOST_HEADER,
+  CALL_CLIENT_PID_HEADER,
+  CALL_CLIENT_PROGRAM_HEADER,
+  CALL_CLIENT_STARTED_AT_HEADER,
+} from '@goodvibes/engine/daemon-api';
+import { programCallHeaders } from '@goodvibes/engine/platform/platform/runtime/client';
 import { bindCredential, daemonAuthHeaders, daemonTarget, CredentialOriginError } from '@goodvibes/engine/platform/platform/runtime/client/daemon-target';
 
 /** Where to send a verb, and what to authenticate with. */
@@ -146,6 +153,14 @@ export function extractOperatorToken(contents: string | undefined): string | und
  */
 export function resolveRemoteDaemonTarget(input: ResolveRemoteTargetInput): RemoteTargetResolution {
   const binding = readControlPlaneBinding((key) => input.configManager.get(key as never));
+  if (input.flags.host !== undefined && input.flags.host.trim() === '') {
+    return {
+      ok: false,
+      code: 'invalid-host',
+      error: '--host requires a non-empty host name, IP address, or base URL.',
+      fix: 'Pass a host name, IP address, or http(s):// URL to --host.',
+    };
+  }
   const typed = parseHostFlag(input.flags.host?.trim() ?? '', input.flags.port);
   if (!typed.ok) return typed;
   // Without --host, the daemon this surface was pointed at, if any, then the local bind.
@@ -161,7 +176,8 @@ export function resolveRemoteDaemonTarget(input: ResolveRemoteTargetInput): Remo
     };
   }
 
-  const isLocal = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '0.0.0.0';
+  const normalizedHost = host.toLowerCase();
+  const isLocal = isThisMachineHost(normalizedHost) || normalizedHost === '0.0.0.0' || normalizedHost === '::';
   if (typed.host && !isLocal && !typed.scheme) {
     // Inferring the remote's scheme from local config could send the operator token in cleartext across the network.
     return {
@@ -171,7 +187,7 @@ export function resolveRemoteDaemonTarget(input: ResolveRemoteTargetInput): Remo
       fix: `say how to reach it: --host https://${hostForUrl(typed.host)}:${port} (encrypted), or --host http://${hostForUrl(typed.host)}:${port} to send the operator token unencrypted over the network; a URL without a port means 443 for https and 80 for http`,
     };
   }
-  const baseUrl = buildBaseUrl(host, port, binding.tlsMode, typed.scheme ?? connected?.scheme);
+  const baseUrl = buildBaseUrl(normalizedHost, port, binding.tlsMode, typed.scheme ?? connected?.scheme);
   const origin = parseDaemonOrigin(baseUrl);
   if (!origin) {
     return { ok: false, code: 'invalid-host', error: `'${host}' does not make a daemon address`, fix: '--host takes a host name or address, or a base URL such as https://10.0.0.7:3421' };
@@ -359,6 +375,31 @@ export interface DaemonCallInit {
   readonly signal?: AbortSignal;
   /** A POST that only reads (a gateway verb call), so a lost answer is safe to repeat. */
   readonly readOnly?: boolean;
+  /** Optional explicit client program label for `x-goodvibes-client-program`. */
+  readonly clientProgram?: string | undefined;
+}
+
+const CLIENT_ORIGIN_HEADER_NAMES = [
+  CALL_CLIENT_PROGRAM_HEADER,
+  CALL_CLIENT_PID_HEADER,
+  CALL_CLIENT_HOST_HEADER,
+  CALL_CLIENT_STARTED_AT_HEADER,
+] as const;
+
+const SAFE_CLIENT_PROGRAM_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/;
+
+function daemonCallOriginHeaders(program?: string): Record<string, string> {
+  const fromContext = programCallHeaders();
+  const out: Record<string, string> = {};
+  for (const name of CLIENT_ORIGIN_HEADER_NAMES) {
+    const value = fromContext[name];
+    if (value !== undefined) out[name] = value;
+  }
+  const trimmed = program?.trim();
+  if (trimmed && SAFE_CLIENT_PROGRAM_RE.test(trimmed)) {
+    out[CALL_CLIENT_PROGRAM_HEADER] = trimmed;
+  }
+  return out;
 }
 
 /** What a verb call came back with. */
@@ -420,23 +461,34 @@ export async function callDaemonVerb<T>(
     : '';
   let response: Response;
   try {
+    let onAbort: (() => void) | undefined;
     const aborted = new Promise<never>((_resolve, reject) => {
-      const onAbort = (): void => reject(new Error(`no answer within ${Math.round(timeoutMs / 1000)}s`));
+      onAbort = (): void => {
+        reject(init.signal?.aborted
+          ? new Error('request cancelled')
+          : new Error(`no answer within ${Math.round(timeoutMs / 1000)}s`));
+      };
       if (signal.aborted) onAbort();
       else signal.addEventListener('abort', onAbort, { once: true });
     });
-    response = await Promise.race([
-      fetchImpl(url, {
-        method: init.method,
-        headers: {
-          ...authorization,
-          ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }),
-        },
-        ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-        signal,
-      }),
-      aborted,
-    ]);
+    try {
+      response = await Promise.race([
+        fetchImpl(url, {
+          method: init.method,
+          headers: {
+            ...daemonCallOriginHeaders(init.clientProgram),
+            ...authorization,
+            ...(init.body === undefined ? {} : { 'Content-Type': 'application/json' }),
+          },
+          ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+          redirect: 'error',
+          signal,
+        }),
+        aborted,
+      ]);
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
   } catch (error) {
     // A connection that was never made (refused, no such host, no route to it) sent nothing; only a request that was
     // sent and then lost may have been applied.
@@ -519,6 +571,17 @@ export async function callDaemonVerb<T>(
         + mayHaveApplied,
     };
   }
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    return {
+      ok: false,
+      code: 'unreadable-reply',
+      error: `${where} sent a reply this build could not read (HTTP ${response.status})`,
+      fix: (response.status >= 500
+        ? 'the daemon reported an internal failure; check its log'
+        : 'check that both machines are running the same version')
+        + mayHaveApplied,
+    };
+  }
   const body = payload as { ok?: unknown; data?: unknown; error?: unknown; fix?: unknown; code?: unknown };
   if (body.ok === true) return { ok: true, data: body.data as T };
   return {
@@ -542,7 +605,7 @@ async function readDaemonError(response: Response): Promise<{ readonly error: st
   } catch {
     return undefined;
   }
-  if (!body || typeof body !== 'object' || typeof body.error !== 'string') return undefined;
+  if (!body || typeof body !== 'object' || Array.isArray(body) || typeof body.error !== 'string') return undefined;
   const next = Array.isArray(body.next) && typeof body.next[0] === 'string' ? body.next[0] : undefined;
   const fix = typeof body.fix === 'string' ? body.fix : typeof body.hint === 'string' ? body.hint : next;
   return {

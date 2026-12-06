@@ -354,7 +354,7 @@ export function waitForStartingDaemon(options: WaitForStartingDaemonOptions): Pr
     const name = basename(options.markerPath);
     try {
       // The daemon creates this directory with its state; making it here only lets the watch start first.
-      mkdirSync(directory, { recursive: true });
+      mkdirSync(directory, { recursive: true, mode: 0o700 });
       watcher = (options.watch ?? watchDirectory)(directory, (filename) => {
         // The marker is replaced by rename from `<name>.tmp-...`, so the directory is
         // watched; some platforms name only the staging file in the event.

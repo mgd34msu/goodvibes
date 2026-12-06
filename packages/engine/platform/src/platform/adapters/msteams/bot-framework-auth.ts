@@ -13,6 +13,9 @@
  * key that is not in the cached set, which is how a rotation is picked up.
  */
 import { createPublicKey, verify as verifySignature, type JsonWebKey, type KeyObject } from 'node:crypto';
+import { cancelResponseBody, readBoundedResponseJson } from '../../utils/bounded-response.js';
+
+const MAX_BOT_FRAMEWORK_METADATA_BYTES = 1024 * 1024;
 
 const OPENID_METADATA_URL = 'https://login.botframework.com/v1/.well-known/openidconfiguration';
 export const BOT_FRAMEWORK_ISSUER = 'https://api.botframework.com';
@@ -35,7 +38,7 @@ interface KeyCache {
   inflight: Promise<ReadonlyMap<string, SigningKey>> | undefined;
 }
 
-const defaultFetch: BotFrameworkFetch = (url, init) => fetch(url, init);
+const defaultFetch: BotFrameworkFetch = (url, init) => fetch(url, { ...init, redirect: 'manual' });
 const caches = new WeakMap<BotFrameworkFetch, KeyCache>();
 
 export interface BotFrameworkClaims {
@@ -64,8 +67,11 @@ function decodeSegment(segment: string): Record<string, unknown> | null {
 
 async function fetchJson(fetcher: BotFrameworkFetch, url: string): Promise<Record<string, unknown>> {
   const response = await fetcher(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-  if (!response.ok) throw new Error(`${url} answered ${response.status}`);
-  const body: unknown = await response.json();
+  if (!response.ok) {
+    await cancelResponseBody(response);
+    throw new Error(`${url} answered ${response.status}`);
+  }
+  const body: unknown = await readBoundedResponseJson(response, MAX_BOT_FRAMEWORK_METADATA_BYTES, url);
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error(`${url} did not return a JSON object`);
   return body as Record<string, unknown>;
 }

@@ -163,7 +163,7 @@ export function DaemonUpdates() {
               control={<span className="settings-row__value">Loop stopped</span>}
             />
           )}
-          {check.data?.check && CHECK_OUTCOME[check.data.check] && (
+          {check.data?.check && Object.hasOwn(CHECK_OUTCOME, check.data.check) && (
             <p className="settings-block__description" role="status">{CHECK_OUTCOME[check.data.check]}</p>
           )}
           {check.isError && <ErrorState error={check.error} title="The check did not run" />}

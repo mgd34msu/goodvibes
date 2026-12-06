@@ -34,17 +34,46 @@ export function createTelemetryEventStream(input: CreateTelemetryStreamInput): R
   let unsub = (): void => {};
   const requestedCursor = input.request.headers.get('last-event-id')?.trim() || input.filter.cursor;
 
+  let closed = false;
+  let tornDown = false;
   let teardown = (): void => {};
 
   const stream = new ReadableStream<Uint8Array>({
     start: (controller) => {
-      let closed = false;
+      let heartbeat: ReturnType<typeof setInterval> | null = null;
       const stop = (error?: unknown): void => {
         if (closed) return;
         closed = true;
         teardown();
-        if (error !== undefined) controller.error(error);
-        else controller.close();
+        try {
+          if (error !== undefined) controller.error(error);
+          else controller.close();
+        } catch {
+          // Consumer may already have cancelled or closed the stream.
+        }
+      };
+      const abort = (): void => stop();
+      teardown = (): void => {
+        if (tornDown) return;
+        tornDown = true;
+        if (heartbeat !== null) {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+        unsub();
+        unsub = (): void => {};
+        input.request.signal.removeEventListener('abort', abort);
+        sseSubscribers.set(input.getSubscriberCount(), { stream_type: 'telemetry' });
+      };
+      const safeEnqueue = (chunk: Uint8Array): boolean => {
+        if (closed) return false;
+        try {
+          controller.enqueue(chunk);
+          return true;
+        } catch {
+          stop();
+          return false;
+        }
       };
       const checkAccess = (): boolean => {
         try {
@@ -67,22 +96,11 @@ export function createTelemetryEventStream(input: CreateTelemetryStreamInput): R
         for (const record of resume.records) {
           if (!checkAccess()) return;
           const projected = sanitizeRecord(record, input.view);
-          controller.enqueue(encoder.encode(`id: ${projected.id}\nevent: telemetry\ndata: ${JSON.stringify(projected)}\n\n`));
+          if (!safeEnqueue(encoder.encode(`id: ${projected.id}\nevent: telemetry\ndata: ${JSON.stringify(projected)}\n\n`))) {
+            return;
+          }
         }
       }
-      let heartbeat: ReturnType<typeof setInterval> | null = null;
-      const abort = (): void => stop();
-      teardown = (): void => {
-        if (closed) return;
-        closed = true;
-        if (heartbeat !== null) {
-          clearInterval(heartbeat);
-          heartbeat = null;
-        }
-        unsub();
-        input.request.signal.removeEventListener('abort', abort);
-        sseSubscribers.set(input.getSubscriberCount(), { stream_type: 'telemetry' });
-      };
       try {
         unsub = input.subscribe((record) => {
           if (closed || !checkAccess()) return;
@@ -93,7 +111,7 @@ export function createTelemetryEventStream(input: CreateTelemetryStreamInput): R
             return;
           }
           const projected = sanitizeRecord(record, input.view);
-          controller.enqueue(encoder.encode(`id: ${projected.id}\nevent: telemetry\ndata: ${JSON.stringify(projected)}\n\n`));
+          safeEnqueue(encoder.encode(`id: ${projected.id}\nevent: telemetry\ndata: ${JSON.stringify(projected)}\n\n`));
         });
         sseSubscribers.set(input.getSubscriberCount(), { stream_type: 'telemetry' });
         heartbeat = setInterval(() => {
@@ -104,7 +122,7 @@ export function createTelemetryEventStream(input: CreateTelemetryStreamInput): R
             stop();
             return;
           }
-          controller.enqueue(encoder.encode(': heartbeat\n\n'));
+          safeEnqueue(encoder.encode(': heartbeat\n\n'));
         }, 15_000);
         (heartbeat as unknown as { unref?: () => void }).unref?.();
         input.request.signal.addEventListener('abort', abort, { once: true });
@@ -113,7 +131,7 @@ export function createTelemetryEventStream(input: CreateTelemetryStreamInput): R
           stop();
           return;
         }
-        controller.enqueue(encoder.encode(`event: ready\ndata: ${JSON.stringify({
+        safeEnqueue(encoder.encode(`event: ready\ndata: ${JSON.stringify({
           version: 1,
           capabilities: input.getCapabilities(),
           view: input.view,
@@ -125,11 +143,13 @@ export function createTelemetryEventStream(input: CreateTelemetryStreamInput): R
           ...(resume?.truncated ? { truncated: true } : {}),
         })}\n\n`));
       } catch (error) {
+        closed = true;
         teardown();
         throw error;
       }
     },
     cancel: () => {
+      closed = true;
       teardown();
     },
   }, new CountQueuingStrategy({ highWaterMark: MAX_QUEUED_CHUNKS }));

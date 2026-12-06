@@ -10,6 +10,7 @@
 import { useEffect, useRef, useSyncExternalStore } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { client as platformClient } from '../../lib/goodvibes';
+import { isRouteAndLifetimeCurrent } from '../../lib/client-lifetime';
 import { useToast } from '../../lib/toast';
 import { queryKeys } from '../../lib/queries';
 import { subscribeEvents } from '../../lib/event-stream';
@@ -77,6 +78,15 @@ export function OwnerApprovalNotices(): null {
     }
   }, [changes, toast, dismiss, queryClient]);
 
+  // Clean up any persistent pending-approval toasts if this host unmounts (e.g., sign-out).
+  useEffect(() => {
+    const shown = pendingToasts.current;
+    return () => {
+      for (const toastId of shown.values()) dismiss(toastId);
+      shown.clear();
+    };
+  }, [dismiss]);
+
   // Follow each pending approval until it settles; nothing is subscribed or read while none waits.
   const pendingIds = changes.filter((change) => change.outcome === 'pending').map((change) => change.approvalId).join(',');
   useEffect(() => {
@@ -85,14 +95,14 @@ export function OwnerApprovalNotices(): null {
     const waiting = new Set(pendingIds.split(','));
     const read = async (approvalId: string): Promise<void> => {
       const change = ownerApprovalChanges().find((entry) => entry.approvalId === approvalId && entry.outcome === 'pending');
-      if (!change) return;
+      if (!change || !isRouteAndLifetimeCurrent(change.lifetime, change.route)) return;
       try {
         const snapshot = await platformClient.operator.invoke('approvals.list', { approvalId });
-        if (stopped) return;
+        if (stopped || !isRouteAndLifetimeCurrent(change.lifetime, change.route)) return;
         const record = snapshot.approvals.find((entry) => entry.id === approvalId);
-        // Settled only under the lifetime that raised the change (settleOwnerApproval checks it after
-        // this await): there, an id the daemon no longer holds was cancelled with it.
-        settleOwnerApproval(approvalId, record ? outcomeOfApprovalStatus(record.status) : 'cancelled', change.lifetime);
+        // Settled only under the lifetime and route that raised the change: there,
+        // an id the daemon no longer holds was cancelled with it.
+        settleOwnerApproval(approvalId, record ? outcomeOfApprovalStatus(record.status) : 'cancelled', change.lifetime, change.route);
       } catch {
         // A failed read is tried again on the next frame naming it, or when the stream is ready again.
       }

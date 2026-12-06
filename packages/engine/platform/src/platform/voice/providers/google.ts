@@ -1,3 +1,6 @@
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../../utils/bounded-response.js';
+import { isLoopbackHost } from '@goodvibes/engine/transport-http/paths';
+import { encodeSafeMultiSegmentPath, encodeSafePathSegment } from '../../utils/path-segment.js';
 import type { VoiceProvider } from '../types.js';
 import {
   asRecord,
@@ -106,13 +109,36 @@ async function uploadGoogleFile(
   if (!startResponse.ok) {
     throw await voiceHttpError('Google', 'file upload start', startResponse);
   }
-  const uploadUrl = trimToUndefined(startResponse.headers.get('x-goog-upload-url'));
+  let uploadUrl: string | undefined;
+  try {
+    uploadUrl = trimToUndefined(startResponse.headers.get('x-goog-upload-url'));
+  } finally {
+    await cancelResponseBody(startResponse);
+  }
   if (!uploadUrl) {
     throw new Error('Google file upload start response missing upload URL');
   }
-  const uploadResponse = await voiceFetch(uploadUrl, {
+  let parsedBase: URL;
+  let parsedUpload: URL;
+  try {
+    parsedBase = new URL(uploadBaseUrl);
+    parsedUpload = new URL(uploadUrl);
+  } catch {
+    throw new Error('Google file upload start response returned an invalid upload URL');
+  }
+  const allowHttpLoopback = parsedBase.protocol === 'http:' && isLoopbackHost(parsedBase.hostname);
+  if (
+    parsedUpload.origin !== parsedBase.origin
+    || parsedUpload.username !== ''
+    || parsedUpload.password !== ''
+    || (parsedUpload.protocol !== 'https:' && !(allowHttpLoopback && parsedUpload.protocol === 'http:'))
+  ) {
+    throw new Error('Google file upload URL origin or protocol does not match the configured Google API endpoint');
+  }
+  const uploadResponse = await voiceFetch(parsedUpload.href, {
     ...signalInit(signal),
     method: 'POST',
+    redirect: 'manual',
     headers: {
       'Content-Length': String(buffer.byteLength),
       'x-goog-api-key': apiKey,
@@ -121,20 +147,26 @@ async function uploadGoogleFile(
     },
     body: Buffer.from(buffer),
   });
+  if (uploadResponse.status >= 300 && uploadResponse.status < 400) {
+    await uploadResponse.body?.cancel().catch(() => undefined);
+    throw new Error(`Google file upload finalize refused redirect (HTTP ${uploadResponse.status})`);
+  }
   if (!uploadResponse.ok) {
     throw await voiceHttpError('Google', 'file upload finalize', uploadResponse);
   }
-  return parseGoogleFileRecord(await uploadResponse.json() as GoogleFileUploadResponse);
+  return parseGoogleFileRecord(await readBoundedResponseJson<GoogleFileUploadResponse>(uploadResponse, DEFAULT_MAX_RESPONSE_BYTES, 'Google file upload'));
 }
 
 async function deleteGoogleFile(baseUrl: string, apiKey: string, name: string): Promise<void> {
   try {
-    await voiceFetch(`${baseUrl}/${name}`, {
+    const safeName = encodeSafeMultiSegmentPath(name, 'Google file name');
+    const response = await voiceFetch(`${baseUrl}/${safeName}`, {
       method: 'DELETE',
       headers: {
         'x-goog-api-key': apiKey,
       },
     });
+    await cancelResponseBody(response);
   } catch {
     // Cleanup failure does not block the caller.
   }
@@ -186,7 +218,8 @@ export function createGoogleProvider(): VoiceProvider {
             request.signal,
           );
         }
-        const response = await voiceFetch(`${baseUrl}/models/${encodeURIComponent(model)}:generateContent`, {
+        const safeModel = encodeSafePathSegment(model, 'Google transcription model');
+        const response = await voiceFetch(`${baseUrl}/models/${safeModel}:generateContent`, {
           ...signalInit(request.signal),
           method: 'POST',
           headers: {
@@ -221,7 +254,7 @@ export function createGoogleProvider(): VoiceProvider {
         if (!response.ok) {
           throw await voiceHttpError('Google', 'transcription', response);
         }
-        const payload = await response.json() as GoogleGenerateContentResponse;
+        const payload = await readBoundedResponseJson<GoogleGenerateContentResponse>(response, DEFAULT_MAX_RESPONSE_BYTES, 'Google transcription');
         return {
           providerId: 'google',
           text: parseGoogleTranscript(payload),

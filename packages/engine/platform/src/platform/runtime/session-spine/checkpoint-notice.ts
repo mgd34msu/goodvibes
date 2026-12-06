@@ -14,13 +14,14 @@
  * means a client reads the list on its next change).
  */
 import { onListChanged, type ListChange } from '../list-changes.js';
+import { cancelResponseBody } from '../../utils/bounded-response.js';
 import type { SessionSpineClient } from './client.js';
 import type { SessionSpineRestConnection } from './rest-transport.js';
 
+const CHECKPOINT_NOTICE_TIMEOUT_MS = 10_000;
+
 /**
  * POST `sessions.checkpoints.changed` through the generic method-invoke route; never throws.
- * No limit: nothing waits on it (the forwarder does not await it), so a slow daemon is never a
- * reason to abandon it.
  */
 export async function postSessionCheckpointNotice(
   connection: SessionSpineRestConnection,
@@ -31,10 +32,12 @@ export async function postSessionCheckpointNotice(
   try {
     const response = await fetch(`${connection.baseUrl}/api/control-plane/methods/sessions.checkpoints.changed/invoke`, {
       method: 'POST',
+      redirect: 'manual',
+      signal: AbortSignal.timeout(CHECKPOINT_NOTICE_TIMEOUT_MS),
       headers: { authorization: `Bearer ${connection.token}`, 'content-type': 'application/json' },
       body: JSON.stringify({ body: { sessionId, change: change.change, ...(change.id ? { checkpointId: change.id } : {}) } }),
     });
-    await response.arrayBuffer().catch(() => undefined);
+    await cancelResponseBody(response);
     return response.ok;
   } catch {
     return false;

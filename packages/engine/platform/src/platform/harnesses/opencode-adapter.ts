@@ -21,9 +21,12 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:net';
 import { spawnContained, type ContainedProcess } from '../runtime/sandbox/contained-spawn.js';
 import { summarizeError } from '../utils/error-display.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson, readBoundedResponseText } from '../utils/bounded-response.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 import { drainStderrTail } from '../utils/stderr-tail.js';
 import { VERSION } from '../version.js';
 import { AcpBridgeHarnessSession, type AcpBridgeAdapterDeps } from './acp-bridge-adapter.js';
+import { formatHarnessCommandValue } from './approval-router.js';
 import {
   buildConciseHarnessAppendPrompt,
   isRateLimitOrQuotaError,
@@ -90,16 +93,26 @@ const DEFAULT_READY_POLL_INTERVAL_MS = 40;
 const DEFAULT_STOP_GRACE_MS = 2_000;
 const DEFAULT_STOP_ABORT_TIMEOUT_MS = 1_500;
 const PROGRESS_TAIL_CHARS = 400;
+const OUTPUT_CAP_CHARS = 64_000;
+const OUTPUT_TRUNCATION_MARKER = `\n[output truncated at ${OUTPUT_CAP_CHARS} characters]`;
+const MAX_PART_TEXT_ENTRIES = 128;
 const MAX_SSE_BUFFER_CHARS = 4 * 1024 * 1024;
 const MAX_SSE_FRAME_CHARS = 4 * 1024 * 1024;
 const MAX_HANDLED_PERMISSIONS = 2_048;
 const MAX_SSE_RECONNECT_ATTEMPTS = 3;
+
+function capTurnOutput(text: string): string {
+  return text.length > OUTPUT_CAP_CHARS
+    ? `${text.slice(0, OUTPUT_CAP_CHARS)}${OUTPUT_TRUNCATION_MARKER}`
+    : text;
+}
 
 interface ActiveTurnTracker {
   readonly turnId: string;
   readonly turnAbort: AbortController;
   readonly cleanupTurnAbort: () => void;
   output: string;
+  outputTruncated: boolean;
   sawExplicitDelta: boolean;
   readonly partTextById: Map<string, string>;
   readonly seenToolCalls: Set<string>;
@@ -190,18 +203,37 @@ function describeOpenCodePermission(
   const metadata = asRecord(payload['metadata']) ?? {};
   const toolName = asString(payload['tool']) ?? typeField ?? 'opencode_action';
   const kind = inferApprovalKind(toolName, typeField);
-  const pattern = Array.isArray(payload['patterns'])
-    ? (payload['patterns'] as unknown[]).filter((v): v is string => typeof v === 'string').join(', ')
+  const rawPatterns = Array.isArray(payload['patterns'])
+    ? (payload['patterns'] as unknown[]).filter((v): v is string => typeof v === 'string')
+    : undefined;
+  const pattern = rawPatterns !== undefined
+    ? rawPatterns.join(', ')
     : asString(payload['pattern']);
+  const rawCommandCandidate = metadata['command'] !== undefined && metadata['command'] !== null
+    ? metadata['command']
+    : payload['command'];
+  const rawCommandUnverifiable = rawCommandCandidate !== undefined
+    && rawCommandCandidate !== null
+    && formatHarnessCommandValue(rawCommandCandidate) === undefined
+    && !(typeof rawCommandCandidate === 'string' && rawCommandCandidate.trim().length === 0)
+    && !(Array.isArray(rawCommandCandidate) && rawCommandCandidate.every((entry) => typeof entry === 'string'));
+  const formattedCommand = kind === 'command'
+    ? formatHarnessCommandValue(metadata['command'])
+      ?? formatHarnessCommandValue(metadata['cmd'])
+      ?? formatHarnessCommandValue(metadata['argv'])
+      ?? formatHarnessCommandValue(payload['command'])
+      ?? formatHarnessCommandValue(payload['cmd'])
+      ?? formatHarnessCommandValue(payload['argv'])
+    : undefined;
   const summary = title
+    ?? (formattedCommand ? `OpenCode ${toolName}: ${formattedCommand}` : undefined)
     ?? (pattern ? `OpenCode ${toolName}: ${pattern}` : `OpenCode requested ${toolName}`);
-  const commandText = kind === 'command'
-    ? asString(metadata['command'])
-      ?? asString(metadata['cmd'])
-      ?? asString(payload['command'])
-      ?? asString(payload['cmd'])
-      ?? pattern
-      ?? summary
+  const hasCommandsList = (metadata['commands'] !== undefined && metadata['commands'] !== null)
+    || (payload['commands'] !== undefined && payload['commands'] !== null);
+  const preserveArrayCommandForArgs = Array.isArray(rawCommandCandidate)
+    && (metadata['args'] !== undefined || payload['args'] !== undefined);
+  const commandText = kind === 'command' && !rawCommandUnverifiable && !preserveArrayCommandForArgs
+    ? formattedCommand ?? (hasCommandsList ? undefined : pattern ?? summary)
     : undefined;
   return {
     permissionId,
@@ -214,7 +246,16 @@ function describeOpenCodePermission(
       summary,
       input: {
         ...metadata,
+        ...(payload['command'] !== undefined && (metadata['command'] === undefined || metadata['command'] === null) ? { command: payload['command'] } : {}),
+        ...(payload['cmd'] !== undefined && (metadata['cmd'] === undefined || metadata['cmd'] === null) ? { cmd: payload['cmd'] } : {}),
+        ...(payload['argv'] !== undefined && (metadata['argv'] === undefined || metadata['argv'] === null) ? { argv: payload['argv'] } : {}),
+        ...(payload['commands'] !== undefined && (metadata['commands'] === undefined || metadata['commands'] === null) ? { commands: payload['commands'] } : {}),
+        ...(payload['args'] !== undefined && (metadata['args'] === undefined || metadata['args'] === null) ? { args: payload['args'] } : {}),
+        ...(payload['cwd'] !== undefined && (metadata['cwd'] === undefined || metadata['cwd'] === null || metadata['cwd'] === '') ? { cwd: payload['cwd'] } : {}),
+        ...(payload['working_dir'] !== undefined && (metadata['working_dir'] === undefined || metadata['working_dir'] === null || metadata['working_dir'] === '') ? { working_dir: payload['working_dir'] } : {}),
+        ...(payload['env'] !== undefined && (metadata['env'] === undefined || metadata['env'] === null) ? { env: payload['env'] } : {}),
         ...(pattern ? { pattern } : {}),
+        ...(rawPatterns !== undefined ? { patterns: rawPatterns } : {}),
         ...(typeField ? { permissionType: typeField } : {}),
         ...(commandText !== undefined ? { command: commandText } : {}),
       },
@@ -290,6 +331,7 @@ async function stopOpenCodeChild(child: OpenCodeChildProcess, graceMs: number): 
     child.exited.then(() => true, () => true),
     new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => resolve(false), graceMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
       void child.exited.then(() => clearTimeout(timer), () => clearTimeout(timer));
     }),
   ]);
@@ -315,7 +357,8 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
   private progressAt: number | undefined;
   private turnCount = 0;
   private remoteSessionId: string | undefined;
-  private pendingApproval: HostedHarnessApprovalRequest | undefined;
+  private readonly pendingApprovals = new Map<string, HostedHarnessApprovalRequest>();
+  private approvalSeq = 0;
   private error: { readonly stage: HostedHarnessErrorStage; readonly message: string } | undefined;
 
   private child: OpenCodeChildProcess | null = null;
@@ -525,20 +568,24 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
         assertChildAlive('before becoming ready');
         try {
           const res = await this.request('GET', '/global/health', undefined, readyController.signal);
+          await cancelResponseBody(res);
           if (res.ok) {
             ready = true;
             break;
           }
+          let effectiveStatus = res.status;
           if (res.status === 404) {
             // Older opencode serve builds expose /session without /global/health.
             const fallbackRes = await this.request('GET', '/session', undefined, readyController.signal);
+            await cancelResponseBody(fallbackRes);
             if (fallbackRes.ok) {
               ready = true;
               break;
             }
+            effectiveStatus = fallbackRes.status;
           }
-          if (res.status === 401 || res.status === 403) {
-            throw new Error(`opencode serve rejected Basic authentication (HTTP ${res.status})`);
+          if (effectiveStatus === 401 || effectiveStatus === 403) {
+            throw new Error(`opencode serve rejected Basic authentication (HTTP ${effectiveStatus})`);
           }
         } catch (probeError) {
           if (probeError instanceof Error && probeError.message.includes('rejected Basic authentication')) {
@@ -564,12 +611,23 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
       { title: this.options.title ?? `GoodVibes: ${this.options.cwd}` },
       this.lifetime.signal,
     );
-    assertChildAlive('during session creation');
+    try {
+      assertChildAlive('during session creation');
+    } catch (error) {
+      await cancelResponseBody(createRes);
+      throw error;
+    }
     if (!createRes.ok) {
-      const body = await createRes.text().catch(() => '');
+      const body = await readBoundedResponseText(createRes, 64 * 1024, 'OpenCode session create error').catch(async () => {
+        await cancelResponseBody(createRes);
+        return '';
+      });
       throw new Error(`opencode serve POST /session failed (HTTP ${createRes.status}): ${body || createRes.statusText}`);
     }
-    const createdJson = await createRes.json().catch(() => null) as unknown;
+    const createdJson = await readBoundedResponseJson(createRes, DEFAULT_MAX_RESPONSE_BYTES, 'OpenCode session create').catch(async () => {
+      await cancelResponseBody(createRes);
+      return null;
+    }) as unknown;
     assertChildAlive('during session creation');
     const createdRec = asRecord(createdJson);
     const remoteId = asString(createdRec?.['id']) ?? asString(asRecord(createdRec?.['data'])?.['id']);
@@ -752,6 +810,7 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
     }
 
     if (!initialRes.ok || !initialRes.body) {
+      await cancelResponseBody(initialRes);
       this.lifetime.signal.removeEventListener('abort', onLifetimeAbort);
       this.sseAbort = null;
       throw new Error(`opencode serve GET /event failed (HTTP ${initialRes.status})`);
@@ -804,6 +863,7 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
                 reconnected = true;
                 break;
               }
+              await cancelResponseBody(res);
               lastReconnectError = `HTTP ${res.status}`;
             } catch (error) {
               lastReconnectError = summarizeError(error);
@@ -869,20 +929,33 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
         if (text && this.activeTurn && !this.activeTurn.sawExplicitDelta) {
           const partId = asString(part['id']) ?? '__default__';
           const prev = this.activeTurn.partTextById.get(partId) ?? '';
-          if (text === prev) {
+          const boundedText = text.length > OUTPUT_CAP_CHARS ? text.slice(0, OUTPUT_CAP_CHARS) : text;
+          const setBoundedPart = (value: string): void => {
+            if (!this.activeTurn) return;
+            if (!this.activeTurn.partTextById.has(partId) && this.activeTurn.partTextById.size >= MAX_PART_TEXT_ENTRIES) {
+              const oldest = this.activeTurn.partTextById.keys().next().value;
+              if (oldest !== undefined) this.activeTurn.partTextById.delete(oldest);
+            }
+            this.activeTurn.partTextById.set(partId, value);
+          };
+          if (boundedText === prev) {
+            if (text.length > OUTPUT_CAP_CHARS) this.activeTurn.outputTruncated = true;
             return;
           }
-          if (text.startsWith(prev)) {
-            const suffix = text.slice(prev.length);
-            this.activeTurn.partTextById.set(partId, text);
+          if (boundedText.startsWith(prev)) {
+            const suffix = boundedText.slice(prev.length);
+            setBoundedPart(boundedText);
             if (suffix) {
               this.recordDelta(suffix, false);
             }
           } else {
-            this.activeTurn.partTextById.set(partId, text);
+            setBoundedPart(boundedText);
             if (prev.length === 0) {
-              this.recordDelta(text, false);
+              this.recordDelta(boundedText, false);
             }
+          }
+          if (text.length > OUTPUT_CAP_CHARS) {
+            this.activeTurn.outputTruncated = true;
           }
         }
         return;
@@ -939,7 +1012,17 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
   private recordDelta(text: string, explicitDelta: boolean): void {
     if (!text) return;
     if (this.activeTurn) {
-      this.activeTurn.output += text;
+      if (!this.activeTurn.outputTruncated) {
+        const room = OUTPUT_CAP_CHARS - this.activeTurn.output.length;
+        if (room <= 0) {
+          this.activeTurn.outputTruncated = true;
+        } else if (text.length <= room) {
+          this.activeTurn.output += text;
+        } else {
+          this.activeTurn.output += text.slice(0, room);
+          this.activeTurn.outputTruncated = true;
+        }
+      }
       if (explicitDelta) {
         this.activeTurn.sawExplicitDelta = true;
       }
@@ -968,9 +1051,11 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
     }
     this.handledPermissions.add(permissionId);
 
-    const prevState = this.state;
-    this.state = 'awaiting-approval';
-    this.pendingApproval = request;
+    const approvalKey = `${request.requestId}:${++this.approvalSeq}`;
+    this.pendingApprovals.set(approvalKey, request);
+    if (this.isLive()) {
+      this.state = 'awaiting-approval';
+    }
     this.emit({
       type: 'approval.requested',
       sessionId: this.id,
@@ -985,13 +1070,11 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
       decision = await this.approvalHandler(request, approvalSignal);
     } catch (error) {
       decision = { approved: false, reason: summarizeError(error) };
-    }
-
-    if (this.pendingApproval?.requestId === request.requestId) {
-      this.pendingApproval = undefined;
-    }
-    if (this.state === 'awaiting-approval') {
-      this.state = prevState === 'starting' ? 'running' : prevState;
+    } finally {
+      this.pendingApprovals.delete(approvalKey);
+      if (this.pendingApprovals.size === 0 && this.state === 'awaiting-approval') {
+        this.state = this.activeTurn ? 'running' : 'idle';
+      }
     }
 
     this.emit({
@@ -1005,12 +1088,23 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
 
     if (this.lifetime.signal.aborted) return;
     const reply = mapOpenCodeDecision(decision);
-    await this.request(
-      'POST',
-      `/session/${encodeURIComponent(this.remoteSessionId)}/permissions/${encodeURIComponent(permissionId)}`,
-      { response: reply },
-      this.lifetime.signal,
-    ).catch(() => {});
+    let permissionPath: string;
+    try {
+      permissionPath = `/session/${encodeSafePathSegment(this.remoteSessionId, 'session ID')}/permissions/${encodeSafePathSegment(permissionId, 'permission ID')}`;
+    } catch {
+      return;
+    }
+    try {
+      const res = await this.request(
+        'POST',
+        permissionPath,
+        { response: reply },
+        this.lifetime.signal,
+      );
+      await cancelResponseBody(res);
+    } catch {
+      // Best-effort permission reply.
+    }
   }
 
   snapshot(): HostedHarnessSessionSnapshot {
@@ -1021,6 +1115,7 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
         id: this.id,
       };
     }
+    const pendingApproval = this.pendingApprovals.values().next().value;
     const title = this.options.title ?? `${this.harness.title}: ${this.options.cwd}`;
     return {
       id: this.id,
@@ -1039,7 +1134,7 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
       maxTurns: this.maxTurns,
       ...(this.options.model !== undefined ? { model: this.options.model } : {}),
       ...(this.remoteSessionId !== undefined ? { threadId: this.remoteSessionId } : {}),
-      ...(this.pendingApproval !== undefined ? { pendingApproval: this.pendingApproval } : {}),
+      ...(pendingApproval !== undefined ? { pendingApproval } : {}),
       ...(this.error !== undefined ? { error: this.error } : {}),
     };
   }
@@ -1096,7 +1191,7 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
     this.state = 'failed';
     this.completedAt = this.now();
     this.error = { stage, message };
-    this.pendingApproval = undefined;
+    this.pendingApprovals.clear();
     this.clearActiveTurn(true);
     this.lifetime.abort();
     void this.stopOwnedChild();
@@ -1146,6 +1241,7 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
       turnAbort,
       cleanupTurnAbort,
       output: '',
+      outputTruncated: false,
       sawExplicitDelta: false,
       partTextById: new Map(),
       seenToolCalls: new Set(),
@@ -1171,19 +1267,19 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
     try {
       const res = await this.request(
         'POST',
-        `/session/${encodeURIComponent(this.remoteSessionId)}/message`,
+        `/session/${encodeSafePathSegment(this.remoteSessionId, 'session ID')}/message`,
         {
           parts: [{ type: 'text', text: trimmed }],
           ...(this.options.model !== undefined ? { model: this.options.model } : {}),
           ...(appendSystem ? { system: appendSystem } : {}),
         },
-        this.lifetime.signal,
+        turnAbort.signal,
       );
 
       if (res.status === 429) {
         const retryAfterRaw = res.headers.get('retry-after');
         const retryAfterSec = retryAfterRaw ? Number.parseFloat(retryAfterRaw) : Number.NaN;
-        const detail = await res.text().catch(() => '') || 'HTTP 429 Too Many Requests';
+        const detail = await readBoundedResponseText(res, 64 * 1024, 'OpenCode rate limit').catch(() => '') || 'HTTP 429 Too Many Requests';
         rateLimitedEmitted = true;
         this.emit({
           type: 'rate.limited',
@@ -1197,7 +1293,7 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
       }
 
       if (!res.ok) {
-        const detail = await res.text().catch(() => '') || res.statusText;
+        const detail = await readBoundedResponseText(res, 64 * 1024, 'OpenCode error').catch(() => '') || res.statusText;
         if (isRateLimitOrQuotaError(detail)) {
           rateLimitedEmitted = true;
           this.emit({
@@ -1211,7 +1307,7 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
         throw new Error(`OpenCode prompt failed (HTTP ${res.status}): ${detail}`);
       }
 
-      const payload = await res.json().catch(() => null) as unknown;
+      const payload = await readBoundedResponseJson(res, DEFAULT_MAX_RESPONSE_BYTES, 'OpenCode response').catch(() => null) as unknown;
       const rec = asRecord(payload);
       const info = asRecord(rec?.['info']);
       const tokens = asRecord(info?.['tokens']);
@@ -1243,13 +1339,19 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
       if (responseText && this.activeTurn) {
         if (streamedOutput.length === 0) {
           this.recordDelta(responseText, false);
-        } else if (responseText.startsWith(streamedOutput) && responseText.length > streamedOutput.length) {
+        } else if (!this.activeTurn.outputTruncated && responseText.startsWith(streamedOutput) && responseText.length > streamedOutput.length) {
           this.recordDelta(responseText.slice(streamedOutput.length), false);
         }
       }
 
       const currentOutput = this.activeTurn?.output ?? '';
-      const output = responseText.length > currentOutput.length ? responseText : (currentOutput || responseText);
+      const truncated = this.activeTurn?.outputTruncated ?? false;
+      const rawOutput = truncated
+        ? currentOutput
+        : (responseText.length > currentOutput.length ? responseText : (currentOutput || responseText));
+      const output = truncated
+        ? `${rawOutput.slice(0, OUTPUT_CAP_CHARS)}${OUTPUT_TRUNCATION_MARKER}`
+        : capTurnOutput(rawOutput);
       const stopReason = asString(info?.['finish']) ?? 'end_turn';
       this.clearActiveTurn(false);
       if (this.isLive()) this.state = 'idle';
@@ -1313,10 +1415,11 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
     try {
       const res = await this.request(
         'POST',
-        `/session/${encodeURIComponent(this.remoteSessionId)}/abort`,
+        `/session/${encodeSafePathSegment(this.remoteSessionId, 'session ID')}/abort`,
         {},
         AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(timeoutMs)]),
       );
+      await cancelResponseBody(res);
       return res.ok;
     } catch {
       return false;
@@ -1356,7 +1459,7 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
     if (this.acpFallback) {
       this.state = 'stopped';
       this.completedAt = this.now();
-      this.pendingApproval = undefined;
+      this.pendingApprovals.clear();
       this.lifetime.abort();
       try {
         await this.acpFallback.stop();
@@ -1370,8 +1473,7 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
     const remoteSessionId = this.remoteSessionId;
     this.state = 'stopped';
     this.completedAt = this.now();
-    this.pendingApproval = undefined;
-    this.clearActiveTurn(true);
+    this.pendingApprovals.clear();
 
     if (hadActiveTurn && remoteSessionId && this.baseUrl && this.authHeader) {
       const abortTimeoutMs = Math.max(
@@ -1379,17 +1481,19 @@ export class OpenCodeHarnessSession implements HostedHarnessSession {
         Math.min(this.deps.stopGraceMs ?? DEFAULT_STOP_ABORT_TIMEOUT_MS, DEFAULT_STOP_ABORT_TIMEOUT_MS),
       );
       try {
-        await this.request(
+        const res = await this.request(
           'POST',
-          `/session/${encodeURIComponent(remoteSessionId)}/abort`,
+          `/session/${encodeSafePathSegment(remoteSessionId, 'session ID')}/abort`,
           {},
           AbortSignal.timeout(abortTimeoutMs),
         );
+        await cancelResponseBody(res);
       } catch {
         // Best-effort abort before tearing down the managed server.
       }
     }
 
+    this.clearActiveTurn(true);
     this.lifetime.abort();
     await this.cleanupServeResources();
     this.emit({

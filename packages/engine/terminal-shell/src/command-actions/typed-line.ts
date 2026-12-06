@@ -371,7 +371,8 @@ export function actionButton(action: ActionShape): string {
   const rest = words.slice(index + 1);
   const next = rest[0];
   if (next === undefined) return out.join(' ');
-  const pronoun = PRONOUN[next.toLowerCase()];
+  const loweredNext = next.toLowerCase();
+  const pronoun = Object.hasOwn(PRONOUN, loweredNext) ? PRONOUN[loweredNext] : undefined;
   if (pronoun) return [...out, rest.length === 2 && PARTICLE.test(rest[1]!) && rest[1]!.toLowerCase() !== 'again' ? rest[1]! : pronoun].join(' ');
   // A particle right after the verb, unless it starts a place ("Continue in a copy").
   const verb = out[out.length - 1]!;

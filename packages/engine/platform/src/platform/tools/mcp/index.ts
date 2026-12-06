@@ -1,6 +1,7 @@
 import type { Tool, ToolExecuteOptions, ToolResult } from '../../types/tools.js';
 import type { McpDecisionRecord } from '../../runtime/mcp/types.js';
 import type { McpRegistry } from '../../mcp/registry.js';
+import { parseQualifiedMcpToolName } from '../../mcp/registry-types.js';
 import { MCP_TOOL_SCHEMA, type McpToolInput } from './schema.js';
 import { currentTurnActor } from '../../security/turn-boundary.js';
 
@@ -109,8 +110,8 @@ async function callServerTool(mcpRegistry: McpRegistry, input: McpToolInput, opt
  * whose own words already say what happened.
  */
 function refusalOwnerLine(qualifiedName: string, reason: string): { readonly ownerLine?: string } {
-  const [, server = '', tool = ''] = qualifiedName.split(':');
-  const what = tool && server ? `${tool} on the tool server ${server}` : qualifiedName;
+  const parsed = parseQualifiedMcpToolName(qualifiedName);
+  const what = parsed ? `${parsed.toolName} on the tool server ${parsed.serverName}` : qualifiedName;
   if (/' was not allowed:/.test(reason)) return { ownerLine: `${what} was not run: you did not allow this call outside the limits that server has.` };
   if (/' denied:/.test(reason)) {
     if (/Nobody can be asked from here/.test(reason)) return { ownerLine: `${what} was not run: the call is outside the limits that server has, and nobody could be asked here.` };
@@ -130,8 +131,32 @@ export function createMcpTool(mcpRegistry: McpRegistry, connect?: () => Promise<
   return {
     ...execute,
     async execute(args: Record<string, unknown>, options?: ToolExecuteOptions) {
-      // `connectAll` reports a server that did not start on that server (its phase and last error), never by throwing.
-      if (connect) await (started ??= connect().catch(() => undefined));
+      if (connect) {
+        const signal = options?.signal;
+        if (signal?.aborted) {
+          return { success: false, error: 'MCP call was cancelled before connecting to servers.' };
+        }
+        // `connectAll` reports a server that did not start on that server (its phase and last error), never by throwing.
+        const pending = (started ??= connect().catch(() => undefined));
+        if (signal) {
+          let onAbort: (() => void) | undefined;
+          const aborted = new Promise<boolean>((resolve) => {
+            if (signal.aborted) { resolve(true); return; }
+            onAbort = () => resolve(true);
+            signal.addEventListener('abort', onAbort, { once: true });
+          });
+          try {
+            const wasAborted = await Promise.race([pending.then(() => false), aborted]);
+            if (wasAborted || signal.aborted) {
+              return { success: false, error: 'MCP call was cancelled while waiting for servers to connect.' };
+            }
+          } finally {
+            if (onAbort) signal.removeEventListener('abort', onAbort);
+          }
+        } else {
+          await pending;
+        }
+      }
       return execute.execute(args, options);
     },
   };

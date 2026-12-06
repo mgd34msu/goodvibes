@@ -76,8 +76,14 @@ export async function handleWorkspacesCommand(runtime: CliCommandRuntime): Promi
 
   const store = createWorkspaceRegistrationStore(shellPaths);
   // Options are read only from what was typed before `--`; words after it are paths, never flags.
-  const [sub = 'list', ...rawRest] = optionArgsOf(runtime.cli);
-  const values = [...commandValues(rawRest), ...(runtime.cli.literalArgs ?? [])];
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  const preLiteralPositionals = commandValues(optionArgs);
+  if (preLiteralPositionals.length === 0 && literalArgs.length > 0) {
+    return usage(runtime, 'Expected a workspaces subcommand before --.');
+  }
+  const [sub = 'list', ...restBeforeLiteral] = preLiteralPositionals;
+  const values = [...restBeforeLiteral, ...literalArgs];
 
   if (sub === 'list' || sub === 'ls') {
     const snapshot = await store.snapshot();
@@ -106,10 +112,10 @@ export async function handleWorkspacesCommand(runtime: CliCommandRuntime): Promi
   if (sub === 'register' || sub === 'add') {
     // Relative paths are relative to the command's working directory (--cd), not the process cwd.
     const target = resolve(runtime.workingDirectory, values[0] ?? '.');
-    if (!hasYes(rawRest)) {
+    if (!hasYes(optionArgs)) {
       return usage(runtime, `Refusing to register workspace ${normalizeWorkspaceRoot(target)} for automatic checkpoints without --yes.`);
     }
-    const label = flagValue(rawRest, ['--label']) ?? undefined;
+    const label = flagValue(optionArgs, ['--label']) ?? undefined;
     try {
       // Explicit registration: registers AND stamps checkpoint-eligibility, so
       // this workspace becomes an owner-opted checkpoint boundary (a plain
@@ -127,14 +133,14 @@ export async function handleWorkspacesCommand(runtime: CliCommandRuntime): Promi
 
   if (sub === 'unregister' || sub === 'remove' || sub === 'rm') {
     const target = resolve(runtime.workingDirectory, values[0] ?? '.');
-    if (!hasYes(rawRest)) {
+    if (!hasYes(optionArgs)) {
       return usage(runtime, `Refusing to unregister workspace ${normalizeWorkspaceRoot(target)} without --yes.`);
     }
     const result = await store.remove(target);
     const text = result.removed
       ? `Workspace unregistered: ${normalizeWorkspaceRoot(target)}\n  automatic checkpoints are now off for this workspace`
       : `Workspace was not registered: ${normalizeWorkspaceRoot(target)}`;
-    return { output: jsonOrText(runtime, { ok: true, ...result }, text), exitCode: result.removed ? 0 : 1 };
+    return { output: jsonOrText(runtime, { ok: result.removed, ...result }, text), exitCode: result.removed ? 0 : 1 };
   }
 
   return usage(runtime, `Unknown workspaces subcommand: ${sub}`);

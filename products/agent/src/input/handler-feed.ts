@@ -7,6 +7,7 @@ import {
   capturePromptKeyState,
   captureMouseFeedState,
   captureShortcutFeedState,
+  refreshCommandAutocomplete,
 } from '@goodvibes/engine/terminal-shell/input-feed-adapters';
 import { createFeedInputTokens } from '@goodvibes/engine/terminal-shell/input-feed-pipeline';
 import type { InputToken } from '@goodvibes/engine/platform/platform/core';
@@ -32,6 +33,7 @@ import { handleIndicatorFocusToken, handleMouseToken, handlePromptKeyToken, hand
 import type { WrappedPromptInfo } from './handler-prompt-buffer.ts';
 import { handleWorkTreeToken } from './handler-work-tree-route.ts';
 
+import { expandTextPastes } from './handler-content-actions.ts';
 import { handleModalTokenRoutes } from './handler-modal-token-routes.ts';
 import { handleCommandModeToken } from './handler-command-route.ts';
 import { handleGlobalShortcutToken, runShortcutAction } from './handler-shortcuts.ts';
@@ -220,6 +222,7 @@ export const feedInputTokens = createFeedInputTokens<InputFeedContext>({
   ),
   mouse: (context, token, environment) => handleMouseToken({
     ...captureMouseFeedState(context, environment),
+    openSessionView: (target) => context.commandContext?.openSessionView?.(target) ?? false,
     footerTargetAt: context.footerTargetAt,
     openFooterTarget: context.openFooterTarget,
   }, token),
@@ -230,15 +233,17 @@ export const feedInputTokens = createFeedInputTokens<InputFeedContext>({
   },
   command: createCommandModeFeedRoute<InputFeedContext>(handleCommandModeToken),
   beforeComposer: (context, token, { now }) => guardCommandPaste(context, token, now),
+  afterShortcut: refreshCommandAutocomplete,
+  expandPastes: (context, text) => expandTextPastes(context.pasteRegistry, text),
   // The leader sequence (terminal-shell/leader-key.ts): read from the composer and over kit modals (a place,
   // the menu); over a screen of the handler's own (the model picker keeps its Ctrl+G group key) the key is that
   // screen's. What it completes runs as its own key would.
   leader: {
     state: leaderOf,
     canArm: (context) => leaderMayArm(context.surfaceModals),
-    run: (context, action) => {
+    run: (context, action, { viewportHeight }) => {
       const shortcutState = captureShortcutFeedState(context);
-      const handled = runShortcutAction(shortcutState, action);
+      const handled = runShortcutAction(shortcutState, action, viewportHeight);
       return { ...shortcutState, handled };
     },
   },

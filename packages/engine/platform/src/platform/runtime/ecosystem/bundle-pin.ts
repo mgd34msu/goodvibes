@@ -19,6 +19,16 @@ import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { isIP } from 'node:net';
+import { isLoopbackHost } from '@goodvibes/engine/transport-http/paths';
+import {
+  checkDestination,
+  classifyResolvedAddress,
+  isCloudMetadataAddress,
+  pinnedFetch,
+  type HostResolver,
+} from '../network/destination.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseBytes } from '../../utils/bounded-response.js';
+import { inheritedEnvWithoutCredentials } from '../../tools/exec/credential-env.js';
 
 /** A pinned bundle source. `sha256` is REQUIRED, an unpinned source is invalid. */
 export interface PinnedBundleSource {
@@ -33,8 +43,10 @@ export interface PinnedBundleSource {
 
 /** Injectable IO so the fetch path is testable without the network or git. */
 export interface BundleFetchDeps {
-  /** Defaults to global `fetch`. */
+  /** Defaults to DNS-checked, address-pinned egress (`checkDestination` + `pinnedFetch`). */
   readonly fetchImpl?: typeof fetch | undefined;
+  /** Optional host resolver used with `checkDestination` (defaults to system DNS). */
+  readonly resolveHost?: HostResolver | undefined;
   /**
    * Produce deterministic archive bytes for a git source. Defaults to
    * `git archive --format=tar --remote=<location> <ref>`, run without blocking
@@ -97,17 +109,13 @@ export class BundlePinRefusal extends Error {
   }
 }
 
-/** A host a URL source may not name: this machine, a private network or a link-local (metadata) address. */
-function isInternalHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.internal')) return true;
-  const family = isIP(host);
-  if (family === 4) {
-    const [a, b] = host.split('.').map(Number) as [number, number];
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
-  }
-  if (family === 6) {
-    return host === '::' || host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('::ffff:');
+/** A host a URL source may not name: this machine, a private network or any refused address range. */
+function isRefusedBundleHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+  if (!host) return true;
+  if (isLoopbackHost(host) || host.endsWith('.internal')) return true;
+  if (isIP(host) !== 0) {
+    return classifyResolvedAddress(host) !== null || isCloudMetadataAddress(host);
   }
   return false;
 }
@@ -118,7 +126,7 @@ function isInternalHost(hostname: string): boolean {
  * so the fetch itself must not be steerable by remote-supplied index content:
  * a git location or ref that starts with `-` would be taken as an option, a
  * `transport::address` remote runs a helper program, and a URL source must be
- * https to a host that is not this machine or an internal network.
+ * https without embedded credentials to a host that is not this machine or an internal network.
  */
 export function assertSafeBundleSource(source: PinnedBundleSource): void {
   const location = source.location;
@@ -130,70 +138,89 @@ export function assertSafeBundleSource(source: PinnedBundleSource): void {
     if (/[\u0000-\u001f\u007f\s]/.test(location) || /[\u0000-\u001f\u007f\s]/.test(ref)) {
       throw new Error(`git source '${location}' is refused: the remote and ref may not contain whitespace or control characters`);
     }
+    let url: URL;
+    try { url = new URL(location); } catch { throw new Error(`git source '${location}' is refused: only https URLs are allowed`); }
+    if (url.protocol !== 'https:') throw new Error(`git source '${location}' is refused: only https URLs are allowed`);
+    if (url.username || url.password) throw new Error(`git source '${location}' is refused: embedded credentials are not allowed`);
+    if (isRefusedBundleHost(url.hostname)) throw new Error(`git source '${location}' is refused: it names this machine or an internal network address`);
   }
   if (source.kind === 'url') {
     let url: URL;
     try { url = new URL(location); } catch { throw new Error(`URL source '${location}' is not a valid URL`); }
     if (url.protocol !== 'https:') throw new Error(`URL source '${location}' is refused: only https URLs are allowed`);
-    if (isInternalHost(url.hostname)) throw new Error(`URL source '${location}' is refused: it names this machine or an internal network address`);
+    if (url.username || url.password) throw new Error(`URL source '${location}' is refused: embedded credentials are not allowed`);
+    if (isRefusedBundleHost(url.hostname)) throw new Error(`URL source '${location}' is refused: it names this machine or an internal network address`);
   }
-}
-
-/** Collect a response body, refusing as soon as it exceeds the cap. */
-async function readCapped(res: Response, maxBytes: number, location: string): Promise<Uint8Array> {
-  const tooLarge = (): Error => new Error(`URL source '${location}' is larger than the ${maxBytes}-byte limit; it was not read further`);
-  const declared = Number(res.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) throw tooLarge();
-  if (!res.body) return new Uint8Array(await res.arrayBuffer());
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      throw tooLarge();
-    }
-    chunks.push(value);
-  }
-  const bytes = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-  return bytes;
 }
 
 async function fetchUrlBytes(source: PinnedBundleSource, deps: BundleFetchDeps): Promise<Uint8Array> {
-  const fetchImpl = deps.fetchImpl ?? fetch;
   const maxBytes = deps.maxBytes ?? MAX_BUNDLE_BYTES;
   const signal = AbortSignal.timeout(deps.timeoutMs ?? BUNDLE_FETCH_TIMEOUT_MS);
   let target = source.location;
-  // Redirects are followed by hand so every hop passes the same address check.
+  // Redirects are followed by hand so every hop passes destination & DNS checks.
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    const res = await fetchImpl(target, { signal, redirect: 'manual' });
+    assertSafeBundleSource({ ...source, location: target });
+    let res: Response;
+    if (deps.fetchImpl) {
+      if (deps.resolveHost) {
+        await checkDestination(target, 'artifact-fetch', { signal, resolver: deps.resolveHost });
+      }
+      res = await deps.fetchImpl(target, { signal, redirect: 'manual' });
+    } else {
+      const checked = await checkDestination(target, 'artifact-fetch', {
+        signal,
+        ...(deps.resolveHost ? { resolver: deps.resolveHost } : {}),
+      });
+      res = await pinnedFetch(checked.url.toString(), { signal, redirect: 'manual' }, checked.addresses);
+    }
     if (res.status >= 300 && res.status < 400) {
       const next = res.headers.get('location');
+      await cancelResponseBody(res);
       if (!next) throw new Error(`URL source '${source.location}' returned HTTP ${res.status} with no Location`);
+      if (hop === MAX_REDIRECTS) break;
       target = new URL(next, target).toString();
       assertSafeBundleSource({ ...source, location: target });
       continue;
     }
-    if (!res.ok) throw new Error(`URL source '${source.location}' returned HTTP ${res.status}`);
-    return readCapped(res, maxBytes, source.location);
+    if (!res.ok) {
+      await cancelResponseBody(res);
+      throw new Error(`URL source '${source.location}' returned HTTP ${res.status}`);
+    }
+    return readBoundedResponseBytes(res, maxBytes, `URL source '${source.location}'`);
   }
   throw new Error(`URL source '${source.location}' redirected more than ${MAX_REDIRECTS} times`);
 }
 
-/** `git archive` of one ref from a remote, without blocking, bounded by the byte cap and the fetch deadline. */
-function gitArchive(location: string, ref: string, deps: BundleFetchDeps): Promise<Uint8Array> {
+/**
+ * Fetch UTF-8 text from a public HTTPS URL using the same destination & DNS
+ * pinning, manual hop-rechecked redirects, timeout, bounded reading, and body
+ * cancellation as bundle archive fetches.
+ */
+export async function fetchPinnedPublicText(
+  url: string,
+  deps: Pick<BundleFetchDeps, 'fetchImpl' | 'resolveHost' | 'maxBytes' | 'timeoutMs'> = {},
+): Promise<string> {
+  const bytes = await fetchUrlBytes(
+    { kind: 'url', location: url, sha256: '' },
+    { ...deps, maxBytes: deps.maxBytes ?? DEFAULT_MAX_RESPONSE_BYTES },
+  );
+  return new TextDecoder().decode(bytes);
+}
+
+/** `git archive` of one ref from a public https remote, DNS-checked, bounded by the byte cap and the fetch deadline. */
+async function gitArchive(location: string, ref: string, deps: BundleFetchDeps): Promise<Uint8Array> {
   const maxBytes = deps.maxBytes ?? MAX_BUNDLE_BYTES;
   const timeoutMs = deps.timeoutMs ?? BUNDLE_FETCH_TIMEOUT_MS;
+  const signal = AbortSignal.timeout(timeoutMs);
+  await checkDestination(location, 'artifact-fetch', {
+    signal,
+    ...(deps.resolveHost ? { resolver: deps.resolveHost } : {}),
+  });
   return new Promise((resolve, reject) => {
     execFile('git', ['archive', '--format=tar', `--remote=${location}`, ref], {
       encoding: 'buffer', maxBuffer: maxBytes, timeout: timeoutMs, killSignal: 'SIGKILL',
-      // Only plain transports; a remote cannot pick a helper program.
-      env: { ...process.env, GIT_ALLOW_PROTOCOL: 'file:git:ssh:https', GIT_TERMINAL_PROMPT: '0' },
+      // Only public HTTPS transport; no file://, ssh://, git://, or helper programs, and no inherited credentials.
+      env: { ...inheritedEnvWithoutCredentials(process.env), GIT_ALLOW_PROTOCOL: 'https', GIT_TERMINAL_PROMPT: '0' },
     }, (error, stdout, stderr) => {
       if (!error) { resolve(new Uint8Array(stdout)); return; }
       const reason = (error as { killed?: boolean }).killed
@@ -204,7 +231,7 @@ function gitArchive(location: string, ref: string, deps: BundleFetchDeps): Promi
   });
 }
 
-function resolveBytes(source: PinnedBundleSource, deps: BundleFetchDeps): Uint8Array | Promise<Uint8Array> {
+async function resolveBytes(source: PinnedBundleSource, deps: BundleFetchDeps): Promise<Uint8Array> {
   assertSafeBundleSource(source);
   switch (source.kind) {
     case 'file': {
@@ -217,7 +244,14 @@ function resolveBytes(source: PinnedBundleSource, deps: BundleFetchDeps): Uint8A
     case 'git': {
       const ref = source.ref;
       if (!ref) throw new Error(`git source '${source.location}' requires a 'ref' (tag/commit) to pin against`);
-      return (deps.gitArchive ?? ((location: string, gitRef: string) => gitArchive(location, gitRef, deps)))(source.location, ref);
+      if (deps.gitArchive) {
+        if (deps.resolveHost) {
+          const signal = AbortSignal.timeout(deps.timeoutMs ?? BUNDLE_FETCH_TIMEOUT_MS);
+          await checkDestination(source.location, 'artifact-fetch', { signal, resolver: deps.resolveHost });
+        }
+        return deps.gitArchive(source.location, ref);
+      }
+      return gitArchive(source.location, ref, deps);
     }
     case 'url':
       return fetchUrlBytes(source, deps);

@@ -26,6 +26,7 @@ import {
   handleNtfySurfacePayload,
   handleSlackSurfacePayload,
 } from '../adapters/index.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
 import { fetchWithTimeout } from '../utils/fetch-with-timeout.js';
 import { logger } from '../utils/logger.js';
 import { ingressOutcome } from './ingress-alarm.js';
@@ -116,11 +117,12 @@ const NTFY_RECONNECTS_BEFORE_DEGRADED = 3;
 async function postSlackResponseUrl(url: string, body: Record<string, unknown>): Promise<void> {
   const response = await fetchWithTimeout(url, {
     method: 'POST',
+    redirect: 'manual',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+  await cancelResponseBody(response);
   if (!response.ok) throw new Error(`Slack response_url answered HTTP ${response.status}`);
-  await response.arrayBuffer();
 }
 
 const SLACK_NOT_STARTED_TEXT = 'I could not start that request right now. Please try again in a moment.';

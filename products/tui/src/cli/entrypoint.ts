@@ -27,6 +27,7 @@ import {
   applyRuntimeFeatureFlagOverrides,
 } from '@goodvibes/engine/terminal-shell/cli-config-overrides';
 import { parseGoodVibesCli } from '@goodvibes/engine/terminal-shell/cli-parser';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { renderCompletion } from './completion.ts';
 import { renderGoodVibesCommandHelp, renderGoodVibesHelp, renderGoodVibesUsageLine, renderGoodVibesVersion } from './help.ts';
 import { ensureGoodvibesGitignore } from './ensure-goodvibes-gitignore.ts';
@@ -40,6 +41,83 @@ export type PreparedShellCliRuntime = {
   readonly bootstrapWorkingDir: string;
   readonly bootstrapHomeDirectory: string;
 };
+
+const DOCTOR_SUBCOMMANDS = ['explain', 'routing', 'hooks'] as const;
+
+export type DoctorCliRoute =
+  | { readonly kind: 'status' }
+  | { readonly kind: 'usage'; readonly usage: string }
+  | {
+      readonly kind: 'subcommand';
+      readonly subcommand: (typeof DOCTOR_SUBCOMMANDS)[number];
+      readonly args: readonly string[];
+    };
+
+export function resolveDoctorCliRoute(cli: {
+  readonly commandArgs: readonly string[];
+  readonly literalArgs?: readonly string[] | undefined;
+}): DoctorCliRoute {
+  const doctorOptionArgs = optionArgsOf(cli);
+  const doctorLiteralArgs = cli.literalArgs ?? [];
+  const usage = 'Usage: goodvibes doctor [explain|routing|hooks] [--strict]';
+  if (doctorOptionArgs.length === 0) {
+    return doctorLiteralArgs.length > 0 ? { kind: 'usage', usage } : { kind: 'status' };
+  }
+  const subcommand = doctorOptionArgs[0]!;
+  if (!(DOCTOR_SUBCOMMANDS as readonly string[]).includes(subcommand)) {
+    return { kind: 'usage', usage };
+  }
+  if ((subcommand === 'routing' || subcommand === 'hooks') && (doctorOptionArgs.length > 1 || doctorLiteralArgs.length > 0)) {
+    return { kind: 'usage', usage: `Usage: goodvibes doctor ${subcommand}` };
+  }
+  return {
+    kind: 'subcommand',
+    subcommand: subcommand as (typeof DOCTOR_SUBCOMMANDS)[number],
+    args: [...doctorOptionArgs.slice(1), ...doctorLiteralArgs],
+  };
+}
+
+export type SetupCliRoute =
+  | { readonly kind: 'interactive' }
+  | { readonly kind: 'status' }
+  | { readonly kind: 'usage'; readonly usage: string };
+
+export function resolveSetupCliRoute(
+  cli: {
+    readonly commandArgs: readonly string[];
+    readonly literalArgs?: readonly string[] | undefined;
+  },
+  binary = 'goodvibes',
+): SetupCliRoute {
+  const setupOptionArgs = optionArgsOf(cli);
+  const setupLiteralArgs = cli.literalArgs ?? [];
+  if (setupOptionArgs.length === 0 && setupLiteralArgs.length === 0) {
+    return { kind: 'interactive' };
+  }
+  if (setupOptionArgs.length === 1 && setupOptionArgs[0] === 'status' && setupLiteralArgs.length === 0) {
+    return { kind: 'status' };
+  }
+  return { kind: 'usage', usage: `Usage: ${binary} setup [status]` };
+}
+
+export type StatusCliRoute =
+  | { readonly kind: 'status' }
+  | { readonly kind: 'usage'; readonly usage: string };
+
+export function resolveStatusCliRoute(
+  cli: {
+    readonly commandArgs: readonly string[];
+    readonly literalArgs?: readonly string[] | undefined;
+  },
+  binary = 'goodvibes',
+): StatusCliRoute {
+  const statusOptionArgs = optionArgsOf(cli);
+  const statusLiteralArgs = cli.literalArgs ?? [];
+  if (statusOptionArgs.length === 0 && statusLiteralArgs.length === 0) {
+    return { kind: 'status' };
+  }
+  return { kind: 'usage', usage: `Usage: ${binary} status` };
+}
 
 const resolveShellEntrypointOwnership = resolveShellRoots;
 
@@ -92,10 +170,20 @@ export async function prepareShellCliRuntime(
     // it never hosts one, so `serve` names something it cannot do. Say which
     // command to run instead rather than starting a daemon that would be a
     // second, drifting copy of the real one.
-    console.error(
+    await refuseUsage([
       '`goodvibes serve` is gone: the daemon is a separate program now. Run `goodvibes-daemon serve` (installed alongside this app), or `goodvibes service start` to start the installed service.',
-    );
-    process.exit(2);
+    ]);
+  }
+
+  const setupRoute = cli.command === 'setup' ? resolveSetupCliRoute(cli, binary) : undefined;
+  if (setupRoute?.kind === 'usage') {
+    await refuseUsage([setupRoute.usage]);
+  }
+  if (cli.command === 'status') {
+    const statusRoute = resolveStatusCliRoute(cli, binary);
+    if (statusRoute.kind === 'usage') {
+      await refuseUsage([statusRoute.usage]);
+    }
   }
 
   const { workingDirectory: bootstrapWorkingDir, homeDirectory: bootstrapHomeDirectory } = resolveShellEntrypointOwnership(
@@ -109,9 +197,10 @@ export async function prepareShellCliRuntime(
   configureActivityLogger(join(projectFolderOf(bootstrapWorkingDir), '.goodvibes', 'logs'));
   // Only prints the first time the rule is actually appended (not on every
   // launch), see ensureGoodvibesGitignore's return-value doc.
-  // `status` and `doctor` are diagnostics: they never edit the project's files.
-  const isDiagnostic = cli.command === 'status' || cli.command === 'doctor' || (cli.command === 'setup' && cli.commandArgs[0] === 'status');
-  if (cli.command !== 'run' && !isDiagnostic && ensureGoodvibesGitignore(projectFolderOf(bootstrapWorkingDir))) {
+  // `status`, `doctor`, and `ps` never edit the project's files.
+  const isDiagnostic = cli.command === 'status' || cli.command === 'doctor' || setupRoute?.kind === 'status';
+  const skipGitignore = cli.command === 'run' || cli.command === 'ps' || isDiagnostic;
+  if (!skipGitignore && ensureGoodvibesGitignore(projectFolderOf(bootstrapWorkingDir))) {
     startupNoticeWriter(cli, { out: console.log, err: console.error })(
       "[goodvibes] git now ignores '.goodvibes/' in this clone (.git/info/exclude; your .gitignore is unchanged): it holds transient TUI state (logs, session cache, exec output), not project source.",
     );
@@ -147,23 +236,30 @@ export async function prepareShellCliRuntime(
   if (endpointOverrideErrors.length > 0) await refuseUsage(endpointOverrideErrors);
 
   if (cli.command === 'open' && (cli.commandArgs.length !== 1 || !parseDeepLink(cli.commandArgs[0]!))) {
-    console.error(`goodvibes open takes one link: goodvibes://open/<view>[?target=<id>[:<kind>]]${cli.commandArgs[0] ? ` ("${cli.commandArgs[0]}" is not one)` : ''}.`);
-    process.exit(2);
+    await refuseUsage([
+      `goodvibes open takes one link: goodvibes://open/<view>[?target=<id>[:<kind>]]${cli.commandArgs[0] ? ` ("${cli.commandArgs[0]}" is not one)` : ''}.`,
+    ]);
   }
 
-  if (cli.command === 'doctor' && ['explain', 'routing', 'hooks'].includes(cli.commandArgs[0] ?? '')) {
-    const { handleDoctorSubcommand } = await import('./doctor.ts');
-    const result = await handleDoctorSubcommand({
-      subcommand: cli.commandArgs[0]!,
-      args: cli.commandArgs.slice(1),
-      configManager,
-      workingDirectory: bootstrapWorkingDir,
-      homeDirectory: bootstrapHomeDirectory,
-      outputFormat: cli.flags.outputFormat,
-    });
-    if (result) {
-      console.log(result.output);
-      process.exit(result.exitCode);
+  if (cli.command === 'doctor') {
+    const route = resolveDoctorCliRoute(cli);
+    if (route.kind === 'usage') {
+      await refuseUsage([route.usage]);
+    }
+    if (route.kind === 'subcommand') {
+      const { handleDoctorSubcommand } = await import('./doctor.ts');
+      const result = await handleDoctorSubcommand({
+        subcommand: route.subcommand,
+        args: route.args,
+        configManager,
+        workingDirectory: bootstrapWorkingDir,
+        homeDirectory: bootstrapHomeDirectory,
+        outputFormat: cli.flags.outputFormat,
+      });
+      if (result) {
+        console.log(result.output);
+        process.exit(result.exitCode);
+      }
     }
   }
 
@@ -171,6 +267,13 @@ export async function prepareShellCliRuntime(
   if (isDiagnostic) {
     const { runStatusCommand } = await import('./status-command.ts');
     process.exit(await runStatusCommand(commandRuntime));
+  }
+
+  // `ps` only talks to the running daemon and never starts ACP agents.
+  if (cli.command === 'ps') {
+    const { handleGoodVibesCliCommand } = await import('./management.ts');
+    const cliCommandResult = await handleGoodVibesCliCommand(commandRuntime);
+    process.exit(cliCommandResult.exitCode);
   }
 
   // Everything from here on (a turn, management, the terminal UI) may start ACP agents.

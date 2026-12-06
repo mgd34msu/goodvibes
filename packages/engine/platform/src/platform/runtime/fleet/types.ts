@@ -183,6 +183,49 @@ export interface ProcessScheduleFacts {
   readonly since?: number | undefined;
 }
 
+/**
+ * Origin provenance for a daemon-managed job or process: where it was started
+ * from (machine/host, client program, OS PID, optional kernel process identity,
+ * device/principal, session, project) and whether its same-host client process
+ * is still alive.
+ */
+export interface ProcessOrigin {
+  /** Machine hostname where the originating client ran (or daemon host for daemon-owned jobs). */
+  readonly host?: string | undefined;
+  /** Originating client program or source (e.g. 'goodvibes', 'goodvibes-agent', 'webui', 'cli', 'schedule', 'channel'). */
+  readonly program?: string | undefined;
+  /** OS process ID of the originating local client, when known. */
+  readonly pid?: number | undefined;
+  /** Client process start timestamp (epoch ms), when supplied by the client. */
+  readonly startedAt?: number | undefined;
+  /** Kernel-verified `<pid>:<startTicks>` identity on Linux (defeats PID reuse). */
+  readonly processIdentity?: string | undefined;
+  /** Originating paired device label or ID, when authenticated as a device. */
+  readonly device?: string | undefined;
+  /** Authenticated principal ID that started the job, when known. */
+  readonly principal?: string | undefined;
+  /** Session ID associated with the request, when known. */
+  readonly sessionId?: string | undefined;
+  /** Project directory the job operates in, when known. */
+  readonly projectRoot?: string | undefined;
+  /** True when the job is intentionally detached/backgrounded (schedule, channel, survive-session, detached work). */
+  readonly detached?: boolean | undefined;
+  /**
+   * Live liveness of the originating client process, evaluated on the daemon host
+   * when `host === daemonHost` and `pid` is known (`false` = exited/zombie/PID reused).
+   * Omitted for remote hosts or sources without a client PID.
+   */
+  readonly alive?: boolean | undefined;
+}
+
+/** Executing daemon identity attached to `fleet.snapshot` responses. */
+export interface FleetDaemonInfo {
+  readonly host: string;
+  readonly pid: number;
+  readonly version: string;
+  readonly startedAt: number;
+}
+
 /** One normalized process in the fleet. Flat record; `parentId` expresses the tree. */
 export interface ProcessNode {
   readonly id: string;
@@ -257,6 +300,10 @@ export interface ProcessNode {
    * owned/hosted node. See {@link ProcessObserved}.
    */
   readonly observed?: ProcessObserved | undefined;
+  /** Origin provenance (host, client program/PID, alive status) when known. */
+  readonly origin?: ProcessOrigin | undefined;
+  /** Project working directory this job belongs to, when known. */
+  readonly projectRoot?: string | undefined;
   /** Opaque source record (AgentRecord, ContractView, …) for drill-downs. */
   readonly raw?: unknown;
 }
@@ -436,6 +483,7 @@ export type SteerStep = 'text' | 'Enter';
 /** An attached live native work source (e.g. a per-project native work execution graph). */
 export interface NativeFleetSource {
   readonly id: string;
+  readonly projectRoot?: string | undefined;
   readonly agentManager: Pick<AgentManager, 'list' | 'cancel'> & Partial<Pick<AgentManager, 'wakeWithSteer'>>;
   readonly messageBus?: Pick<AgentMessageBus, 'send'> | undefined;
   readonly contractRunner?: (Pick<ContractRunner, 'list' | 'cancel'> & { readonly fleetControls?: ContractRunner['fleetControls'] | undefined }) | undefined;

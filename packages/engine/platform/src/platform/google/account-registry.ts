@@ -120,7 +120,7 @@ function readString(value: unknown, fallback = ''): string {
 }
 
 function slugify(value: string): string {
-  const slug = value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  const slug = value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|(?<!-)-+$/g, '');
   return slug || 'account';
 }
 

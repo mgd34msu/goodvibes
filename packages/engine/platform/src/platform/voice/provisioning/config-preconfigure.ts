@@ -111,7 +111,7 @@ export function preconfigureLocalVoiceKeys(deps: VoicePreconfigDeps): VoicePreco
    */
   const insideManagedRoot = (value: string): boolean => {
     if (!canSupersede) return false;
-    const root = (managedRoot as string).replace(/\/+$/, '');
+    const root = (managedRoot as string).replace(/(?<!\/)\/+$/, '');
     return value === root || value.startsWith(`${root}/`);
   };
 

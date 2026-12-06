@@ -20,6 +20,7 @@
  */
 // The browser-safe entry: the web UI draws this declaration too (places/browser.ts).
 import { formatMinorUnits, parseCurrencyCode } from '@goodvibes/engine/platform/platform/payments/browser';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { definePlace, type PlaceDetailLine, type PlaceItem } from './place-types.js';
 
 interface CardItem extends PlaceItem {
@@ -97,7 +98,7 @@ export const SPENDING_HERE_SOURCE = 'spending-here';
 
 /** Text from another process, with control characters taken out. */
 function plain(value: unknown): string {
-  return String(value ?? '').replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '').trim();
+  return stripAllAnsi(String(value ?? '')).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '').trim();
 }
 
 function record(value: unknown): Readonly<Record<string, unknown>> {

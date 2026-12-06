@@ -505,7 +505,7 @@ export function readRunControlBoolean(fields: unknown, keys: readonly string[]):
 }
 
 export function missingRequiredInputFields(record: PersonalOpsLiveRecord, fields: Readonly<Record<string, unknown>>): readonly string[] {
-  return (record.requiredFields ?? []).filter((field) => !(field in fields) || fields[field] === '');
+  return (record.requiredFields ?? []).filter((field) => !Object.hasOwn(fields, field) || fields[field] === '');
 }
 
 export function executionRouteForRecord(record: PersonalOpsLiveRecord, laneId: PersonalOpsLaneId): string {

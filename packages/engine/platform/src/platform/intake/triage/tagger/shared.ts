@@ -1,4 +1,5 @@
 import { assertSynchronousJudgmentGuard } from '@goodvibes/judgment/decisions';
+import { cancelResponseBody } from '../../../utils/bounded-response.js';
 /** Fixed provider meanings. No message-derived heuristics or arbitrary flags. */
 export const TAGS = Object.freeze({
   'GoodVibes/Spam': Object.freeze({ imap: 'GoodVibes_Spam', slack: 'no_entry_sign', discord: '🚫' }),
@@ -44,7 +45,13 @@ export type TaggerHttp = typeof fetch;
 export async function request(fetcher: TaggerHttp, url: string, init: RequestInit, guard: TaggerGuard): Promise<Response> {
   current(guard);
   const response = await fetcher(url, { ...init, redirect: 'error', signal: guard.signal });
-  current(guard); return response;
+  try {
+    current(guard);
+  } catch (error) {
+    await cancelResponseBody(response);
+    throw error;
+  }
+  return response;
 }
 
 /** A provider answer that was not a success, as a sentence: who, the status, and when to try again if it said. */
@@ -59,19 +66,34 @@ export function refusedBy(provider: string, response: Response): string {
 }
 
 export async function json(response: Response, guard: TaggerGuard, provider = 'The provider'): Promise<Record<string, unknown>> {
-  if (!response.ok) throw new Error(refusedBy(provider, response));
+  if (!response.ok) {
+    await cancelResponseBody(response);
+    throw new Error(refusedBy(provider, response));
+  }
   const reader = response.body?.getReader();
   if (!reader) throw new Error(`${provider} sent an empty answer`);
   const chunks: Uint8Array[] = []; let length = 0;
+  let completed = false;
   try {
     for (;;) {
       current(guard); const part = await reader.read(); current(guard);
-      if (part.done) break;
+      if (part.done) {
+        completed = true;
+        break;
+      }
       length += part.value.byteLength;
-      if (length > 65536) { void reader.cancel().catch(() => {}); throw new Error(`${provider} sent an answer larger than 64 KB`); }
+      if (length > 65536) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`${provider} sent an answer larger than 64 KB`);
+      }
       chunks.push(part.value);
     }
-  } finally { reader.releaseLock(); }
+  } finally {
+    if (!completed) {
+      await reader.cancel().catch(() => {});
+    }
+    reader.releaseLock();
+  }
   const text = Buffer.concat(chunks).toString('utf8');
   let value: unknown;
   try { value = JSON.parse(text); } catch { throw new Error(`${provider} sent an answer that is not JSON`); }

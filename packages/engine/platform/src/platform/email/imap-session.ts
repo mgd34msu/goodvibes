@@ -88,6 +88,10 @@ const MAX_UNCONSUMED_COMPLETIONS = 32;
  * that gets written to a cursor. No real response comes close to it.
  */
 const MAX_COMMAND_LINES = 100_000;
+/** Hard ceiling on an unterminated IMAP syntax line buffered on the socket. */
+const MAX_IMAP_LINE_BYTES = 1024 * 1024;
+/** Default ceiling on total retained bytes for a command with `retainUntagged: true` and no explicit `maxResponseBytes`. */
+const DEFAULT_MAX_RETAINED_RESPONSE_BYTES = 32 * 1024 * 1024;
 
 /**
  * Take the longest prefix of `text` that fits in `maxBytes` bytes of UTF-8,
@@ -222,6 +226,7 @@ interface PendingCommand {
   readonly tag: string;
   readonly maxResponseBytes: number | undefined;
   receivedBytes: number;
+  retainedBytes: number;
   readonly lines: ImapFetchFrame[];
   /**
    * Whether untagged lines are collected for this command at all.
@@ -279,8 +284,29 @@ export class ImapSession implements ImapConnection {
         return;
       }
     }
+    const maxBufferBytes = this.literalCap + MAX_IMAP_LINE_BYTES;
+    const projectedBytes = this.buffer.length + chunk.byteLength;
+    if (projectedBytes > maxBufferBytes) {
+      this.failStream(new Error(`IMAP socket buffer exceeded ${maxBufferBytes} bytes`));
+      return;
+    }
+    if (projectedBytes > MAX_IMAP_LINE_BYTES && this.buffer.indexOf(10) < 0 && chunk.indexOf(10) < 0) {
+      this.failStream(new Error(`IMAP line exceeded ${MAX_IMAP_LINE_BYTES} bytes without terminating`));
+      return;
+    }
     this.buffer = Buffer.concat([this.buffer, chunk]);
     this.drain();
+    if (this.failure !== null) return;
+    if (this.buffer.length > maxBufferBytes) {
+      this.failStream(new Error(`IMAP socket buffer exceeded ${maxBufferBytes} bytes`));
+      return;
+    }
+    if (this.buffer.length > MAX_IMAP_LINE_BYTES) {
+      const nl = this.buffer.indexOf(10);
+      if (nl < 0 || nl > MAX_IMAP_LINE_BYTES) {
+        this.failStream(new Error(`IMAP line exceeded ${MAX_IMAP_LINE_BYTES} bytes without terminating`));
+      }
+    }
   };
 
   private readonly onSocketError = (error: Error): void => {
@@ -380,6 +406,17 @@ export class ImapSession implements ImapConnection {
           `IMAP command ${open.tag} received more than ${MAX_COMMAND_LINES} `
           + `response lines without completing. The connection has been closed `
           + `rather than kept growing.`,
+        ));
+        return;
+      }
+      const frameBytes = Buffer.byteLength(frame.syntax, 'utf8')
+        + (frame.literalBytes?.byteLength ?? (frame.literal !== undefined ? Buffer.byteLength(frame.literal, 'utf8') : 0));
+      open.retainedBytes += frameBytes;
+      const retainedCap = open.maxResponseBytes ?? Math.max(DEFAULT_MAX_RETAINED_RESPONSE_BYTES, this.literalCap + MAX_IMAP_LINE_BYTES);
+      if (open.retainedBytes > retainedCap) {
+        this.failStream(new Error(
+          `IMAP command ${open.tag} exceeded the ${retainedCap}-byte retained response limit. `
+          + `The connection has been closed rather than kept growing.`,
         ));
         return;
       }
@@ -599,6 +636,7 @@ export class ImapSession implements ImapConnection {
       tag,
       maxResponseBytes: options.maxResponseBytes,
       receivedBytes: this.buffer.length,
+      retainedBytes: 0,
       lines: [],
       retainUntagged: options.retainUntagged ?? true,
       completion: null,

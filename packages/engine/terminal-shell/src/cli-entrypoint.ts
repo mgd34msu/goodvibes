@@ -1,4 +1,5 @@
 import { headlessInvocationFromFlags, type HeadlessCliFlags, type HeadlessInvocation } from './native/native-headless-options.js';
+import { optionArgsOf } from './cli-parser-engine.js';
 export interface ShellEntrypointRoots {
   readonly defaultWorkingDirectory: string;
   readonly homeDirectory: string;
@@ -37,8 +38,13 @@ export function shellMetadataResult(
   cli: {
     readonly command: string;
     readonly commandArgs: readonly string[];
+    readonly literalArgs?: readonly string[] | undefined;
     readonly rawCommand?: string | null | undefined;
-    readonly flags: { readonly help?: boolean | undefined; readonly version?: boolean | undefined };
+    readonly flags: {
+      readonly help?: boolean | undefined;
+      readonly version?: boolean | undefined;
+      readonly outputFormat?: string | undefined;
+    };
   },
   binary: string,
   ports: {
@@ -46,7 +52,7 @@ export function shellMetadataResult(
     readonly commandHelp: (topic: string, binary: string) => string;
     readonly version: (binary: string) => string;
     /** `completion <shell>`: the script on stdout, or a usage refusal on stderr with exit 2. */
-    readonly completion: (args: readonly string[], binary: string) => ShellMetadataResult;
+    readonly completion: (args: readonly string[], binary: string, literalArgs?: readonly string[]) => ShellMetadataResult;
   },
 ): ShellMetadataResult | null {
   if (cli.flags.help || cli.command === 'help') {
@@ -54,7 +60,16 @@ export function shellMetadataResult(
     return { stdout: topic ? ports.commandHelp(topic, binary) : ports.help(binary), exitCode: 0 };
   }
   if (cli.flags.version || cli.command === 'version') return { stdout: ports.version(binary), exitCode: 0 };
-  if (cli.command === 'completion') return ports.completion(cli.commandArgs, binary);
+  if (cli.command === 'completion') {
+    const result = ports.completion(optionArgsOf(cli), binary, cli.literalArgs ?? []);
+    if (result.exitCode === 2 && result.stderr !== undefined && asksForJson(cli)) {
+      const lines = result.stderr.split('\n').map((line) => line.trim()).filter(Boolean);
+      const usageLine = lines.length > 1 ? lines.at(-1) : undefined;
+      const errors = usageLine ? lines.slice(0, -1) : lines;
+      return cliUsageRefusalResult(cli, errors, usageLine) ?? result;
+    }
+    return result;
+  }
   return null;
 }
 /** Override errors are terminal before runtime construction, headless effects or command dispatch: written as text, then exit 2. */

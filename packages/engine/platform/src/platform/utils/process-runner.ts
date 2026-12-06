@@ -1,16 +1,32 @@
 // Owned subprocess runner: a child, its output and its process group under one deadline.
 // Credential material is supplied by callers via files or env, never argv.
 import { readdir, readFile } from 'node:fs/promises';
+import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
 
 export interface RunOptions {
   args: string[];
   cwd?: string;
-  env?: Record<string, string>;
+  env?: Record<string, string | undefined>;
+  /** Strip credential-bearing variables from the inherited `process.env` before merging `env`. */
+  scrubCredentials?: boolean | undefined;
   stdin?: string;
   timeoutMs: number;
   signal?: AbortSignal;
   /** Join all I/O and the owned POSIX group, including on normal leader exit. */
   ownedProcessGroup?: boolean;
+}
+
+function buildChildEnv(options: RunOptions): Record<string, string | undefined> {
+  const base = options.scrubCredentials ? inheritedEnvWithoutCredentials() : process.env;
+  const merged: Record<string, string | undefined> = { ...base, ...(options.env ?? {}) };
+  const program = options.args[0]?.split(/[\\/]/).pop();
+  if (program === 'tar' && !(options.env && Object.prototype.hasOwnProperty.call(options.env, 'TAR_OPTIONS'))) {
+    delete merged['TAR_OPTIONS'];
+  }
+  for (const [key, value] of Object.entries(merged)) {
+    if (value === undefined) delete merged[key];
+  }
+  return merged;
 }
 
 export interface RunResult {
@@ -178,7 +194,7 @@ async function runOwnedProcess(options: RunOptions): Promise<RunResult> {
   }
   const child = getBunSpawn()(options.args, {
     ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-    env: { ...process.env, ...(options.env ?? {}) },
+    env: buildChildEnv(options),
     stdin: options.stdin !== undefined ? 'pipe' : 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',
@@ -249,7 +265,7 @@ export async function runProcess(options: RunOptions): Promise<RunResult> {
   const spawn = getBunSpawn();
   const child = spawn(options.args, {
     ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-    env: { ...process.env, ...(options.env ?? {}) },
+    env: buildChildEnv(options),
     stdin: options.stdin !== undefined ? 'pipe' : 'ignore',
     stdout: 'pipe',
     stderr: 'pipe',

@@ -353,8 +353,10 @@ export function createModalTokenPipeline<State extends CommonModalRoutingState>(
     handleBlockActionsToken,
   };
   const run = (name: ModalRoute, state: State, token: InputToken): ModalTokenResult | undefined => {
-    if (name in routes) return routes[name as keyof typeof routes](state, token);
-    const extra = options.additional?.[name as keyof NonNullable<typeof options.additional>];
+    if (Object.hasOwn(routes, name)) return routes[name as keyof typeof routes](state, token);
+    const extra = options.additional && Object.hasOwn(options.additional, name)
+      ? options.additional[name as keyof NonNullable<typeof options.additional>]
+      : undefined;
     return extra?.(state, token) ? withState(state, true) : undefined;
   };
   /**
@@ -366,7 +368,7 @@ export function createModalTokenPipeline<State extends CommonModalRoutingState>(
     const searched = handleSearchModeToken(state, token);
     if (searched) return searched;
     const top = state.surfaceModals?.top();
-    const route = top && isTrackedModal(top) ? MODAL_ROUTES[top.name] : undefined;
+    const route = top && isTrackedModal(top) && Object.hasOwn(MODAL_ROUTES, top.name) ? MODAL_ROUTES[top.name] : undefined;
     const routed = route ? run(route, state, token) : undefined;
     if (routed) return routed;
     return handleHistorySearchToken(state, token) ?? withState(state, false);

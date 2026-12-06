@@ -1,5 +1,14 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeSync,
+} from 'node:fs';
+import { isAbsolute, join, resolve } from 'node:path';
 
 /**
  * The TUI's own `.goodvibes/` directory (logs, overflow buffers, exec output,
@@ -15,23 +24,93 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
  * project's ignore rules already cover the directory, or outside a git repo.
  */
 const GOODVIBES_IGNORE_PATTERN = /(^|\n)[ \t]*\/?\.goodvibes\/?\*?[ \t]*(\n|$)/;
+const NO_FOLLOW = constants.O_NOFOLLOW ?? 0;
+
+/** Read a regular non-symlink file safely (returns null if missing, symlink, or non-regular). */
+function readRegularFileNoFollow(filePath: string): string | null {
+  let fd: number | undefined;
+  try {
+    const lst = lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    fd = openSync(filePath, constants.O_RDONLY | NO_FOLLOW | constants.O_NONBLOCK);
+    if (!fstatSync(fd).isFile()) return null;
+    return readFileSync(fd, 'utf-8');
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/** True only when `dirPath` exists as a real non-symlink directory. */
+function isRealDirectory(dirPath: string): boolean {
+  try {
+    const st = lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** True only when `filePath` exists as a real non-symlink regular file. */
+function isRealFile(filePath: string): boolean {
+  try {
+    const st = lstatSync(filePath);
+    return !st.isSymbolicLink() && st.isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** True only when `dirPath` is a real git common directory (real dir with non-symlink `HEAD` file and `objects` dir). */
+function isRealGitCommonDir(dirPath: string): boolean {
+  return isRealDirectory(dirPath) && isRealFile(join(dirPath, 'HEAD')) && isRealDirectory(join(dirPath, 'objects'));
+}
 
 /**
  * The common git directory of the repository rooted at `projectRoot`, or null
- * when it is not a git checkout. A linked worktree's `.git` is a file naming
- * its own git dir, whose `commondir` names the repository's.
+ * when it is not a verified git checkout. Rejects symlinks at `.git`, `gitDir`,
+ * `commondir`, `HEAD`, and `objects`, and verifies the resolved target is a
+ * real git directory before any pre-trust write is permitted.
  */
 function commonGitDir(projectRoot: string): string | null {
   const dotGit = join(projectRoot, '.git');
-  if (!existsSync(dotGit)) return null;
-  if (statSync(dotGit).isDirectory()) return dotGit;
-  const pointer = /^gitdir:\s*(.+)\s*$/m.exec(readFileSync(dotGit, 'utf-8'));
+  let dotGitStat;
+  try {
+    dotGitStat = lstatSync(dotGit);
+  } catch {
+    return null;
+  }
+  if (dotGitStat.isSymbolicLink()) return null;
+  if (dotGitStat.isDirectory()) {
+    return isRealGitCommonDir(dotGit) ? dotGit : null;
+  }
+  if (!dotGitStat.isFile()) return null;
+  const dotGitContent = readRegularFileNoFollow(dotGit);
+  if (dotGitContent === null) return null;
+  const pointer = /^gitdir:\s*(.+)\s*$/m.exec(dotGitContent);
   if (!pointer) return null;
-  const gitDir = isAbsolute(pointer[1]!) ? pointer[1]! : resolve(projectRoot, pointer[1]!);
+  const target = pointer[1]!.trim();
+  if (!target) return null;
+  const gitDir = isAbsolute(target) ? target : resolve(projectRoot, target);
+  if (!isRealDirectory(gitDir) || !isRealFile(join(gitDir, 'HEAD'))) return null;
+
   const commonFile = join(gitDir, 'commondir');
-  if (!existsSync(commonFile)) return gitDir;
-  const common = readFileSync(commonFile, 'utf-8').trim();
-  return isAbsolute(common) ? common : resolve(gitDir, common);
+  let resolvedCommon = gitDir;
+  try {
+    const commonStat = lstatSync(commonFile);
+    if (commonStat.isSymbolicLink() || !commonStat.isFile()) return null;
+    const commonRaw = readRegularFileNoFollow(commonFile);
+    if (commonRaw === null) return null;
+    const common = commonRaw.trim();
+    if (!common) return null;
+    resolvedCommon = isAbsolute(common) ? common : resolve(gitDir, common);
+  } catch (err: unknown) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+  }
+  return isRealGitCommonDir(resolvedCommon) ? resolvedCommon : null;
 }
 
 /**
@@ -46,21 +125,41 @@ function commonGitDir(projectRoot: string): string | null {
 export function ensureGoodvibesGitignore(projectRoot: string): boolean {
   try {
     const gitDir = commonGitDir(projectRoot);
-    if (gitDir === null) return false; // only matters for git projects
+    if (gitDir === null) return false; // only matters for verified git projects
     const gitignorePath = join(projectRoot, '.gitignore');
-    if (existsSync(gitignorePath) && GOODVIBES_IGNORE_PATTERN.test(readFileSync(gitignorePath, 'utf-8'))) return false;
-    const excludePath = join(gitDir, 'info', 'exclude');
-    const existing = existsSync(excludePath) ? readFileSync(excludePath, 'utf-8') : '';
-    if (GOODVIBES_IGNORE_PATTERN.test(existing)) return false; // already excluded
-    const rule = '# goodvibes-tui transient state\n.goodvibes/\n';
-    if (existing.length === 0) {
-      mkdirSync(dirname(excludePath), { recursive: true });
-      writeFileSync(excludePath, rule);
-      return true;
+    const gitignoreText = readRegularFileNoFollow(gitignorePath);
+    if (gitignoreText !== null && GOODVIBES_IGNORE_PATTERN.test(gitignoreText)) return false;
+
+    const infoDir = join(gitDir, 'info');
+    try {
+      const infoStat = lstatSync(infoDir);
+      if (infoStat.isSymbolicLink() || !infoStat.isDirectory()) return false;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+      mkdirSync(infoDir);
+      if (!isRealDirectory(infoDir)) return false;
     }
-    const separator = existing.endsWith('\n') ? '\n' : '\n\n';
-    appendFileSync(excludePath, separator + rule);
-    return true;
+
+    const excludePath = join(infoDir, 'exclude');
+    try {
+      const excludeStat = lstatSync(excludePath);
+      if (excludeStat.isSymbolicLink() || !excludeStat.isFile()) return false;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    }
+
+    const fd = openSync(excludePath, constants.O_RDWR | constants.O_CREAT | constants.O_APPEND | NO_FOLLOW | constants.O_NONBLOCK, 0o644);
+    try {
+      if (!fstatSync(fd).isFile()) return false;
+      const existing = readFileSync(fd, 'utf-8');
+      if (GOODVIBES_IGNORE_PATTERN.test(existing)) return false; // already excluded
+      const rule = '# goodvibes-tui transient state\n.goodvibes/\n';
+      const payload = existing.length === 0 ? rule : (existing.endsWith('\n') ? '\n' : '\n\n') + rule;
+      writeSync(fd, payload, null, 'utf-8');
+      return true;
+    } finally {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
   } catch {
     // Best-effort only, never block startup on an exclude write failure.
     return false;

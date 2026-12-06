@@ -198,7 +198,11 @@ export function cliProviderSignInFacts(input: {
   readonly now?: number | undefined;
 }): CliProviderSignInFacts {
   const env = input.env ?? process.env;
-  const keyVar = input.apiKeyEnvVars.find((name) => (env[name] ?? '').length > 0);
+  const keyVar = input.apiKeyEnvVars.find((name) => {
+    if (!Object.hasOwn(env, name)) return false;
+    const value = env[name];
+    return typeof value === 'string' && value.length > 0;
+  });
   const signIns = [
     ...(input.subscriptionSignedIn ? ['subscription'] : []),
     ...(keyVar ? [`API key (${keyVar})`] : []),

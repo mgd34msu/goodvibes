@@ -3,6 +3,8 @@ import type { InputToken } from '@goodvibes/engine/platform/platform/core';
 import type { InfiniteBuffer } from './conversation-history.js';
 import type { FeedContextMutableInit } from './input-feed-context.js';
 import { handleSessionViewToken, type SessionViewControls } from './session-view-input.js';
+import { handleWorkTreeToken, type WorkTreeConversation } from './work-tree-input.js';
+import { getViewportBottomLine } from './renderer/conversation-layout.js';
 import type { SurfaceModalHost } from './surface-modal-host.js';
 import { routeConcealedToken } from './concealed-input-route.js';
 import type { ConcealedInputRequest } from './concealed-input.js';
@@ -35,6 +37,8 @@ export interface FeedPipelineContext extends FeedContextMutableInit {
   readonly getHistory: () => InfiniteBuffer;
   readonly getViewportHeight: () => number;
   readonly getScrollTop: () => number;
+  readonly scroll?: ((delta: number) => void) | undefined;
+  readonly conversationManager?: WorkTreeConversation | null | undefined;
   readonly handleCtrlC: () => void;
   readonly handleEscape: () => void;
   readonly saveUndoState: () => void;
@@ -142,28 +146,57 @@ export function createFeedInputTokens<Context extends FeedPipelineContext>(ports
       // A modal choosing a key to keep (the Keys place) gets the key exactly as pressed.
       const top = context.surfaceModals?.kitModalOnTop ? context.surfaceModals.top?.() : undefined;
       const capturing = (top as { readonly takesEveryKey?: boolean } | undefined)?.takesEveryKey === true;
+      const leader = ports.leader?.state(context);
+      const leaderArmed = Boolean(leader?.armed && ports.leader && !context.concealedRequest?.());
       // Every key is read through the table first: a key bound to Tab, Enter,
       // Esc or an arrow is that key to every route below; one of those keys
       // bound to another action stands for that action (keybindings.ts).
-      if (!capturing && token.type === 'key' && context.keybindingsManager.translateNavigation) {
+      // While the leader is armed, bypass translateNavigation so a leader follow
+      // key (such as Ctrl+G then Up) reaches screenFollow and lookupAfterLeader
+      // as pressed even when a navigation action like move-up is rebound.
+      if (!capturing && !leaderArmed && token.type === 'key' && context.keybindingsManager.translateNavigation) {
         const read = context.keybindingsManager.translateNavigation(token);
         if (read.kind === 'drop') return;
         if (read.kind === 'rewrite') token = read.token;
       }
       // The leader: armed, the next key completes the sequence or cancels it;
       // not armed, the leader's own key arms it. A concealed value never sees it.
-      const leader = ports.leader?.state(context);
       if (leader && ports.leader && !context.concealedRequest?.()) {
         if (leader.armed) {
-          const follow = token.type === 'key' ? token : token.type === 'text' ? keyTokenFromText(token.value) : undefined;
+          const follow = incoming.type === 'key' ? incoming : incoming.type === 'text' ? keyTokenFromText(incoming.value) : undefined;
           if (follow) {
             leader.disarm();
-            if (follow.logicalName !== 'escape' && ports.leader.screenFollow?.(context, follow)) {
+            const isCancel = incoming.type === 'key'
+              ? context.keybindingsManager.lookup?.(incoming) === 'back' || follow.logicalName === 'escape'
+              : follow.logicalName === 'escape';
+            if (!isCancel && ports.leader.screenFollow?.(context, follow)) {
               context.requestRender();
               return;
             }
-            const action = follow.logicalName === 'escape' ? null : context.keybindingsManager.lookupAfterLeader?.(follow) ?? null;
-            if (action && adopt(context, snapshot(context, PROMPT_KEYS), ports.leader.run(context, action, env), PROMPT_KEYS)) ports.afterShortcut?.(context);
+            const action = isCancel ? null : context.keybindingsManager.lookupAfterLeader?.(follow) ?? null;
+            if (action) {
+              const sessionView = context.getSessionView();
+              if ((action === 'next-session' || action === 'previous-session') && sessionView?.chipsVisible()) {
+                sessionView.cycle(action === 'previous-session' ? -1 : 1);
+              } else if (action === 'focus-work-tree' && !sessionView?.active && context.conversationManager) {
+                handleWorkTreeToken(
+                  {
+                    conversationManager: context.conversationManager,
+                    enterMatch: true,
+                    anchorLine: getViewportBottomLine(env.scrollTop, env.viewportHeight, env.lineCount),
+                    scrollTop: context.getScrollTop(),
+                    viewportHeight: env.viewportHeight,
+                    scroll: context.scroll ?? (() => {}),
+                    requestRender: context.requestRender,
+                    onCopied: () => {},
+                  },
+                  { type: 'key', name: 'focus-work-tree', logicalName: 'focus-work-tree', ctrl: false, shift: false, meta: false },
+                  () => {},
+                );
+              } else if (adopt(context, snapshot(context, PROMPT_KEYS), ports.leader.run(context, action, env), PROMPT_KEYS)) {
+                ports.afterShortcut?.(context);
+              }
+            }
             context.requestRender();
             return;
           }
@@ -204,6 +237,14 @@ export function createFeedInputTokens<Context extends FeedPipelineContext>(ports
         commandMode: context.commandMode,
         saveUndoState: context.saveUndoState,
         requestRender: context.requestRender,
+        restoreDraft: (text: string): void => {
+          // Write directly to the live owner context (not the detached viewState snapshot)
+          // and only when the composer is still empty so newer typing is never overwritten.
+          if (context.prompt !== '') return;
+          context.prompt = text;
+          context.cursorPos = text.length;
+          context.requestRender();
+        },
         ...(context.keybindingsManager.lookup ? { lookup: (key: KeyToken) => context.keybindingsManager.lookup?.(key) } : {}),
         ...(expandPastes ? { expandPastes: (text: string) => expandPastes(context, text) } : {}),
       };

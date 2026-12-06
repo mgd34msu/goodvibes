@@ -45,17 +45,17 @@ export function encodeHeaderValue(value: string): string {
 }
 
 /** Methods whose params carry a name/uri mirrored into Mcp-Name. */
-const NAMED_METHODS: Record<string, 'name' | 'uri'> = {
-  'tools/call': 'name',
-  'prompts/get': 'name',
-  'resources/read': 'uri',
-};
+const NAMED_METHODS: ReadonlyMap<string, 'name' | 'uri'> = new Map([
+  ['tools/call', 'name'],
+  ['prompts/get', 'name'],
+  ['resources/read', 'uri'],
+]);
 
 /** Build Mcp-Method and (when applicable) Mcp-Name for a request. */
 export function buildStandardRequestHeaders(method: string, params: unknown): Record<string, string> {
   const headers: Record<string, string> = { 'Mcp-Method': method };
-  const nameField = NAMED_METHODS[method];
-  if (nameField && isRecord(params)) {
+  const nameField = NAMED_METHODS.get(method);
+  if (nameField !== undefined && isRecord(params) && Object.hasOwn(params, nameField)) {
     const value = params[nameField];
     if (typeof value === 'string') {
       headers['Mcp-Name'] = encodeHeaderValue(value);
@@ -128,7 +128,7 @@ export function hasValidHeaderAnnotations(inputSchema: unknown): boolean {
 function valueAtPath(args: unknown, path: readonly string[]): unknown {
   let current: unknown = args;
   for (const segment of path) {
-    if (!isRecord(current)) return undefined;
+    if (!isRecord(current) || !Object.hasOwn(current, segment)) return undefined;
     current = current[segment];
   }
   return current;

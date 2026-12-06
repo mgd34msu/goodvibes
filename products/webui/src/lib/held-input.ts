@@ -17,6 +17,7 @@
  *
  * Cost: memory and one sessionStorage write per change; no request.
  */
+import { getActiveRoute, type ConnectionRoute } from './active-route';
 import { currentIdentityKey } from './client-lifetime';
 
 export interface HeldAttachment {
@@ -224,13 +225,15 @@ function fingerprint(text: string): string {
  * memory hold, never a credential), so a reload keeps held input for the same
  * sign-in and another account never sees it.
  */
-export function currentHeldInputScope(identity: string): HeldInputScope {
-  let daemon = '';
-  try { daemon = globalThis.location?.origin ?? ''; } catch { daemon = ''; }
+export function currentHeldInputScope(identity: string, route: ConnectionRoute = getActiveRoute()): HeldInputScope {
+  let origin: string;
+  try { origin = globalThis.location?.origin ?? ''; } catch { origin = ''; }
+  const daemon = route === 'relay' ? `${origin}@relay` : origin;
   return { daemon, account: fingerprint(identity) };
 }
 
 /** The held-input store of the daemon and account this page is signed in to now. */
 export function heldInputsForThisPage(): HeldInputs {
-  return heldInputsFor(currentHeldInputScope(currentIdentityKey()));
+  const route = getActiveRoute();
+  return heldInputsFor(currentHeldInputScope(currentIdentityKey(route), route));
 }

@@ -56,32 +56,55 @@ interface CommandProviderProps {
   onNavigate?: (view: ViewId, options?: { newChat?: boolean; tab?: string }) => void;
   /** Open the settings dialog, on a section when one is named. */
   onOpenSettings?: (section?: string) => void;
+  /** Whether the operator is signed in; when false, palette and navigation hotkeys are disabled. */
+  signedIn?: boolean;
   children?: React.ReactNode;
 }
 
-export default function CommandProvider({ onNavigate, onOpenSettings, children }: CommandProviderProps) {
+export default function CommandProvider({ onNavigate, onOpenSettings, signedIn = true, children }: CommandProviderProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   // The search the palette opens on (a slash command with several actions opens it on `/<command>`).
   const [paletteQuery, setPaletteQuery] = useState('');
   const [cheatsheetOpen, setCheatsheetOpen] = useState(false);
   useEffect(() => {
+    if (!signedIn) {
+      setPaletteOpener(null);
+      return undefined;
+    }
     setPaletteOpener((query) => { setPaletteQuery(query); setPaletteOpen(true); });
     return () => setPaletteOpener(null);
-  }, []);
+  }, [signedIn]);
   /** The slash-command action whose sheet is open from the palette. */
   const [sheet, setSheet] = useState<{ readonly command: string; readonly action: string } | null>(null);
   /** The screen drawn from a command's description (schedules, MCP servers ...) open in a panel. */
   const [screen, setScreen] = useState<string | null>(null);
   /** A capability opened from the palette: its form, then `capabilities.run`. */
   const [capability, setCapability] = useState<string | null>(null);
+  useEffect(() => {
+    if (!signedIn) {
+      setPaletteOpen(false);
+      setPaletteQuery('');
+      setCheatsheetOpen(false);
+      setScreen(null);
+      setSheet(null);
+      setCapability(null);
+    }
+  }, [signedIn]);
   // The slash commands' actions and the settings sections: loaded the first time the palette opens.
-  const catalog = useCommandCatalog(paletteOpen);
+  const catalog = useCommandCatalog(signedIn && paletteOpen);
   // Every capability the daemon can run, read from it when the palette first opens.
-  const capabilities = useCapabilityIndex(paletteOpen);
+  const capabilities = useCapabilityIndex(signedIn && paletteOpen);
 
-  const openPalette = useCallback(() => { setPaletteQuery(''); setPaletteOpen(true); }, []);
+  const openPalette = useCallback(() => {
+    if (!signedIn) return;
+    setPaletteQuery('');
+    setPaletteOpen(true);
+  }, [signedIn]);
   const closePalette = useCallback(() => { setPaletteOpen(false); setPaletteQuery(''); }, []);
-  const openCheatsheet = useCallback(() => setCheatsheetOpen(true), []);
+  const openCheatsheet = useCallback(() => {
+    if (!signedIn) return;
+    setCheatsheetOpen(true);
+  }, [signedIn]);
   const closeCheatsheet = useCallback(() => setCheatsheetOpen(false), []);
 
   // One table owns every shortcut: the palette and cheatsheet read `shortcut` off the
@@ -165,7 +188,7 @@ export default function CommandProvider({ onNavigate, onOpenSettings, children }
         shortcut: 'mod+k',
         run: openPalette,
         // The key toggles; the palette command only opens.
-        hotkey: () => { setPaletteQuery(''); setPaletteOpen((open) => !open); },
+        hotkey: () => { if (!signedIn) return; setPaletteQuery(''); setPaletteOpen((open) => !open); },
         // Must fire even when the palette's own search input is focused (toggle/close)
         allowInInput: true,
       },
@@ -176,7 +199,7 @@ export default function CommandProvider({ onNavigate, onOpenSettings, children }
         keywords: ['shortcuts', 'hotkeys', 'help', 'cheatsheet'],
         shortcut: '?',
         run: openCheatsheet,
-        hotkey: () => setCheatsheetOpen((open) => !open),
+        hotkey: () => { if (!signedIn) return; setCheatsheetOpen((open) => !open); },
       },
     ];
     // Every slash-command action the daemon can run is one palette entry; it opens the action's sheet.
@@ -244,7 +267,7 @@ export default function CommandProvider({ onNavigate, onOpenSettings, children }
       });
     }
     return defs;
-  }, [onNavigate, onOpenSettings, openPalette, openCheatsheet, catalog, capabilities]);
+  }, [onNavigate, onOpenSettings, openPalette, openCheatsheet, catalog, capabilities, signedIn]);
 
   // Registered before any passive effect of the same render runs, so a slash command that
   // waited for the catalog (ChatView) finds its palette command when it runs.
@@ -260,22 +283,24 @@ export default function CommandProvider({ onNavigate, onOpenSettings, children }
   // handler via onKeyDown so dismiss logic stays within the overlay's
   // event chain and does not interfere with other Escape consumers.
   useHotkeys(
-    definitions.flatMap((def) => {
-      if (!def.shortcut || def.hotkey === false) return [];
-      const handler = typeof def.hotkey === 'function' ? def.hotkey : def.run;
-      return [{ combo: def.shortcut, handler: () => handler(), ...(def.allowInInput ? { allowInInput: true } : {}) }];
-    }),
+    signedIn
+      ? definitions.flatMap((def) => {
+          if (!def.shortcut || def.hotkey === false) return [];
+          const handler = typeof def.hotkey === 'function' ? def.hotkey : def.run;
+          return [{ combo: def.shortcut, handler: () => handler(), ...(def.allowInInput ? { allowInInput: true } : {}) }];
+        })
+      : [],
   );
 
   return (
     <>
       {children}
-      <CommandPalette open={paletteOpen} onClose={closePalette} initialQuery={paletteQuery} onRunCapability={setCapability} />
-      <ShortcutCheatsheet open={cheatsheetOpen} onClose={closeCheatsheet} />
+      <CommandPalette open={signedIn && paletteOpen} onClose={closePalette} initialQuery={paletteQuery} onRunCapability={setCapability} />
+      <ShortcutCheatsheet open={signedIn && cheatsheetOpen} onClose={closeCheatsheet} />
       <Suspense fallback={null}>
-        {screen ? <CommandScreenDrawer screen={screen} onClose={() => setScreen(null)} /> : null}
-        {sheet ? <ActionSheet key={`${sheet.command}.${sheet.action}`} open command={sheet.command} action={sheet.action} onClose={() => setSheet(null)} /> : null}
-        {capability ? <CapabilityRunner key={capability} id={capability} onClose={() => setCapability(null)} /> : null}
+        {signedIn && screen ? <CommandScreenDrawer screen={screen} onClose={() => setScreen(null)} /> : null}
+        {signedIn && sheet ? <ActionSheet key={`${sheet.command}.${sheet.action}`} open command={sheet.command} action={sheet.action} onClose={() => setSheet(null)} /> : null}
+        {signedIn && capability ? <CapabilityRunner key={capability} id={capability} onClose={() => setCapability(null)} /> : null}
       </Suspense>
     </>
   );

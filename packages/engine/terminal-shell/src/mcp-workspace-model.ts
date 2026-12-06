@@ -328,7 +328,7 @@ export function buildMcpWorkspaceFormFields(form: McpWorkspaceFormBase): readonl
       id: 'trustMode',
       label: 'Trust mode',
       value: form.trustMode,
-      help: 'Cycle with Left/Right. allow-all is intentionally not offered here; use Settings MCP for explicit escalation.',
+      help: 'Cycle with Left/Right. allow-all is intentionally not offered here; use Settings -> Tools & Agents -> Tool servers (MCP) for explicit escalation.',
       editable: false,
     },
     {

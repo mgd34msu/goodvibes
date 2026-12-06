@@ -1,4 +1,6 @@
+import { hostname } from 'node:os';
 import type { DaemonRuntimeSessionRouteHandlers, DaemonRuntimeTaskRouteHandlers } from './context.js';
+import { readClientOriginHeaders } from './client-origin-headers.js';
 import { handleRegisterSharedSession } from './runtime-session-register.js';
 import {
   handleDeleteSharedSession,
@@ -141,6 +143,146 @@ type SharedSessionMessageInput = {
 const DEFAULT_LIST_LIMIT = 100;
 const MAX_LIST_LIMIT = 500;
 const MAX_SESSION_TOOL_NAMES = 64;
+
+const MAX_CLIENT_PROGRAM_LENGTH = 64;
+const SAFE_CLIENT_PROGRAM_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/;
+const PROCESS_IDENTITY_RE = /^(\d+):(\d+)$/;
+
+function readSafeClientHeaderProgram(req: Request): string | undefined {
+  const raw = req.headers.get('x-goodvibes-client');
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_CLIENT_PROGRAM_LENGTH * 3 || trimmed.includes('\0')) return undefined;
+  let value = trimmed;
+  if (trimmed.includes('%')) {
+    try { value = decodeURIComponent(trimmed).trim(); } catch { return undefined; }
+  }
+  if (!value || value.length > MAX_CLIENT_PROGRAM_LENGTH || value.includes('\0')) return undefined;
+  if (!SAFE_CLIENT_PROGRAM_RE.test(value)) return undefined;
+  const lowered = value.toLowerCase();
+  return lowered === 'web' ? 'webui' : lowered;
+}
+
+interface DirectHttpClientOrigin {
+  readonly host?: string | undefined;
+  readonly program?: string | undefined;
+  readonly pid?: number | undefined;
+  readonly startedAt?: number | undefined;
+  readonly processIdentity?: string | undefined;
+  readonly device?: string | undefined;
+  readonly principal?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly projectRoot?: string | undefined;
+  readonly detached?: boolean | undefined;
+  readonly alive?: boolean | undefined;
+}
+
+type DirectHttpTransport = 'loopback' | 'tls' | 'tailnet' | 'plain-network';
+
+type DirectHttpOriginRouteContext = DaemonRuntimeRouteContext & {
+  readonly requestOrigin?: ((
+    req: Request,
+    extra?: { readonly projectRoot?: string | undefined; readonly sessionId?: string | undefined },
+  ) => DirectHttpClientOrigin | undefined) | undefined;
+  readonly requestTransport?: ((req: Request) => DirectHttpTransport | undefined) | undefined;
+};
+
+function resolveDirectHttpClientOrigin(
+  context: DaemonRuntimeRouteContext,
+  req: Request,
+  opts?: { readonly projectRoot?: string | undefined; readonly sessionId?: string | undefined },
+): DirectHttpClientOrigin | undefined {
+  const originContext = context as DirectHttpOriginRouteContext;
+  if (originContext.requestOrigin) {
+    const verified = originContext.requestOrigin(req, opts);
+    return verified && Object.keys(verified).length > 0 ? verified : undefined;
+  }
+
+  const hinted = readClientOriginHeaders(req);
+  const call = readCallContext(req);
+  const localHost = hostname();
+
+  const verifiedMatch = typeof call?.process === 'string'
+    ? PROCESS_IDENTITY_RE.exec(call.process.trim())
+    : null;
+  const verifiedPid = verifiedMatch ? Number(verifiedMatch[1]) : undefined;
+  const hasVerifiedProcess = verifiedMatch !== null
+    && verifiedPid !== undefined
+    && Number.isSafeInteger(verifiedPid)
+    && verifiedPid > 0;
+
+  // Fail closed: never trust HTTP Host / req.url hostname to infer loopback.
+  const isVerifiedLoopback = originContext.requestTransport?.(req) === 'loopback';
+  const rawHost = hinted?.host?.trim() || undefined;
+  const rawPid = hinted?.pid !== undefined && Number.isSafeInteger(hinted.pid) && hinted.pid > 0 ? hinted.pid : undefined;
+  let host: string | undefined;
+  let pid: number | undefined;
+  let processId: string | undefined;
+  if (hasVerifiedProcess) {
+    host = localHost;
+    pid = verifiedPid;
+    processId = `${verifiedPid}:${verifiedMatch[2]}`;
+  } else if (!isVerifiedLoopback) {
+    host = rawHost !== undefined && rawHost !== localHost ? rawHost : undefined;
+    pid = undefined;
+  } else if (rawHost === undefined || rawHost === localHost) {
+    host = rawPid !== undefined ? localHost : rawHost;
+    pid = rawPid;
+  } else {
+    host = rawHost;
+    pid = undefined;
+  }
+  const program = hinted?.program?.trim() || readSafeClientHeaderProgram(req);
+  const startedAt = hinted?.startedAt !== undefined && Number.isSafeInteger(hinted.startedAt) && hinted.startedAt > 0
+    ? hinted.startedAt
+    : undefined;
+  const principal = context.requestPrincipalId?.(req)?.trim() || undefined;
+  const sessionId = opts?.sessionId?.trim() || call?.sessionId?.trim() || undefined;
+  const projectRoot = opts?.projectRoot?.trim() || call?.project?.trim() || undefined;
+  if (
+    host === undefined
+    && program === undefined
+    && pid === undefined
+    && startedAt === undefined
+    && processId === undefined
+    && principal === undefined
+    && sessionId === undefined
+    && projectRoot === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(host !== undefined ? { host } : {}),
+    ...(program !== undefined ? { program } : {}),
+    ...(pid !== undefined ? { pid } : {}),
+    ...(startedAt !== undefined ? { startedAt } : {}),
+    ...(processId !== undefined ? { processIdentity: processId } : {}),
+    ...(principal !== undefined ? { principal } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(projectRoot !== undefined ? { projectRoot } : {}),
+  };
+}
+
+function stampDirectHttpClientOrigin(
+  record: unknown,
+  context: DaemonRuntimeRouteContext,
+  req: Request,
+  opts?: {
+    readonly projectRoot?: string | undefined;
+    readonly sessionId?: string | undefined;
+    readonly fallbackOrigin?: unknown;
+  },
+): void {
+  if (typeof record !== 'object' || record === null) return;
+  const target = record as { clientOrigin?: unknown };
+  if (target.clientOrigin !== undefined) return;
+  const resolved = resolveDirectHttpClientOrigin(context, req, opts);
+  if (resolved !== undefined) {
+    target.clientOrigin = resolved;
+  } else if (opts?.fallbackOrigin !== undefined) {
+    target.clientOrigin = opts.fallbackOrigin;
+  }
+}
 
 function readBoundedLimit(url: URL, key = 'limit'): number {
   return readBoundedPositiveInteger(url.searchParams.get(key), DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
@@ -355,6 +497,10 @@ async function handlePostTask(context: DaemonRuntimeRouteContext, req: Request):
       await releaseUnstartedInput(context, submission.session.id, submission.input.id, sessionSpawn);
       return sessionSpawn;
     }
+    stampDirectHttpClientOrigin(sessionSpawn, context, req, {
+      projectRoot: input.workingDirectory ?? readCallContext(req)?.project,
+      sessionId: submission.session.id,
+    });
     const unbound = await bindSpawnedAgent(context, submission.session.id, sessionSpawn.id, submission.input.id);
     if (unbound) return unbound;
     context.queueSurfaceReplyFromBinding(submission.routeBinding, {
@@ -379,6 +525,7 @@ async function handlePostTask(context: DaemonRuntimeRouteContext, req: Request):
     ...spawnRoutingFields(input),
   }, 'DaemonServer');
   if (spawnResult instanceof Response) return spawnResult;
+  stampDirectHttpClientOrigin(spawnResult, context, req, { projectRoot: workingDirectory });
   return context.recordApiResponse(req, '/task', Response.json({
     acknowledged: true,
     agentId: spawnResult.id,
@@ -985,6 +1132,7 @@ async function respondToSessionSubmission(
     await releaseUnstartedInput(context, submission.session.id, submission.input.id, spawnResult);
     return spawnResult;
   }
+  stampDirectHttpClientOrigin(spawnResult, context, req, { sessionId: submission.session.id });
   const unbound = await bindSpawnedAgent(context, submission.session.id, spawnResult.id, submission.input.id);
   if (unbound) return unbound;
   context.queueSurfaceReplyFromBinding(submission.routeBinding, {
@@ -1062,7 +1210,7 @@ async function releaseUnstartedInput(
   else await broker.cancelInput(sessionId, inputId);
 }
 
-function handleRuntimeTaskAction(context: DaemonRuntimeRouteContext, taskId: string, action: 'cancel' | 'retry', _req: Request): Response {
+function handleRuntimeTaskAction(context: DaemonRuntimeRouteContext, taskId: string, action: 'cancel' | 'retry', req: Request): Response {
   if (!context.runtimeStore || !context.runtimeDispatch) {
     return jsonErrorResponse({ error: 'Runtime store unavailable', code: 'RUNTIME_STORE_UNAVAILABLE' }, { status: 503 });
   }
@@ -1105,6 +1253,10 @@ function handleRuntimeTaskAction(context: DaemonRuntimeRouteContext, taskId: str
     }
     const spawnResult = context.trySpawnAgent(agentRetrySpawnInput(original), 'DaemonServer.handleRuntimeTaskAction', original.sessionId);
     if (spawnResult instanceof Response) return spawnResult;
+    stampDirectHttpClientOrigin(spawnResult, context, req, {
+      sessionId: original.sessionId,
+      fallbackOrigin: (original as { readonly clientOrigin?: unknown }).clientOrigin,
+    });
     context.runtimeDispatch.transitionRuntimeTask(taskId, 'queued', {
       // Ownership moves to the agent this retry spawned: cancel reads this field,
       // and leaving the dead agent's id here made a later cancel a silent no-op.

@@ -12,7 +12,7 @@ const PORT_STACKS: Readonly<Record<string, LocalModelStack>> = { '11434': 'ollam
 /** The serving stack a provider id (or a `provider:model` route) names, or null when its name says none. */
 export function localStackForProvider(providerOrRoute: string): LocalModelStack | null {
   const id = (providerOrRoute.split(':')[0] ?? '').trim().toLowerCase();
-  return PROVIDER_STACKS[id] ?? null;
+  return Object.hasOwn(PROVIDER_STACKS, id) ? PROVIDER_STACKS[id]! : null;
 }
 
 /**
@@ -24,7 +24,8 @@ export function localStackFor(baseUrl: string, providerId?: string | null): Loca
   if (!isPrivateOrLocalUrl(baseUrl)) return null;
   const named = providerId ? localStackForProvider(providerId) : null;
   if (named) return named;
-  return PORT_STACKS[parseUrlCandidate(baseUrl)?.port ?? ''] ?? 'openai-compatible';
+  const port = parseUrlCandidate(baseUrl)?.port ?? '';
+  return Object.hasOwn(PORT_STACKS, port) ? PORT_STACKS[port]! : 'openai-compatible';
 }
 
 export function cleanUrlCandidate(value: string): string {
@@ -99,8 +100,10 @@ export function modelsUrlFor(baseUrl: string): string {
 /** Removes userinfo, query and fragment from a URL-looking string for display; text that is not a URL is returned unchanged. */
 export function stripUrlCredentials(raw: string): string {
   const url = parseUrlCandidate(raw);
-  if (!url || !/^https?:$/.test(url.protocol) || (!url.username && !url.password)) return raw;
+  if (!url || !/^https?:$/.test(url.protocol) || (!url.username && !url.password && !url.search && !url.hash)) return raw;
   url.username = '';
   url.password = '';
+  url.search = '';
+  url.hash = '';
   return url.toString();
 }

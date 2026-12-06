@@ -19,12 +19,13 @@ import { isNotebookFile } from '../../utils/notebook.js';
 import { logger } from '../../utils/logger.js';
 import type { SessionChangeTracker } from '../../sessions/change-tracker.js';
 import { summarizeError } from '../../utils/error-display.js';
-import { resolveWritablePath } from '../../utils/path-safety.js';
+import { canonicalProspectivePath, resolveWritablePath } from '../../utils/path-safety.js';
 import { noteSourceFilesWritten } from '../../intelligence/import-graph.js';
 import { collectPostEditDiagnostics, type DiagnosticsProvider } from '../shared/post-edit-diagnostics.js';
 import { ToolInputProjectionError } from '../input-projection.js';
 import { declaredRecoverable } from '../../gate/classify.js';
 import { isYoloExecution } from '../../gate/execution-context.js';
+import { createSafeBunTranspiler } from '../../utils/safe-bun-transpiler.js';
 
 // ---------------------------------------------------------------------------
 // Result types
@@ -660,6 +661,16 @@ export function createWriteTool(options?: {
       // Snapshots for atomic rollback: map from resolvedPath -> original content (null = new file)
       const snapshots = new Map<string, Buffer | null>();
       const snapshotModes = new Map<string, number>();
+      // Pre-existing dangling symlinks: map from resolvedPath -> resolved landing target so rollback unlinks the created target instead of destroying the symlink.
+      const preExistingDanglingSymlinks = new Map<string, string>();
+      const recordPreExistingDanglingSymlink = (targetPath: string, bytes: Buffer | null): void => {
+        if (bytes !== null || preExistingDanglingSymlinks.has(targetPath)) return;
+        try {
+          if (lstatSync(targetPath).isSymbolicLink()) {
+            preExistingDanglingSymlinks.set(targetPath, canonicalProspectivePath(targetPath));
+          }
+        } catch { /* ENOENT: no pre-existing symlink */ }
+      };
       const captured = hasCapturedToolInvocation();
       const capturedAtomic = captured && atomic;
       const revisions = new Map<string, CapturedWriteRevision>();
@@ -687,13 +698,23 @@ export function createWriteTool(options?: {
             assertCapturedToolMutationCurrent(written.resolved_path);
             const snapshot = snapshots.get(written.resolved_path);
             if (snapshot === null || snapshot === undefined) {
-              // File was new - delete it, and the bookkeeping that named it.
-              unlinkSync(written.resolved_path);
-              noteSourceFilesWritten(new Map([[written.resolved_path, null]]));
-              noteToolWrites([written.resolved_path]);
-              options?.fileCache?.invalidate(written.resolved_path);
-              options?.projectIndex?.removeFile(written.resolved_path);
-              removeCreatedDirectories(written);
+              const danglingLanding = preExistingDanglingSymlinks.get(written.resolved_path);
+              if (danglingLanding !== undefined) {
+                // Pre-existing dangling symlink - remove only the newly created landing target, preserving the symlink.
+                unlinkSync(danglingLanding);
+                noteSourceFilesWritten(new Map([[written.resolved_path, null]]));
+                noteToolWrites([written.resolved_path, danglingLanding]);
+                options?.fileCache?.invalidate(written.resolved_path);
+                options?.projectIndex?.removeFile(written.resolved_path);
+              } else {
+                // File was new - delete it, and the bookkeeping that named it.
+                unlinkSync(written.resolved_path);
+                noteSourceFilesWritten(new Map([[written.resolved_path, null]]));
+                noteToolWrites([written.resolved_path]);
+                options?.fileCache?.invalidate(written.resolved_path);
+                options?.projectIndex?.removeFile(written.resolved_path);
+                removeCreatedDirectories(written);
+              }
             } else {
               // File existed before - restore original
               atomicWrite(written.resolved_path, snapshot);
@@ -748,6 +769,7 @@ export function createWriteTool(options?: {
             const state = readPathState(path);
             known.set(path, state);
             snapshots.set(path, state.bytes);
+            recordPreExistingDanglingSymlink(path, state.bytes);
             if (state.mode !== undefined) snapshotModes.set(path, state.mode);
           }
           if (fileInput.mode === 'backup') backups.set(fileInput, await prepareCapturedToolBackup(path, dryRun));
@@ -860,6 +882,7 @@ export function createWriteTool(options?: {
             // Store snapshot for atomic transaction rollback
             if (atomic && !snapshots.has(resolvedPath)) {
               snapshots.set(resolvedPath, state.bytes);
+              recordPreExistingDanglingSymlink(resolvedPath, state.bytes);
               if (state.mode !== undefined) snapshotModes.set(resolvedPath, state.mode);
             }
           }
@@ -1032,7 +1055,7 @@ export function createWriteTool(options?: {
             if (isJsTs) {
               try {
                 const loader = (ext === '.mjs' || ext === '.cjs') ? 'js' : ext.slice(1) as 'ts' | 'tsx' | 'js' | 'jsx';
-                const transpiler = new Bun.Transpiler({ loader });
+                const transpiler = createSafeBunTranspiler({ loader });
                 transpiler.transformSync(content);
               } catch (syntaxErr) {
                 const syntaxErrors = [String(syntaxErr)];

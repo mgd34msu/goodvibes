@@ -532,7 +532,11 @@ export async function revokeToken(
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: formBody({ token }),
     });
-    return res.ok;
+    try {
+      return res.ok;
+    } finally {
+      await res.cancel?.();
+    }
   } catch {
     // A revocation network failure must not block a local disconnect.
     return false;

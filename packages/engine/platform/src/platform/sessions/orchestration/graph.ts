@@ -285,11 +285,16 @@ export class SessionTaskGraph {
    * @param taskId - Root task.
    * @returns Array of refs in BFS order, root first.
    */
-  public collectSubtree(sessionId: string, taskId: string): CrossSessionTaskRef[] {
+  public collectSubtree(
+    sessionId: string,
+    taskId: string,
+    options?: { readonly sameSessionOnly?: boolean | undefined },
+  ): CrossSessionTaskRef[] {
     const rootKey = makeRefKey(sessionId, taskId);
     const root = this._refs.get(rootKey);
     if (!root) return [];
 
+    const sameSessionOnly = options?.sameSessionOnly === true;
     const visited = new Set<string>([rootKey]);
     const queue: string[] = [rootKey];
     const result: CrossSessionTaskRef[] = [root];
@@ -302,9 +307,11 @@ export class SessionTaskGraph {
       for (const depKey of dependents) {
         if (!visited.has(depKey)) {
           visited.add(depKey);
-          queue.push(depKey);
           const ref = this._refs.get(depKey);
-          if (ref) result.push(ref);
+          if (!ref) continue;
+          if (sameSessionOnly && ref.sessionId !== sessionId) continue;
+          queue.push(depKey);
+          result.push(ref);
         }
       }
     }
@@ -400,7 +407,7 @@ export class SessionTaskGraph {
         if (!request.taskId) {
           return { ok: false, cancelled: [], skipped: [], error: 'taskId required for subtree scope' };
         }
-        targets.push(...this.collectSubtree(request.sessionId, request.taskId));
+        targets.push(...this.collectSubtree(request.sessionId, request.taskId, { sameSessionOnly: request.sameSessionOnly }));
         break;
       }
 

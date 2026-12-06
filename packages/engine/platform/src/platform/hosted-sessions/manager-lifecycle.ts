@@ -132,6 +132,12 @@ async function createSession(
       attended: () => hasAttachedClient(state, sessionId),
       busyEnded: () => wakeTurnWaiters(state, sessionId),
     });
+    const resolvedDetachPolicy = effectivePolicy(state, input.detachPolicy ?? null);
+    const resolvedClientOrigin = input.clientOrigin
+      ? (resolvedDetachPolicy === 'survive' && input.clientOrigin.detached !== true
+          ? { ...input.clientOrigin, detached: true as const }
+          : input.clientOrigin)
+      : undefined;
     const record: HostedSessionRecord = {
       id: sessionId,
       ...(ownership?.nativeConversation ? { nativeConversation: true as const } : {}),
@@ -139,12 +145,13 @@ async function createSession(
       title: input.title?.trim() || defaultTitle(input, workspaceRoot),
       status: 'idle',
       detachPolicy: input.detachPolicy ?? null,
-      effectiveDetachPolicy: effectivePolicy(state, input.detachPolicy ?? null),
+      effectiveDetachPolicy: resolvedDetachPolicy,
       attachedClients: input.clientId ? [input.clientId] : [],
       ...(model ? { providerId: model.provider, modelId: model.registryKey } : {}),
       createdAt: at, updatedAt: at, turnCount: 0, messageCount: 0,
       restoredFromDisk: false,
       ...(input.originSurface ? { originSurface: input.originSurface } : {}),
+      ...(resolvedClientOrigin ? { clientOrigin: resolvedClientOrigin } : {}),
       ...(input.madeByOwner === true ? { madeByOwner: true as const } : {}),
       contractIds: [],
       permissionMode: runtime.liveTurnControls.getPermissionMode(),
@@ -192,8 +199,13 @@ async function createSession(
     await initialization;
   } catch (error) {
     // The failed setup has settled. Its own cleanup must not await itself.
-    if (nativeSaveFailed) {
-      await terminateSession(state, live, 'killed', 'Native session initialization durability failed').catch(() => {});
+    live.initialization = null;
+    if (!state.disposed && live.record.status !== 'terminated') {
+      const detail = nativeSaveFailed
+        ? 'Native session initialization durability failed'
+        : `Hosted session initialization failed: ${summarizeError(error)}`;
+      await terminateSession(state, live, 'killed', detail).catch(() => {});
+      if (state.sessions.get(sessionId) === live) state.sessions.delete(sessionId);
     }
     throw error;
   } finally {

@@ -2,6 +2,8 @@ import { createCliSecretsCommand } from '@goodvibes/engine/terminal-shell/cli-se
 import { createCliWorkspaceCommands } from '@goodvibes/engine/terminal-shell/cli-workspace-commands';
 import { createCliSubscriptionView } from '@goodvibes/engine/terminal-shell/cli-subscription-view';
 import { cliCommandRefusal } from '@goodvibes/engine/terminal-shell/cli-output';
+import { stripAllAnsi } from '@goodvibes/engine/terminal-shell/ansi-sanitize';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { join } from 'node:path';
 import { createRuntimeSecretsManager, resolveDaemonEnabled, resolveGoodVibesDaemonHome } from '@goodvibes/engine/platform/platform/config';
 import { GOODVIBES_TUI_SURFACE_ROOT } from '../config/surface.ts';
@@ -13,6 +15,12 @@ import {
 } from '@goodvibes/engine/platform/platform/pairing';
 import { formatPairingOffers, formatPostureCapabilities, pairingNoWebUiLines, pairingPostureNotice, pairingReadySteps, pairingThisMachineLines, pairingUnreachableLines, SERVE_TO_NETWORK_QUESTION, type OriginPosture } from '@goodvibes/engine/platform/platform/pairing';
 import { buildLanHttpsGuidanceLines } from '@goodvibes/engine/terminal-shell/guided-https';
+
+const UNTRUSTED_CLI_CTRL_AND_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+
+function sanitizeCliText(raw: string): string {
+  return stripAllAnsi(raw).replace(UNTRUSTED_CLI_CTRL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+}
 
 /** The ordinary ask of a terminal command, opening on No (`[y/N]`). */
 async function askYesNoOnTerminal(question: string): Promise<boolean> {
@@ -28,6 +36,9 @@ import type { CliCommandRuntime } from '@goodvibes/engine/terminal-shell';
 import type { DaemonVerbCaller } from '@goodvibes/engine/platform/platform/runtime/client';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { collectDaemonRemoteDiscoverySources, discoverRemoteNodes, readLocalTailscaleStatusJson } from '@goodvibes/engine/platform/platform/runtime/remote';
+import { createNetworkFetch } from '@goodvibes/engine/platform/platform/runtime/network/outbound';
+import { resolveRemoteDaemonTarget, type RemoteDaemonTarget } from '@goodvibes/engine/terminal-shell/cluster-remote-daemon-target';
+import { callDaemonMethod } from '@goodvibes/engine/terminal-shell/raw-reply-route';
 import { createDaemonVerbCaller } from '../runtime/client/operator-endpoint.ts';
 import { withProviderServices, withSessionServices, type OneShotProviderServices, type OneShotSessionServices } from './one-shot-services.ts';
 import {
@@ -35,7 +46,6 @@ import {
   openBrowser,
   probeTcp,
   readAuthPaths,
-  readOptionValue,
   runNonInteractiveAgent,
   withRuntimeServices,
   yesNo,
@@ -157,12 +167,23 @@ function refusalCode(error: unknown): string | undefined {
 async function pairingReadiness(
   daemonVerbs: DaemonVerbCaller,
   pairCommand: string,
-): Promise<{ readonly kind: 'phone' } | { readonly kind: 'thisMachine' | 'none'; readonly lines: readonly string[]; readonly servable?: true }> {
+): Promise<
+  | { readonly kind: 'phone' }
+  | { readonly kind: 'thisMachine'; readonly lines: readonly string[]; readonly servable?: true }
+  | { readonly kind: 'none'; readonly lines: readonly string[]; readonly error: string; readonly next: string; readonly servable?: true }
+> {
   let posture: OriginPosture;
   try {
     posture = (await daemonVerbs.invoke<{ readonly posture: OriginPosture }>('pairing.posture.get', {})).posture;
   } catch (error) {
-    if (refusalCode(error) === 'ORIGIN_UNKNOWN') return { kind: 'none', lines: pairingNoWebUiLines(pairCommand) };
+    if (refusalCode(error) === 'ORIGIN_UNKNOWN') {
+      return {
+        kind: 'none',
+        lines: pairingNoWebUiLines(pairCommand),
+        error: 'No pairing code was made: the daemon serves no web UI, so a code would open nothing.',
+        next: `goodvibes-daemon webui enable --lan, then ${pairCommand}.`,
+      };
+    }
     return { kind: 'phone' };
   }
   // The daemon decides from its own settings. A daemon on another machine that
@@ -171,16 +192,108 @@ async function pairingReadiness(
   if (reach !== undefined && !reach.otherDevices) {
     // Serving the daemon's web UI to its network would let a phone open it (`servable`).
     return daemonVerbs.probe().thisMachine === false
-      ? { kind: 'none', lines: pairingUnreachableLines(posture.origin, reach, pairCommand), servable: true }
+      ? {
+          kind: 'none',
+          lines: pairingUnreachableLines(posture.origin, reach, pairCommand),
+          error: `No pairing code was made: a phone could not open it yet${reach.reason ? ` (${reach.reason})` : ''}.`,
+          next: `On the host: ${reach.fix ?? 'make the web UI reachable from your network'}, then ${pairCommand}.`,
+          servable: true,
+        }
       : { kind: 'thisMachine', lines: pairingThisMachineLines(posture.origin, reach, pairCommand), servable: true };
   }
   return { kind: 'phone' };
 }
 
+function parsePairingNameArg(
+  cli: CliCommandRuntime['cli'],
+): { readonly ok: true; readonly name: string | undefined } | { readonly ok: false } {
+  if ((cli.literalArgs?.length ?? 0) > 0) return { ok: false };
+  const optionArgs = optionArgsOf(cli);
+  let name: string | undefined;
+  for (let index = 0; index < optionArgs.length; index += 1) {
+    const token = optionArgs[index]!;
+    if (token === '--name') {
+      if (name !== undefined) return { ok: false };
+      const next = optionArgs[index + 1];
+      if (next === undefined || next.startsWith('--') || next.trim().length === 0) return { ok: false };
+      name = next;
+      index += 1;
+      continue;
+    }
+    if (token.startsWith('--name=')) {
+      if (name !== undefined) return { ok: false };
+      const value = token.slice('--name='.length);
+      if (value.trim().length === 0) return { ok: false };
+      name = value;
+      continue;
+    }
+    return { ok: false };
+  }
+  return { ok: true, name };
+}
+
+function createExplicitTargetDaemonVerbCaller(
+  target: RemoteDaemonTarget,
+  configManager: CliCommandRuntime['configManager'],
+): DaemonVerbCaller {
+  const fetchImpl = createNetworkFetch(globalThis.fetch, configManager);
+  return {
+    probe: () => ({ available: true, thisMachine: target.isLocal }),
+    invoke: async <T,>(methodId: string, input?: unknown): Promise<T> => {
+      const readOnly = methodId === 'pairing.posture.get' || methodId === 'tailscale.get';
+      const outcome = await callDaemonMethod<T>(
+        target,
+        methodId,
+        { input: input ?? {}, ...(readOnly ? { readOnly: true } : {}) },
+        fetchImpl,
+      );
+      if (outcome.ok) return outcome.data;
+      const err = new Error(outcome.fix ? `${outcome.error}\n  ${outcome.fix}` : outcome.error) as Error & { code?: string };
+      err.code = outcome.daemonCode ?? outcome.code;
+      throw err;
+    },
+  };
+}
+
 export async function renderPairing(runtime: CliCommandRuntime): Promise<{ readonly output: string; readonly exitCode: number }> {
+  const parsedName = parsePairingNameArg(runtime.cli);
+  if (!parsedName.ok) {
+    return cliCommandRefusal(runtime.cli, 'usage', `Usage: ${runtime.cli.binary} pair [--name <device name>]`);
+  }
+  const json = runtime.cli.flags.outputFormat === 'json';
   // The daemon mints the token; this process only asks it and prints the answer,
   // so no runtime of the folder the command was typed in is built.
-  const daemonVerbs = createDaemonVerbCaller({ configManager: runtime.configManager, homeDirectory: runtime.homeDirectory });
+  const hasExplicitEndpoint = runtime.cli.flags.hostname !== undefined || runtime.cli.flags.port !== undefined;
+  let daemonVerbs: DaemonVerbCaller;
+  if (hasExplicitEndpoint) {
+    const resolved = resolveRemoteDaemonTarget({
+      flags: {
+        ...(runtime.cli.flags.hostname !== undefined ? { host: runtime.cli.flags.hostname } : {}),
+        ...(runtime.cli.flags.port !== undefined ? { port: runtime.cli.flags.port } : {}),
+      },
+      configManager: runtime.configManager,
+      daemonHomeDir: resolveGoodVibesDaemonHome(runtime.homeDirectory),
+      homeDirectory: runtime.homeDirectory,
+    });
+    if (!resolved.ok) {
+      const exitCode = resolved.code === 'invalid-host' || resolved.code === 'invalid-port' ? 2 : 1;
+      return {
+        output: json
+          ? JSON.stringify({
+              ok: false,
+              kind: exitCode === 2 ? 'usage' : 'pairing_failed',
+              code: resolved.code,
+              error: resolved.error,
+              next: resolved.fix,
+            }, null, 2)
+          : `${resolved.error}\n  ${resolved.fix}`,
+        exitCode,
+      };
+    }
+    daemonVerbs = createExplicitTargetDaemonVerbCaller(resolved.target, runtime.configManager);
+  } else {
+    daemonVerbs = createDaemonVerbCaller({ configManager: runtime.configManager, homeDirectory: runtime.homeDirectory });
+  }
   // A code a phone could not open is never made for a phone: the daemon says
   // first whether another device can reach the address it would carry. When
   // only this machine can, the code is made for a browser on this machine,
@@ -188,19 +301,30 @@ export async function renderPairing(runtime: CliCommandRuntime): Promise<{ reado
   const asked = await pairingReadiness(daemonVerbs, 'goodvibes pair');
   // Phones cannot reach the daemon yet: the one real question, asked in place (opening on No); on yes the
   // daemon serves its web UI to the network and the code is made in the same request.
-  const serveToNetwork = asked.kind !== 'phone' && asked.servable === true && process.stdin.isTTY === true
+  const serveToNetwork = asked.kind !== 'phone' && asked.servable === true
+    && !runtime.cli.flags.nonInteractive && !json && process.stdin.isTTY === true
     && await askYesNoOnTerminal(SERVE_TO_NETWORK_QUESTION);
   const readiness = serveToNetwork ? { kind: 'phone' as const } : asked;
-  if (readiness.kind === 'none') return { output: readiness.lines.join('\n'), exitCode: 1 };
+  if (readiness.kind === 'none') {
+    return {
+      output: json
+        ? JSON.stringify({ ok: false, kind: 'pairing_failed', error: readiness.error, next: readiness.next }, null, 2)
+        : readiness.lines.join('\n'),
+      exitCode: 1,
+    };
+  }
   const forThisMachine = readiness.kind === 'thisMachine';
-  const output = await (async (): Promise<string> => {
+  let output: string;
+  try {
+    output = await (async (): Promise<string> => {
     // The web origin derived live from the settings (a user-set web.publicBaseUrl
     // wins), so the printed link and the daemon's own handoff origin agree. The
     // verb re-derives the same origin and returns its honest posture. A wildcard
     // bind waits once for the host probes (Tailscale name, a `.local` name that resolves here).
-    const hostInputs = pairingOriginUsesStableHost(runtime.configManager) ? await refreshStableHostInputs() : undefined;
-    const webOrigin = resolvePairingWebOrigin(runtime.configManager, hostInputs ? () => hostInputs : undefined);
-    const name = readOptionValue(runtime.cli.commandArgs, '--name') ?? defaultPairingTokenName();
+    const targetIsThisMachine = daemonVerbs.probe().thisMachine !== false;
+    const hostInputs = targetIsThisMachine && pairingOriginUsesStableHost(runtime.configManager) ? await refreshStableHostInputs() : undefined;
+    const webOrigin = targetIsThisMachine ? resolvePairingWebOrigin(runtime.configManager, hostInputs ? () => hostInputs : undefined) : undefined;
+    const name = parsedName.name ?? defaultPairingTokenName();
     // Mint through the canonical hand-off verb ON THE DAEMON: the deep link
     // pairs a device to the daemon-hosted web app, and the offer set (push,
     // relay, passkey) is the daemon's to filter to what it can satisfy. The
@@ -214,6 +338,15 @@ export async function renderPairing(runtime: CliCommandRuntime): Promise<{ reado
       ...(serveToNetwork ? { serveToNetwork: true } : {}),
     });
     const link = result.deepLink ?? result.fragment;
+    if (json) {
+      return JSON.stringify({
+        ok: true,
+        link,
+        tokenName: result.token.name,
+        tokenId: result.token.id,
+        forThisMachine,
+      }, null, 2);
+    }
     const offerKinds = result.offers.map((o) => o.kind);
     // What is done and what is next, as one list; the code and its details follow.
     const lines: string[] = readiness.kind === 'thisMachine'
@@ -255,7 +388,16 @@ export async function renderPairing(runtime: CliCommandRuntime): Promise<{ reado
     // detected HTTPS options (Tailscale Serve, local certs, mkcert, or built-in).
     lines.push(...(await renderPairingHttpsLines(daemonVerbs, runtime.configManager, result.posture)));
     return lines.join('\n');
-  })();
+    })();
+  } catch (error) {
+    const message = summarizeError(error);
+    return {
+      output: json
+        ? JSON.stringify({ ok: false, kind: 'pairing_failed', error: message }, null, 2)
+        : message,
+      exitCode: 1,
+    };
+  }
   // A stable web origin frozen above is a daemon setting: wait for the daemon's
   // answer before this process exits, and say if it refused.
   for (const refused of await runtime.configManager.settleDaemonWrites()) {
@@ -313,33 +455,50 @@ async function renderPairingHttpsLines(
   return ['', 'Tailscale detected: run it as a serve target for encrypted https access (see the pairing modal).'];
 }
 
-export async function renderRemote(runtime: CliCommandRuntime, label: 'remote' | 'bridge'): Promise<string> {
+export async function renderRemote(runtime: CliCommandRuntime, label: 'remote' | 'bridge'): Promise<{ readonly output: string; readonly exitCode: number }> {
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  const usage = label === 'remote' ? 'Usage: goodvibes remote [discover] [--json]' : 'Usage: goodvibes bridge [--json]';
+  if (label === 'bridge') {
+    if (optionArgs.length > 0 || literalArgs.length > 0) {
+      return cliCommandRefusal(runtime.cli, 'usage', usage);
+    }
+  } else {
+    const isBare = optionArgs.length === 0 && literalArgs.length === 0;
+    const isDiscover = optionArgs.length === 1 && literalArgs.length === 0 && optionArgs[0]?.toLowerCase() === 'discover';
+    if (!isBare && !isDiscover) {
+      return cliCommandRefusal(runtime.cli, 'usage', usage);
+    }
+  }
   const daemonVerbs = createDaemonVerbCaller({ configManager: runtime.configManager, homeDirectory: runtime.homeDirectory });
-  if (label === 'remote' && runtime.cli.commandArgs[0]?.toLowerCase() === 'discover') {
+  if (label === 'remote' && optionArgs[0]?.toLowerCase() === 'discover') {
     const tailscaleStatusJson = readLocalTailscaleStatusJson();
     const daemonSources = await collectDaemonRemoteDiscoverySources(daemonVerbs);
     const nodes = discoverRemoteNodes({
       ...(tailscaleStatusJson ? { tailscaleStatusJson } : {}),
       ...daemonSources,
     });
-    return formatJsonOrText(runtime.cli)(
-      { nodes },
-      nodes.length === 0
-        ? 'No remote SSH, Tailscale, or cluster/daemon nodes discovered (checked ~/.ssh/config, tailscale status, and daemon peer/cluster registries).'
-        : [
-            `Discovered remote nodes (${nodes.length})`,
-            ...nodes.map((node) => {
-              const userPart = node.user ? `${node.user}@` : '';
-              const portPart = node.port ? `:${node.port}` : '';
-              const state = node.online ? 'online' : 'offline';
-              const sourcesLabel = node.sources.length > 0 ? node.sources.join('+') : node.source;
-              return `  ${node.label}  [${sourcesLabel}, ${state}]  ${userPart}${node.address}${portPart}`;
-            }),
-          ].join('\n'),
-    );
+    return {
+      output: formatJsonOrText(runtime.cli)(
+        { nodes },
+        nodes.length === 0
+          ? 'No remote SSH, Tailscale, or cluster/daemon nodes discovered (checked ~/.ssh/config, tailscale status, and daemon peer/cluster registries).'
+          : [
+              `Discovered remote nodes (${nodes.length})`,
+              ...nodes.map((node) => {
+                const userPart = node.user ? `${sanitizeCliText(node.user)}@` : '';
+                const portPart = node.port ? `:${node.port}` : '';
+                const state = node.online ? 'online' : 'offline';
+                const sourcesLabel = node.sources.length > 0 ? node.sources.map(sanitizeCliText).join('+') : sanitizeCliText(node.source);
+                return `  ${sanitizeCliText(node.label)}  [${sourcesLabel}, ${state}]  ${userPart}${sanitizeCliText(node.address)}${portPart}`;
+              }),
+            ].join('\n'),
+      ),
+      exitCode: 0,
+    };
   }
   const daemonSources = await collectDaemonRemoteDiscoverySources(daemonVerbs);
-  return await withRuntimeServices(runtime, (services) => {
+  const output = await withRuntimeServices(runtime, (services) => {
     const pools = services.remoteRunnerRegistry.listPools?.() ?? [];
     const contracts = services.remoteRunnerRegistry.listContracts();
     const artifacts = services.remoteRunnerRegistry.listArtifacts();
@@ -367,6 +526,7 @@ export async function renderRemote(runtime: CliCommandRuntime, label: 'remote' |
       ].join('\n'),
     );
   }, { modelData: 'skip' });
+  return { output, exitCode: 0 };
 }
 
 /**
@@ -445,7 +605,8 @@ export const { handleSessions, handleTasks } = createCliWorkspaceCommands<CliCom
       positionals: [prompt],
     };
     const code = await runNonInteractiveAgent({ ...runtime, cli: runCli });
-    // The run printed its own outcome; its exit code is the command's.
-    return { output: code === 0 ? '' : `Task submit failed with exit code ${code}`, exitCode: code };
+    // The run printed its own outcome; never append plain text after structured stdout (`json` / `stream-json`).
+    const structured = runCli.flags.outputFormat === 'json' || runCli.flags.outputFormat === 'stream-json';
+    return { output: code === 0 || structured ? '' : `Task submit failed with exit code ${code}`, exitCode: code };
   },
 });

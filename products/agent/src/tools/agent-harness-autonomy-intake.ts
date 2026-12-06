@@ -303,7 +303,7 @@ function watcherEvidenceContract(methodIds: ReadonlySet<string>, published: Watc
       status: runsStatus,
       appliesTo: [
         'watchers.create',
-        'watchers.patch',
+        'watchers.update',
         'watchers.run',
         'watchers.start',
         'watchers.stop',

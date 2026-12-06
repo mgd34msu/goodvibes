@@ -77,7 +77,9 @@ export function normalizeBaseUrl(baseUrl: string): string {
       hint: 'Use https:// or wss:// for public origins. Plain http is supported on private-network origins (localhost; 10/8, 172.16/12, 192.168/16 and link-local addresses; .local names; Tailscale *.ts.net names). A 100.64/10 address is also used by carrier-grade NAT, so it is accepted over http only as a Tailscale address (one a running Tailscale on this machine lists): use the machine\'s Tailscale name (<machine>.<tailnet>.ts.net), or list the address in GOODVIBES_TAILNET_ADDRESSES (or set it to 100.64.0.0/10 when no carrier-grade NAT is in the path). For an intentional public-http deployment set GOODVIBES_ALLOW_INSECURE_TRANSPORT=true (server-side only).',
     });
   }
-  return normalized.replace(/\/+$/, '');
+  let end = normalized.length;
+  while (end > 0 && normalized.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  return end === normalized.length ? normalized : normalized.slice(0, end);
 }
 
 // Same switch grammar as the platform envFlag (1/true on, anything else off); kept inline because this package imports no platform code.

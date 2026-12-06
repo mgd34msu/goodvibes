@@ -20,6 +20,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
+import { inheritedEnvWithoutCredentials } from '../../tools/exec/credential-env.js';
 
 /** Per-project worktree setup configuration (resolved from the daemon config). */
 export interface WorktreeSetupConfig {
@@ -154,7 +155,7 @@ export function createWorktreeCommandRunner(timeoutMs: number = DEFAULT_SETUP_CO
       stdin: 'ignore',
       stdout: 'pipe',
       stderr: 'pipe',
-      env: process.env,
+      env: inheritedEnvWithoutCredentials(process.env),
       detached: true,
     });
     let timedOut = false;
@@ -176,7 +177,13 @@ export function createWorktreeCommandRunner(timeoutMs: number = DEFAULT_SETUP_CO
 }
 
 async function gitLines(sourceRoot: string, args: readonly string[]): Promise<string[]> {
-  const proc = Bun.spawn(['git', ...args], { cwd: sourceRoot, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+  const proc = Bun.spawn(['git', ...args], {
+    cwd: sourceRoot,
+    stdin: 'ignore',
+    stdout: 'pipe',
+    stderr: 'pipe',
+    env: inheritedEnvWithoutCredentials(process.env),
+  });
   const [out, err, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
   // An empty list from a failed git would read as "nothing to carry over" and report success without the env files.
   if (exitCode !== 0) throw new Error(`git ${args[0]} exited ${exitCode} in ${sourceRoot}${err.trim() ? `: ${err.trim()}` : ''}`);

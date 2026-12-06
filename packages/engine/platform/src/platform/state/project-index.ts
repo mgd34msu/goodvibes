@@ -256,7 +256,7 @@ export class ProjectIndex {
 
   private async flush(): Promise<void> {
     this.unsaved = false;
-    mkdirSync(dirname(this.indexPath), { recursive: true });
+    mkdirSync(dirname(this.indexPath), { recursive: true, mode: 0o700 });
     const tree = buildTree(this.files);
     const totalFiles = this.files.size;
     const dirs = new Set<string>();

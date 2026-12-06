@@ -54,7 +54,7 @@ export function shortcutGroups(keybindingsManager: KeybindingsManager): Shortcut
   ];
   return [
     { title: 'Navigation & editing', items: navigation },
-    { title: 'Actions', items: all.map((e) => [combos(e), e.description] as const) },
+    { title: 'Actions', items: all.filter((e) => e.combos.length > 0).map((e) => [combos(e), e.description] as const) },
     { title: 'Views', items: views },
   ];
 }

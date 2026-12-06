@@ -21,7 +21,7 @@ computes, so it is stated where you pair a device and never repeated as a nag.
   laptop on the same private network (a `10.x` / `172.16-31.x` / `192.168.x`
   or link-local address, an IPv6 unique-local or link-local address, a `.local`
   mDNS name, a Tailscale `*.ts.net` name, or localhost) uses the
-  full cockpit over `http://<server>:3423` for browsing sessions, watching
+  full cockpit over `http://<server>:3421` for browsing sessions, watching
   agents, and steering them. The transport does not refuse private-network
   origins. A `100.64-127.x` address is accepted over http only as a Tailscale
   address (carrier-grade NAT uses the same range): the daemon, `goodvibes` and
@@ -46,8 +46,9 @@ computes, so it is stated where you pair a device and never repeated as a nag.
      The daemon reports each one in the pairing/posture contract
      (`pairing.posture.get`, and the `posture` field of
      `pairing.handoff.create`), so surfaces render a
-     "needs https, available via tailscale" label next to each capability
-     instead of a dead button. Localhost keeps all three.
+     "needs https: set up a secure address in Settings, Network & Devices,
+     Secure address (...)" label next to each capability instead of a dead
+     button. Localhost keeps all three.
 - **A link only this machine can open is not printed as a code for a phone.**
   The pairing contract carries `reach` (`pairing.posture.get` with no origin):
   whether another device can open the code, decided by the daemon from its
@@ -61,16 +62,26 @@ computes, so it is stated where you pair a device and never repeated as a nag.
   the daemon's machine), then the link and the sign-in code to paste, and no
   QR code. `pairing.handoff.create` refuses a code for a phone there
   (`PAIRING_CODE_UNREACHABLE`) and makes one only with `forThisMachine: true`.
-- **The full progressive-web-app feature set needs TLS, and TLS on a home
-  network is your responsibility.** The daemon never mints certificates and
-  never provisions its own CA. It will not conjure one for `192.168.1.20`.
-  The recommended path is `tailscale serve` (step 6), which terminates TLS
-  with a real certificate for your tailnet hostname and needs zero certificate
-  handling on your side. If you already run real TLS (a reverse proxy, or the
-  control plane and HTTP listener terminating TLS themselves via
-  `controlPlane.tls.mode = direct` with certificate files, see
-  [Deployment and services](deployment-and-services.md), "Inbound TLS"), that
-  works as-is.
+- **The full progressive-web-app feature set needs TLS, and GoodVibes offers
+  guided HTTPS options alongside Tailscale Serve.** You can pick the path that
+  fits your network in **Settings → Network & Devices → Secure address** (or
+  via the guided HTTPS checklist printed by `goodvibes-daemon webui enable --lan`
+  and `goodvibes-daemon pair --lan`):
+  - **Tailscale Serve (recommended when you use Tailscale, step 6):** terminates
+    TLS with a real certificate for your tailnet hostname with zero certificate
+    handling on your side.
+  - **Let's Encrypt (ACME):** for a domain you own, the daemon obtains and
+    renews certificates automatically (stored in the daemon's encrypted secret
+    store under `secureAddress.acmeAccount` / `secureAddress.certificate`).
+  - **Guided LAN HTTPS (local CA):** for private LAN hosts without a public
+    domain or Tailscale, the daemon can provision its own local LAN certificate
+    authority (`controlPlane.lanHttps.authority` in the daemon secret store) and
+    sign a leaf certificate for its listener, giving you a one-step CA profile to
+    trust on your phone or laptop.
+  - **Your own certificate or reverse proxy:** terminate TLS directly with
+    `controlPlane.tls.mode = direct` and your certificate files, or behind an
+    existing reverse proxy (see [Deployment and services](deployment-and-services.md),
+    "Inbound TLS").
 
 ## Step 1: install GoodVibes on the always-on box
 
@@ -84,9 +95,10 @@ so the service starts at boot, with no login required, which is the point of
 an always-on box. If lingering cannot be enabled non-interactively, the installer
 prints the one command to run once (`loginctl enable-linger <user>`).
 
-**You should now see** installer output ending with
-`The daemon starts at boot and restarts on failure.` (or, if lingering needs
-that one manual command, an explicit note saying so).
+**You should now see** installer output reporting
+`lingering: enabled for <user>, the daemon starts at boot.` (or
+`lingering: already enabled for <user>, the daemon starts at boot.`, or, if
+lingering needs that one manual command, an explicit note saying so).
 
 ## Step 2: verify the daemon is running
 
@@ -105,12 +117,12 @@ Anything network-facing needs real credentials. Create a local user and retire
 the bootstrap credential:
 
 ```sh
-goodvibes auth add-user admin --password-stdin
+goodvibes auth add-user admin --password-stdin --role admin
 goodvibes auth clear-bootstrap
 ```
 
 Skipping this is not cosmetic. `goodvibes doctor` reports a network-bound
-surface without local users as a must-fix finding and exits non-zero in step 7.
+surface without local users as a must-fix finding and exits non-zero in step 8.
 
 **You should now see** the new user listed by `goodvibes auth users`, and
 `goodvibes auth status` no longer reporting a bootstrap credential.
@@ -229,19 +241,28 @@ goodvibes
 **You should now see** the TUI running against the same daemon (and the same
 sessions) the webui shows.
 
-To point a TUI on a *different* machine at the server's daemon instead, give
-both sides one shared token. On the server, start the daemon with
-`GOODVIBES_DAEMON_TOKEN=<token>` in its environment; on the client:
+To point a TUI on a *different* machine at the server's daemon instead, pair
+this terminal with that host using `goodvibes host pair` (see
+[Host pairing](host-pairing.md)) and point `daemon.connectedHost.url` at the
+server's origin (the terminal never sends this machine's operator token or
+`GOODVIBES_DAEMON_TOKEN` to another host):
 
 ```sh
-GOODVIBES_DAEMON_TOKEN=<token> goodvibes \
-  --config controlPlane.host=<server-tailscale-name> \
-  --config controlPlane.port=3421
+goodvibes host pair --url https://<server-tailscale-name>:3421
+# or set daemon.connectedHost.url in Settings -> Network & Devices
 ```
 
-The variable applies to that run only; see "Connecting the TUI to an
-already-running daemon" in [Deployment and services](deployment-and-services.md)
-for how each side uses it and how to keep the connection across runs.
+If you only want your *local* TUI (keeping your local credentials, Jev decision
+model, memory, and permission gate on your laptop) to read/edit files and run
+commands on a remote box over SSH with zero remote install, use `--ssh`:
+
+```sh
+goodvibes remote discover          # list SSH (~/.ssh/config), Tailscale, and cluster/daemon peers
+goodvibes --ssh user@<server>:/path/to/repo
+```
+
+See [Host pairing](host-pairing.md) and [Deployment and services](deployment-and-services.md)
+for how each side stores credentials and keeps the connection across runs.
 
 ## Step 8: validate the finished setup
 

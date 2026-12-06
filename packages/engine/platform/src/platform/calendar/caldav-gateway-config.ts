@@ -32,6 +32,7 @@ import { revealOrNull, type Secret } from '../security/secret.js';
 import { GatewayVerbError } from '../control-plane/routes/gateway-verb-error.js';
 import { daemonSecretKeyFor } from '../config/daemon-secret-keys.js';
 import { unreadableSecretStore, type StoredSecretReader } from '../config/secret-store-unreadable.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 
 /**
  * Secret-store names a calendar password reference may point at. The reference
@@ -280,10 +281,12 @@ export function resolveResourceUrl(collectionUrl: string, baseUrl: string, event
   let resolved: URL;
   let collection: URL;
   try {
-    resolved = new URL(candidate);
-    collection = new URL(collectionUrl);
+    collection = /^https?:\/\//i.test(collectionUrl.trim())
+      ? new URL(collectionUrl)
+      : new URL(collectionUrl, baseUrl);
+    resolved = new URL(candidate, collection);
   } catch {
-    return candidate;
+    throw new GatewayVerbError(`Invalid event id '${eventId}'.`, 'INVALID_ARGUMENT', 400);
   }
   const collectionPath = stripTrailingSlash(collection.pathname);
   if (resolved.origin !== collection.origin
@@ -311,10 +314,11 @@ export function collectionPathFor(
   if (mapped) return mapped;
   if (id === config.defaultCalendarId) return '';
   // Unknown logical id with no mapping: treat the id as a child collection name.
-  if (id === '.' || id === '..') {
+  try {
+    return `/${encodeSafePathSegment(id, 'calendar id')}/`;
+  } catch {
     throw new GatewayVerbError(`Calendar id '${id}' is not a calendar name. Use a calendar id from ${CALDAV_CALENDARS_KEY} or ${CALDAV_DEFAULT_CALENDAR_KEY}.`, 'INVALID_ARGUMENT', 400);
   }
-  return `/${encodeURIComponent(id)}/`;
 }
 
 /** The absolute collection URL a logical calendar id maps to. */

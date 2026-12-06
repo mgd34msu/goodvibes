@@ -88,6 +88,7 @@ function isChannelDirectoryScope(value: string): value is ChannelDirectoryScope 
 export function buildChannelRouteContext(input: {
   readonly channelPlugins: ChannelPluginRegistry;
   readonly channelPolicy: ChannelPolicyManager;
+  readonly homeDirectory?: string | null | undefined;
   readonly parseJsonBody: (request: Request) => Promise<JsonRecord | Response>;
   readonly parseOptionalJsonBody: (request: Request) => Promise<JsonRecord | null | Response>;
   readonly requireAdmin: (request: Request) => Response | null;
@@ -175,7 +176,7 @@ export function buildChannelRouteContext(input: {
     requireAdmin: input.requireAdmin,
     surfaceRegistry: input.surfaceRegistry,
     // "Project for this channel": only a registered project's folder (channels/channel-project.ts).
-    channelProjectRefusal: (folder: string) => channelProjectRefusal(folder),
+    channelProjectRefusal: (folder: string) => channelProjectRefusal(folder, input.homeDirectory ?? undefined),
   };
 }
 

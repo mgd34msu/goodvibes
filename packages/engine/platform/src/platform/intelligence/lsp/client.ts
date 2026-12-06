@@ -61,6 +61,8 @@ const MAX_OPEN_DOCUMENTS = 64;
 const DIAGNOSTICS_SETTLE_MS = 400;
 /** Server stderr kept for a start-failure message; the rest goes to the debug log. */
 const STDERR_TAIL_BYTES = 2048;
+/** Maximum buffered stdout bytes / Content-Length frame size before failing closed. */
+const MAX_LSP_STDOUT_BUFFER_BYTES = 32 * 1024 * 1024;
 
 export class LspClient {
   private proc: ReturnType<typeof Bun.spawn> | null = null;
@@ -235,10 +237,30 @@ export class LspClient {
   /**
    * Stop the server process: close its input and send `signal` (SIGTERM by
    * default; SIGKILL for a server that has nothing to save, such as one that
-   * failed its handshake).
+   * failed its handshake). Escalates to SIGKILL if a non-SIGKILL shutdown
+   * does not exit within the grace window, and bounds the post-SIGKILL wait
+   * so wedged child processes never hang shutdown indefinitely.
    */
-  async stop(signal: NodeJS.Signals = 'SIGTERM'): Promise<void> {
+  async stop(
+    signal: NodeJS.Signals = 'SIGTERM',
+    options?: { readonly termGraceMs?: number; readonly killGraceMs?: number },
+  ): Promise<void> {
     if (!this.proc) return;
+    const proc = this.proc;
+    const termGraceMs = options?.termGraceMs ?? 5_000;
+    const killGraceMs = options?.killGraceMs ?? 2_000;
+    const waitForExit = (timeoutMs: number): Promise<boolean> => new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (didExit: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(didExit);
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      timer.unref?.();
+      proc.exited.then(() => finish(true), () => finish(true));
+    });
     // Reject all pending requests
     for (const [id, pending] of this.pendingRequests) {
       clearTimeout(pending.timer);
@@ -247,9 +269,31 @@ export class LspClient {
     }
     for (const waiter of [...this.diagnosticsWaiters]) waiter.resolve(null);
     try {
-      (this.proc.stdin as import('bun').FileSink).end();
-      this.proc.kill(signal);
-      await this.proc.exited;
+      try {
+        (proc.stdin as import('bun').FileSink).end();
+      } catch {
+        // stdin may already be closed
+      }
+      proc.kill(signal);
+      if (signal !== 'SIGKILL') {
+        const exitedGracefully = await waitForExit(termGraceMs);
+        if (!exitedGracefully) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // process may have exited before SIGKILL was delivered
+          }
+          const exitedAfterKill = await waitForExit(killGraceMs);
+          if (!exitedAfterKill) {
+            logger.warn('LspClient: server did not exit within SIGKILL grace window');
+          }
+        }
+      } else {
+        const exitedAfterKill = await waitForExit(killGraceMs);
+        if (!exitedAfterKill) {
+          logger.warn('LspClient: server did not exit within SIGKILL grace window');
+        }
+      }
     } catch (err) {
       logger.warn('LspClient: shutdown cleanup failed', { err: summarizeError(err) });
     } finally {
@@ -296,22 +340,35 @@ export class LspClient {
     const proc = this.proc;
 
     (async () => {
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+      let failureMessage: string | undefined;
       try {
-        const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+        reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          if (this.buffer.length + value.byteLength > MAX_LSP_STDOUT_BUFFER_BYTES) {
+            throw new Error(`LspClient: stdout frame buffer exceeded ${MAX_LSP_STDOUT_BUFFER_BYTES} bytes`);
+          }
           this.buffer = concatBytes(this.buffer, value);
           this._processBuffer();
         }
       } catch (err) {
-        logger.warn('LspClient: stdout read loop failed', { err: summarizeError(err) });
+        failureMessage = summarizeError(err);
+        logger.warn('LspClient: stdout read loop failed', { err: failureMessage });
+        this.buffer = new Uint8Array(0);
+        if (reader) await reader.cancel().catch(() => {});
+        try { proc.kill('SIGKILL'); } catch { /* already gone */ }
       } finally {
+        if (reader) {
+          try { reader.releaseLock(); } catch { /* already released */ }
+        }
         this.readLoopRunning = false;
+        const rejectReason = failureMessage ?? 'LspClient: server process exited unexpectedly';
         // Reject any remaining pending requests
         for (const [id, pending] of this.pendingRequests) {
           clearTimeout(pending.timer);
-          pending.reject(new Error('LspClient: server process exited unexpectedly'));
+          pending.reject(new Error(rejectReason));
           this.pendingRequests.delete(id);
         }
         for (const waiter of [...this.diagnosticsWaiters]) waiter.resolve(null);
@@ -331,8 +388,9 @@ export class LspClient {
     const command = this.command;
     (async () => {
       const decoder = new TextDecoder();
+      let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       try {
-        const reader = (stream as ReadableStream<Uint8Array>).getReader();
+        reader = (stream as ReadableStream<Uint8Array>).getReader();
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
@@ -342,6 +400,10 @@ export class LspClient {
         }
       } catch (err) {
         logger.debug('LspClient: stderr read ended', { command, err: summarizeError(err) });
+      } finally {
+        if (reader) {
+          try { reader.releaseLock(); } catch { /* already released */ }
+        }
       }
     })();
   }
@@ -483,7 +545,10 @@ function indexOfTerminator(bytes: Uint8Array): number {
  * bytes and only then decoded as UTF-8; a body with multi-byte characters is
  * cut exactly where the header says.
  */
-function takeFrames(buffer: Uint8Array): { bodies: string[]; rest: Uint8Array } {
+function takeFrames(buffer: Uint8Array, maxBytes: number = MAX_LSP_STDOUT_BUFFER_BYTES): { bodies: string[]; rest: Uint8Array } {
+  if (buffer.length > maxBytes) {
+    throw new Error(`LspClient: stdout frame buffer exceeded ${maxBytes} bytes`);
+  }
   const decoder = new TextDecoder();
   const bodies: string[] = [];
   let rest = buffer;
@@ -498,7 +563,11 @@ function takeFrames(buffer: Uint8Array): { bodies: string[]; rest: Uint8Array } 
       rest = rest.subarray(bodyStart);
       continue;
     }
-    const bodyEnd = bodyStart + parseInt(contentLengthMatch[1]!, 10);
+    const contentLength = Number.parseInt(contentLengthMatch[1]!, 10);
+    if (!Number.isSafeInteger(contentLength) || contentLength < 0 || contentLength > maxBytes) {
+      throw new Error(`LspClient: Content-Length ${contentLengthMatch[1]} exceeds maximum frame size of ${maxBytes} bytes`);
+    }
+    const bodyEnd = bodyStart + contentLength;
     if (rest.length < bodyEnd) break;
     bodies.push(decoder.decode(rest.subarray(bodyStart, bodyEnd)));
     rest = rest.subarray(bodyEnd);

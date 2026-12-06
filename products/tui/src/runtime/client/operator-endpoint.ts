@@ -219,7 +219,7 @@ function operatorClientFor(baseUrl: string, bearer: () => Promise<string>, fetch
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     // With the registration this daemon issued the app (asked for on the first call, sent to this daemon only).
     for (const [name, value] of Object.entries(await programCallHeadersFor(baseUrl, await bearer(), base, 'tui'))) headers.set(name, value);
-    return base(input, { ...init, headers });
+    return base(input, { ...init, headers, redirect: 'error' });
   }) as typeof fetch;
   const platformClient = createGoodVibesPlatform({ baseUrl, getAuthToken: bearer, fetch: named });
   return withGatewayRouteForWsOnlyVerbs(platformClient, baseUrl, bearer, named);
@@ -288,6 +288,7 @@ async function invokeGatewayMethodOverHttp<T>(
     // The envelope the route requires: `body` must be PRESENT even when empty,
     // or the route refuses with a 400 naming the shape it wanted.
     body: JSON.stringify({ body: input ?? {} }),
+    redirect: 'error',
   });
   const payload = await response.json().catch(() => null) as unknown;
   if (!response.ok) {

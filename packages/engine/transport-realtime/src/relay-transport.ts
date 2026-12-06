@@ -307,23 +307,25 @@ export function createRelayClient(options: RelayClientOptions): RelayClient {
     const header = framed.header;
     if (header.kind === 'response') {
       const waiting = pending.get(header.id);
+      const isNullBodyStatus = header.status === 204 || header.status === 205 || header.status === 304;
       if (!waiting) {
         // A stream's answer: its status and headers before its bytes. A refusal
-        // (rejected token, unknown route) is answered as that status and body.
+        // (rejected token, unknown route) or null-body status (204/205/304) has
+        // no stream body and closes the stream cleanly.
         const stream = streams.get(header.id);
         const answer = stream?.answer;
         if (!stream || !answer) return;
         stream.answer = undefined;
         const headers = header.headers.map(([k, v]) => [k, v] as [string, string]);
-        if (header.status >= 200 && header.status < 300) {
+        if (header.status >= 200 && header.status < 300 && !isNullBodyStatus) {
           answer.resolve(new Response(stream.body, { status: header.status, headers }));
         } else {
-          answer.resolve(new Response(framed.body.length > 0 ? framed.body : null, { status: header.status, headers }));
+          answer.resolve(new Response(!isNullBodyStatus && framed.body.length > 0 ? framed.body : null, { status: header.status, headers }));
           closeStream(header.id);
         }
         return;
       }
-      waiting.resolve(new Response(framed.body.length > 0 ? framed.body : null, {
+      waiting.resolve(new Response(!isNullBodyStatus && framed.body.length > 0 ? framed.body : null, {
         status: header.status,
         headers: header.headers.map(([k, v]) => [k, v] as [string, string]),
       }));

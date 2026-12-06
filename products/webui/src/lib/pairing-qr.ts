@@ -37,6 +37,7 @@
 
 import { parsePairingTokenFromHash } from './pairing';
 import { parseRelayPairingFromHash } from './relay-pairing';
+import { safeHttpUrl } from './safe-url';
 
 /** Which sign-in path a scanned QR feeds. */
 export type ScannedPairingKind = 'token' | 'password' | 'relay';
@@ -162,8 +163,12 @@ function fromUrl(raw: string): PairingFields | null {
 
   // An http(s) hand-off link names its own daemon by its origin. A custom-scheme
   // payload (goodvibes://connect?…) has no meaningful origin, so only its
-  // explicit url/baseUrl parameter counts.
-  if (merged.url === undefined && (url.protocol === 'http:' || url.protocol === 'https:')) {
+  // explicit url/baseUrl parameter counts. Any other scheme (javascript:, file:,
+  // blob:, data:) is carried into `merged.url` unconditionally so
+  // parseScannedPairing rejects it even when a query param also sets `url`.
+  if (url.protocol !== 'http:' && url.protocol !== 'https:' && url.protocol !== 'goodvibes:') {
+    merged.url = raw;
+  } else if (merged.url === undefined && url.protocol !== 'goodvibes:') {
     merged.url = url.origin;
   }
   return hasAnyField(merged) ? merged : null;
@@ -211,16 +216,24 @@ export function parseScannedPairing(rawText: string): ScannedPairing {
     throw new Error('That QR code carried no operator token, sign-in credentials, or relay pairing code');
   }
 
+  let validatedUrl: string | undefined;
+  if (fields.url !== undefined) {
+    validatedUrl = safeHttpUrl(fields.url);
+    if (validatedUrl === undefined) {
+      throw new Error('That QR code carried an invalid daemon address');
+    }
+  }
+
   if (fields.token !== undefined) {
-    return { kind: 'token', token: fields.token, url: fields.url };
+    return { kind: 'token', token: fields.token, url: validatedUrl };
   }
 
   if (fields.username !== undefined && fields.password !== undefined) {
-    return { kind: 'password', username: fields.username, password: fields.password, url: fields.url };
+    return { kind: 'password', username: fields.username, password: fields.password, url: validatedUrl };
   }
 
   if (fields.relayCode !== undefined) {
-    return { kind: 'relay', relayCode: fields.relayCode, url: fields.url };
+    return { kind: 'relay', relayCode: fields.relayCode, url: validatedUrl };
   }
 
   // Reached when a payload carried a username with no password (or the reverse):
@@ -252,9 +265,8 @@ export function describeScannedPairing(scanned: ScannedPairing): string {
  */
 export function isDifferentOrigin(scannedUrl: string | undefined, pageBaseUrl: string): boolean {
   if (!scannedUrl) return false;
-  try {
-    return new URL(scannedUrl).origin !== new URL(pageBaseUrl).origin;
-  } catch {
-    return false;
-  }
+  const safeScanned = safeHttpUrl(scannedUrl);
+  const safePage = safeHttpUrl(pageBaseUrl);
+  if (!safeScanned || !safePage) return true;
+  return new URL(safeScanned).origin !== new URL(safePage).origin;
 }

@@ -98,6 +98,7 @@ function classifyIpv4(octets: readonly number[]): ResolvedAddressRange | null {
   if (a === 0) return 'unspecified';
   if (a === 169 && b === 254) return c === 169 && d === 254 ? 'metadata' : 'link-local';
   if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return 'private';
+  if (a === 100 && b === 100 && c === 100 && d === 200) return 'metadata';
   if (a === 100 && b >= 64 && b <= 127) return 'shared';
   if ((a === 198 && (b === 18 || b === 19)) || (a === 192 && b === 0 && c === 0)) return 'reserved';
   if (a >= 224) return 'multicast';
@@ -118,6 +119,17 @@ function extractEmbeddedIpv4Octets(address: string): readonly number[] | null {
   const groups = ipv6Groups(cleaned);
   if (!groups) return null;
   const embedded = (high: number, low: number): number[] => [high >> 8, high & 255, low >> 8, low & 255];
+  if (
+    groups[0] === 0
+    && groups[1] === 0
+    && groups[2] === 0
+    && groups[3] === 0
+    && groups[4] === 0
+    && groups[5] === 0
+    && !(groups[6] === 0 && (groups[7] === 0 || groups[7] === 1))
+  ) {
+    return embedded(groups[6]!, groups[7]!);
+  }
   if (
     groups[0] === 0
     && groups[1] === 0
@@ -174,44 +186,47 @@ export function classifyResolvedAddress(address: string): ResolvedAddressRange |
   if (v4) return classifyIpv4(v4);
   const lower = address.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0]!;
   const groups = ipv6Groups(lower);
-  if (groups) {
-    // AWS EC2 IPv6 Instance Metadata Service (IMDSv2): fd00:ec2::254
-    if (
-      groups[0] === 0xfd00
-      && groups[1] === 0x0ec2
-      && groups[2] === 0
-      && groups[3] === 0
-      && groups[4] === 0
-      && groups[5] === 0
-      && groups[6] === 0
-      && groups[7] === 0x0254
-    ) {
-      return 'metadata';
-    }
-    const embedded = (high: number, low: number): number[] => [high >> 8, high & 255, low >> 8, low & 255];
-    if (
-      groups[0] === 0
-      && groups[1] === 0
-      && groups[2] === 0
-      && groups[3] === 0
-      && groups[4] === 0
-      && groups[5] === 0xffff
-    ) {
-      const range = classifyIpv4(embedded(groups[6]!, groups[7]!));
-      if (range !== null) return range;
-    }
-    if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) {
-      const range = classifyIpv4(embedded(groups[6]!, groups[7]!));
-      if (range !== null) return range;
-    }
-    if (groups[0] === 0x2002) {
-      const range = classifyIpv4(embedded(groups[1]!, groups[2]!));
-      if (range !== null) return range;
-    }
+  if (!groups) return null;
+  if (groups.every((group) => group === 0)) return 'unspecified';
+  if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return 'loopback';
+  const embedded = (high: number, low: number): number[] => [high >> 8, high & 255, low >> 8, low & 255];
+  // Remaining ::/96 IPv4-compatible IPv6 addresses (deprecated by RFC 4291).
+  if (groups.slice(0, 6).every((group) => group === 0)) {
+    return classifyIpv4(embedded(groups[6]!, groups[7]!)) ?? 'reserved';
   }
-  if (lower === '::' ) return 'unspecified';
-  if (lower === '::1') return 'loopback';
-  const first = parseInt(lower.split(':')[0] || '0', 16);
+  // AWS EC2 IPv6 Instance Metadata Service (IMDSv2): fd00:ec2::254
+  if (
+    groups[0] === 0xfd00
+    && groups[1] === 0x0ec2
+    && groups[2] === 0
+    && groups[3] === 0
+    && groups[4] === 0
+    && groups[5] === 0
+    && groups[6] === 0
+    && groups[7] === 0x0254
+  ) {
+    return 'metadata';
+  }
+  if (
+    groups[0] === 0
+    && groups[1] === 0
+    && groups[2] === 0
+    && groups[3] === 0
+    && groups[4] === 0
+    && groups[5] === 0xffff
+  ) {
+    const range = classifyIpv4(embedded(groups[6]!, groups[7]!));
+    if (range !== null) return range;
+  }
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) {
+    const range = classifyIpv4(embedded(groups[6]!, groups[7]!));
+    if (range !== null) return range;
+  }
+  if (groups[0] === 0x2002) {
+    const range = classifyIpv4(embedded(groups[1]!, groups[2]!));
+    if (range !== null) return range;
+  }
+  const first = groups[0]!;
   if ((first & 0xffc0) === 0xfe80) return 'link-local';
   if ((first & 0xffc0) === 0xfec0) return 'reserved';
   if ((first & 0xfe00) === 0xfc00) return 'unique-local';
@@ -432,7 +447,7 @@ export async function checkDestination(url: string | URL, purpose: DestinationPu
     // Loopback: a written loopback host the caller approved, or a host the owner approved by name.
     if (range === 'loopback' && rule.loopback === 'approved-written-host' && ((writtenLoopback && options.loopbackApproved === true) || writtenApproved)) continue;
     if (range !== 'loopback' && writtenApproved && APPROVED_PRIVATE_RANGES.has(range) && !isCloudMetadataAddress(answer.address)) continue;
-    const effectiveRange: ResolvedAddressRange = writtenApproved && isCloudMetadataAddress(answer.address) ? 'metadata' : range;
+    const effectiveRange: ResolvedAddressRange = isCloudMetadataAddress(answer.address) ? 'metadata' : range;
     const next = rule.privateNetwork === 'approved-hosts' && rule.approvedHostsSetting !== undefined && (APPROVED_PRIVATE_RANGES.has(effectiveRange) || effectiveRange === 'loopback') && !isCloudMetadataAddress(answer.address)
       ? `To reach it, the owner adds "${normalizeHostEntry(host)}" to ${rule.approvedHostsSetting}.`
       : `A ${effectiveRange} address is never reachable for ${purpose}.`;
@@ -442,6 +457,21 @@ export async function checkDestination(url: string | URL, purpose: DestinationPu
 }
 
 const MAX_REDIRECTS = 10;
+const EGRESS_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+/** Public request metadata headers allowed to follow a redirect to another origin; all other caller headers are stripped. */
+const CROSS_ORIGIN_SAFE_HEADERS: ReadonlySet<string> = new Set([
+  'accept',
+  'accept-encoding',
+  'accept-language',
+  'cache-control',
+  'content-length',
+  'content-type',
+  'if-modified-since',
+  'if-none-match',
+  'pragma',
+  'range',
+  'user-agent',
+]);
 
 /**
  * Connects only to a checked address. A redirect is returned as it is for a
@@ -453,13 +483,48 @@ export async function egress(destination: CheckedDestination, init: RequestInit 
   options: Pick<CheckDestinationOptions, 'config' | 'resolver'> = {}): Promise<Response> {
   const rule = DESTINATION_RULES[destination.purpose];
   let current = destination;
+  let currentInit: RequestInit = { ...init };
   for (let hop = 0; ; hop += 1) {
-    const response = await pinnedFetch(current.url.toString(), { ...init, redirect: 'manual' }, current.addresses);
+    const response = await pinnedFetch(current.url.toString(), { ...currentInit, redirect: 'manual' }, current.addresses);
     const location = response.headers.get('location');
-    if (rule.redirects === 'refuse' || location === null || response.status < 300 || response.status > 399) return response;
-    if (hop >= MAX_REDIRECTS) throw new DestinationRefusedError(bareHost(current.url), 'unresolved', `more than ${MAX_REDIRECTS} redirects`, 'Use the final address directly.');
+    if (rule.redirects === 'refuse' || location === null || !EGRESS_REDIRECT_STATUSES.has(response.status)) return response;
     await response.body?.cancel().catch(() => undefined);
-    current = await checkDestination(new URL(location, current.url), destination.purpose, { ...options, ...(init.signal ? { signal: init.signal } : {}) });
+    if (hop >= MAX_REDIRECTS) throw new DestinationRefusedError(bareHost(current.url), 'unresolved', `more than ${MAX_REDIRECTS} redirects`, 'Use the final address directly.');
+    let nextUrl: URL;
+    try {
+      nextUrl = new URL(location, current.url);
+    } catch {
+      throw new DestinationRefusedError(bareHost(current.url), 'unresolved', 'redirect pointed to an invalid URL', 'Use the final address directly.');
+    }
+    let nextHeaders = new Headers(currentInit.headers);
+    if (nextUrl.origin !== current.url.origin) {
+      const kept = new Headers();
+      nextHeaders.forEach((value, name) => {
+        if (CROSS_ORIGIN_SAFE_HEADERS.has(name.toLowerCase())) kept.set(name, value);
+      });
+      nextHeaders = kept;
+    }
+    const currentMethod = (currentInit.method ?? 'GET').toUpperCase();
+    const is303 = response.status === 303;
+    const isPost301Or302 = (response.status === 301 || response.status === 302) && currentMethod === 'POST';
+    if (is303 || isPost301Or302) {
+      nextHeaders.delete('content-type');
+      nextHeaders.delete('content-length');
+      const { body: _droppedBody, ...restInit } = currentInit;
+      currentInit = {
+        ...restInit,
+        method: is303 && currentMethod === 'HEAD' ? 'HEAD' : 'GET',
+        headers: nextHeaders,
+      };
+    } else {
+      currentInit = { ...currentInit, headers: nextHeaders };
+    }
+    current = await checkDestination(nextUrl, destination.purpose, {
+      approvedHosts: [],
+      loopbackApproved: false,
+      ...(options.resolver ? { resolver: options.resolver } : {}),
+      ...(currentInit.signal ? { signal: currentInit.signal } : {}),
+    });
   }
 }
 

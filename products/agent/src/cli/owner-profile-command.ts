@@ -385,14 +385,43 @@ export interface OwnerProfileCommandOptions {
   readonly invoke?: ProfileGatewayInvoke;
 }
 
+const OWNER_PROFILE_VALUED_FLAGS: ReadonlySet<string> = new Set(['--said', '--section', '--text']);
+
+function extractOwnerProfileSubcommand(args: readonly string[]): {
+  readonly sub: string | undefined;
+  readonly rest: readonly string[];
+  readonly hasLiteralAfterMissingSub: boolean;
+} {
+  let ddIndex = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === '--') {
+      ddIndex = i;
+      break;
+    }
+    if (!token.startsWith('--')) {
+      return { sub: token, rest: [...args.slice(0, i), ...args.slice(i + 1)], hasLiteralAfterMissingSub: false };
+    }
+    if (token.includes('=')) continue;
+    if (OWNER_PROFILE_VALUED_FLAGS.has(token)) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('--')) i += 1;
+    }
+  }
+  return { sub: undefined, rest: args, hasLiteralAfterMissingSub: ddIndex >= 0 && ddIndex + 1 < args.length };
+}
+
 export async function handleOwnerProfileCommand(
   runtime: CliCommandRuntime,
   options: OwnerProfileCommandOptions = {},
 ): Promise<CliCommandOutput> {
   const invoke = options.invoke ?? gatewayFor(runtime);
   const outputEntersModelContext = options.outputEntersModelContext ?? true;
-  const [sub = 'read', ...rest] = commandArgsWithLiteralMarker(runtime.cli);
-  switch (sub.toLowerCase()) {
+  const { sub, rest, hasLiteralAfterMissingSub } = extractOwnerProfileSubcommand(commandArgsWithLiteralMarker(runtime.cli));
+  if (hasLiteralAfterMissingSub || (sub === undefined && rest.length > 0)) {
+    return usageFailure(runtime, OWNER_PROFILE_USAGE);
+  }
+  switch ((sub ?? 'read').toLowerCase()) {
     case 'read':
     case 'show':
     case 'list':

@@ -799,6 +799,13 @@ export function createAgentGoogleTool(options: AgentGoogleToolOptions): Tool {
         if (isFailure(result)) return describeFailure(result);
         const events = result.value.items;
         if (events.length === 0) return ok('No events in that range.');
+        // Event text is written by whoever sent the invitation; it is recorded so a later send cannot repeat it unasked.
+        getSessionUntrustedContentLedger().record({
+          surface: 'calendar-event',
+          origin: 'calendar',
+          at: new Date().toISOString(),
+          content: events.map((event) => [event.summary, event.location, event.description].filter(Boolean).join(' ')).join('\n'),
+        });
         return ok([
           ...events.map((event) => `${event.start}  ${event.summary}${event.location ? ` (${event.location})` : ''}`),
           ...(result.value.more ? [moreExist(events.length, 'narrow timeMin/timeMax or raise maxResults')] : []),

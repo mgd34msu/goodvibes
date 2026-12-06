@@ -237,6 +237,8 @@ export class WakeHost {
   #unregisterWake: (() => void) | null = null;
   /** Serialises apply/suspend/resume so two config updates cannot overlap. */
   #chain: Promise<void> = Promise.resolve();
+  /** Monotonic sequence bumped on applySettings, stop, and resetForIdentityChange so superseded queued steps exit. */
+  #applySeq = 0;
   /** True while the arbiter holds the device for a push-to-talk press. */
   #suspended = false;
   #settings: WakeRuntimeSettings | null = null;
@@ -316,10 +318,19 @@ export class WakeHost {
    * `config.get` refetch.
    */
   applySettings(settings: WakeRuntimeSettings | null): Promise<void> {
-    if (settings === null) this.#opens.issue();
+    const seq = ++this.#applySeq;
+    const callIdentity = this.#deps.identityRevision?.();
+    if (settings === null) {
+      this.#opens.issue();
+      this.#undelivered = null;
+    }
     return this.#run(async () => {
+      if (settings !== null && (seq !== this.#applySeq || callIdentity !== this.#deps.identityRevision?.())) {
+        return;
+      }
       this.#settings = settings;
       if (settings === null) {
+        this.#undelivered = null;
         await this.#teardown();
         this.#releaseTabLock();
         this.#patch({ ...IDLE_STATE });
@@ -339,12 +350,12 @@ export class WakeHost {
         this.#patch({ settings, indicator: settings.active ? settings.indicator : 'off' });
         return;
       }
-      await this.#rebuild(settings, signature);
+      await this.#rebuild(settings, signature, callIdentity);
     });
   }
 
   /** Tear down and start fresh for a changed configuration. */
-  async #rebuild(settings: WakeRuntimeSettings, signature: string): Promise<void> {
+  async #rebuild(settings: WakeRuntimeSettings, signature: string, callIdentity?: number | undefined): Promise<void> {
     this.#signature = signature;
     await this.#teardown();
 
@@ -366,7 +377,7 @@ export class WakeHost {
       });
       return;
     }
-    await this.#startListening(settings);
+    await this.#startListening(settings, callIdentity);
   }
 
   /** Stand down and release the device, so a press can take it. */
@@ -382,33 +393,50 @@ export class WakeHost {
 
   /** Start listening again after a press released the device. */
   resume(): Promise<void> {
+    const callIdentity = this.#deps.identityRevision?.();
     return this.#run(async () => {
-      if (!this.#suspended) return;
+      if (!this.#suspended || callIdentity !== this.#deps.identityRevision?.()) return;
       this.#suspended = false;
       const settings = this.#settings;
       if (settings === null) return;
       const signature = runtimeSignature(settings);
       if (signature !== this.#signature) {
         // The configuration changed while the press held the device.
-        await this.#rebuild(settings, signature);
+        await this.#rebuild(settings, signature, callIdentity);
         return;
       }
       if (!settings.active) return;
       const listener = this.#listener;
       if (listener === null) {
-        await this.#startListening(settings);
+        await this.#startListening(settings, callIdentity);
         return;
       }
-      await this.#restartListener(listener);
+      await this.#restartListener(listener, callIdentity);
     });
   }
 
-  async #restartListener(listener: WakeListener): Promise<void> {
+  async #restartListener(listener: WakeListener, callIdentity?: number | undefined): Promise<void> {
+    const startFence = this.#opens.peek();
+    const startIdentity = callIdentity !== undefined ? callIdentity : this.#deps.identityRevision?.();
+    const stillCurrent = (): boolean =>
+      startFence.current && startIdentity === this.#deps.identityRevision?.() && this.#listener === listener;
+
+    if (!stillCurrent()) return;
     if (!(await this.#acquireTabLock())) {
+      if (!stillCurrent()) return;
       this.#patch({ phase: 'refused', deviceLabel: null, refusal: { kind: 'other-tab', detail: OTHER_TAB_DETAIL } });
       return;
     }
+    if (!stillCurrent()) {
+      this.#releaseTabLock();
+      return;
+    }
     const outcome = await listener.start();
+    if (!stillCurrent()) {
+      await listener.stop();
+      this.#releaseTabLock();
+      return;
+    }
     if (outcome.started) {
       this.#registerWithArbiter();
       this.#patch({ phase: 'listening', deviceLabel: outcome.deviceLabel, refusal: null, error: null });
@@ -420,8 +448,11 @@ export class WakeHost {
 
   /** Stop for good and release everything. */
   stop(): Promise<void> {
+    ++this.#applySeq;
     this.#opens.issue();
+    this.#undelivered = null;
     return this.#run(async () => {
+      this.#undelivered = null;
       await this.#teardown();
       this.#releaseTabLock();
       this.#signature = null;
@@ -429,9 +460,40 @@ export class WakeHost {
     });
   }
 
+  /**
+   * Synchronously drop undelivered words, abandon in-flight capture opens, detach the
+   * active listener, and reset state to IDLE on sign-out, account switch, or route flip.
+   */
+  resetForIdentityChange(): Promise<void> {
+    ++this.#applySeq;
+    this.#opens.issue();
+    this.#undelivered = null;
+    this.#settings = null;
+    this.#signature = null;
+    this.#suspended = false;
+    this.#unregisterWake?.();
+    this.#unregisterWake = null;
+    const staleListener = this.#listener;
+    this.#listener = null;
+    this.#releaseTabLock();
+    this.#patch({ ...IDLE_STATE });
+    return this.#run(async () => {
+      this.#undelivered = null;
+      if (staleListener !== null) await staleListener.stop();
+      await this.#teardown();
+      this.#releaseTabLock();
+      this.#signature = null;
+      this.#settings = null;
+      this.#patch({ ...IDLE_STATE });
+    });
+  }
+
   /** Clear a latched supervisor. The deliberate act the latch waits for. */
   clearLatch(): void {
+    const seq = this.#applySeq;
+    const callIdentity = this.#deps.identityRevision?.();
     void this.#run(async () => {
+      if (seq !== this.#applySeq || callIdentity !== this.#deps.identityRevision?.()) return;
       const listener = this.#listener;
       listener?.clearLatch();
       this.#patch({ error: null });
@@ -441,8 +503,8 @@ export class WakeHost {
       if (this.#suspended || this.#state.phase !== 'latched') return;
       const settings = this.#settings;
       if (settings?.active !== true) return;
-      if (listener === null) await this.#startListening(settings);
-      else await this.#restartListener(listener);
+      if (listener === null) await this.#startListening(settings, callIdentity);
+      else await this.#restartListener(listener, callIdentity);
     });
   }
 
@@ -493,8 +555,15 @@ export class WakeHost {
     }
   }
 
-  async #startListening(settings: WakeRuntimeSettings): Promise<void> {
+  async #startListening(settings: WakeRuntimeSettings, callIdentity?: number | undefined): Promise<void> {
+    const startFence = this.#opens.peek();
+    const startIdentity = callIdentity !== undefined ? callIdentity : this.#deps.identityRevision?.();
+    const stillCurrent = (): boolean =>
+      startFence.current && startIdentity === this.#deps.identityRevision?.();
+    if (!stillCurrent()) return;
+
     const pinned = await pinnedWakeModelId();
+    if (!stillCurrent()) return;
     if (!settings.modelIds.includes(pinned)) {
       // Nothing this tab could score: no download, no device, no lock. Holding the
       // microphone would show "listening" for a detector that cannot fire, and
@@ -511,6 +580,7 @@ export class WakeHost {
       return;
     }
     if (!(await this.#acquireTabLock())) {
+      if (!stillCurrent()) return;
       this.#patch({
         ...IDLE_STATE,
         settings,
@@ -518,6 +588,10 @@ export class WakeHost {
         indicator: settings.indicator,
         refusal: { kind: 'other-tab', detail: OTHER_TAB_DETAIL },
       });
+      return;
+    }
+    if (!stillCurrent()) {
+      this.#releaseTabLock();
       return;
     }
     this.#patch({
@@ -531,11 +605,20 @@ export class WakeHost {
     try {
       modelSet = await this.#deps.loadModelSet(settings);
     } catch (error) {
+      if (!stillCurrent()) {
+        this.#releaseTabLock();
+        return;
+      }
       const detail = error instanceof WakeModelError
         ? error.message
         : `The wake-word models could not be loaded: ${error instanceof Error ? error.message : String(error)}`;
       this.#releaseTabLock();
       this.#patch({ phase: 'refused', refusal: { kind: 'model-unavailable', detail }, error: detail });
+      return;
+    }
+    if (!stillCurrent()) {
+      this.#releaseTabLock();
+      try { await modelSet.release(); } catch { /* best effort on retired identity */ }
       return;
     }
     this.#modelSet = modelSet;
@@ -558,16 +641,22 @@ export class WakeHost {
         warn: this.#deps.warn,
       })),
       handlers: {
-        onStateChange: (state) => this.#onListenerState(state),
+        onStateChange: (state) => {
+          if (this.#listener === listener) this.#onListenerState(state);
+        },
         onWake: ({ activationSound }) => {
+          if (this.#listener !== listener) return;
           const played = activationSound.kind === 'chime' ? this.#deps.chime() : true;
           if (!played) this.#deps.warn('wake confirmed but this tab could not play the activation chime');
           this.#patch({ phase: 'capturing' });
         },
         onUtterance: (utterance, detection) => {
+          if (this.#listener !== listener) return;
           void this.#onUtterance(utterance, detection);
         },
-        onFailure: (error, restarting, detail) => this.#onFailure(error, restarting, detail),
+        onFailure: (error, restarting, detail) => {
+          if (this.#listener === listener) this.#onFailure(error, restarting, detail);
+        },
       },
       warn: this.#deps.warn,
       ...(this.#deps.now ? { now: this.#deps.now } : {}),
@@ -575,6 +664,11 @@ export class WakeHost {
     this.#listener = listener;
 
     const outcome = await listener.start();
+    if (!stillCurrent() || this.#listener !== listener) {
+      await listener.stop();
+      this.#releaseTabLock();
+      return;
+    }
     if (!outcome.started) {
       // A tab that cannot open its device must not keep every other tab waiting.
       this.#releaseTabLock();
@@ -610,6 +704,7 @@ export class WakeHost {
     if (!lock || this.#lockRelease !== null) return Promise.resolve(true);
     if (this.#lockWait !== null) return Promise.resolve(false);
     const wait = new AbortController();
+    const waitIdentity = this.#deps.identityRevision?.();
     this.#lockWait = wait;
     return new Promise<boolean>((answer) => {
       let queued = false;
@@ -617,7 +712,7 @@ export class WakeHost {
         queued = true;
         answer(false);
       }).then((release) => {
-        if (this.#lockWait !== wait || release === null) {
+        if (this.#lockWait !== wait || release === null || waitIdentity !== this.#deps.identityRevision?.()) {
           release?.();
           if (this.#lockWait === wait) this.#lockWait = null;
           answer(false);
@@ -631,14 +726,17 @@ export class WakeHost {
         }
         void this.#run(async () => {
           const settings = this.#settings;
-          if (this.#lockRelease !== release || this.#suspended) return;
+          if (this.#lockRelease !== release || this.#suspended || waitIdentity !== this.#deps.identityRevision?.()) {
+            if (this.#lockRelease === release && waitIdentity !== this.#deps.identityRevision?.()) this.#releaseTabLock();
+            return;
+          }
           if (settings?.active !== true) {
             this.#releaseTabLock();
             return;
           }
           const listener = this.#listener;
-          if (listener === null) await this.#startListening(settings);
-          else await this.#restartListener(listener);
+          if (listener === null) await this.#startListening(settings, waitIdentity);
+          else await this.#restartListener(listener, waitIdentity);
         });
       });
     });
@@ -689,6 +787,9 @@ export class WakeHost {
   }
 
   async #onUtterance(utterance: CapturedUtterance, detection: WakeDetection): Promise<void> {
+    // The sign-in this utterance was spoken under; compared again after async work so a late
+    // resolution or error never mutates the next identity/route's state.
+    const spokenUnder = this.#deps.identityRevision?.();
     if (utterance.silent) {
       // Nothing above the silence floor followed the wake. Sending that to a
       // provider bills a request to transcribe a room, so it is reported instead.
@@ -697,21 +798,17 @@ export class WakeHost {
       return;
     }
     this.#patch({ phase: 'transcribing' });
-    // The sign-in this utterance was spoken under; compared again right before the words are handed on.
-    const spokenUnder = this.#deps.identityRevision?.();
     try {
       const artifact = utteranceToAudioArtifact(utterance);
       const text = (await this.#deps.transcribe(artifact)).trim();
-      if (spokenUnder !== this.#deps.identityRevision?.()) {
-        this.#finishUtterance({ error: 'The words after that wake were dropped: this browser signed out or changed account while they were transcribed.' });
-        return;
-      }
+      if (spokenUnder !== this.#deps.identityRevision?.()) return;
       const autoSubmit = this.#settings?.autoSubmit === true;
       if (text.length > 0 && !this.#sink) this.#undelivered = { text, identity: spokenUnder };
       this.#finishUtterance({ lastTranscript: text, error: null });
       if (text.length > 0) this.#sink?.(text, { autoSubmit });
       else this.#patch({ error: 'Speech-to-text returned no words for that utterance.' });
     } catch (error) {
+      if (spokenUnder !== this.#deps.identityRevision?.()) return;
       const detail = error instanceof Error ? error.message : String(error);
       this.#finishUtterance({
         error: `The utterance after the wake could not be transcribed: ${detail}`,
@@ -732,7 +829,10 @@ export class WakeHost {
   }
 
   #patch(next: Partial<WakeHostState>): void {
-    // `undelivered` has one owner, #undelivered: a reset to the idle state keeps it.
+    if (this.#undelivered !== null && this.#undelivered.identity !== this.#deps.identityRevision?.()) {
+      this.#undelivered = null;
+    }
+    // `undelivered` has one owner, #undelivered: kept only while its sign-in identity is still current.
     this.#state = { ...this.#state, ...next, undelivered: this.#undelivered?.text ?? null };
     for (const listener of this.#listeners) listener();
   }

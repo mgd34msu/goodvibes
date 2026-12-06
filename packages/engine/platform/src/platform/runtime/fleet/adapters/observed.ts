@@ -93,6 +93,7 @@ export function adaptObservedAgent(row: ObservedAgentRow, now: number): ProcessN
       steer: row.steer,
       steerDrillInOnly: true,
     },
+    ...(row.cwd !== undefined ? { projectRoot: row.cwd } : {}),
     raw: row,
   };
 }

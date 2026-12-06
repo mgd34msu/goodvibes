@@ -65,7 +65,11 @@ function cloudflaredTakesTokenFile(binary: string): boolean {
   try { const stat = statSync(binary); key = `${binary}\u0000${stat.mtimeMs}\u0000${stat.size}`; } catch { /* asked below; spawning reports it */ }
   const known = tokenFileSupport.get(key);
   if (known !== undefined) return known;
-  const help = spawnSync(binary, ['tunnel', 'run', '--help'], { encoding: 'utf8' });
+  const help = spawnSync(binary, ['tunnel', 'run', '--help'], {
+    encoding: 'utf8',
+    timeout: 5_000,
+    env: inheritedEnvWithoutCredentials(),
+  });
   const supports = `${help.stdout ?? ''}${help.stderr ?? ''}`.includes('--token-file');
   tokenFileSupport.set(key, supports);
   return supports;
@@ -263,10 +267,12 @@ export class CloudflareTunnelConnector implements CloudflareTunnelConnectorHandl
     this.childScope = null;
     this.running = null;
     if (!child || !scope) {
+      this.removeTokenFile();
       if (wasActive) this.set({ state: 'stopped', tunnelId: this.current.tunnelId, detail: 'The tunnel connector was stopped.' });
       return NOTHING_RUNNING;
     }
     const report = await scope.close('the tunnel connector was stopped');
+    this.removeTokenFile();
     if (report.stillRunning.length > 0) {
       this.set({
         state: 'failed',
@@ -311,6 +317,16 @@ export class CloudflareTunnelConnector implements CloudflareTunnelConnectorHandl
     return file;
   }
 
+  private removeTokenFile(): void {
+    const folder = this.options.tokenFileFolder;
+    if (!folder) return;
+    try {
+      rmSync(join(folder, 'cloudflared-tunnel-token'), { force: true });
+    } catch (error: unknown) {
+      logger.warn('cloudflare tunnel: could not remove tunnel token file', { error: summarizeError(error) });
+    }
+  }
+
   private launch(binary: string): void {
     const running = this.running;
     if (!running) return;
@@ -326,6 +342,7 @@ export class CloudflareTunnelConnector implements CloudflareTunnelConnectorHandl
         ? spawnConnector(binary, ['tunnel', '--no-autoupdate', 'run', '--token-file', tokenFile], { ...inheritedEnvWithoutCredentials() })
         : spawnConnector(binary, ['tunnel', '--no-autoupdate', 'run'], { ...inheritedEnvWithoutCredentials(), TUNNEL_TOKEN: running.token });
     } catch (error: unknown) {
+      this.removeTokenFile();
       this.onExit(binary, `could not start: ${summarizeError(error)}`);
       return;
     }
@@ -342,24 +359,43 @@ export class CloudflareTunnelConnector implements CloudflareTunnelConnectorHandl
       exited,
     });
     this.childScope = scope;
+    const MAX_STDERR_LINE_CHARS = 16 * 1024;
     let lastError = '';
     let buffered = '';
+    let discardingLongLine = false;
+    const processLine = (line: string): void => {
+      if (child !== this.child) return;
+      if (CONNECTED_LINE.test(line)) {
+        this.failuresSinceConnected = 0;
+        if (this.current.state !== 'connected') {
+          this.set({ state: 'connected', tunnelId: running.tunnelId, detail: 'cloudflared registered a connection; the daemon hostname reaches this daemon.' });
+        }
+      } else if (ERROR_LINE.test(line)) {
+        lastError = line.slice(0, 300);
+      }
+    };
     child.stderr?.on('data', (chunk: Buffer | string) => {
-      buffered += chunk.toString();
+      const text = chunk.toString();
+      if (discardingLongLine) {
+        const newline = text.indexOf('\n');
+        if (newline < 0) return;
+        discardingLongLine = false;
+        buffered = text.slice(newline + 1);
+      } else {
+        buffered += text;
+      }
       let newline = buffered.indexOf('\n');
       while (newline >= 0) {
         const line = buffered.slice(0, newline).trim();
         buffered = buffered.slice(newline + 1);
         newline = buffered.indexOf('\n');
-        if (child !== this.child) continue;
-        if (CONNECTED_LINE.test(line)) {
-          this.failuresSinceConnected = 0;
-          if (this.current.state !== 'connected') {
-            this.set({ state: 'connected', tunnelId: running.tunnelId, detail: 'cloudflared registered a connection; the daemon hostname reaches this daemon.' });
-          }
-        } else if (ERROR_LINE.test(line)) {
-          lastError = line.slice(0, 300);
-        }
+        processLine(line);
+      }
+      if (buffered.length > MAX_STDERR_LINE_CHARS) {
+        const prefix = buffered.slice(0, MAX_STDERR_LINE_CHARS).trim();
+        buffered = '';
+        discardingLongLine = true;
+        processLine(prefix);
       }
     });
     child.on('error', (error: Error) => {

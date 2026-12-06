@@ -1,4 +1,5 @@
 import { cliCommandDone, cliCommandRefusal, formatJsonOrText, type CliCommandOutput } from '@goodvibes/engine/terminal-shell/cli-output';
+import { commandArgsWithLiteralMarker, optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 export { yesNo, formatJsonOrText } from '@goodvibes/engine/terminal-shell/cli-output';
 import { createCliProviderViews } from '@goodvibes/engine/terminal-shell/cli-provider-views';
 import { openBrowser } from '@goodvibes/engine/terminal-shell/cli-environment';
@@ -18,12 +19,16 @@ import { createShellPathService } from '@/runtime/index.ts';
 import { summarizeError } from '@goodvibes/engine/platform/platform/utils';
 import { runCapabilityCommand, type CapabilityCliInvoke } from '@goodvibes/engine/terminal-shell/capability-cli';
 import { connectionNeverMade } from '@goodvibes/engine/terminal-shell/cluster-remote-daemon-target';
+import { runPsCli, type PsDaemonInvoke } from '@goodvibes/engine/terminal-shell';
+import { markCommandLineCall } from '@goodvibes/engine/platform/platform/runtime/client';
 import { ConnectedHostVerbError, DaemonVerbNotSentError, createAgentDaemonVerbCaller } from '../runtime/client/daemon-verbs.ts';
 import { writeFatalLine } from '../utils/fatal-boot-write.ts';
 import type { GoodVibesCliParseResult } from './types.ts';
 import { formatProviderAuthRoute } from './provider-auth-routes.ts';
 import { cliWithFileWorkHere, daemonStartingInvoke, runSupportBundleCommand } from '@goodvibes/engine/terminal-shell/support-bundle-cli';
-import { configuredDaemonIsThisMachine } from '@goodvibes/engine/platform/platform/runtime/client/daemon-target-resolver';
+import { configuredDaemonIsThisMachine, isThisMachineHost } from '@goodvibes/engine/platform/platform/runtime/client/daemon-target-resolver';
+import { parseDaemonOrigin } from '@goodvibes/engine/platform/platform/config/control-plane-base-url';
+import { applyRuntimeCommandEndpointFlagOverrides } from './config-overrides.ts';
 import { handleImportCommand } from './import-command.ts';
 import { handleSessions, handleTasks, renderPairing, renderSubscriptions, runSecrets, taskSubmitRefusal } from './management-commands.ts';
 import {
@@ -43,6 +48,7 @@ import { handleWorkspacesCommand } from './workspaces-command.ts';
 import { handleBrowserCommand } from './browser-command.ts';
 import { handlePluginBundlesCommand } from '@goodvibes/engine/terminal-shell/plugin-bundles-command';
 import { installPluginFromGitSpec } from '@goodvibes/engine/terminal-shell/plugin-git-install';
+import { stripAllAnsi } from '@goodvibes/engine/terminal-shell/ansi-sanitize';
 import { collectDaemonRemoteDiscoverySources, discoverRemoteNodes, readLocalTailscaleStatusJson } from '@goodvibes/engine/platform/platform/runtime/remote';
 import { handleRelayCommand } from './relay-command.ts';
 import { handleFleetCommand } from './fleet-command.ts';
@@ -50,6 +56,12 @@ import { DAEMON_STATE_SURFACE_ROOT } from '@goodvibes/engine/platform/platform/d
 import { GOODVIBES_AGENT_SURFACE_ROOT } from '../config/surface.ts';
 import { withProviderServices, type OneShotProviderServices } from './one-shot-services.ts';
 import { dialHostForConfiguredHost } from '@goodvibes/engine/terminal-shell/agent-turn/connected-host-dial';
+
+const UNTRUSTED_CLI_CTRL_AND_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+
+function sanitizeCliText(raw: string): string {
+  return stripAllAnsi(raw).replace(UNTRUSTED_CLI_CTRL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+}
 
 export interface CliCommandRuntime {
   readonly cli: GoodVibesCliParseResult;
@@ -154,7 +166,12 @@ export async function runNonInteractiveAgent(runtime: CliCommandRuntime): Promis
 }
 
 async function renderAuth(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
-  const [sub = 'status'] = runtime.cli.commandArgs;
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  if (optionArgs.length === 0 && literalArgs.length > 0) {
+    return cliCommandRefusal(runtime.cli, 'usage', 'Usage: goodvibes-agent auth [status|review|users|sessions]');
+  }
+  const [sub = 'status'] = optionArgs;
   const blocked = new Set([
     'add-user',
     'add',
@@ -177,7 +194,11 @@ async function renderAuth(runtime: CliCommandRuntime): Promise<CliCommandOutput>
       exitCode: 2,
     };
   }
-  if (sub !== 'status' && sub !== 'review' && sub !== 'list' && sub !== 'users' && sub !== 'sessions') {
+  if (
+    optionArgs.length > 1
+    || literalArgs.length > 0
+    || (sub !== 'status' && sub !== 'review' && sub !== 'list' && sub !== 'users' && sub !== 'sessions')
+  ) {
     return cliCommandRefusal(runtime.cli, 'usage', 'Usage: goodvibes-agent auth [status|review|users|sessions]');
   }
   const paths = readAuthPaths(runtime);
@@ -220,13 +241,226 @@ async function renderAuth(runtime: CliCommandRuntime): Promise<CliCommandOutput>
   ));
 }
 
+async function runAgentPs(runtime: CliCommandRuntime): Promise<number> {
+  markCommandLineCall('agent');
+  const json = runtime.cli.flags.outputFormat === 'json';
+  const endpointErrors = applyRuntimeCommandEndpointFlagOverrides(runtime.configManager, 'ps', runtime.cli.flags);
+  if (endpointErrors.length > 0) {
+    const message = endpointErrors.join(' ');
+    if (json) {
+      console.log(JSON.stringify({ ok: false, code: 'PARSE_ERROR', error: message }, null, 2));
+    } else {
+      console.error(`${runtime.cli.binary || 'goodvibes-agent'} ps: ${message}`);
+    }
+    return 2;
+  }
+  const address = resolveConnectedHostAddress(runtime.configManager);
+  if (address.refusal) {
+    if (json) {
+      console.log(JSON.stringify({ ok: false, code: 'invalid-host', error: address.refusal }, null, 2));
+    } else {
+      console.error(`${runtime.cli.binary || 'goodvibes-agent'} ps: ${address.refusal}`);
+    }
+    return 1;
+  }
+  const targetUrl = address.baseUrl;
+  const parsedTarget = parseDaemonOrigin(targetUrl);
+  const targetIsLocal = parsedTarget
+    ? isThisMachineHost(parsedTarget.host)
+    : configuredDaemonIsThisMachine(runtime.configManager);
+  const caller = createAgentDaemonVerbCaller({
+    configManager: runtime.configManager,
+    homeDirectory: runtime.homeDirectory,
+    ownerPress: true,
+  });
+  const invoke: PsDaemonInvoke = async <T = unknown>(
+    methodId: string,
+    input: Record<string, unknown>,
+    options: { readonly readOnly?: boolean; readonly explicitUserRequest?: boolean },
+  ) => {
+    try {
+      const data = await caller.invoke(methodId, input, {
+        ...(options.explicitUserRequest ? { explicitUserRequest: true } : {}),
+      });
+      return { ok: true, data: data as T };
+    } catch (error) {
+      const code = (error as { readonly code?: unknown } | null)?.code;
+      if (error instanceof ConnectedHostVerbError && error.said && error.code !== 'AUTH_REQUIRED') {
+        return {
+          ok: false,
+          code: typeof code === 'string' ? code : 'refused',
+          error: error.said.error,
+          fix: error.said.next ?? '',
+        };
+      }
+      const message = summarizeError(error).replace(/^'[^']+' failed:\s*/, '');
+      const errorName = (error as { readonly name?: unknown } | null)?.name;
+      const isTimeout = errorName === 'TimeoutError';
+      const isNetworkUnreachable = !(error instanceof ConnectedHostVerbError)
+        && !(error instanceof DaemonVerbNotSentError)
+        && !isTimeout
+        && (connectionNeverMade(error) || error instanceof TypeError);
+      if (isNetworkUnreachable) {
+        return {
+          ok: false,
+          code: 'unreachable',
+          error: targetIsLocal
+            ? `daemon is not running (could not reach ${targetUrl})`
+            : `daemon is not reachable at ${targetUrl}`,
+          fix: targetIsLocal
+            ? 'start the GoodVibes daemon (`goodvibes-daemon serve` or `goodvibes service start`)'
+            : `${runtime.cli.binary} status shows the connected host (${message})`,
+        };
+      }
+      if (isTimeout) {
+        return {
+          ok: false,
+          code: 'timeout',
+          error: message,
+          fix: `${runtime.cli.binary} status shows the connected host`,
+        };
+      }
+      return {
+        ok: false,
+        code: typeof code === 'string' ? code : 'refused',
+        error: message,
+        fix: `${runtime.cli.binary} status shows the connected host`,
+      };
+    }
+  };
+  return runPsCli({
+    program: runtime.cli.binary || 'goodvibes-agent',
+    args: commandArgsWithLiteralMarker(runtime.cli),
+    json,
+    targetUrl,
+    cwd: runtime.workingDirectory,
+    invoke,
+    stdout: (text) => { console.log(text); },
+    stderr: (text) => { console.error(text); },
+  });
+}
+
+function parseOnboardingOptionArgs(optionArgs: readonly string[]): {
+  readonly positionals: readonly string[];
+  readonly firstPositionalIndex: number;
+} {
+  const positionals: string[] = [];
+  let firstPositionalIndex = -1;
+  for (let i = 0; i < optionArgs.length; i += 1) {
+    const token = optionArgs[i]!;
+    if (token === '--with-code') continue;
+    if (token === '--name') {
+      const next = optionArgs[i + 1];
+      if (next !== undefined && !next.startsWith('--')) i += 1;
+      continue;
+    }
+    if (token.startsWith('--name=')) continue;
+    if (token.startsWith('-') && token !== '-') continue;
+    if (firstPositionalIndex < 0) firstPositionalIndex = i;
+    positionals.push(token);
+  }
+  return { positionals, firstPositionalIndex };
+}
+
+interface ParsedPluginOptionArgs {
+  readonly positionals: readonly string[];
+  readonly firstPositionalIndex: number;
+  readonly yes: boolean;
+  readonly ref: string | undefined;
+  readonly sha256: string | undefined;
+  readonly error: string | undefined;
+}
+
+function parsePluginOptionArgs(optionArgs: readonly string[]): ParsedPluginOptionArgs {
+  const positionals: string[] = [];
+  let firstPositionalIndex = -1;
+  let yes = false;
+  let ref: string | undefined;
+  let sha256: string | undefined;
+  for (let i = 0; i < optionArgs.length; i += 1) {
+    const token = optionArgs[i]!;
+    if (token === '--yes' || token === '-y') {
+      yes = true;
+      continue;
+    }
+    if (token === '--ref' || token.startsWith('--ref=')) {
+      if (ref !== undefined) {
+        return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--ref may only be given once.' };
+      }
+      if (token === '--ref') {
+        const next = optionArgs[i + 1];
+        if (next === undefined || next.length === 0 || next.startsWith('-')) {
+          return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--ref requires a value.' };
+        }
+        ref = next;
+        i += 1;
+      } else {
+        const val = token.slice('--ref='.length);
+        if (val.length === 0) {
+          return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--ref requires a value.' };
+        }
+        ref = val;
+      }
+      continue;
+    }
+    if (token === '--sha256' || token.startsWith('--sha256=')) {
+      if (sha256 !== undefined) {
+        return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--sha256 may only be given once.' };
+      }
+      if (token === '--sha256') {
+        const next = optionArgs[i + 1];
+        if (next === undefined || next.length === 0 || next.startsWith('-')) {
+          return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--sha256 requires a value.' };
+        }
+        sha256 = next;
+        i += 1;
+      } else {
+        const val = token.slice('--sha256='.length);
+        if (val.length === 0) {
+          return { positionals, firstPositionalIndex, yes, ref, sha256, error: '--sha256 requires a value.' };
+        }
+        sha256 = val;
+      }
+      continue;
+    }
+    if (token.startsWith('-') && token !== '-') {
+      return { positionals, firstPositionalIndex, yes, ref, sha256, error: `Unknown option: ${sanitizeCliText(token)}` };
+    }
+    if (firstPositionalIndex < 0) firstPositionalIndex = i;
+    positionals.push(token);
+  }
+  return { positionals, firstPositionalIndex, yes, ref, sha256, error: undefined };
+}
+
 export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Promise<CliCommandResult> {
   try {
     switch (runtime.cli.command) {
-      case 'onboarding':
-        if (runtime.cli.commandArgs[0] === 'pair') return { handled: true, exitCode: await runSetupPairingCommand(runtime) };
-        if (runtime.cli.commandArgs[0] === 'unpair') return { handled: true, exitCode: await runSetupUnpairCommand(runtime) };
-        return { handled: false, exitCode: 0 };
+      case 'onboarding': {
+        const onboardingOptionArgs = optionArgsOf(runtime.cli);
+        const literalArgs = runtime.cli.literalArgs ?? [];
+        if (onboardingOptionArgs.length === 0 && literalArgs.length === 0) {
+          return { handled: false, exitCode: 0 };
+        }
+        const { positionals, firstPositionalIndex } = parseOnboardingOptionArgs(onboardingOptionArgs);
+        const onboardingSub = positionals[0];
+        if (onboardingSub === 'pair') {
+          const normalizedOptionArgs = firstPositionalIndex > 0
+            ? [
+                onboardingOptionArgs[firstPositionalIndex]!,
+                ...onboardingOptionArgs.slice(0, firstPositionalIndex),
+                ...onboardingOptionArgs.slice(firstPositionalIndex + 1),
+              ]
+            : onboardingOptionArgs;
+          const pairRuntime = firstPositionalIndex > 0
+            ? { ...runtime, cli: { ...runtime.cli, commandArgs: [...normalizedOptionArgs, ...literalArgs] } }
+            : runtime;
+          return { handled: true, exitCode: await runSetupPairingCommand(pairRuntime) };
+        }
+        if (onboardingSub === 'unpair') return { handled: true, exitCode: await runSetupUnpairCommand(runtime) };
+        const refusal = cliCommandRefusal(runtime.cli, 'usage', `Usage: ${runtime.cli.binary} onboarding [status|preflight|pair|unpair]`);
+        console.log(refusal.output);
+        return { handled: true, exitCode: 2 };
+      }
       case 'run':
         return { handled: true, exitCode: await runNonInteractiveAgent(runtime) };
       case 'providers': {
@@ -293,8 +527,10 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
         return { handled: true, exitCode: result.exitCode };
       }
       case 'remote': {
-        const sub = runtime.cli.commandArgs[0]?.toLowerCase();
-        if (sub === 'discover') {
+        const optionArgs = optionArgsOf(runtime.cli);
+        const literalArgs = runtime.cli.literalArgs ?? [];
+        const sub = optionArgs[0]?.toLowerCase();
+        if (optionArgs.length === 1 && literalArgs.length === 0 && sub === 'discover') {
           const tailscaleStatusJson = readLocalTailscaleStatusJson();
           const daemonVerbs = createAgentDaemonVerbCaller({
             configManager: runtime.configManager,
@@ -313,11 +549,11 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
               : [
                   `Discovered remote nodes (${nodes.length})`,
                   ...nodes.map((node) => {
-                    const userPart = node.user ? `${node.user}@` : '';
+                    const userPart = node.user ? `${sanitizeCliText(node.user)}@` : '';
                     const portPart = node.port ? `:${node.port}` : '';
                     const state = node.online ? 'online' : 'offline';
-                    const sourcesLabel = node.sources.length > 0 ? node.sources.join('+') : node.source;
-                    return `  ${node.label}  [${sourcesLabel}, ${state}]  ${userPart}${node.address}${portPart}`;
+                    const sourcesLabel = node.sources.length > 0 ? node.sources.map(sanitizeCliText).join('+') : sanitizeCliText(node.source);
+                    return `  ${sanitizeCliText(node.label)}  [${sourcesLabel}, ${state}]  ${userPart}${sanitizeCliText(node.address)}${portPart}`;
                   }),
                 ].join('\n'),
           );
@@ -346,22 +582,59 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
         return { handled: true, exitCode: result.exitCode };
       }
       case 'plugin': {
-        const [sub, ...rest] = runtime.cli.commandArgs;
+        const json = runtime.cli.flags.outputFormat === 'json';
+        const usageRefusal = (usage: string): CliCommandOutput => ({
+          output: json ? JSON.stringify({ ok: false, code: 'usage', error: usage }, null, 2) : usage,
+          exitCode: 2,
+        });
+        const optionArgs = optionArgsOf(runtime.cli);
+        const literalArgs = runtime.cli.literalArgs ?? [];
+        const parsed = parsePluginOptionArgs(optionArgs);
+        if (parsed.error) {
+          const refusal = usageRefusal(parsed.error);
+          console.log(refusal.output);
+          return { handled: true, exitCode: refusal.exitCode };
+        }
+        const { positionals: preLiteralPositionals, firstPositionalIndex } = parsed;
+        const [sub, ...restPositionals] = preLiteralPositionals;
+        const positionals = [...restPositionals, ...literalArgs];
         const result = sub === 'install'
           ? (() => {
-              const spec = rest.find((a) => !a.startsWith('-'));
-              if (!spec) return { output: `Usage: ${runtime.cli.binary} plugin install git:<url>[@ref] [--yes]`, exitCode: 2 };
+              if (parsed.sha256 !== undefined) {
+                return usageRefusal(
+                  `--sha256 is only supported by "${runtime.cli.binary} plugin bundles install"; "${runtime.cli.binary} plugin install" does not accept --sha256.`,
+                );
+              }
+              if (positionals.length !== 1) {
+                return usageRefusal(`Usage: ${runtime.cli.binary} plugin install git:<url>[@ref] [--ref <ref>] [--yes]`);
+              }
               return installPluginFromGitSpec({
-                spec,
+                spec: positionals[0]!,
+                ...(parsed.ref !== undefined ? { ref: parsed.ref } : {}),
                 binary: runtime.cli.binary,
-                confirmed: rest.includes('--yes') || rest.includes('-y'),
-                json: runtime.cli.flags.outputFormat === 'json',
+                confirmed: parsed.yes,
+                json,
                 homeDirectory: runtime.homeDirectory,
+                trustHint: (name) => `raise tier in Tools and extensions → Plugins ("Set what it may do") or via 'goodvibes plugin trust ${name} limited' if needed`,
               });
             })()
           : sub === 'bundles'
-          ? await handlePluginBundlesCommand(runtime, rest, { binary: runtime.cli.binary, confirmed: rest.includes('--yes') || rest.includes('-y') })
-          : { output: `Usage: ${runtime.cli.binary} plugin install git:<url>[@ref] [--yes] | bundles browse <index-url-or-file>|install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]|uninstall <id>|list`, exitCode: 2 };
+          ? await handlePluginBundlesCommand(
+              runtime,
+              (() => {
+                const bundlesOptionArgs = [
+                  ...optionArgs.slice(0, firstPositionalIndex),
+                  ...optionArgs.slice(firstPositionalIndex + 1),
+                ];
+                return literalArgs.length > 0 ? [...bundlesOptionArgs, '--', ...literalArgs] : bundlesOptionArgs;
+              })(),
+              {
+                binary: runtime.cli.binary,
+                confirmed: false,
+                trustHint: (name) => `Tools and extensions → Plugins ("Set what it may do") or 'goodvibes plugin trust ${name} limited'`,
+              },
+            )
+          : usageRefusal(`Usage: ${runtime.cli.binary} plugin install git:<url>[@ref] [--ref <ref>] [--yes] | bundles browse <index-url-or-file>|install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]|uninstall <id>|list`);
         console.log(result.output);
         return { handled: true, exitCode: result.exitCode };
       }
@@ -379,7 +652,7 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
       case 'do':
       case 'find':
         return { handled: true, exitCode: await runCapabilityCommand({
-          program: 'goodvibes-agent', verb: runtime.cli.command, args: runtime.cli.commandArgs, json: runtime.cli.flags.outputFormat === 'json', caller: 'agent',
+          program: 'goodvibes-agent', verb: runtime.cli.command, args: commandArgsWithLiteralMarker(runtime.cli), json: runtime.cli.flags.outputFormat === 'json', caller: 'agent',
           // The daemon on this machine is started first when it is stopped, as the programs and the bundle forms do.
           invoke: daemonStartingInvoke(agentCapabilityInvoke(runtime), runtime), workingDirectory: runtime.workingDirectory,
         }) };
@@ -412,7 +685,7 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
       }
       case 'tasks': {
         // Submitting is refused here, where that is known: the Agent's task workflow belongs to the host.
-        if (runtime.cli.commandArgs[0] === 'submit') {
+        if (optionArgsOf(runtime.cli)[0] === 'submit') {
           const refusal = taskSubmitRefusal();
           console.log(runtime.cli.flags.outputFormat === 'json' ? JSON.stringify(refusal, null, 2) : refusal.text);
           return { handled: true, exitCode: 2 };
@@ -421,7 +694,15 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
         if (result.output) console.log(result.output);
         return { handled: true, exitCode: result.exitCode };
       }
+      case 'ps':
+        return { handled: true, exitCode: await runAgentPs(runtime) };
       case 'pair': {
+        const endpointErrors = applyRuntimeCommandEndpointFlagOverrides(runtime.configManager, 'pair', runtime.cli.flags);
+        if (endpointErrors.length > 0) {
+          const refusal = cliCommandRefusal(runtime.cli, 'usage', endpointErrors.join(' '));
+          console.log(refusal.output);
+          return { handled: true, exitCode: refusal.exitCode };
+        }
         const result = await renderPairing(runtime);
         console.log(result.output);
         return { handled: true, exitCode: result.exitCode };
@@ -429,7 +710,7 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
       // The support bundle is the daemon's: bundle.export, bundle.inspect and bundle.import, as `do` runs them.
       case 'bundle':
         return { handled: true, exitCode: await runSupportBundleCommand({
-          binary: runtime.cli.binary, command: 'bundle', caller: 'agent', args: runtime.cli.commandArgs,
+          binary: runtime.cli.binary, command: 'bundle', caller: 'agent', args: commandArgsWithLiteralMarker(runtime.cli),
           json: runtime.cli.flags.outputFormat === 'json', yes: false,
           invoke: agentCapabilityInvoke(runtime), configManager: runtime.configManager, workingDirectory: runtime.workingDirectory,
         }) };
@@ -442,10 +723,15 @@ export async function handleGoodVibesCliCommand(runtime: CliCommandRuntime): Pro
         return { handled: false, exitCode: 0 };
     }
   } catch (error) {
-    // The catch-all for every CLI subcommand failure, and the last write before
-    // entrypoint.ts exits on the returned code. Straight to the descriptor, for
-    // the same reason the fatal startup report is: see utils/fatal-boot-write.ts.
-    writeFatalLine(summarizeError(error));
+    const message = summarizeError(error);
+    if (runtime.cli.flags.outputFormat === 'json') {
+      console.log(JSON.stringify({ ok: false, kind: 'command_failed', error: message }, null, 2));
+    } else {
+      // The catch-all for every CLI subcommand failure, and the last write before
+      // entrypoint.ts exits on the returned code. Straight to the descriptor, for
+      // the same reason the fatal startup report is: see utils/fatal-boot-write.ts.
+      writeFatalLine(message);
+    }
     return { handled: true, exitCode: 1 };
   }
 }

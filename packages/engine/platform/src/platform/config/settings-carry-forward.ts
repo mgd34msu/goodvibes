@@ -570,7 +570,7 @@ export function describeSharedDefaultsCarry(carry: SharedDefaultsCarry): string 
   return `Before this version each program kept its own defaults: ${each.join('; ')}. `
     + `Every program now starts its conversations with one default: the model ${String(carry.kept['provider.model'])} with reasoning effort ${String(carry.kept['provider.reasoningEffort'])} (the terminal app's), `
     + `and the mode ${mode(carry.kept['permissions.mode'])} (the stricter of the two). `
-    + 'A conversation can still choose its own. The default model is changed in Models and providers, the effort and the mode in Settings ("How hard the model thinks", "When GoodVibes asks").';
+    + 'A conversation can still choose its own. The default model is changed in Models and providers, the effort and the mode in Settings ("Thinking effort", "Approval mode").';
 }
 
 /** Whether carrying forward changed anything. */

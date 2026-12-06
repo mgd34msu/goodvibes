@@ -77,7 +77,7 @@ function unavailableMessage(reason: JudgmentFailureReason | undefined, status: n
     : reason === 'unreachable' ? 'could not be reached'
     : reason === 'no-credential' ? 'has no API key' : undefined;
   if (what === undefined) return DECISION_MODELS_UNAVAILABLE_NOTICE;
-  const next = reason === 'no-credential' ? 'Set "Where the decision model key comes from" and "Decision model key name" in Settings, then retry.'
+  const next = reason === 'no-credential' ? 'Set "Jev key source" and "Decision model key name" in Settings, then retry.'
     : reason === 'unreachable' ? 'Check that the decision endpoint is running and its address is right, then retry.'
     : 'Retry in a moment.';
   return targets === 1 ? `The decision endpoint ${what}. ${next}` : `None of the ${targets} decision targets answered; the last ${what}. ${next}`;

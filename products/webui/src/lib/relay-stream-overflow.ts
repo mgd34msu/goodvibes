@@ -13,6 +13,9 @@
  * acknowledgeRelayOverflow() clears the count when that refetch starts.
  */
 
+import { subscribeActiveRoute } from './active-route';
+import { subscribeClientLifetime } from './client-lifetime';
+
 export interface RelayOverflowSnapshot {
   /** Total live events dropped over the relay since the last acknowledge. */
   readonly totalDropped: number;
@@ -55,3 +58,6 @@ export function subscribeRelayOverflow(listener: () => void): () => void {
 export function getRelayOverflowSnapshot(): RelayOverflowSnapshot {
   return snapshot;
 }
+
+subscribeClientLifetime(acknowledgeRelayOverflow);
+subscribeActiveRoute(acknowledgeRelayOverflow);

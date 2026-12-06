@@ -154,7 +154,10 @@ export class AgentsModal implements SurfaceModal {
       this.synchronizeHostedView(); this.list.invalidate(); deps.requestRender();
     }));
     const tickMs = deps.tickMs ?? 1_000;
-    if (tickMs > 0) this.tickTimer = setInterval(() => { this.invalidate(); this.onFleetChange(); deps.requestRender(); }, tickMs);
+    if (tickMs > 0) {
+      this.tickTimer = setInterval(() => { this.invalidate(); this.onFleetChange(); deps.requestRender(); }, tickMs);
+      (this.tickTimer as { unref?: (() => void) | undefined }).unref?.();
+    }
   }
 
   private invalidate(): void {

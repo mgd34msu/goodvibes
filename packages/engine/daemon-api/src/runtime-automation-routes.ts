@@ -20,7 +20,7 @@ export function createDaemonRuntimeAutomationRouteHandlers(
     getAutomationJobs: (url?: URL) => handleGetAutomationJobs(context, url),
     getAutomationRuns: (url?: URL) => handleGetAutomationRuns(context, url),
     getAutomationRun: (runId) => handleGetAutomationRun(context, runId),
-    getAutomationHeartbeat: () => Response.json({ pending: context.automationManager.listHeartbeatWakes?.() ?? [] }),
+    getAutomationHeartbeat: () => handleGetHeartbeat(context),
     postAutomationHeartbeat: async (request) => withAdmin(context, request, () => handlePostAutomationHeartbeat(context, request)),
     // The admin role of the credential, as released (every credential of the user holds it unless its scope list is narrow).
     automationRunAction: async (runId, action, request) => withAdmin(context, request, () => handleAutomationRunAction(context, runId, action, request)),
@@ -31,14 +31,25 @@ export function createDaemonRuntimeAutomationRouteHandlers(
   };
 }
 
+function heartbeatWakeJobId(wake: unknown): string | undefined {
+  if (typeof wake !== 'object' || wake === null) return undefined;
+  const jobId = (wake as { readonly jobId?: unknown }).jobId;
+  return typeof jobId === 'string' && jobId.length > 0 ? jobId : undefined;
+}
+
+function handleGetHeartbeat(context: DaemonRuntimeRouteContext): Response {
+  const pending = keepReachable(context.automationManager.listHeartbeatWakes?.() ?? [], 'schedule', heartbeatWakeJobId);
+  return Response.json({ pending });
+}
+
 /**
  * `defaultTimezone` is the zone a cron schedule created without one is stored
  * in (the owner's zone, `daemon.timezone`, else the host's), so a client can
  * tell whether a listed schedule is the one its zone-less create would make.
  */
 function handleGetSchedules(context: DaemonRuntimeRouteContext): Response {
-  const jobs = context.automationManager.listJobs();
-  const runs = context.automationManager.listRuns().slice(0, 50);
+  const jobs = keepReachable(context.automationManager.listJobs(), 'schedule', (job) => job.id);
+  const runs = keepReachable(context.automationManager.listRuns(), 'schedule-run', (run) => run.id).slice(0, 50);
   const defaultTimezone = context.automationManager.defaultTimezone();
   return Response.json({ jobs, runs, ...(defaultTimezone ? { defaultTimezone } : {}) });
 }

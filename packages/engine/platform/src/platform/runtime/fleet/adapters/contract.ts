@@ -20,6 +20,7 @@ import type {
   ProcessAttention,
   ProcessCheckSummary,
   ProcessNode,
+  ProcessOrigin,
   ProcessState,
   ProcessUsage,
 } from '../types.js';
@@ -120,6 +121,27 @@ function memberTimes(members: readonly ProcessNode[], terminal: boolean): { star
   return { startedAt, completedAt: terminal ? completedAt : undefined };
 }
 
+/** Latest observed activity timestamp across member/owner nodes and extra timestamps (never older than `fallback`). */
+function latestActivityAt(
+  fallback: number,
+  nodes: readonly (ProcessNode | undefined)[],
+  extraTimestamps?: readonly (number | undefined)[],
+): number {
+  let latest = fallback;
+  for (const node of nodes) {
+    if (!node) continue;
+    if (node.currentActivity?.at !== undefined && node.currentActivity.at > latest) latest = node.currentActivity.at;
+    if (node.startedAt !== undefined && node.startedAt > latest) latest = node.startedAt;
+    if (node.completedAt !== undefined && node.completedAt > latest) latest = node.completedAt;
+  }
+  if (extraTimestamps) {
+    for (const ts of extraTimestamps) {
+      if (ts !== undefined && ts > latest) latest = ts;
+    }
+  }
+  return latest;
+}
+
 function costFields(cost: AggregatedCost): Pick<ProcessNode, 'costUsd' | 'costState' | 'costSource' | 'pricingAsOf'> {
   return {
     costUsd: cost.costUsd,
@@ -212,6 +234,15 @@ function openEscalationFor(contract: ContractView, scopes: readonly string[], ta
 
 // ── Nodes ──────────────────────────────────────────────────────────────────────
 
+function contractOriginOf(contract: ContractView): ProcessOrigin {
+  if (contract.clientOrigin) {
+    return contract.clientOrigin.projectRoot
+      ? contract.clientOrigin
+      : { ...contract.clientOrigin, projectRoot: contract.projectRoot };
+  }
+  return { program: contract.origin, projectRoot: contract.projectRoot };
+}
+
 function contractState(contract: ContractView): ProcessState {
   switch (contract.status) {
     case 'passed':
@@ -233,12 +264,23 @@ function contractState(contract: ContractView): ProcessState {
  * ContractView to a root node. `memberNodes` are the agent nodes of every
  * agent the contract ran (planners and units), the owner excluded.
  */
-export function adaptContract(contract: ContractView, memberNodes: readonly ProcessNode[], now: number): ProcessNode {
+export function adaptContract(
+  contract: ContractView,
+  memberNodes: readonly ProcessNode[],
+  now: number,
+  ownerNode?: ProcessNode,
+): ProcessNode {
   const state = contractState(contract);
   const terminal = TERMINAL_STATES.has(state);
   const completedAt = contract.completedAt;
   const attention = openEscalationFor(contract, ['plan', 'deliverable', 'shape'], undefined);
-  const check = deriveCheckSummary(contract, nudgeCount(allContractUnits(contract)));
+  const allUnits = allContractUnits(contract);
+  const check = deriveCheckSummary(contract, nudgeCount(allUnits));
+  const activityAt = latestActivityAt(
+    contract.createdAt,
+    [ownerNode, ...memberNodes],
+    [contract.statusChangedAt, ...allUnits.map((unit) => unit.heardAt)],
+  );
   return {
     id: contractNodeId(contract.id),
     kind: 'contract',
@@ -253,13 +295,15 @@ export function adaptContract(contract: ContractView, memberNodes: readonly Proc
     usage: sumUsage(memberNodes),
     model: modelDescriptor(memberNodes),
     ...costFields(aggregateCost(memberNodes)),
-    currentActivity: terminal ? undefined : { kind: 'phase', text: contract.status, at: contract.createdAt },
+    currentActivity: terminal ? undefined : { kind: 'phase', text: contract.status, at: activityAt },
     // The contract coordinates units; it has no conversation of its own, so it
     // is never steerable (steer a unit). Kill cancels the contract.
     capabilities: { interruptible: false, killable: !terminal, pausable: false, resumable: false, steerable: false },
     ...(attention ? { needsAttention: attention } : {}),
     sessionRef: { sessionId: contract.sessionId, agentId: contract.ownerAgentId },
     ...(check ? { check } : {}),
+    origin: contractOriginOf(contract),
+    projectRoot: contract.projectRoot,
     raw: contract,
   };
 }
@@ -292,6 +336,11 @@ export function adaptContractGroup(group: ContractGroupView, contract: ContractV
   const attention = openEscalationFor(contract, ['group'], group.id);
   const check = deriveCheckSummary(group, nudgeCount(units));
   const liveAgents = memberNodes.some((node) => isLiveNode(node));
+  const activityAt = latestActivityAt(
+    contract.createdAt,
+    memberNodes,
+    [startedAt, ...units.map((unit) => unit.heardAt)],
+  );
   return {
     id: contractGroupNodeId(contract.id, group.id),
     kind: 'contract-group',
@@ -306,11 +355,16 @@ export function adaptContractGroup(group: ContractGroupView, contract: ContractV
     usage: sumUsage(memberNodes),
     model: modelDescriptor(memberNodes),
     ...costFields(aggregateCost(memberNodes)),
-    currentActivity: terminal ? undefined : { kind: 'phase', text: group.status, at: contract.createdAt },
+    currentActivity: terminal ? undefined : { kind: 'phase', text: group.status, at: activityAt },
     // Kill stops the group's working unit agents; steer goes to a unit.
     capabilities: { interruptible: false, killable: !terminal && liveAgents, pausable: false, resumable: false, steerable: false },
     ...(attention ? { needsAttention: attention } : {}),
+    ...(contract.sessionId
+      ? { sessionRef: { sessionId: contract.sessionId, ...(contract.ownerAgentId ? { agentId: contract.ownerAgentId } : {}) } }
+      : {}),
     ...(check ? { check } : {}),
+    origin: contractOriginOf(contract),
+    projectRoot: contract.projectRoot,
     raw: { contract, group },
   };
 }
@@ -375,6 +429,11 @@ export function adaptContractUnit(unit: ContractUnitView, contract: ContractView
   const check = deriveCheckSummary(unit, unit.nudges.length);
   const planUnit = unit.attemptOf !== undefined ? contract.units.find((candidate) => candidate.id === unit.attemptOf) : undefined;
   const attempts = planUnit?.attemptUnits ?? [];
+  const activityAt = latestActivityAt(
+    contract.createdAt,
+    [activeAgent, ...opts.memberNodes],
+    [unit.heardAt, startedAt],
+  );
   return {
     id: contractUnitNodeId(contract.id, unit.id),
     kind: 'contract-unit',
@@ -392,7 +451,7 @@ export function adaptContractUnit(unit: ContractUnitView, contract: ContractView
     model: unit.route?.model ?? modelDescriptor(opts.memberNodes),
     provider: unit.route?.provider,
     ...costFields(aggregateCost(opts.memberNodes)),
-    currentActivity: terminal ? undefined : { kind: 'phase', text: unit.status, at: contract.createdAt },
+    currentActivity: terminal ? undefined : { kind: 'phase', text: unit.status, at: activityAt },
     capabilities: {
       interruptible: activeAgent !== undefined,
       killable: activeAgent !== undefined,
@@ -415,6 +474,8 @@ export function adaptContractUnit(unit: ContractUnitView, contract: ContractView
           },
         }
       : {}),
+    origin: contractOriginOf(contract),
+    projectRoot: contract.projectRoot,
     raw: { contract, unit },
   };
 }

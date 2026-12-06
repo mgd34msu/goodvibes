@@ -36,7 +36,7 @@ const TARGET_NOT_FOUND: ContractErrorCode = { code: 'NOT_FOUND', status: 404, me
 const INPUT_UNFIT: ContractErrorCode = { code: 'INVALID_ARGUMENT', status: 422, meaning: 'An input is of the right kind and does not fit what the capability found (a date in the past, a name already taken); any code ending _INVALID too. Nothing ran.' };
 const UNAVAILABLE: ContractErrorCode = { code: 'UNAVAILABLE', status: 503, meaning: 'This daemon was started without what the capability needs (its knowledge store, its notifier), or cannot read it (a code ending _UNAVAILABLE or _UNREADABLE). Nothing ran.' };
 const CONTEXT_MISSING: ContractErrorCode = { code: 'CAPABILITY_CALLER_CONTEXT_MISSING', status: 422, meaning: 'The capability acts in a project folder (or for a program) the call did not name: workingDirectory (or program) is missing. Refused before anything was asked of the owner; nothing ran.' };
-const NOT_APPROVED: ContractErrorCode = { code: 'CAPABILITY_NOT_APPROVED', status: 403, meaning: 'Decided under the owner\'s mode and not allowed (refused by a rule, by Jev, by "When the decision model is missing or fails" set to Decision Model Only, or by the owner\'s No on their card); the message says why, and nothing ran.' };
+const NOT_APPROVED: ContractErrorCode = { code: 'CAPABILITY_NOT_APPROVED', status: 403, meaning: 'Decided under the owner\'s mode and not allowed (refused by a rule, by Jev, by "Jev fallback policy" set to Decision Model Only, or by the owner\'s No on their card); the message says why, and nothing ran.' };
 
 export const CAPABILITY_FIND_METHOD_ID = 'capabilities.find';
 export const CAPABILITY_RUN_METHOD_ID = 'capabilities.run';

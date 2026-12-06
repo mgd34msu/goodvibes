@@ -1,5 +1,6 @@
 import type { GatePresetName } from '../gate/presets.js';
 import type { HostedHarnessSelectionId } from '../harnesses/index.js';
+import type { ProcessOrigin } from '../runtime/fleet/types.js';
 /**
  * types.ts, the vocabulary of a daemon-hosted session.
  *
@@ -113,6 +114,8 @@ export interface HostedSessionRecord {
    * different file halfway through its life.
    */
   readonly originSurface?: string | undefined;
+  /** Originating client provenance (host, program, PID, principal), when known. */
+  readonly clientOrigin?: ProcessOrigin | undefined;
   /**
    * The session's maker was the owner in person (daemon/method-owner-decision.ts `ownerHimself`: their signed-in session or
    * their verified program), recorded by the daemon at `sessions.hosted.create` from the credential that made it, never
@@ -231,4 +234,6 @@ export interface CreateHostedSessionInput {
    * it ({@link HostedSessionRecord.madeByOwner}) and the first prompt runs as their own turn.
    */
   readonly madeByOwner?: true | undefined;
+  /** Originating client provenance resolved from `sessions.hosted.create`, when known. */
+  readonly clientOrigin?: ProcessOrigin | undefined;
 }

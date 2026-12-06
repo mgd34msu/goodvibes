@@ -108,6 +108,11 @@ import { UserAuthManager } from '../security/user-auth.js';
 import { PairingTokenManager } from '../pairing/pairing-token-store.js';
 import { AcpHostService } from '../acp/host.js';
 import { HostedHarnessManager } from '../harnesses/index.js';
+import {
+  canonicalizeHarnessGateTarget,
+  createHostedHarnessPolicyDenyCheck,
+  normalizeHarnessApprovalRequestArgs,
+} from '../harnesses/approval-router.js';
 import { WebhookNotifier } from '../integrations/webhooks.js';
 import { resolveNotificationWebhook } from '../integrations/notification-webhooks.js';
 import { createMcpPersonElicitation } from '../mcp/elicitation.js';
@@ -122,6 +127,7 @@ import { WorkspaceTrustManager } from './workspace-trust.js';
 import { createProjectEnvironment } from './project-environment.js';
 import { createWorkspaceTrustDecisionAsk, trustGatedApprovalRaiser, WORKSPACE_TRUST_ASK_TIMEOUT_MS } from './workspace-trust-approval.js';
 import { methodAskWords, nativeMutationAskWords } from '../control-plane/native-mutation-words.js';
+import { decideInProject } from '../permissions/call-project.js';
 import { presentToolAskWith, toolAskWords } from '../permissions/tool-ask-words.js';
 import { FeatureAnnouncementStore, announceStoredSkips, featureAnnouncementsPath } from './feature-announcements.js';
 import { DeterministicReplayEngine } from '../core/deterministic-replay.js';
@@ -950,11 +956,25 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
     onSlotReleased: () => agentManager.notifyFleetSlotReleased(),
     defaultApprovalRouter: {
       getPermissionMode: () => permissionManager.getMode(),
-      evaluateAutonomous: async (request) => {
-        const result = await permissionManager.checkDetailed(
-          request.toolName,
-          { ...request.input, harnessId: request.harnessId, summary: request.summary },
-        );
+      checkPolicyDeny: createHostedHarnessPolicyDenyCheck({
+        userRuleStore: userPermissionRuleStore,
+        workspaceRoot: workingDirectory,
+        sandboxEnabled: () => configManager.get('sandbox.enabled'),
+      }),
+      evaluateAutonomous: async (request, signal) => {
+        const { toolName, definition } = canonicalizeHarnessGateTarget(request);
+        const projectDir = typeof request.cwd === 'string' && request.cwd.trim().length > 0
+          ? request.cwd.trim()
+          : undefined;
+        const result = await decideInProject(projectDir, () => permissionManager.checkDetailed(
+          toolName,
+          normalizeHarnessApprovalRequestArgs(request),
+          undefined,
+          {
+            signal,
+            ...((definition.sideEffects?.length ?? 0) > 0 ? { definition } : {}),
+          },
+        ));
         const detail = result.detail ?? result.userReason ?? result.analysis.summary;
         return result.approved
           ? { action: 'allow', ...(detail !== undefined ? { reason: detail } : {}) }
@@ -991,7 +1011,7 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
     ownerConversationMessages: seams.ownerConversationMessages,
     readAccessFilter: async (path) => (await permissionManager.readAccess(path)) === 'allow',
     admitSetupCommand: async (command, cwd) => {
-      const decision = await permissionManager.checkDetailed('exec', { commands: [{ cmd: command }], working_dir: cwd });
+      const decision = await decideInProject(cwd, () => permissionManager.checkDetailed('exec', { commands: [{ cmd: command }], working_dir: cwd }));
       return decision.approved ? { allowed: true } : { allowed: false, reason: `the permission check refused it (${decision.reasonCode})` };
     },
     runtimeBus,
@@ -1241,6 +1261,10 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
       modeInForce: (chosen, explicitlyChosen) => permissionManager.modeInForce(chosen, explicitlyChosen),
       modeInForceReason: (chosen, explicitlyChosen) => permissionManager.describeModeInForce(chosen, explicitlyChosen).reason,
       modeInForceWords: (chosen, explicitlyChosen) => describeModeInForceWords(configManager, { chosen, explicitlyChosen }),
+      admitWorktreeSetupCommand: async (command, cwd) => {
+        const decision = await decideInProject(cwd, () => permissionManager.checkDetailed('exec', { commands: [{ cmd: command }], working_dir: cwd }));
+        return decision.approved ? { allowed: true } : { allowed: false, reason: `the permission check refused it (${decision.reasonCode})` };
+      },
     });
     scope.registry.add('native automation updates', registerNativeAutomationGatewayMethods(gatewayMethods, { manager: automationManager, host: daemonMethodHost }));
   }

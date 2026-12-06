@@ -44,7 +44,7 @@ function setUnreadableLogAside(path: string): string {
  * Close the log with `[Symbol.dispose]()`.
  */
 export function openStateDecisionLogWithNotice(stateRoot: string): { readonly log: SqliteDecisionLog; readonly notice?: string } {
-  mkdirSync(stateRoot, { recursive: true });
+  mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
   const path = decisionLogPath(stateRoot);
   try {
     return { log: new SqliteDecisionLog(path) };

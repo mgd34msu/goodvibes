@@ -39,6 +39,7 @@ export function adaptHookAction(def: HookActionDefinition, now: number = Date.no
     costState: 'unpriced',
     ...(activity ? { currentActivity: activity } : {}),
     capabilities: { interruptible: false, killable: true, pausable: def.enabled, resumable: !def.enabled, steerable: false },
+    origin: { program: 'hook-action', detached: true },
     raw: def,
   };
 }

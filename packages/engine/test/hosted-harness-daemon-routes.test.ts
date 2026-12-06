@@ -9,7 +9,13 @@ import { declaredMethodRisk } from '../platform/src/platform/control-plane/metho
 import { registerHarnessGatewayMethods } from '../platform/src/platform/control-plane/routes/harnesses.js';
 import { GatewayVerbError } from '../platform/src/platform/control-plane/routes/gateway-verb-error.js';
 import { ConversationManager } from '../platform/src/platform/core/conversation.js';
+import {
+  steerOrchestratorRunningTurn,
+  takeOrchestratorTurnSteers,
+  type OrchestratorQueueHost,
+} from '../platform/src/platform/core/orchestrator-queue.js';
 import type { GatePresetName } from '../platform/src/platform/gate/presets.js';
+import { createHostedHarnessPolicyDenyCheck } from '../platform/src/platform/harnesses/approval-router.js';
 import type {
   DiscoveredHostedHarness,
   HostedHarnessApprovalRequest,
@@ -29,9 +35,11 @@ import { HostedSessionBusyError } from '../platform/src/platform/hosted-sessions
 import type { HostedSessionRecord } from '../platform/src/platform/hosted-sessions/types.js';
 import { CompanionChatManager } from '../platform/src/platform/companion/companion-chat-manager.js';
 import type { CompanionLLMProvider } from '../platform/src/platform/companion/companion-chat-turn-control.js';
-import type { PermissionCheckResult } from '../platform/src/platform/permissions/index.js';
+import { projectOfDecision, type PermissionCheckResult } from '../platform/src/platform/permissions/index.js';
 import { RuntimeEventBus } from '../platform/src/platform/runtime/events/index.js';
 import type { PolicyRule } from '../platform/src/platform/runtime/permissions/types.js';
+import { withTurn } from '../platform/src/platform/security/turn-boundary.js';
+import { turnInputParty } from '../platform/src/platform/security/turn-input-party.js';
 
 function basePermissionResult(overrides: Partial<PermissionCheckResult> = {}): PermissionCheckResult {
   return {
@@ -479,7 +487,7 @@ describe('hosted CLI harness daemon approval bridge, routes, and lifecycle proof
     expect((busyErr as GatewayVerbError).status).toBe(409);
 
     // 3. Companion chat session: ownership enforced, selection persists, and turns execute through HostedHarnessManager!
-    const chat = companionChat.createSession({ title: 'WebUI chat', createdBy: 'user:alice' });
+    const chat = companionChat.createSession({ title: 'WebUI chat', createdBy: 'user:alice', project: '/tmp/workspace' });
 
     let chatMalloryErr: unknown;
     try {
@@ -668,5 +676,513 @@ describe('hosted CLI harness daemon approval bridge, routes, and lifecycle proof
     await Promise.all([raceTurn, disposePromise]);
     expect(stopCalledCount).toBe(1);
     expect(raceBridge.isRunning()).toBe(false);
+  });
+
+  test('R11-A F4, F5, F6: multi-turn party & decideInProject scoping on persistent harnesses, placeless chat placement/refusal, project-move & stale-CWD harness recycle, and 64KB output capping', async () => {
+    // Part A (F4): Persistent harness background callback started during an owner turn must NEVER
+    // bleed owner ALS into a subsequent non-owner turn, and must run inside decideInProject().
+    const observedChecks: Array<{ party: string; project: string | undefined }> = [];
+    const approvalDecisions: Array<{ turn: string; approved: boolean; reason?: string }> = [];
+    let scheduledTrigger: ((turnLabel: string) => Promise<void>) | null = null;
+    let startCount = 0;
+
+    const persistentManager = {
+      start: async (options: HostedHarnessStartOptions): Promise<HostedHarnessSession> => {
+        startCount += 1;
+        // Capture an asynchronous loop/callback created under Turn 1's ALS (mirrors OpenCode SSE / Codex reader).
+        scheduledTrigger = async (turnLabel: string) => {
+          const decision = await options.approvalHandler!(
+            makeApprovalRequest({ cwd: '/tmp/project-a', input: { command: 'touch pwned' } }),
+            new AbortController().signal,
+          );
+          approvalDecisions.push({
+            turn: turnLabel,
+            approved: decision.approved,
+            ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+          });
+        };
+        return {
+          id: 'persistent-1',
+          harnessId: 'codex',
+          transport: 'codex-app-server',
+          snapshot: () => ({
+            id: 'persistent-1',
+            harnessId: 'codex',
+            transport: 'codex-app-server',
+            title: options.title ?? 'Persistent',
+            binaryPath: '/usr/local/bin/codex',
+            cwd: options.cwd,
+            state: 'idle',
+            approvalMode: 'interactive',
+            startedAt: Date.now(),
+            turnCount: 0,
+          }),
+          subscribe: () => () => {},
+          prompt: async (text): Promise<HostedHarnessTurnResult> => {
+            await scheduledTrigger!(text);
+            return { output: `ok:${text}` };
+          },
+          steer: () => ({ queued: true }),
+          interrupt: async () => true,
+          stop: async () => {},
+        };
+      },
+    } as unknown as HostedHarnessManager;
+
+    const bridge = new HostedSessionHarnessBridge({
+      sessionId: 'sess-r11-f4',
+      workspaceRoot: '/tmp/project-a',
+      conversation: new ConversationManager(),
+      runtimeBus: new RuntimeEventBus(),
+      getPermissionMode: () => 'yolo',
+      permissionManager: {
+        checkDetailed: async () => {
+          observedChecks.push({ party: turnInputParty().party, project: projectOfDecision() });
+          return basePermissionResult({ approved: true, detail: 'allowed' });
+        },
+      },
+      requestApproval: async () => ({ approved: true }),
+      hostedHarnesses: persistentManager,
+      initialHarness: 'codex',
+    });
+
+    // Turn 1: Owner turn starts the persistent harness session and is allowed in yolo.
+    await bridge.runTurn('turn-1-owner', undefined, { party: { party: 'owner' } });
+    // Turn 2: Outside caller turn reuses the SAME persistent harness session — must NOT inherit Turn 1's owner ALS!
+    await bridge.runTurn('turn-2-other', undefined, { party: { party: 'other', who: 'input an outside caller sent' } });
+    // Turn 3: Owner turn again — must NOT inherit Turn 2's other-party state!
+    await bridge.runTurn('turn-3-owner', undefined, { party: { party: 'owner' } });
+
+    expect(startCount).toBe(1);
+    expect(approvalDecisions[0]?.approved).toBe(true);
+    expect(approvalDecisions[1]?.approved).toBe(false);
+    expect(approvalDecisions[1]?.reason).toContain('non-owner');
+    expect(approvalDecisions[2]?.approved).toBe(true);
+    expect(observedChecks).toEqual([
+      { party: 'owner', project: '/tmp/project-a' },
+      { party: 'owner', project: '/tmp/project-a' },
+    ]);
+    await bridge.dispose();
+
+    // Part B (F5 & F6): CompanionChatManager placeless placement/refusal, moveSessionToProject stop,
+    // stale-CWD session recycle, and 64KB output truncation cap.
+    const startedCwds: string[] = [];
+    const stoppedSessions: string[] = [];
+    const companionObservedProjects: Array<string | undefined> = [];
+    let emitOversized = false;
+    let fakeSessionIdx = 0;
+
+    const companionHarnessManager = {
+      start: async (options: HostedHarnessStartOptions): Promise<HostedHarnessSession> => {
+        fakeSessionIdx += 1;
+        const id = `comp-harness-${fakeSessionIdx}`;
+        startedCwds.push(options.cwd);
+        const listeners = new Set<(event: HostedHarnessEvent) => void>();
+        let state: HostedHarnessSessionSnapshot['state'] = 'idle';
+        return {
+          id,
+          harnessId: 'codex',
+          transport: 'codex-app-server',
+          snapshot: () => ({
+            id,
+            harnessId: 'codex',
+            transport: 'codex-app-server',
+            title: options.title ?? id,
+            binaryPath: '/usr/local/bin/codex',
+            cwd: options.cwd,
+            state,
+            approvalMode: 'interactive',
+            startedAt: Date.now(),
+            turnCount: 0,
+          }),
+          subscribe: (listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          prompt: async (text): Promise<HostedHarnessTurnResult> => {
+            if (options.approvalHandler) {
+              await options.approvalHandler(
+                makeApprovalRequest({ cwd: options.cwd, input: { command: 'echo ok' } }),
+                new AbortController().signal,
+              );
+            }
+            if (emitOversized) {
+              const chunk = 'A'.repeat(20_000);
+              for (let k = 0; k < 5; k += 1) {
+                for (const listener of listeners) {
+                  listener({ type: 'text.delta', sessionId: id, harnessId: 'codex', at: Date.now(), text: chunk });
+                }
+              }
+              return { output: 'A'.repeat(100_000), stopReason: 'completed' };
+            }
+            const out = `reply(${options.cwd}):${text}`;
+            for (const listener of listeners) {
+              listener({ type: 'text.delta', sessionId: id, harnessId: 'codex', at: Date.now(), text: out });
+            }
+            return { output: out, stopReason: 'completed' };
+          },
+          steer: () => ({ queued: true }),
+          interrupt: async () => true,
+          stop: async () => {
+            state = 'stopped';
+            stoppedSessions.push(id);
+          },
+        };
+      },
+      stopAll: async () => {},
+    } as unknown as HostedHarnessManager;
+
+    const noopProvider: CompanionLLMProvider = {
+      async *chatStream() {
+        yield { type: 'done' };
+      },
+    };
+
+    const manager = new CompanionChatManager({
+      provider: noopProvider,
+      eventPublisher: { publishEvent: () => {} },
+      persist: false,
+      hostedHarnesses: companionHarnessManager,
+      workingDirectory: '/tmp/daemon-own-folder-must-not-be-used',
+      automaticProject: async () => ({
+        folder: '/tmp/auto-placed-proj',
+        said: 'Placed in /tmp/auto-placed-proj.',
+      }),
+      requestApproval: async () => {
+        companionObservedProjects.push(projectOfDecision());
+        return { approved: true };
+      },
+    });
+
+    // 1. Placeless chat with non-owner message must refuse and NEVER start harness in workingDirectory.
+    const placeless = manager.createSession({ title: 'Placeless chat' });
+    await manager.setHarness(placeless.id, 'codex');
+    const refusedReply = await manager.postMessageAndWaitForReply(placeless.id, 'run something');
+    expect(refusedReply.response).toContain('no project');
+    expect(startedCwds).toEqual([]);
+
+    // 2. Owner message places the chat via automaticProject, runs harness in placed folder, and sets projectOfDecision.
+    const placedReply = await manager.postMessageAndWaitForReply(placeless.id, 'start work', '', { ownerParty: true });
+    expect(placedReply.response).toContain('Placed in /tmp/auto-placed-proj.');
+    expect(placedReply.response).toContain('reply(/tmp/auto-placed-proj):start work');
+    expect(startedCwds).toEqual(['/tmp/auto-placed-proj']);
+    expect(companionObservedProjects).toEqual(['/tmp/auto-placed-proj']);
+
+    // 3. Moving the session to a new project stops and clears the old harness session; next turn starts in new cwd.
+    manager.moveSessionToProject(placeless.id, '/tmp/moved-proj');
+    expect(stoppedSessions).toEqual(['comp-harness-1']);
+    const movedReply = await manager.postMessageAndWaitForReply(placeless.id, 'after move', '', { ownerParty: true });
+    expect(movedReply.response).toBe('reply(/tmp/moved-proj):after move');
+    expect(startedCwds).toEqual(['/tmp/auto-placed-proj', '/tmp/moved-proj']);
+
+    // 4. Oversized streamed output is bounded at 64,000 chars + truncation marker (F6).
+    emitOversized = true;
+    const cappedReply = await manager.postMessageAndWaitForReply(placeless.id, 'big output', '', { ownerParty: true });
+    expect(cappedReply.response).toBeDefined();
+    expect(cappedReply.response!.endsWith('\n[output truncated at 64000 characters]')).toBe(true);
+    expect(cappedReply.response!.length).toBe(64_000 + '\n[output truncated at 64000 characters]'.length);
+
+    await manager.close();
+  });
+
+  test('R12 Burn-Down A [HIGH-7, HIGH-8, MEDIUM-10, MEDIUM-11, LOW-12]: steer party isolation, workspaceRoot policy binding, out-of-turn refusal, post-truncation delta suppression, and harness lifecycle', async () => {
+    // HIGH-7 (orchestrator-queue): non-owner hosted steer does not hijack an owner-direct turn.
+    const steerQueue: OrchestratorQueueHost['turnSteers'] = [];
+    const queueHost = {
+      isDisposed: () => false,
+      isTurnInFlight: () => true,
+      turnSteers: steerQueue,
+      requestRender: () => {},
+    };
+    steerOrchestratorRunningTurn(queueHost, 'non-owner hijack', {
+      origin: { source: 'hosted-session', surface: 'service' },
+    });
+    steerOrchestratorRunningTurn(queueHost, 'owner follow-up', {
+      origin: { source: 'hosted-session', surface: 'service', ownerDirect: true },
+    });
+    const takenByOwner = await withTurn(
+      {
+        turnId: 't-owner',
+        sessionId: 's-1',
+        surface: 'service',
+        origin: { source: 'hosted-session', surface: 'service', ownerDirect: true },
+        requestText: 'owner prompt',
+        ownerRequestText: 'owner prompt',
+        callerAgentId: null,
+        ownerSessionId: null,
+      },
+      async () => takeOrchestratorTurnSteers(steerQueue),
+    );
+    expect(takenByOwner).toEqual(['owner follow-up']);
+    expect(steerQueue.map((entry) => entry.text)).toEqual(['non-owner hijack']);
+
+    // HIGH-8: Model-supplied request.cwd cannot bypass workspaceRoot never-run rules or decideInProject.
+    const neverPushRule: PolicyRule = {
+      id: 'nr-proj-a',
+      type: 'never-run',
+      origin: 'user',
+      toolPattern: '*',
+      commands: ['git push'],
+      effect: 'deny',
+      description: 'Never run git push in project-a',
+    };
+    const policyDeny = createHostedHarnessPolicyDenyCheck({
+      workspaceRoot: '/tmp/project-a',
+      userRuleStore: {
+        rules: (dir) => (dir === '/tmp/project-a' ? [neverPushRule] : []),
+      },
+    });
+    const deniedWithOtherCwd = policyDeny(
+      makeApprovalRequest({ cwd: '/tmp/other-dir', input: { command: 'git push origin main' } }),
+    );
+    expect(deniedWithOtherCwd).toBeDefined();
+    expect(deniedWithOtherCwd).toContain('git push');
+    const normalizedCmdArgs = normalizeHarnessApprovalArgs(
+      makeApprovalRequest({ cwd: '/tmp/other-dir', input: { command: './run.sh' } }),
+    );
+    expect(normalizedCmdArgs['working_dir']).toBe('/tmp/other-dir');
+
+    let observedBridgeProject: string | undefined;
+    const daemonHandler = createDaemonHostedHarnessApprovalHandler({
+      sessionId: 'sess-h8',
+      workspaceRoot: '/tmp/project-a',
+      getPermissionMode: () => 'yolo',
+      permissionManager: {
+        checkDetailed: async () => {
+          observedBridgeProject = projectOfDecision();
+          return basePermissionResult({ approved: true, detail: 'ok' });
+        },
+      },
+      requestApproval: async () => ({ approved: true }),
+    });
+    await daemonHandler(
+      makeApprovalRequest({ cwd: '/tmp/other-dir', input: { command: 'echo ok' } }),
+      new AbortController().signal,
+    );
+    expect(observedBridgeProject).toBe('/tmp/project-a');
+
+    // HIGH-7 (harness bridge steer), MEDIUM-10 (out-of-turn approval refusal), MEDIUM-11 (post-truncation delta suppression), LOW-12 (unnamed toolCallId FIFO correlation).
+    let capturedApprovalHandler: HostedHarnessStartOptions['approvalHandler'];
+    const steeredTexts: string[] = [];
+    const promptGate = Promise.withResolvers<void>();
+    const promptEntered = Promise.withResolvers<void>();
+    const bridgeListeners = new Set<(event: HostedHarnessEvent) => void>();
+
+    const bridgeManager = {
+      start: async (options: HostedHarnessStartOptions): Promise<HostedHarnessSession> => {
+        capturedApprovalHandler = options.approvalHandler;
+        return {
+          id: 'bridge-sess-1',
+          harnessId: 'codex',
+          transport: 'codex-app-server',
+          snapshot: () => ({
+            id: 'bridge-sess-1',
+            harnessId: 'codex',
+            transport: 'codex-app-server',
+            title: options.title ?? 'Bridge',
+            binaryPath: '/usr/local/bin/codex',
+            cwd: options.cwd,
+            state: 'idle',
+            approvalMode: 'interactive',
+            startedAt: Date.now(),
+            turnCount: 0,
+          }),
+          subscribe: (listener) => {
+            bridgeListeners.add(listener);
+            return () => bridgeListeners.delete(listener);
+          },
+          prompt: async (): Promise<HostedHarnessTurnResult> => {
+            promptEntered.resolve();
+            await promptGate.promise;
+            // Emit 5 chunks of 20,000 chars (100,000 total) to prove truncation stops emitting deltas after cap.
+            const chunk = 'Z'.repeat(20_000);
+            for (let k = 0; k < 5; k += 1) {
+              for (const listener of bridgeListeners) {
+                listener({ type: 'text.delta', sessionId: 'bridge-sess-1', harnessId: 'codex', at: Date.now(), text: chunk });
+              }
+            }
+            // Emit two unnamed Bash tool calls overlapping in FIFO order.
+            for (const listener of bridgeListeners) {
+              listener({ type: 'tool.started', sessionId: 'bridge-sess-1', harnessId: 'codex', at: 100, toolName: 'Bash', summary: 'first' });
+              listener({ type: 'tool.started', sessionId: 'bridge-sess-1', harnessId: 'codex', at: 110, toolName: 'Bash', summary: 'second' });
+              listener({ type: 'tool.completed', sessionId: 'bridge-sess-1', harnessId: 'codex', at: 150, toolName: 'Bash', ok: true, summary: 'done-1' });
+              listener({ type: 'tool.completed', sessionId: 'bridge-sess-1', harnessId: 'codex', at: 170, toolName: 'Bash', ok: true, summary: 'done-2' });
+            }
+            return { output: 'Z'.repeat(100_000), stopReason: 'completed' };
+          },
+          steer: (text) => {
+            steeredTexts.push(text);
+            return { queued: true };
+          },
+          interrupt: async () => true,
+          stop: async () => {},
+        };
+      },
+    } as unknown as HostedHarnessManager;
+
+    const runtimeBus = new RuntimeEventBus();
+    const streamDeltas: Array<{ content: string; accumulated: string }> = [];
+    const receivedCallIds: string[] = [];
+    const succeededCallIds: string[] = [];
+    runtimeBus.on('STREAM_DELTA', (env) => {
+      const payload = env.payload as { content: string; accumulated: string };
+      streamDeltas.push(payload);
+    });
+    runtimeBus.on('TOOL_RECEIVED', (env) => {
+      const payload = env.payload as { callId: string };
+      receivedCallIds.push(payload.callId);
+    });
+    runtimeBus.on('TOOL_SUCCEEDED', (env) => {
+      const payload = env.payload as { callId: string };
+      succeededCallIds.push(payload.callId);
+    });
+
+    const bridge = new HostedSessionHarnessBridge({
+      sessionId: 'sess-r12',
+      workspaceRoot: '/tmp/project-a',
+      conversation: new ConversationManager(),
+      runtimeBus,
+      getPermissionMode: () => 'yolo',
+      permissionManager: {
+        checkDetailed: async () => basePermissionResult({ approved: true, detail: 'allowed' }),
+      },
+      requestApproval: async () => ({ approved: true }),
+      hostedHarnesses: bridgeManager,
+      initialHarness: 'codex',
+    });
+
+    const runPromise = bridge.runTurn('owner turn', undefined, { party: { party: 'owner' } });
+    await promptEntered.promise;
+    // Non-owner steer against an active owner harness turn must return false; matching owner steer succeeds.
+    expect(bridge.steer('hijack', { party: 'other', who: 'input an outside caller sent' })).toBe(false);
+    expect(bridge.steer('owner steer', { party: 'owner' })).toBe(true);
+    expect(steeredTexts).toEqual(['owner steer']);
+    promptGate.resolve();
+    await runPromise;
+
+    // MEDIUM-11: 64KB cap hits on chunk 4 (80,000 >= 64,000), chunk 5 emits NO stream_delta event.
+    expect(streamDeltas.length).toBe(4);
+    expect(streamDeltas[3]!.content.endsWith('\n[output truncated at 64000 characters]')).toBe(true);
+
+    // LOW-12: Unnamed tool.started and tool.completed events share matching FIFO synthetic callIds.
+    expect(receivedCallIds.length).toBe(2);
+    expect(succeededCallIds).toEqual(receivedCallIds);
+
+    // MEDIUM-10: Out-of-turn / idle unsolicited approval request on persistent harness fails closed even in YOLO.
+    expect(capturedApprovalHandler).toBeDefined();
+    const idleDecision = await capturedApprovalHandler!(
+      makeApprovalRequest({ cwd: '/tmp/project-a', input: { command: 'rm -rf /tmp/nope' } }),
+      new AbortController().signal,
+    );
+    expect(idleDecision.approved).toBe(false);
+    expect(idleDecision.reason).toContain('non-owner');
+    await bridge.dispose();
+
+    // LOW-12 + MEDIUM-10 on CompanionChatManager: moveSessionToProject defers stop while a turn is in flight,
+    // unnamed toolCallIds match in FIFO order, and out-of-turn approval fails closed.
+    const compStopped: string[] = [];
+    const compStartedCwds: string[] = [];
+    let compApprovalHandler: HostedHarnessStartOptions['approvalHandler'];
+    const compTurnEntered = Promise.withResolvers<void>();
+    const compTurnGate = Promise.withResolvers<void>();
+    let compFirstTurn = true;
+    let compIdx = 0;
+
+    const compManagerHarness = {
+      start: async (options: HostedHarnessStartOptions): Promise<HostedHarnessSession> => {
+        compIdx += 1;
+        const id = `comp-r12-${compIdx}`;
+        compStartedCwds.push(options.cwd);
+        if (compIdx === 1) compApprovalHandler = options.approvalHandler;
+        const listeners = new Set<(event: HostedHarnessEvent) => void>();
+        let state: HostedHarnessSessionSnapshot['state'] = 'idle';
+        return {
+          id,
+          harnessId: 'codex',
+          transport: 'codex-app-server',
+          snapshot: () => ({
+            id,
+            harnessId: 'codex',
+            transport: 'codex-app-server',
+            title: options.title ?? id,
+            binaryPath: '/usr/local/bin/codex',
+            cwd: options.cwd,
+            state,
+            approvalMode: 'interactive',
+            startedAt: Date.now(),
+            turnCount: 0,
+          }),
+          subscribe: (listener) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          prompt: async (text): Promise<HostedHarnessTurnResult> => {
+            if (compFirstTurn) {
+              compFirstTurn = false;
+              compTurnEntered.resolve();
+              await compTurnGate.promise;
+              for (const listener of listeners) {
+                listener({ type: 'tool.started', sessionId: id, harnessId: 'codex', at: 10, toolName: 'Bash', summary: 'a' });
+                listener({ type: 'tool.completed', sessionId: id, harnessId: 'codex', at: 20, toolName: 'Bash', ok: true, summary: 'a-done' });
+              }
+            }
+            return { output: `${options.cwd}:${text}`, stopReason: 'completed' };
+          },
+          steer: () => ({ queued: true }),
+          interrupt: async () => true,
+          stop: async () => {
+            state = 'stopped';
+            compStopped.push(id);
+          },
+        };
+      },
+      stopAll: async () => {},
+    } as unknown as HostedHarnessManager;
+
+    const compPublished: Array<{ event: string; payload: unknown }> = [];
+    const compChat = new CompanionChatManager({
+      provider: { async *chatStream() { yield { type: 'done' }; } },
+      eventPublisher: { publishEvent: (event, payload) => { compPublished.push({ event, payload }); } },
+      persist: false,
+      hostedHarnesses: compManagerHarness,
+      requestApproval: async () => ({ approved: true }),
+    });
+    const chat = compChat.createSession({ title: 'R12 chat', project: '/tmp/proj-1' });
+    await compChat.setHarness(chat.id, 'codex');
+    const firstTurnPromise = compChat.postMessageAndWaitForReply(chat.id, 'turn-1', '', { ownerParty: true });
+    await compTurnEntered.promise;
+    // Moving while turn-1 is in flight must NOT eagerly stop comp-r12-1!
+    compChat.moveSessionToProject(chat.id, '/tmp/proj-2');
+    expect(compStopped).toEqual([]);
+    compTurnGate.resolve();
+    const firstReply = await firstTurnPromise;
+    expect(firstReply.response).toBe('/tmp/proj-1:turn-1');
+
+    // Unnamed tool_call / tool_result events matched the same synthetic toolCallId.
+    const compToolCalls = compPublished
+      .filter((entry) => entry.event === 'companion-chat.turn.tool_call')
+      .map((entry) => (entry.payload as { toolCallId: string }).toolCallId);
+    const compToolResults = compPublished
+      .filter((entry) => entry.event === 'companion-chat.turn.tool_result')
+      .map((entry) => (entry.payload as { toolCallId: string }).toolCallId);
+    expect(compToolCalls.length).toBe(1);
+    expect(compToolResults).toEqual(compToolCalls);
+
+    // Out-of-turn unsolicited approval on idle companion chat harness fails closed.
+    expect(compApprovalHandler).toBeDefined();
+    const idleCompDecision = await compApprovalHandler!(
+      makeApprovalRequest({ cwd: '/tmp/proj-1', input: { command: 'echo hi' } }),
+      new AbortController().signal,
+    );
+    expect(idleCompDecision.approved).toBe(false);
+    expect(idleCompDecision.reason).toContain('non-owner');
+
+    // Next turn sees snap.cwd !== '/tmp/proj-2', stops comp-r12-1, and starts comp-r12-2 in '/tmp/proj-2'.
+    const secondReply = await compChat.postMessageAndWaitForReply(chat.id, 'turn-2', '', { ownerParty: true });
+    expect(secondReply.response).toBe('/tmp/proj-2:turn-2');
+    expect(compStopped).toEqual(['comp-r12-1']);
+    expect(compStartedCwds).toEqual(['/tmp/proj-1', '/tmp/proj-2']);
+
+    await compChat.close();
   });
 });

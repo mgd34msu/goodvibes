@@ -28,8 +28,10 @@ import { SecretsManager } from '../platform/src/platform/config/secrets.ts';
 import { createEmailSendHandler } from '../platform/src/platform/control-plane/routes/email.ts';
 import { createServiceBackedGateway } from '../platform/src/platform/control-plane/routes/email-composition.ts';
 import type { GatewayMethodInvocation } from '../platform/src/platform/control-plane/method-catalog-shared.ts';
+import { SmtpClient } from '../platform/src/platform/email/smtp-client.ts';
 import { EmailService } from '../platform/src/platform/email/email-service.ts';
-import { nodeEmailTransport } from '../platform/src/platform/email/node.ts';
+import { createSmtpStartTlsSocket, nodeEmailTransport } from '../platform/src/platform/email/node.ts';
+import { ImapSession } from '../platform/src/platform/email/imap-session.ts';
 import { describeSenderClaimNeutrally } from '../platform/src/platform/email/sender-claim.ts';
 import { withSurfaceEmailConfig } from '../platform/src/platform/email/surface-config.ts';
 import { configureDecisionModelPolicy } from '../platform/src/platform/runtime/decision-policy.ts';
@@ -204,4 +206,143 @@ test('one clientSendId is one mail: a repeat answers the first send, a changed m
   expect((refused as { refused?: string }).refused).toBeDefined();
   expect(retried).toMatchObject({ messageId: expect.any(String) });
   expect({ mailFrom: smtp.commands('MAIL FROM'), data: smtp.commands('DATA') }).toEqual({ mailFrom: 4, data: 3 });
+});
+
+test('SMTP client accepts RFC 5321 bare 250/221 final lines and destroys the socket on oversized or runaway multi-line responses', async () => {
+  // 1. Bare 250\r\n and 221\r\n responses without trailing space or text terminate cleanly.
+  const bareSockets = new Set<Socket>();
+  const bareServer: Server = createServer((socket) => {
+    bareSockets.add(socket);
+    socket.on('close', () => bareSockets.delete(socket));
+    socket.on('error', () => undefined);
+    let inMessage = false;
+    let buf = '';
+    socket.write('220\r\n');
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      for (let end = buf.indexOf('\r\n'); end >= 0; end = buf.indexOf('\r\n')) {
+        const line = buf.slice(0, end);
+        buf = buf.slice(end + 2);
+        if (inMessage) {
+          if (line === '.') { inMessage = false; socket.write('250\r\n'); }
+          continue;
+        }
+        const verb = line.split(' ')[0]!.toUpperCase();
+        if (verb === 'EHLO') socket.write('250-smtp.test\r\n250-AUTH PLAIN\r\n250\r\n');
+        else if (verb === 'AUTH') socket.write('235\r\n');
+        else if (verb === 'MAIL' || verb === 'RCPT') socket.write('250\r\n');
+        else if (verb === 'DATA') { inMessage = true; socket.write('354\r\n'); }
+        else if (verb === 'QUIT') socket.end('221\r\n');
+      }
+    });
+  });
+  await new Promise<void>((resolve) => bareServer.listen(0, '127.0.0.1', resolve));
+  cleanups.push(async () => {
+    for (const s of bareSockets) s.destroy();
+    await new Promise<void>((resolve) => bareServer.close(() => resolve()));
+  });
+  const barePort = (bareServer.address() as AddressInfo).port;
+  const bareResult = await new SmtpClient({
+    socket: connect(barePort, '127.0.0.1'),
+    hostname: 'smtp.test',
+    username: OWNER,
+    password: 'pw',
+  }).sendMail({ from: OWNER, to: 'friend@example.test', subject: 'Bare', body: 'Hello' });
+  expect(bareResult.messageId).toEqual(expect.any(String));
+
+  // 2. Runaway >256 continuation lines rejects and closes socket.
+  const manyLinesServer: Server = createServer((socket) => {
+    socket.on('error', () => undefined);
+    socket.write('220-line\r\n'.repeat(260));
+  });
+  await new Promise<void>((resolve) => manyLinesServer.listen(0, '127.0.0.1', resolve));
+  cleanups.push(async () => { await new Promise<void>((resolve) => manyLinesServer.close(() => resolve())); });
+  const manyLinesPort = (manyLinesServer.address() as AddressInfo).port;
+  await expect(new SmtpClient({
+    socket: connect(manyLinesPort, '127.0.0.1'),
+    hostname: 'smtp.test',
+    username: OWNER,
+    password: 'pw',
+  }).sendMail({ from: OWNER, to: 'friend@example.test', subject: 'Overflow', body: 'Hello' })).rejects.toThrow(/exceeded 256 lines/i);
+
+  // 3. Single >64 KiB unterminated response rejects and closes socket.
+  const hugeBytesServer: Server = createServer((socket) => {
+    socket.on('error', () => undefined);
+    socket.write('220 ' + 'A'.repeat(70 * 1024));
+  });
+  await new Promise<void>((resolve) => hugeBytesServer.listen(0, '127.0.0.1', resolve));
+  cleanups.push(async () => { await new Promise<void>((resolve) => hugeBytesServer.close(() => resolve())); });
+  const hugeBytesPort = (hugeBytesServer.address() as AddressInfo).port;
+  await expect(new SmtpClient({
+    socket: connect(hugeBytesPort, '127.0.0.1'),
+    hostname: 'smtp.test',
+    username: OWNER,
+    password: 'pw',
+  }).sendMail({ from: OWNER, to: 'friend@example.test', subject: 'Huge', body: 'Hello' })).rejects.toThrow(/exceeded 65536 bytes/i);
+});
+
+test('createSmtpStartTlsSocket enforces EHLO validation, response bounds, fail-fast on refusal/close, STARTTLS injection guard, and ImapSession caps socket buffer', async () => {
+  // 1. Invalid EHLO hostname rejected before any socket connection.
+  await expect(createSmtpStartTlsSocket('bad\r\nhost', 587)).rejects.toThrow(/Invalid SMTP EHLO hostname/i);
+  await expect(createSmtpStartTlsSocket('bad host', 587)).rejects.toThrow(/Invalid SMTP EHLO hostname/i);
+
+  // 2. Oversized greeting (>64 KiB) fails fast and destroys socket.
+  const hugeGreetingServer: Server = createServer((socket) => {
+    socket.on('error', () => undefined);
+    socket.write('220 ' + 'X'.repeat(70 * 1024));
+  });
+  await new Promise<void>((resolve) => hugeGreetingServer.listen(0, '127.0.0.1', resolve));
+  cleanups.push(async () => { await new Promise<void>((resolve) => hugeGreetingServer.close(() => resolve())); });
+  const hugeGreetingPort = (hugeGreetingServer.address() as AddressInfo).port;
+  await expect(createSmtpStartTlsSocket('127.0.0.1', hugeGreetingPort, 5_000)).rejects.toThrow(/exceeded 65536 bytes/i);
+
+  // 3. EHLO 5xx refusal fails fast instead of hanging until timeout.
+  const ehloRefuseServer: Server = createServer((socket) => {
+    socket.on('error', () => undefined);
+    socket.write('220 smtp.test ready\r\n');
+    socket.once('data', () => { socket.write('550 EHLO rejected\r\n'); });
+  });
+  await new Promise<void>((resolve) => ehloRefuseServer.listen(0, '127.0.0.1', resolve));
+  cleanups.push(async () => { await new Promise<void>((resolve) => ehloRefuseServer.close(() => resolve())); });
+  const ehloRefusePort = (ehloRefuseServer.address() as AddressInfo).port;
+  await expect(createSmtpStartTlsSocket('127.0.0.1', ehloRefusePort, 5_000)).rejects.toThrow(/EHLO rejected \(550\)/i);
+
+  // 4. Premature close during greeting fails fast.
+  const closeServer: Server = createServer((socket) => {
+    socket.on('error', () => undefined);
+    socket.end();
+  });
+  await new Promise<void>((resolve) => closeServer.listen(0, '127.0.0.1', resolve));
+  cleanups.push(async () => { await new Promise<void>((resolve) => closeServer.close(() => resolve())); });
+  const closePort = (closeServer.address() as AddressInfo).port;
+  await expect(createSmtpStartTlsSocket('127.0.0.1', closePort, 5_000)).rejects.toThrow(/closed unexpectedly/i);
+
+  // 5. Bare 250\r\n EHLO + post-220 pipelined bytes triggers STARTTLS injection guard.
+  const injectionServer: Server = createServer((socket) => {
+    socket.on('error', () => undefined);
+    let step = 0;
+    socket.write('220-smtp.test\r\n220 ready\r\n');
+    socket.on('data', () => {
+      step += 1;
+      if (step === 1) socket.write('250-STARTTLS\r\n250\r\n');
+      else if (step === 2) socket.write('220 Go ahead\r\n250 INJECTED_PLAINTEXT\r\n');
+    });
+  });
+  await new Promise<void>((resolve) => injectionServer.listen(0, '127.0.0.1', resolve));
+  cleanups.push(async () => { await new Promise<void>((resolve) => injectionServer.close(() => resolve())); });
+  const injectionPort = (injectionServer.address() as AddressInfo).port;
+  await expect(createSmtpStartTlsSocket('127.0.0.1', injectionPort, 5_000)).rejects.toThrow(/STARTTLS injection attack/i);
+
+  // 6. ImapSession caps unterminated socket buffer at MAX_IMAP_LINE_BYTES (1 MiB) and fails stream.
+  const imapFloodServer: Server = createServer((socket) => {
+    socket.on('error', () => undefined);
+    socket.write(Buffer.alloc(1024 * 1024 + 64, 0x41));
+  });
+  await new Promise<void>((resolve) => imapFloodServer.listen(0, '127.0.0.1', resolve));
+  cleanups.push(async () => { await new Promise<void>((resolve) => imapFloodServer.close(() => resolve())); });
+  const imapFloodPort = (imapFloodServer.address() as AddressInfo).port;
+  const imapSock = connect(imapFloodPort, '127.0.0.1');
+  cleanups.push(() => { imapSock.destroy(); });
+  const session = new ImapSession(imapSock, 5_000, 4096);
+  await expect(session.readGreeting()).rejects.toThrow(/exceeded \d+ bytes/i);
 });

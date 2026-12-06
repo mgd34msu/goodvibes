@@ -16,7 +16,7 @@
  * For a local test on one machine, set GOODVIBES_TOKEN to an operator token with admin access
  * and the script approves its own request in step 2 instead of waiting for the operator.
  *
- * Run: bun examples/peer-http-quickstart.mjs
+ * Run: bun packages/engine/examples/peer-http-quickstart.mjs
  */
 import { createGoodVibesPlatform } from '@goodvibes/engine/platform';
 import { createPeerApiClient } from '@goodvibes/engine/platform/peer';

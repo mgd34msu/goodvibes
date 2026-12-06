@@ -89,9 +89,12 @@ export async function readExternalDaemonAttach(
     const headers = new Headers(await programCallHeadersFor(deps.baseUrl, deps.authToken.trim() || undefined, fetchImpl, 'tui'));
     if (deps.authToken.trim()) headers.set('Authorization', `Bearer ${deps.authToken.trim()}`);
     const statusUrl = `${deps.baseUrl.replace(/\/+$/, '')}/status`;
-    const response = await fetchImpl(deps.consumeReceipts ? `${statusUrl}?receipts=peek` : statusUrl, { headers, signal: controller.signal });
+    const response = await fetchImpl(deps.consumeReceipts ? `${statusUrl}?receipts=peek` : statusUrl, { headers, redirect: 'error', signal: controller.signal });
     if (!response.ok) return unanswered;
-    const body = (await response.json()) as { receipts?: unknown } | null;
+    const rawBody: unknown = await response.json();
+    const body = rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
+      ? rawBody as { receipts?: unknown }
+      : null;
     const receipts = Array.isArray(body?.receipts) ? body.receipts : [];
     const notices: string[] = [];
     for (const entry of receipts) {
@@ -109,7 +112,7 @@ export async function readExternalDaemonAttach(
     for (let index = 0; deps.consumeReceipts && index < ids.length; index += RECEIPT_ACK_BATCH) {
       const batch = ids.slice(index, index + RECEIPT_ACK_BATCH).map(encodeURIComponent).join(',');
       try {
-        await fetchImpl(`${statusUrl}?receipts=ack&ids=${batch}`, { headers, signal: controller.signal });
+        await fetchImpl(`${statusUrl}?receipts=ack&ids=${batch}`, { headers, redirect: 'error', signal: controller.signal });
       } catch {
         break;
       }

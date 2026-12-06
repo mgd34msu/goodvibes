@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { AgentManager } from '../../tools/agent/index.js';
 import type { AgentRecord } from '../../tools/agent/manager.js';
 import type { RuntimeStore } from '../store/index.js';
@@ -19,6 +20,7 @@ import type { RuntimeTask } from '../store/domains/tasks.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { resolveGoodVibesDaemonHome, resolveGoodVibesHome } from '../../config/goodvibes-home.js';
 import { noProjectFacts, noProjectRefusal } from '../../workspace/caller-project.js';
+import { projectIdentityOf } from '../../workspace/project-identity.js';
 
 const DEFAULT_ARTIFACT_DIR = '.goodvibes/remote-artifacts';
 const DEFAULT_SESSION_BUNDLE_DIR = '.goodvibes/remote-sessions';
@@ -540,13 +542,40 @@ export class RemoteRunnerRegistry {
   }
 
   /** Import one artifact; one that would replace a different artifact held under its id is refused unless `replace` is set. */
-  async importArtifact(path: string, options: { readonly replace?: boolean | undefined } = {}): Promise<RemoteExecutionArtifact> {
+  async importArtifact(
+    path: string,
+    options: {
+      readonly replace?: boolean | undefined;
+      readonly onlyProject?: string | undefined;
+      readonly forbidContractReplacement?: boolean | undefined;
+    } = {},
+  ): Promise<RemoteExecutionArtifact> {
     const value = await readImportFile(path, 'a remote artifact');
     const problem = artifactProblem(value, '');
     if (problem) {
       throw new Error(`Cannot import a remote artifact from ${path}: it has no valid ${problem}. Nothing was imported; import a file written by a remote artifact export.`);
     }
     const parsed = value as unknown as RemoteExecutionArtifact;
+    const expectedProject = options.onlyProject !== undefined && options.onlyProject.trim() !== ''
+      ? projectIdentityOf(options.onlyProject.trim())
+      : undefined;
+    if (expectedProject !== undefined) {
+      const incomingRoot = parsed.runnerContract.workspaceRoot;
+      if (typeof incomingRoot !== 'string' || incomingRoot.trim() === '' || projectIdentityOf(incomingRoot.trim()) !== expectedProject) {
+        throw new Error(`Cannot import a remote artifact from ${path}: its runner contract workspace does not belong to this project. Nothing was imported.`);
+      }
+    }
+    if (options.forbidContractReplacement === true) {
+      const current = this.contracts.get(parsed.runnerContract.runnerId);
+      if (current && !isDeepStrictEqual(JSON.parse(JSON.stringify(current)), JSON.parse(JSON.stringify(parsed.runnerContract)))) {
+        const sameProject = expectedProject === undefined
+          || (typeof current.workspaceRoot === 'string' && current.workspaceRoot.trim() !== '' && projectIdentityOf(current.workspaceRoot.trim()) === expectedProject);
+        const detail = sameProject
+          ? ` (trust class ${current.trustClass}, workspace, transport, template or pool may differ)`
+          : '';
+        throw new Error(`Runner ${parsed.runnerContract.runnerId} already has a contract, and the file carries a different one${detail}. Nothing was imported; a registered contract is not replaced by a file.`);
+      }
+    }
     const conflict = this.importedCeilingConflict(parsed.runnerContract);
     if (conflict) {
       throw new Error(`Cannot import a remote artifact from ${path}: ${conflict}. Nothing was imported; export the runner's current contract, or import into a session that does not know this runner.`);

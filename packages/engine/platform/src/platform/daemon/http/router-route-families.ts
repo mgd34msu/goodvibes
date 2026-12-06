@@ -1,4 +1,5 @@
-import { readProgramRegistration } from '@goodvibes/engine/daemon-api/control-routes';
+import { hostname } from 'node:os';
+import { readCallContext, readProgramRegistration } from '@goodvibes/engine/daemon-api/control-routes';
 import {
   normalizeAtSchedule,
   normalizeCronSchedule,
@@ -13,6 +14,8 @@ import { CONFIG_SCHEMA, isValidConfigKey } from '../../config/schema.js';
 import { isSecretBearingConfigKey } from '../../config/secret-bearing-config-keys.js';
 import { CLIENT_COMPATIBILITY_FLOOR, CLIENT_COMPATIBILITY_FLOOR_HEADER } from '../../control-plane/client-compatibility.js';
 import { buildOperatorContract } from '../../control-plane/operator-contract.js';
+import { resolveClientOriginFromInvocation } from '../../control-plane/origin-liveness.js';
+import type { ProcessOrigin } from '../../runtime/fleet/types.js';
 import { callerKey } from '../../pairing/principal-ids.js';
 import {
   getProviderRuntimeSnapshot,
@@ -47,6 +50,24 @@ import type { DaemonHttpRouterContext, RouterApiClientKind } from './router-type
 import { openScopedSessionEventStream } from './session-event-stream.js';
 import type { createServingSettingsPrecondition } from './settings-precondition.js';
 import type { WebuiServingPosture } from './webui-serving.js';
+
+const MAX_CLIENT_PROGRAM_LENGTH = 64;
+const SAFE_CLIENT_PROGRAM_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/;
+
+function readSafeClientKindHeader(req: Request): string | undefined {
+  const raw = req.headers.get('x-goodvibes-client');
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_CLIENT_PROGRAM_LENGTH * 3 || trimmed.includes('\0')) return undefined;
+  let value = trimmed;
+  if (trimmed.includes('%')) {
+    try { value = decodeURIComponent(trimmed).trim(); } catch { return undefined; }
+  }
+  if (!value || value.length > MAX_CLIENT_PROGRAM_LENGTH || value.includes('\0')) return undefined;
+  if (!SAFE_CLIENT_PROGRAM_RE.test(value)) return undefined;
+  const lowered = value.toLowerCase();
+  return lowered === 'web' ? 'webui' : lowered;
+}
 
 export interface RouterRouteFamiliesDeps {
   readonly context: DaemonHttpRouterContext;
@@ -98,6 +119,128 @@ export function buildRouterRouteFamilies(deps: RouterRouteFamiliesDeps): DaemonR
       parseOptionalJsonBody,
       parseJsonText,
     }, knowledgeService, knowledgeGraphqlService);
+  };
+
+  const runtimeFamily: DaemonRouteFamilies['runtime'] & {
+    readonly requestOrigin: (
+      req: Request,
+      extra?: { readonly projectRoot?: string | undefined; readonly sessionId?: string | undefined },
+    ) => ProcessOrigin | undefined;
+  } = {
+    parseJsonBody,
+    parseOptionalJsonBody,
+    recordApiResponse,
+    requireAdmin: (request) => context.requireAdmin(request),
+    // Whose request it is, as the work it starts carries it: the owner's own press is theirs (method-owner-decision.ts).
+    requestParty: (request) => {
+      const principal = admission.principalOf(request);
+      const actor = principal?.actor;
+      // The user, from any credential: what they start is theirs, on every device (a guest or a peer never reaches here).
+      if (isTheUser(actor)) return { party: 'owner' as const };
+      return {
+        party: 'other' as const,
+        who: `a caller that is not the user (${actor ? `${actor.class} ${actor.id}` : 'unknown'})`,
+        ...(principal?.principalId ? { madeFor: principal.principalId } : {}),
+      };
+    },
+    sessionBroker: buildRouterSessionBrokerAdapter(context.sessionBroker),
+    mayReadSession: (request, session) => admission.mayReadSession(request, session),
+    // Kept with its kind (a sign-in user named `shared-token` is never this machine's token).
+    requestPrincipalId: (request) => { const principal = admission.principalOf(request); return principal ? callerKey(principal) : undefined; },
+    requestOrigin: (request, extra) => {
+      const principal = admission.principalOf(request);
+      const call = readCallContext(request);
+      // Fail closed when principal transport is absent so remote callers never appear loopback.
+      const transport = principal?.transport ?? 'plain-network';
+      const clientKind = readSafeClientKindHeader(request);
+      const extraSessionId = extra?.sessionId?.trim() || undefined;
+      const extraProjectRoot = extra?.projectRoot?.trim() || undefined;
+      const resolved = resolveClientOriginFromInvocation({
+        context: {
+          ...(principal ? { principalId: callerKey(principal) } : {}),
+          ...(principal?.credentialKind ? { credentialKind: principal.credentialKind } : {}),
+          ...(principal?.actor ? { actor: principal.actor } : {}),
+          transport,
+          ...(clientKind !== undefined ? { clientKind } : {}),
+          ...(call || extraSessionId ? {
+            call: {
+              ...call,
+              ...(extraSessionId !== undefined ? { sessionId: extraSessionId } : {}),
+            },
+          } : {}),
+        },
+      }, extraProjectRoot !== undefined ? { projectRoot: extraProjectRoot } : undefined);
+      const localHost = hostname();
+      const cleaned: ProcessOrigin = resolved.host !== undefined && resolved.host !== localHost
+        ? (() => {
+            const { pid: _pid, processIdentity: _processIdentity, ...rest } = resolved;
+            return rest;
+          })()
+        : resolved;
+      return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+    },
+    agentManager: { getStatus: (agentId) => context.agentManager.getStatus(agentId), cancel: (agentId) => context.agentManager.cancel(agentId) },
+    // platform-owned empty-state copy, served while automation is enabled with zero routines (see feature-announcements).
+    automationEmptyState: () => buildAutomationEmptyState({ enabled: getConfigValue('automation.enabled') === true, routineCount: context.automationManager.listJobs().length }),
+    automationManager: {
+      listJobs: () => context.automationManager.listJobs(),
+      listRuns: () => context.automationManager.listRuns(),
+      getRun: (runId) => context.automationManager.getRun(runId) ?? null,
+      triggerHeartbeat: (input) => context.automationManager.triggerHeartbeat(input),
+      listHeartbeatWakes: () => context.automationManager.listHeartbeatWakes(),
+      cancelRun: (runId, reason) => context.automationManager.cancelRun(runId, reason),
+      retryRun: (runId) => context.automationManager.retryRun(runId),
+      createJob: (input: CreateAutomationJobInput) => context.automationManager.createJob(input),
+      updateJob: (jobId, input: UpdateAutomationJobInput) => context.automationManager.updateJob(jobId, input),
+      removeJob: async (jobId) => {
+        await context.automationManager.removeJob(jobId);
+      },
+      setEnabled: (jobId, enabled) => context.automationManager.setEnabled(jobId, enabled),
+      runNow: (jobId) => context.automationManager.runNow(jobId) as never,
+      getSchedulerCapacity: () => context.automationManager.getSchedulerCapacity(),
+      defaultTimezone: () => context.automationManager.defaultTimezone(),
+    },
+    normalizeAtSchedule,
+    normalizeEverySchedule,
+    normalizeCronSchedule: (expression, timezone, staggerMs) => normalizeCronSchedule(expression, timezone, staggerMs, context.automationManager.defaultTimezone()),
+    routeBindings: {
+      start: () => context.routeBindings.start(),
+      getBinding: (id) => context.routeBindings.getBinding(id),
+    },
+    trySpawnAgent: (input, logLabel, sessionId) => {
+      const { tools, ...spawnInput } = input;
+      return context.trySpawnAgent({
+        ...spawnInput,
+        ...(tools ? { tools: [...tools] } : {}),
+      }, logLabel, sessionId);
+    },
+    queueSurfaceReplyFromBinding: (binding, input) => context.queueSurfaceReplyFromBinding(
+      binding as Parameters<typeof context.queueSurfaceReplyFromBinding>[0],
+      input,
+    ),
+    completeSurfaceReplyFromSurface: (input) => context.completeSurfaceReplyFromSurface(input),
+    surfaceDeliveryEnabled: (surface) => context.surfaceDeliveryEnabled(surface),
+    syncSpawnedAgentTask: (record, sessionId) => context.syncSpawnedAgentTask(
+      record as Parameters<typeof context.syncSpawnedAgentTask>[0],
+      sessionId,
+    ),
+    syncFinishedAgentTask: (record) => context.syncFinishedAgentTask(
+      record as Parameters<typeof context.syncFinishedAgentTask>[0],
+    ),
+    configManager: context.configManager,
+    runtimeStore: context.runtimeStore,
+    runtimeDispatch: context.runtimeDispatch,
+    // `GET /api/sessions/:id/events`, see http/session-event-stream.ts.
+    openSessionEventStream: (req, sessionId) => openScopedSessionEventStream(
+      context.controlPlaneGateway,
+      req,
+      { clientPrefix: 'shared-session', sessionId, ...admission.streamAuthority(req) },
+    ),
+    // The owner typed this into their own program: the owner, with a person's credential, a terminal app or the
+    // Agent by its label, and a person's claim (runtime-session-routes.ts OWNER_TYPED_METADATA_KEY).
+    ownerTypedAtProgram: (req) => ownerTypedAtProgram(admission.principalOf(req), req.headers, readProgramRegistration(req)),
+    // The owner in person sent it (runtime-session-routes.ts OWNER_HIMSELF_METADATA_KEY): in a hosted session the owner made, their turn.
+    ownerHimself: (req) => ownerHimselfOf(admission.principalOf(req), readProgramRegistration(req)),
   };
 
   return {
@@ -178,6 +321,7 @@ export function buildRouterRouteFamilies(deps: RouterRouteFamiliesDeps): DaemonR
       ...buildChannelRouteContext({
         channelPlugins: context.channelPlugins,
         channelPolicy: context.channelPolicy,
+        homeDirectory: context.configManager.getHomeDirectory(),
         parseJsonBody,
         parseOptionalJsonBody,
         requireAdmin: (request) => context.requireAdmin(request),
@@ -214,90 +358,7 @@ export function buildRouterRouteFamilies(deps: RouterRouteFamiliesDeps): DaemonR
         watcherRegistry: context.watcherRegistry,
       }),
     },
-    runtime: {
-      parseJsonBody,
-      parseOptionalJsonBody,
-      recordApiResponse,
-      requireAdmin: (request) => context.requireAdmin(request),
-      // Whose request it is, as the work it starts carries it: the owner's own press is theirs (method-owner-decision.ts).
-      requestParty: (request) => {
-        const principal = admission.principalOf(request);
-        const actor = principal?.actor;
-        // The user, from any credential: what they start is theirs, on every device (a guest or a peer never reaches here).
-        if (isTheUser(actor)) return { party: 'owner' as const };
-        return {
-          party: 'other' as const,
-          who: `a caller that is not the user (${actor ? `${actor.class} ${actor.id}` : 'unknown'})`,
-          ...(principal?.principalId ? { madeFor: principal.principalId } : {}),
-        };
-      },
-      sessionBroker: buildRouterSessionBrokerAdapter(context.sessionBroker),
-      mayReadSession: (request, session) => admission.mayReadSession(request, session),
-      // Kept with its kind (a sign-in user named `shared-token` is never this machine's token).
-      requestPrincipalId: (request) => { const principal = admission.principalOf(request); return principal ? callerKey(principal) : undefined; },
-      agentManager: { getStatus: (agentId) => context.agentManager.getStatus(agentId), cancel: (agentId) => context.agentManager.cancel(agentId) },
-      // platform-owned empty-state copy, served while automation is enabled with zero routines (see feature-announcements).
-      automationEmptyState: () => buildAutomationEmptyState({ enabled: getConfigValue('automation.enabled') === true, routineCount: context.automationManager.listJobs().length }),
-      automationManager: {
-        listJobs: () => context.automationManager.listJobs(),
-        listRuns: () => context.automationManager.listRuns(),
-        getRun: (runId) => context.automationManager.getRun(runId) ?? null,
-        triggerHeartbeat: (input) => context.automationManager.triggerHeartbeat(input),
-        listHeartbeatWakes: () => context.automationManager.listHeartbeatWakes(),
-        cancelRun: (runId, reason) => context.automationManager.cancelRun(runId, reason),
-        retryRun: (runId) => context.automationManager.retryRun(runId),
-        createJob: (input: CreateAutomationJobInput) => context.automationManager.createJob(input),
-        updateJob: (jobId, input: UpdateAutomationJobInput) => context.automationManager.updateJob(jobId, input),
-        removeJob: async (jobId) => {
-          await context.automationManager.removeJob(jobId);
-        },
-        setEnabled: (jobId, enabled) => context.automationManager.setEnabled(jobId, enabled),
-        runNow: (jobId) => context.automationManager.runNow(jobId) as never,
-        getSchedulerCapacity: () => context.automationManager.getSchedulerCapacity(),
-        defaultTimezone: () => context.automationManager.defaultTimezone(),
-      },
-      normalizeAtSchedule,
-      normalizeEverySchedule,
-      normalizeCronSchedule: (expression, timezone, staggerMs) => normalizeCronSchedule(expression, timezone, staggerMs, context.automationManager.defaultTimezone()),
-      routeBindings: {
-        start: () => context.routeBindings.start(),
-        getBinding: (id) => context.routeBindings.getBinding(id),
-      },
-      trySpawnAgent: (input, logLabel, sessionId) => {
-        const { tools, ...spawnInput } = input;
-        return context.trySpawnAgent({
-          ...spawnInput,
-          ...(tools ? { tools: [...tools] } : {}),
-        }, logLabel, sessionId);
-      },
-      queueSurfaceReplyFromBinding: (binding, input) => context.queueSurfaceReplyFromBinding(
-        binding as Parameters<typeof context.queueSurfaceReplyFromBinding>[0],
-        input,
-      ),
-      completeSurfaceReplyFromSurface: (input) => context.completeSurfaceReplyFromSurface(input),
-      surfaceDeliveryEnabled: (surface) => context.surfaceDeliveryEnabled(surface),
-      syncSpawnedAgentTask: (record, sessionId) => context.syncSpawnedAgentTask(
-        record as Parameters<typeof context.syncSpawnedAgentTask>[0],
-        sessionId,
-      ),
-      syncFinishedAgentTask: (record) => context.syncFinishedAgentTask(
-        record as Parameters<typeof context.syncFinishedAgentTask>[0],
-      ),
-      configManager: context.configManager,
-      runtimeStore: context.runtimeStore,
-      runtimeDispatch: context.runtimeDispatch,
-      // `GET /api/sessions/:id/events`, see http/session-event-stream.ts.
-      openSessionEventStream: (req, sessionId) => openScopedSessionEventStream(
-        context.controlPlaneGateway,
-        req,
-        { clientPrefix: 'shared-session', sessionId, ...admission.streamAuthority(req) },
-      ),
-      // The owner typed this into their own program: the owner, with a person's credential, a terminal app or the
-      // Agent by its label, and a person's claim (runtime-session-routes.ts OWNER_TYPED_METADATA_KEY).
-      ownerTypedAtProgram: (req) => ownerTypedAtProgram(admission.principalOf(req), req.headers, readProgramRegistration(req)),
-      // The owner in person sent it (runtime-session-routes.ts OWNER_HIMSELF_METADATA_KEY): in a hosted session the owner made, their turn.
-      ownerHimself: (req) => ownerHimselfOf(admission.principalOf(req), readProgramRegistration(req)),
-    },
+    runtime: runtimeFamily,
     remote: {
       resolveAuthenticatedPrincipal: (request) => admission.principalOf(request),
       parseJsonBody,

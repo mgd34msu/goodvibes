@@ -18,6 +18,7 @@ import {
   type AgentRuntimeProfileInfo,
 } from '../agent/runtime-profile.ts';
 import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { claimSurfaceHome, SurfaceHomeInUseError } from '@goodvibes/engine/platform/platform/runtime/bootstrap';
 import { GOODVIBES_AGENT_SURFACE_ROOT } from '../config/surface.ts';
@@ -212,8 +213,22 @@ function renderProfilesOutput(result: AgentRuntimeProfileCommandResult, format: 
 
 export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Promise<CliCommandOutput> {
   // Options are read only from what was typed before `--`; words after it are names, never flags.
-  const [sub = 'list', ...rawRest] = optionArgsOf(runtime.cli);
-  const values = [...commandValues(rawRest), ...(runtime.cli.literalArgs ?? [])];
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  const preLiteralPositionals = commandValues(optionArgs);
+  if (preLiteralPositionals.length === 0 && literalArgs.length > 0) {
+    const result: AgentRuntimeProfileCommandResult = {
+      ok: false,
+      kind: 'agent.profiles.error',
+      error: 'Usage: goodvibes-agent profiles [list|templates|default [<name>|clear] --yes|use <name> --yes|show <name>|create <name> [--template <id>] --yes|delete <name> --yes]',
+    };
+    return {
+      output: renderProfilesOutput(result, runtime.cli.flags.outputFormat),
+      exitCode: 2,
+    };
+  }
+  const [sub = 'list', ...restBeforeLiteral] = preLiteralPositionals;
+  const values = [...restBeforeLiteral, ...literalArgs];
 
   try {
     if (sub === 'list' || sub === 'ls') {
@@ -242,7 +257,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
             exitCode: 2,
           };
         }
-        if (!hasYes(rawRest)) {
+        if (!hasYes(optionArgs)) {
           const result: AgentRuntimeProfileCommandResult = {
             ok: false,
             kind: 'agent.profiles.error',
@@ -258,13 +273,13 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
           workingDirectory: runtime.workingDirectory,
         }, {
           id: templateId,
-          name: flagValue(rawRest, ['--name']) ?? undefined,
-          description: flagValue(rawRest, ['--description']) ?? undefined,
-          persona: flagValue(rawRest, ['--persona']) ?? undefined,
-          skills: parseCsvFlag(rawRest, ['--skills']),
-          routines: parseCsvFlag(rawRest, ['--routines']),
-          includeVibe: rawRest.includes('--include-vibe'),
-          replace: hasYes(rawRest) && rawRest.includes('--replace'),
+          name: flagValue(optionArgs, ['--name']) ?? undefined,
+          description: flagValue(optionArgs, ['--description']) ?? undefined,
+          persona: flagValue(optionArgs, ['--persona']) ?? undefined,
+          skills: parseCsvFlag(optionArgs, ['--skills']),
+          routines: parseCsvFlag(optionArgs, ['--routines']),
+          includeVibe: optionArgs.includes('--include-vibe'),
+          replace: hasYes(optionArgs) && optionArgs.includes('--replace'),
         });
         const result: AgentRuntimeProfileCommandResult = {
           ok: true,
@@ -288,7 +303,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
             exitCode: 2,
           };
         }
-        if (!hasYes(rawRest)) {
+        if (!hasYes(optionArgs)) {
           const result: AgentRuntimeProfileCommandResult = {
             ok: false,
             kind: 'agent.profiles.error',
@@ -299,8 +314,9 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
             exitCode: 2,
           };
         }
-        const template = exportAgentRuntimeProfileTemplate(runtime.homeDirectory, templateId, templatePath, {
-          includeVibe: rawRest.includes('--include-vibe'),
+        const resolvedExportPath = resolve(runtime.workingDirectory, templatePath);
+        const template = exportAgentRuntimeProfileTemplate(runtime.homeDirectory, templateId, resolvedExportPath, {
+          includeVibe: optionArgs.includes('--include-vibe'),
           shellPaths: {
             homeDirectory: runtime.homeDirectory,
             workingDirectory: runtime.workingDirectory,
@@ -309,7 +325,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
         const result: AgentRuntimeProfileCommandResult = {
           ok: true,
           kind: 'agent.profiles.template.export',
-          data: { template, path: templatePath },
+          data: { template, path: resolvedExportPath },
         };
         return {
           output: renderProfilesOutput(result, runtime.cli.flags.outputFormat),
@@ -328,7 +344,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
             exitCode: 2,
           };
         }
-        if (!hasYes(rawRest)) {
+        if (!hasYes(optionArgs)) {
           const result: AgentRuntimeProfileCommandResult = {
             ok: false,
             kind: 'agent.profiles.error',
@@ -339,15 +355,30 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
             exitCode: 2,
           };
         }
-        const template = importAgentRuntimeProfileTemplate(runtime.homeDirectory, templateId, { replace: rawRest.includes('--replace') });
+        const resolvedImportPath = resolve(runtime.workingDirectory, templateId);
+        const template = importAgentRuntimeProfileTemplate(runtime.homeDirectory, resolvedImportPath, {
+          replace: optionArgs.includes('--replace'),
+          workingDirectory: runtime.workingDirectory,
+        });
         const result: AgentRuntimeProfileCommandResult = {
           ok: true,
           kind: 'agent.profiles.template.import',
-          data: { template, path: templateId },
+          data: { template, path: resolvedImportPath },
         };
         return {
           output: renderProfilesOutput(result, runtime.cli.flags.outputFormat),
           exitCode: 0,
+        };
+      }
+      if (templateAction !== undefined && templateAction !== 'list' && templateAction !== 'ls') {
+        const result: AgentRuntimeProfileCommandResult = {
+          ok: false,
+          kind: 'agent.profiles.error',
+          error: 'Usage: goodvibes-agent profiles templates [list|from-discovered <id> ... --yes|export <id> <path> [--include-vibe] --yes|import <path> [--replace] --yes]',
+        };
+        return {
+          output: renderProfilesOutput(result, runtime.cli.flags.outputFormat),
+          exitCode: 2,
         };
       }
       const result: AgentRuntimeProfileCommandResult = {
@@ -364,7 +395,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
     if (sub === 'default') {
       const target = values[0];
       if (target === 'clear' || target === 'none' || target === 'base') {
-        if (!hasYes(rawRest)) {
+        if (!hasYes(optionArgs)) {
           const result: AgentRuntimeProfileCommandResult = {
             ok: false,
             kind: 'agent.profiles.error',
@@ -386,7 +417,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
         };
       }
       if (target) {
-        if (!hasYes(rawRest)) {
+        if (!hasYes(optionArgs)) {
           const result: AgentRuntimeProfileCommandResult = {
             ok: false,
             kind: 'agent.profiles.error',
@@ -436,7 +467,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
           exitCode: 2,
         };
       }
-      if (!hasYes(rawRest)) {
+      if (!hasYes(optionArgs)) {
         const result: AgentRuntimeProfileCommandResult = {
           ok: false,
           kind: 'agent.profiles.error',
@@ -503,7 +534,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
           exitCode: 2,
         };
       }
-      if (!hasYes(rawRest)) {
+      if (!hasYes(optionArgs)) {
         const result: AgentRuntimeProfileCommandResult = {
           ok: false,
           kind: 'agent.profiles.error',
@@ -514,7 +545,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
           exitCode: 2,
         };
       }
-      const templateId = parseTemplate(rawRest);
+      const templateId = parseTemplate(optionArgs);
       const profile = createAgentRuntimeProfile(runtime.homeDirectory, name, { templateId });
       const result: AgentRuntimeProfileCommandResult = {
         ok: true,
@@ -544,7 +575,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
           exitCode: 2,
         };
       }
-      if (!hasYes(rawRest)) {
+      if (!hasYes(optionArgs)) {
         const result: AgentRuntimeProfileCommandResult = {
           ok: false,
           kind: 'agent.profiles.error',
@@ -560,14 +591,14 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
         workingDirectory: runtime.workingDirectory,
       }, {
         profileName: name,
-        templateId: flagValue(rawRest, ['--template-id', '--starter-id']) ?? undefined,
-        name: flagValue(rawRest, ['--profile-name', '--name']) ?? undefined,
-        description: flagValue(rawRest, ['--description']) ?? undefined,
-        persona: flagValue(rawRest, ['--persona']) ?? undefined,
-        skills: parseCsvFlag(rawRest, ['--skills']),
-        routines: parseCsvFlag(rawRest, ['--routines']),
-        includeVibe: rawRest.includes('--include-vibe'),
-        replace: rawRest.includes('--replace'),
+        templateId: flagValue(optionArgs, ['--template-id', '--starter-id']) ?? undefined,
+        name: flagValue(optionArgs, ['--profile-name', '--name']) ?? undefined,
+        description: flagValue(optionArgs, ['--description']) ?? undefined,
+        persona: flagValue(optionArgs, ['--persona']) ?? undefined,
+        skills: parseCsvFlag(optionArgs, ['--skills']),
+        routines: parseCsvFlag(optionArgs, ['--routines']),
+        includeVibe: optionArgs.includes('--include-vibe'),
+        replace: optionArgs.includes('--replace'),
       });
       const result: AgentRuntimeProfileCommandResult = {
         ok: true,
@@ -598,7 +629,7 @@ export async function handleProfilesCommand(runtime: ProfilesCommandRuntime): Pr
           exitCode: 2,
         };
       }
-      if (!hasYes(rawRest)) {
+      if (!hasYes(optionArgs)) {
         const result: AgentRuntimeProfileCommandResult = {
           ok: false,
           kind: 'agent.profiles.error',

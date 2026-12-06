@@ -195,8 +195,8 @@ export function buildSetupTransferBundle(config: Pick<ConfigManager, 'get'>, fil
 }
 
 export function writeSetupTransferBundle(targetPath: string, bundle: SetupTransferBundle): void {
-  mkdirSync(dirname(targetPath), { recursive: true });
-  writeHeldFile(targetPath, JSON.stringify(bundle, null, 2) + '\n');
+  mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
+  writeHeldFile(targetPath, JSON.stringify(bundle, null, 2) + '\n', 0o600);
 }
 
 export interface SetupTransferChange {
@@ -385,23 +385,23 @@ export const SUPPORT_FOLDER_MARK = 'startup-review.json';
  * values were masked.
  */
 export function writeSupportFolder(targetDir: string, parts: SupportFolderParts, place: (path: string, use: 'read' | 'write') => string = (path) => path): { readonly masked: number } {
-  mkdirSync(targetDir, { recursive: true });
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
   const masked: string[] = [];
   // Each file it writes is placed by `place` (a folder a caller named is resolved through its held handle, so a link
   // planted there is refused: capabilities/held-paths.ts `heldPath`) and written the one way (`writeHeldFiles`: by a
   // pending name and rename inside the opened folder, so a link swapped in at a file's name is never written through).
   const writes: HeldWrite[] = [
-    { path: place(join(targetDir, SUPPORT_FOLDER_MARK), 'write'), data: JSON.stringify(maskLiteralSecrets(parts.review, masked), null, 2) + '\n' },
-    { path: place(join(targetDir, 'platform-review.json'), 'write'), data: JSON.stringify(maskLiteralSecrets(parts.platformReview, masked, 'platform-review.json'), null, 2) + '\n' },
+    { path: place(join(targetDir, SUPPORT_FOLDER_MARK), 'write'), data: JSON.stringify(maskLiteralSecrets(parts.review, masked), null, 2) + '\n', mode: 0o600 },
+    { path: place(join(targetDir, 'platform-review.json'), 'write'), data: JSON.stringify(maskLiteralSecrets(parts.platformReview, masked, 'platform-review.json'), null, 2) + '\n', mode: 0o600 },
   ];
   for (const [source, name] of parts.copies) {
     if (!existsSync(source)) continue;
     const text = readFileSync(source, 'utf-8');
     let parsed: unknown;
     try { parsed = JSON.parse(text); } catch { parsed = { unreadable: `${name} is not valid JSON; its text is not included.` }; }
-    writes.push({ path: place(join(targetDir, name), 'write'), data: JSON.stringify(maskLiteralSecrets(parsed, masked, name), null, 2) + '\n' });
+    writes.push({ path: place(join(targetDir, name), 'write'), data: JSON.stringify(maskLiteralSecrets(parsed, masked, name), null, 2) + '\n', mode: 0o600 });
   }
-  writes.push({ path: place(join(targetDir, 'remote-summary.json'), 'write'), data: JSON.stringify(maskLiteralSecrets(parts.remoteSummary, masked, 'remote-summary.json'), null, 2) + '\n' });
+  writes.push({ path: place(join(targetDir, 'remote-summary.json'), 'write'), data: JSON.stringify(maskLiteralSecrets(parts.remoteSummary, masked, 'remote-summary.json'), null, 2) + '\n', mode: 0o600 });
   writeHeldFiles(writes);
   return { masked: masked.length };
 }

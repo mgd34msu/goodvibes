@@ -11,10 +11,12 @@ This platform has two surfaces. Read the [Published Surface Matrix](./surfaces.m
 
 ## Install
 
-The platform is a subpath of the `@goodvibes/engine` package, which is not on
-any package registry: how to get it, and what a client needs without it, is in
-[Getting it](../README.md#getting-it). For the application and a local daemon,
-use the [suite installer](../../../docs/installation.md).
+The platform is a subpath of the `@goodvibes/engine` package, which is not
+published to npm by default (npm publication is opt-in via `PUBLISH_NPM=true`
+on tagged releases) and is otherwise consumed from a release-tag checkout via
+`"@goodvibes/engine": "workspace:*"`: how to get it, and what a client needs
+without it, is in [Getting it](../README.md#getting-it). For the application
+and a local daemon, use the [suite installer](../../../docs/installation.md).
 
 ## Bun quickstart (full surface)
 

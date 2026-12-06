@@ -19,7 +19,21 @@ import type { OperatorMethodOutput } from '@goodvibes/engine/contracts';
 import { errorCode, formatError } from '../errors';
 import { randomUuid } from '../uuid';
 import { detectPushSupport, urlBase64ToUint8Array } from './push-support';
-import { readSignedInIdentity } from '../client-lifetime';
+import { getActiveRoute, type ConnectionRoute } from '../active-route';
+import {
+  currentIdentityKey,
+  getClientLifetime,
+  heldBearerSync,
+  isRouteAndLifetimeCurrent,
+  readSignedInIdentity,
+  type ClientLifetime,
+} from '../client-lifetime';
+
+function staleClientLifetimeError(): Error {
+  return Object.assign(new Error('Sign-in changed while push setup was in progress.'), {
+    category: 'superseded',
+  });
+}
 
 export type PushSubscribeFailure =
   | 'insecure-context'
@@ -167,6 +181,9 @@ export async function currentSubscription(): Promise<PushSubscription | null> {
  * to pairing.handoff.complete's notifications accept instead).
  */
 export async function ensureBrowserPushSubscription(): Promise<PushSubscriptionPayload> {
+  const lifetime = getClientLifetime();
+  const startRoute = getActiveRoute();
+  const isCurrent = () => isRouteAndLifetimeCurrent(lifetime, startRoute);
   // Turning notifications on again replaces any turn-off that had not finished.
   clearRemovalPending();
   const support = detectPushSupport();
@@ -178,17 +195,21 @@ export async function ensureBrowserPushSubscription(): Promise<PushSubscriptionP
   }
 
   const permission = await Notification.requestPermission();
+  if (!isCurrent()) throw staleClientLifetimeError();
   if (permission !== 'granted') {
     throw new PushSubscribeError('permission-denied', 'Notifications are blocked for this site.');
   }
 
   const registration = await ensureRegistration();
+  if (!isCurrent()) throw staleClientLifetimeError();
 
   // Reuse an existing browser subscription if one is already present; only mint
   // a new one against the daemon's VAPID key otherwise.
   let subscription = await registration.pushManager.getSubscription();
+  if (!isCurrent()) throw staleClientLifetimeError();
   if (!subscription) {
     const { publicKey } = await platformClient.operator.push.vapidKey();
+    if (!isCurrent()) throw staleClientLifetimeError();
     if (!publicKey) {
       throw new PushSubscribeError('subscribe-failed', 'The daemon returned no VAPID key.');
     }
@@ -198,8 +219,10 @@ export async function ensureBrowserPushSubscription(): Promise<PushSubscriptionP
         applicationServerKey: urlBase64ToUint8Array(publicKey),
       });
     } catch {
+      if (!isCurrent()) throw staleClientLifetimeError();
       throw new PushSubscribeError('subscribe-failed', 'The browser refused to create a push subscription.');
     }
+    if (!isCurrent()) throw staleClientLifetimeError();
   }
 
   return extractSubscriptionPayload(subscription.toJSON());
@@ -211,8 +234,13 @@ export async function ensureBrowserPushSubscription(): Promise<PushSubscriptionP
  * register it with the daemon. Returns the redacted daemon-side view.
  */
 export async function subscribeToPush(): Promise<PublicPushSubscription> {
+  const lifetime = getClientLifetime();
+  const startRoute = getActiveRoute();
+  const isCurrent = () => isRouteAndLifetimeCurrent(lifetime, startRoute);
   const payload = await ensureBrowserPushSubscription();
+  if (!isCurrent()) throw staleClientLifetimeError();
   const { subscription: stored } = await platformClient.operator.push.subscribe({ ...payload, deviceId: ensureDeviceId() });
+  if (!isCurrent()) throw staleClientLifetimeError();
   rememberSubscriptionId(stored.id);
   rememberSubscriber();
   return stored;
@@ -225,9 +253,13 @@ export async function subscribeToPush(): Promise<PublicPushSubscription> {
 const SUBSCRIBER_KEY = 'goodvibes.webui.push.subscriber';
 const REMAKE_KEY = 'goodvibes.webui.push.remakeAtSignIn';
 
-/** Who is signed in now: the readable sign-in marker's principal (relay sign-ins have none: null). */
+/** Who is signed in now: on the relay route the in-memory sign-in identity; on direct the readable sign-in marker's principal. */
 function signedInPrincipal(): string | null {
-  return readSignedInIdentity()?.principal ?? null;
+  if (getActiveRoute() === 'relay') {
+    return heldBearerSync() !== null ? `relay:${currentIdentityKey()}` : null;
+  }
+  const principal = readSignedInIdentity()?.principal;
+  return principal && principal.length > 0 ? principal : null;
 }
 function readKey(key: string): string | null {
   try { return window.localStorage.getItem(key); } catch { return null; }
@@ -275,12 +307,24 @@ export async function releasePushAtSignOut(): Promise<void> {
 releaseAtSignOut(releasePushAtSignOut);
 
 /** Make this browser's subscription again for the person signed in now (permission already given: no prompt). */
-async function remakeForSignedIn(): Promise<PushReconcileOnOpenOutcome> {
+async function remakeForSignedIn(
+  lifetime: ClientLifetime = getClientLifetime(),
+  startRoute: ConnectionRoute = getActiveRoute(),
+): Promise<PushReconcileOnOpenOutcome> {
+  const isCurrent = () => isRouteAndLifetimeCurrent(lifetime, startRoute);
+  if (!isCurrent()) return { drift: 'not-subscribed', subscription: null };
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') {
     writeKey(REMAKE_KEY, null);
     return { drift: 'not-subscribed', subscription: null };
   }
-  const stored = await subscribeToPush();
+  let stored: PublicPushSubscription;
+  try {
+    stored = await subscribeToPush();
+  } catch (error) {
+    if (!isCurrent()) return { drift: 'not-subscribed', subscription: null };
+    throw error;
+  }
+  if (!isCurrent()) return { drift: 'not-subscribed', subscription: null };
   writeKey(REMAKE_KEY, null);
   return { drift: 'created', subscription: stored };
 }
@@ -334,31 +378,43 @@ function hostRecordFor(subscriptions: readonly PublicPushSubscription[]): Public
  * rather than registering the device again.
  */
 export async function unsubscribeFromPush(): Promise<void> {
+  const lifetime = getClientLifetime();
+  const startRoute = getActiveRoute();
+  const isCurrent = () => isRouteAndLifetimeCurrent(lifetime, startRoute);
   markRemovalPending();
   let browserFailure: unknown = null;
   if (detectPushSupport() === 'ok') {
     try {
       const registration = await navigator.serviceWorker.ready;
+      if (!isCurrent()) return;
       const subscription = await registration.pushManager.getSubscription();
+      if (!isCurrent()) return;
       if (subscription && !(await subscription.unsubscribe())) {
+        if (!isCurrent()) return;
         browserFailure = new PushSubscribeError('subscribe-failed', 'The browser did not turn off its push subscription.');
       }
+      if (!isCurrent()) return;
     } catch (error) {
+      if (!isCurrent()) return;
       browserFailure = error;
     }
   }
+  if (!isCurrent()) return;
   // The daemon half runs even when the browser half failed: the daemon stops
   // pushing either way, and a browser subscription with no registration
   // receives nothing.
   const { subscriptions } = await platformClient.operator.push.list();
+  if (!isCurrent()) return;
   const host = hostRecordFor(subscriptions);
   if (host) {
     try {
       await platformClient.operator.push.unsubscribe(host.id);
     } catch (error) {
+      if (!isCurrent()) return;
       // Already gone on the daemon: the goal state is reached for that half.
       if (errorCode(error) !== 'SUBSCRIPTION_NOT_FOUND') throw error;
     }
+    if (!isCurrent()) return;
   }
   forgetSubscriptionId();
   // Turned off: nothing is made again at a later sign-in.
@@ -386,8 +442,12 @@ export interface PushRegistrationState {
  * the caller to show, never read as "registered".
  */
 export async function readPushRegistrationState(): Promise<PushRegistrationState> {
+  const lifetime = getClientLifetime();
+  const startRoute = getActiveRoute();
   const browserSubscribed = (await currentSubscription()) !== null;
+  if (!isRouteAndLifetimeCurrent(lifetime, startRoute)) throw staleClientLifetimeError();
   const { subscriptions } = await platformClient.operator.push.list();
+  if (!isRouteAndLifetimeCurrent(lifetime, startRoute)) throw staleClientLifetimeError();
   return { browserSubscribed, registered: hostRecordFor(subscriptions), removalPending: removalPending() };
 }
 
@@ -424,10 +484,14 @@ export interface PushReconcileOnOpenOutcome {
  * the permission was revoked), it reports 'not-subscribed' and does nothing.
  */
 export async function reconcilePushSubscriptionOnOpen(): Promise<PushReconcileOnOpenOutcome> {
+  const lifetime = getClientLifetime();
+  const startRoute = getActiveRoute();
+  const isCurrent = () => isRouteAndLifetimeCurrent(lifetime, startRoute);
   // The owner turned notifications off and it did not finish: finish it. A
   // registration is never healed back while a removal is pending.
   if (removalPending()) {
     await unsubscribeFromPush();
+    if (!isCurrent()) return { drift: 'not-subscribed', subscription: null };
     return { drift: 'removal-finished', subscription: null };
   }
   if (detectPushSupport() !== 'ok') return { drift: 'not-subscribed', subscription: null };
@@ -435,25 +499,30 @@ export async function reconcilePushSubscriptionOnOpen(): Promise<PushReconcileOn
   let subscription: PushSubscription | null;
   try {
     const registration = await navigator.serviceWorker.ready;
+    if (!isCurrent()) return { drift: 'not-subscribed', subscription: null };
     subscription = await registration.pushManager.getSubscription();
+    if (!isCurrent()) return { drift: 'not-subscribed', subscription: null };
   } catch {
     return { drift: 'not-subscribed', subscription: null };
   }
   // Let go at the last sign-out: made again for the person signed in now.
-  if (!subscription) return readKey(REMAKE_KEY) !== null ? remakeForSignedIn() : { drift: 'not-subscribed', subscription: null };
+  if (!subscription) return readKey(REMAKE_KEY) !== null ? remakeForSignedIn(lifetime, startRoute) : { drift: 'not-subscribed', subscription: null };
   // Made for someone else (a sign-in that ended without this browser's sign-out, or one kept from before this record):
   // its endpoint may still be on the daemon under that person, so it is dropped and made again for the one signed in.
   const principal = signedInPrincipal();
   if (principal !== null && readKey(SUBSCRIBER_KEY) !== principal) {
     await subscription.unsubscribe();
+    if (!isCurrent()) return { drift: 'not-subscribed', subscription: null };
     forgetSubscriptionId();
-    return remakeForSignedIn();
+    return remakeForSignedIn(lifetime, startRoute);
   }
 
   const deviceId = ensureDeviceId();
   const payload = extractSubscriptionPayload(subscription.toJSON());
+  if (!isCurrent()) return { drift: 'not-subscribed', subscription: null };
 
   const { subscription: stored, drift } = await platformClient.operator.push.reconcile({ ...payload, deviceId });
+  if (!isCurrent()) return { drift: 'not-subscribed', subscription: null };
   rememberSubscriptionId(stored.id);
   rememberSubscriber();
   return { drift, subscription: stored };
@@ -468,11 +537,21 @@ export type TestPushReceipt = OperatorMethodOutput<'push.subscriptions.verify'>[
  * or whose device was removed (pruned) rejects with the daemon's reason.
  */
 export async function sendTestPush(): Promise<TestPushReceipt> {
-  const storedId = recallSubscriptionId() ?? hostRecordFor((await platformClient.operator.push.list()).subscriptions)?.id ?? null;
+  const lifetime = getClientLifetime();
+  const startRoute = getActiveRoute();
+  const isCurrent = () => isRouteAndLifetimeCurrent(lifetime, startRoute);
+  let storedId = recallSubscriptionId();
+  if (!storedId) {
+    const { subscriptions } = await platformClient.operator.push.list();
+    if (!isCurrent()) throw staleClientLifetimeError();
+    storedId = hostRecordFor(subscriptions)?.id ?? null;
+  }
   if (!storedId) {
     throw new PushSubscribeError('no-registration', 'This device is not registered for push yet.');
   }
+  if (!isCurrent()) throw staleClientLifetimeError();
   const { receipt } = await platformClient.operator.push.verify(storedId);
+  if (!isCurrent()) throw staleClientLifetimeError();
   if (receipt.outcome !== 'delivered') {
     throw new PushSubscribeError('not-delivered', receipt.detail ?? `The push was ${receipt.outcome}.`);
   }

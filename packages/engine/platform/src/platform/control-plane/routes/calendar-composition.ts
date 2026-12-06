@@ -558,10 +558,57 @@ export function withLocalCalendar(remote: CalendarGatewayService, local: DaemonL
   };
 }
 
+/** Extract complete top-level VEVENT blocks bounded strictly by full `BEGIN:VEVENT` / `END:VEVENT` lines. */
+function extractTopLevelVevents(ics: string, lineBreak: string): string[] {
+  const events: string[] = [];
+  let eventStart = -1;
+  let pos = 0;
+  while (pos < ics.length) {
+    const nl = ics.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? ics.length : nl;
+    const nextPos = nl === -1 ? ics.length : nl + 1;
+    const contentEnd = lineEnd > pos && ics.charCodeAt(lineEnd - 1) === 13 /* '\r' */ ? lineEnd - 1 : lineEnd;
+    const line = ics.slice(pos, contentEnd);
+
+    if (line === 'BEGIN:VEVENT') {
+      eventStart = pos;
+    } else if (line === 'END:VEVENT' && eventStart !== -1) {
+      const block = nl === -1
+        ? `${ics.slice(eventStart, contentEnd)}${lineBreak}`
+        : ics.slice(eventStart, nextPos);
+      events.push(block);
+      eventStart = -1;
+    }
+    pos = nextPos;
+  }
+  return events;
+}
+
+/** Byte offset of the last full `END:VCALENDAR` line, or -1 if absent. */
+function lastEndVcalendarOffset(ics: string): number {
+  let found = -1;
+  let pos = 0;
+  while (pos < ics.length) {
+    const nl = ics.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? ics.length : nl;
+    const nextPos = nl === -1 ? ics.length : nl + 1;
+    const contentEnd = lineEnd > pos && ics.charCodeAt(lineEnd - 1) === 13 /* '\r' */ ? lineEnd - 1 : lineEnd;
+    if (ics.slice(pos, contentEnd) === 'END:VCALENDAR') {
+      found = pos;
+    }
+    pos = nextPos;
+  }
+  return found;
+}
+
 /** Two exported calendars as one file: the second file's events placed before the first's end. */
-function joinIcs(first: string, second: string): string {
-  const events = second.match(/BEGIN:VEVENT[\s\S]*?END:VEVENT\r?\n/g) ?? [];
+export function joinIcs(first: string, second: string): string {
+  const lineBreak = first.includes('\r\n') ? '\r\n' : '\n';
+  const events = extractTopLevelVevents(second, lineBreak);
   if (events.length === 0) return first;
-  const end = first.lastIndexOf('END:VCALENDAR');
-  return end === -1 ? first : `${first.slice(0, end)}${events.join('')}${first.slice(end)}`;
+  const end = lastEndVcalendarOffset(first);
+  if (end === -1) return first;
+  const prefix = first.slice(0, end);
+  const separator = prefix.length > 0 && !prefix.endsWith('\n') ? lineBreak : '';
+  return `${prefix}${separator}${events.join('')}${first.slice(end)}`;
 }

@@ -152,7 +152,7 @@ export function createModelComparisonRunner(deps: ModelComparisonRunnerDeps): Mo
   const store = deps.artifactStore;
   return {
     async run(id: string, values: ActionValues, caller: CapabilityCaller): Promise<CapabilityResult> {
-      const act = ACTS[id];
+      const act = Object.hasOwn(ACTS, id) ? ACTS[id] : undefined;
       if (!act) throw new CapabilityRefusal(`${id} is not a model comparison act; nothing was done.`);
       const person = caller.personAsked === true;
       // The saved comparisons are a read of the daemon's own store: no tool call adds anything to it.

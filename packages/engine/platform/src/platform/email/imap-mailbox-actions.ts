@@ -10,10 +10,10 @@
  * delete from here can always be undone in the account's own Trash.
  */
 import type { ImapSession } from './imap-session.js';
-import { formatMailboxName } from './imap-names.js';
+import { formatMailboxName, imapQuoteCredential } from './imap-names.js';
 import { parseMailboxList } from './imap-draft.js';
 import { parseMailboxStatus, parseSearchNumbers, readEnvelopeBatch } from './imap-headers.js';
-import { decodeTextPart, extractBodyStructure, extractFetchSection, extractFetchSectionBytes, parseBodyStructure } from './imap-bodystructure.js';
+import { decodeTextPart, extractBodyStructure, extractFetchFlags, extractFetchSection, extractFetchSectionBytes, parseBodyStructure } from './imap-bodystructure.js';
 import { fetchSection, parseFetchResponses } from './imap-fetch-response.js';
 
 export type ImapMessageAction = 'seen' | 'unseen' | 'archive' | 'delete';
@@ -78,7 +78,7 @@ export async function applyImapMessageAction(
   }
   if (action === 'seen' || action === 'unseen') {
     const lines = await session.command(`UID STORE ${uid} ${action === 'seen' ? '+' : '-'}FLAGS (\\Seen)`);
-    const flags = lines.map((line) => /^\* \d+ FETCH .*?\bFLAGS \(([^)]*)\)/i.exec(line)?.[1]).find((value) => value !== undefined);
+    const flags = lines.map((line) => extractFetchFlags(line)).find((value) => value !== undefined);
     if (flags === undefined) throw new Error(`Message ${uid} is no longer in '${mailbox}', so it was not marked.`);
     const seen = flags.split(/\s+/).some((flag) => flag.toLowerCase() === '\\seen');
     if (seen !== (action === 'seen')) throw new Error(`The mail server did not mark message ${uid} ${action === 'seen' ? 'read' : 'unread'}.`);
@@ -126,7 +126,7 @@ export async function applyImapMessageAction(
 /** Whether the message's FLAGS carry `\Deleted` (one UID FETCH FLAGS). */
 async function carriesDeletedFlag(session: ImapSession, uid: number): Promise<boolean> {
   const lines = await session.command(`UID FETCH ${uid} FLAGS`);
-  const flags = lines.map((line) => /^\* \d+ FETCH .*?\bFLAGS \(([^)]*)\)/i.exec(line)?.[1]).find((value) => value !== undefined);
+  const flags = lines.map((line) => extractFetchFlags(line)).find((value) => value !== undefined);
   return flags !== undefined && flags.split(/\s+/).some((flag) => flag.toLowerCase() === '\\deleted');
 }
 
@@ -141,11 +141,19 @@ async function finishInterruptedMove(session: ImapSession, mailbox: string, uidV
   const header = parseFetchResponses(await session.commandFrames(`UID FETCH ${uid} BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]`))
     .map((response) => fetchSection(response, (spec) => spec.startsWith('HEADER.FIELDS')))
     .find((section) => section !== undefined && section !== null);
-  const messageId = /^Message-ID:\s*(<[^<>"\\\r\n]+>)/im.exec((header ?? '').replace(/\r?\n[ \t]+/g, ' '))?.[1];
-  let copied = false;
+  const messageId = /^Message-ID:\s*(<[^\x00-\x1f\x7f-\uffff<>"\\]+>)/im.exec((header ?? '').replace(/\r?\n[ \t]+/g, ' '))?.[1];
+  let quotedMessageId: string | undefined;
   if (messageId !== undefined) {
+    try {
+      quotedMessageId = imapQuoteCredential(messageId, 'Message-ID');
+    } catch {
+      quotedMessageId = undefined;
+    }
+  }
+  let copied = false;
+  if (quotedMessageId !== undefined) {
     await session.command(`EXAMINE ${formatMailboxName(target)}`);
-    copied = parseSearchNumbers(await session.command(`UID SEARCH HEADER Message-ID "${messageId}"`)).length > 0;
+    copied = parseSearchNumbers(await session.command(`UID SEARCH HEADER Message-ID ${quotedMessageId}`)).length > 0;
     const reselected = parseMailboxStatus(await session.command(`SELECT ${formatMailboxName(mailbox)}`));
     if (reselected.uidValidity !== uidValidity) {
       throw new Error(`The mailbox '${mailbox}' was reset while this message was being changed, so nothing more was changed. Refresh the list and try again.`);
@@ -216,7 +224,8 @@ export async function findImapDraftByMessageId(session: ImapSession, mailbox: st
  * (one UID SEARCH, the selection is kept), other than `except`, or null.
  */
 export async function findSelectedDraftByMessageId(session: ImapSession, messageId: string, except?: number): Promise<number | null> {
-  const uids = parseSearchNumbers(await session.command(`UID SEARCH HEADER Message-ID "${messageId}"`));
+  const quotedMessageId = imapQuoteCredential(messageId, 'Message-ID');
+  const uids = parseSearchNumbers(await session.command(`UID SEARCH HEADER Message-ID ${quotedMessageId}`));
   return uids.filter((uid) => uid !== except).at(-1) ?? null;
 }
 

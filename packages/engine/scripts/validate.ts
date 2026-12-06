@@ -67,6 +67,8 @@ const STEPS: readonly Step[] = [
   script('gates', 'contracts:check'),
   // The release workflow's asset pinning, collection and CI gate scripts.
   script('gates', 'release-assets:test'),
+  // Generated llms-full.txt and its companion indexes stay in step with source.
+  script('gates', 'llms:check'),
 
   // build: the one forced compile of the engine sources, judged by its output
   // as well as its exit code, then every product's build.
@@ -76,6 +78,7 @@ const STEPS: readonly Step[] = [
   // product projects) against the declarations build wrote, then the checks
   // that read the build output.
   { label: 'typecheck', job: 'typecheck', command: 'bun', args: ['packages/engine/scripts/typecheck.ts', '--after-build'] },
+  script('typecheck', 'api:check'),
   script('typecheck', 'exports:check'),
   inPackage('typecheck', 'examples:typecheck', 'packages/engine/examples', 'typecheck'),
   script('typecheck', 'check:browser'),
@@ -191,7 +194,76 @@ function fail(index: number, step: Step, reason: string, status: number | null):
   process.exit(status && status > 0 ? status : 1);
 }
 
+const SIGNAL_NUMBERS = { SIGHUP: 1, SIGINT: 2, SIGTERM: 15 } as const;
+type StopSignal = keyof typeof SIGNAL_NUMBERS;
+
+let activeChild: ReturnType<typeof Bun.spawn> | undefined;
+let receivedSignal: StopSignal | undefined;
+let killEscalation: ReturnType<typeof setTimeout> | undefined;
+
+function killActiveChild(signal: NodeJS.Signals): void {
+  const child = activeChild;
+  if (!child) return;
+  try {
+    if (process.platform !== 'win32') process.kill(-child.pid, signal);
+    else child.kill(signal);
+  } catch {
+    try { child.kill(signal); } catch { /* process group already gone */ }
+  }
+}
+
+for (const name of Object.keys(SIGNAL_NUMBERS) as StopSignal[]) {
+  process.on(name, () => {
+    const escalateNow = receivedSignal !== undefined;
+    receivedSignal ??= name;
+    killActiveChild(escalateNow ? 'SIGKILL' : name);
+    if (!escalateNow && killEscalation === undefined) {
+      killEscalation = setTimeout(() => {
+        killActiveChild('SIGKILL');
+      }, 3_000);
+      killEscalation.unref?.();
+    }
+  });
+}
+
+process.on('exit', () => {
+  killActiveChild('SIGKILL');
+  releaseSharedStage();
+});
+
+async function runStep(step: Step, env: NodeJS.ProcessEnv): Promise<{ readonly status: number | null; readonly signal: string | null; readonly error?: Error }> {
+  let child: ReturnType<typeof Bun.spawn>;
+  try {
+    child = Bun.spawn([step.command, ...step.args], {
+      cwd: REPO_ROOT,
+      stdio: ['inherit', 'inherit', 'inherit'],
+      detached: process.platform !== 'win32',
+      env,
+    });
+  } catch (error) {
+    return { status: null, signal: null, error: error instanceof Error ? error : new Error(String(error)) };
+  }
+  activeChild = child;
+  try {
+    const code = await child.exited;
+    return { status: child.signalCode ? null : code, signal: child.signalCode };
+  } finally {
+    if (killEscalation !== undefined) {
+      clearTimeout(killEscalation);
+      killEscalation = undefined;
+    }
+    try {
+      if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+    } catch { /* nothing left in the group */ }
+    if (activeChild === child) activeChild = undefined;
+  }
+}
+
 for (const [index, step] of steps.entries()) {
+  if (receivedSignal !== undefined) {
+    releaseSharedStage();
+    process.exit(128 + SIGNAL_NUMBERS[receivedSignal]);
+  }
   console.log(`[validate] ${step.label} ...`);
   if (step.label === WORKTREE_STEP) {
     const changes = worktreeChanges(worktreeAtStart, worktreeState());
@@ -208,8 +280,12 @@ for (const [index, step] of steps.entries()) {
       fail(index, step, `staging the packages failed: ${error instanceof Error ? error.message : String(error)}`, 1);
     }
   }
-  const result = spawnSync(step.command, step.args, { cwd: REPO_ROOT, stdio: 'inherit', env });
+  const result = await runStep(step, env);
   if (step === stageReaders.at(-1)) releaseSharedStage();
+  if (receivedSignal !== undefined) {
+    releaseSharedStage();
+    process.exit(128 + SIGNAL_NUMBERS[receivedSignal]);
+  }
   if (result.status === 0) continue;
   fail(index, step, result.error ? result.error.message : result.signal ? `signal ${result.signal}` : `exit ${result.status}`, result.status);
 }

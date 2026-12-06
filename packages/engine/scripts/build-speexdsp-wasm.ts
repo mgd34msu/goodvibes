@@ -3,8 +3,8 @@
 // Rebuilds the WebAssembly module behind `voice.wake.noiseSuppression: "speex"`
 // and regenerates the source file that embeds it.
 //
-//   bun scripts/build-speexdsp-wasm.ts          download, verify, compile, regenerate
-//   bun scripts/build-speexdsp-wasm.ts --check  verify the committed artifact only
+//   bun packages/engine/scripts/build-speexdsp-wasm.ts          download, verify, compile, regenerate
+//   bun packages/engine/scripts/build-speexdsp-wasm.ts --check  verify the committed artifact only
 //
 // This is NOT a gate and nothing runs it automatically. The artifact is
 // committed, so a checkout builds and tests without a C toolchain; --check
@@ -180,7 +180,7 @@ function generate(wasm: Uint8Array, toolchain: Record<string, string>): void {
     ' * speexdsp-wasm.ts — GENERATED. Do not edit by hand.',
     ' *',
     " * SpeexDSP's noise suppressor, compiled to WebAssembly and embedded as base64.",
-    ' * Regenerate with `bun scripts/build-speexdsp-wasm.ts`; the build inputs, the',
+    ' * Regenerate with `bun packages/engine/scripts/build-speexdsp-wasm.ts`; the build inputs, the',
     ' * toolchain pins and the attribution live in native/speexdsp-wasm/.',
     ' *',
     ' * EMBEDDED RATHER THAN DOWNLOADED, unlike the wake models. The models are',

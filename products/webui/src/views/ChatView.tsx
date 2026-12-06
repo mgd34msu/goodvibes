@@ -2,7 +2,8 @@ import { ChangeEvent, Dispatch, FormEvent, KeyboardEvent, SetStateAction, useCal
 import { createPortal } from 'react-dom';
 import { BookOpen, CalendarDays, Files, LayoutGrid, Mail } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { getClientLifetime, isClientLifetimeCurrent } from '../lib/client-lifetime';
+import { getActiveRoute, subscribeActiveRoute } from '../lib/active-route';
+import { getClientLifetime, isClientLifetimeCurrent, subscribeClientLifetime } from '../lib/client-lifetime';
 import {
   client as platformClient,
   invokeOwnerMethod,
@@ -128,34 +129,54 @@ export function ChatView({
   // and sessions the operator renamed by hand (never overwrite a manual title).
   const autoTitledSessionsRef = useRef<Set<string>>(new Set());
   const manuallyTitledSessionsRef = useRef<Set<string>>(new Set());
-  // The unsent draft belongs to its chat (lib/chat-drafts.ts): kept across a view change and a
-  // reload, never shown in another chat. `draftOwner` is the chat the draft in state belongs to;
-  // when the open chat changes, that chat's own draft is read in before anything is drawn or kept.
+  // The unsent draft belongs to its chat and active route/lifetime (lib/chat-drafts.ts): kept
+  // across a view change and a reload, never shown in another chat, route, or account.
+  const activeRoute = useSyncExternalStore(subscribeActiveRoute, getActiveRoute, getActiveRoute);
+  const clientLifetime = useSyncExternalStore(subscribeClientLifetime, getClientLifetime, getClientLifetime);
   const draftKey = activeSessionId || NEW_CHAT_DRAFT;
-  const [draftOwner, setDraftOwner] = useState(draftKey);
+  const draftScopeId = `${clientLifetime.revision}:${activeRoute}:${draftKey}`;
+  const [draftOwner, setDraftOwner] = useState<{ readonly scopeId: string; readonly chatKey: string }>(() => ({
+    scopeId: draftScopeId,
+    chatKey: draftKey,
+  }));
   const [draft, setDraft] = useState(() => readDraftText(draftKey));
   // A /command the composer does not run, held instead of sent (cleared when the draft changes).
   const [heldCommand, setHeldCommand] = useState<{ word: string; known: boolean; steer: boolean } | null>(null);
   const [attachedFiles, setAttachedFiles] = useState<File[]>(() => draftFilesInMemory(draftKey));
   // Said under the attached files when more were added than a message takes.
   const [attachNote, setAttachNote] = useState<string>();
-  if (draftOwner !== draftKey) {
-    setDraftOwner(draftKey);
+  const [slashSendWaiting, setSlashSendWaiting] = useState<{
+    scopeId: string;
+    text: string;
+    files: File[];
+    options: { steer?: boolean; localMessageId?: string; asText?: boolean };
+  } | null>(null);
+  const [slashCatalogFailed, setSlashCatalogFailed] = useState(false);
+  if (draftOwner.scopeId !== draftScopeId) {
+    setDraftOwner({ scopeId: draftScopeId, chatKey: draftKey });
     setDraft(readDraftText(draftKey));
     setAttachedFiles(draftFilesInMemory(draftKey));
     setAttachNote(undefined);
     setHeldCommand(null);
+    setSlashSendWaiting(null);
+    setSlashCatalogFailed(false);
   }
-  useEffect(() => { writeDraftText(draftOwner, draft); }, [draftOwner, draft]);
-  useEffect(() => { writeDraftFiles(draftOwner, attachedFiles); }, [draftOwner, attachedFiles]);
+  useEffect(() => {
+    if (draftOwner.scopeId !== draftScopeId) return;
+    writeDraftText(draftOwner.chatKey, draft);
+  }, [draftOwner, draftScopeId, draft]);
+  useEffect(() => {
+    if (draftOwner.scopeId !== draftScopeId) return;
+    writeDraftFiles(draftOwner.chatKey, attachedFiles);
+  }, [draftOwner, draftScopeId, attachedFiles]);
   // Files attached before a reload come back from the browser's store, unless files were attached since.
   useEffect(() => {
     let current = true;
-    void restoreDraftFiles(draftOwner).then((files) => {
+    void restoreDraftFiles(draftOwner.chatKey).then((files) => {
       if (current && files.length > 0) setAttachedFiles((now) => (now.length === 0 ? files : now));
     });
     return () => { current = false; };
-  }, [draftOwner]);
+  }, [draftOwner.scopeId, draftOwner.chatKey]);
   // The streamed reply lives in a store, not in this view's state: a token
   // re-renders only the live bubble. This view re-renders when it gains or loses text.
   const [liveReply] = useState(createLiveReplyStore);
@@ -208,8 +229,11 @@ export function ChatView({
   // What the chat's search last looked for, so the message it jumps to marks the matching words.
   const findQueryRef = useRef('');
   const scrollTargetSessionShownRef = useRef(false);
-  // A failed reply's "Use another model": the reply to try again once a model is chosen in the menu.
-  const retryAfterModelRef = useRef('');
+  // A failed reply's "Use another model": the reply (and its owning session) to try again once a model is chosen in the menu.
+  const retryAfterModelRef = useRef<{ readonly sessionId: string; readonly messageId: string } | null>(null);
+  useEffect(() => {
+    retryAfterModelRef.current = null;
+  }, [activeSessionId]);
 
   const providers = useQuery({ queryKey: queryKeys.providers, queryFn: () => platformClient.operator.providers.list() });
   const modelCatalog = useQuery({ queryKey: ['models'], queryFn: () => platformClient.operator.models.list() });
@@ -316,7 +340,7 @@ export function ChatView({
   const pickerProviders = useMemo(
     () => allProviderOptions.map((provider) => {
       const picked = pickerProviderOf(provider, modelsByProvider.get(provider.id) ?? []);
-      const fromRefresh = refreshErrors[provider.id];
+      const fromRefresh = Object.hasOwn(refreshErrors, provider.id) ? refreshErrors[provider.id] : undefined;
       return picked.listError || !fromRefresh ? picked : { ...picked, listError: fromRefresh };
     }),
     [allProviderOptions, modelsByProvider, refreshErrors],
@@ -344,8 +368,12 @@ export function ChatView({
 
   // The native model projection uses the same resolver as the answering adapter.
   // Keep the preference while showing the effective wire level on the selected model.
+  const effectiveEffort = effortOptions?.effectiveByRequested
+    && Object.hasOwn(effortOptions.effectiveByRequested, requestedEffort)
+    ? effortOptions.effectiveByRequested[requestedEffort]
+    : undefined;
   const currentEffort = activeSessionId
-    ? effortOptions?.effectiveByRequested?.[requestedEffort]
+    ? effectiveEffort
       ?? (effortOptions?.levels.includes(requestedEffort) ? requestedEffort : '')
     : requestedEffort;
 
@@ -408,11 +436,11 @@ export function ChatView({
       setNewChatPick({ selection: selectedChat, route: { provider: model.providerId, model: model.rawModelId, registryKey, reasoningEffort: effort } });
       return undefined;
     },
-    onError: () => { retryAfterModelRef.current = ''; },
+    onError: () => { retryAfterModelRef.current = null; },
     onSuccess: () => {
       const retry = retryAfterModelRef.current;
-      retryAfterModelRef.current = '';
-      if (retry) regenerateFrom(retry);
+      retryAfterModelRef.current = null;
+      if (retry && retry.sessionId === activeSessionId) regenerateFrom(retry.messageId);
     },
   });
 
@@ -784,26 +812,26 @@ export function ChatView({
   // The composer's slash commands: `/new` until the command catalog is loaded, which a `/` typed asks for.
   const commandsCatalog = useCommandCatalog(draft.trimStart().startsWith('/'));
   const slashCommands = useMemo(() => slashCommandsOf(commandsCatalog?.actions ?? null), [commandsCatalog]);
-  const [slashSendWaiting, setSlashSendWaiting] = useState<{ text: string; files: File[]; options: { steer?: boolean; localMessageId?: string; asText?: boolean } } | null>(null);
-  const [slashCatalogFailed, setSlashCatalogFailed] = useState(false);
   useEffect(() => {
     if (!slashSendWaiting || (!commandsCatalog && !slashCatalogFailed)) return;
     const waiting = slashSendWaiting;
     // eslint-disable-next-line react-hooks/set-state-in-effect -- the send that waited for the commands goes now
     setSlashSendWaiting(null);
     setSlashCatalogFailed(false);
+    if (waiting.scopeId !== draftScopeId) return;
     sendTextNow(waiting.text, waiting.files, waiting.options);
     // sendTextNow is this render's; the send runs once, when the commands arrive.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slashSendWaiting, commandsCatalog, slashCatalogFailed]);
+  }, [slashSendWaiting, commandsCatalog, slashCatalogFailed, draftScopeId]);
 
   function submitDraft() {
-    retryAfterModelRef.current = '';
+    retryAfterModelRef.current = null;
     sendText(draft, attachedFiles);
   }
 
   /** STEER: send immediately, interrupting the in-flight turn (Ctrl/Cmd+Enter, or hold the send button). */
   function steerDraft() {
+    retryAfterModelRef.current = null;
     sendText(draft, attachedFiles, { steer: true });
   }
 
@@ -813,7 +841,9 @@ export function ChatView({
     // A slash command is read against the loaded commands: before they are here, it is read once they
     // are (and the palette has registered them), from the effect below; a failed load reads it against `/new`.
     if (!options.asText && !commandsCatalog && isSlashAttempt(body)) {
-      setSlashSendWaiting({ text, files, options });
+      const scopeId = draftScopeId;
+      setSlashCatalogFailed(false);
+      setSlashSendWaiting({ scopeId, text, files, options });
       void loadCommandCatalog().catch(() => setSlashCatalogFailed(true));
       return;
     }
@@ -911,14 +941,16 @@ export function ChatView({
       setTurnError('The files of that message are no longer available. Attach them again and send a new message.');
       return;
     }
+    if (!text.trim() && !hasFiles) return;
     // Resent under its own id (with its steer flag and uploads, which the send keeps), and
     // without touching what is being typed in the composer.
     if (retryId) {
       send.mutate({ body: text.trim(), files: hasFiles ? send.takeHeldFiles(failedId) : [], localMessageId: retryId });
       return;
     }
-    // A message already in the chat is sent again as it was, a leading /word included.
-    sendText(text, hasFiles ? send.takeHeldFiles(failedId) : [], { asText: true });
+    // A message already in the chat is sent again as it was, a leading /word included,
+    // without touching what is being typed or attached in the composer.
+    send.mutate({ body: text.trim(), files: hasFiles ? send.takeHeldFiles(failedId) : [] });
   }
 
   function addAttachedFiles(files: File[]) {
@@ -971,8 +1003,16 @@ export function ChatView({
   const onRemoveAttachment = useStableCallback((message: ChatMessage, artifactId: string, name: string) => { void removeAttachment(message, artifactId, name); });
   // Opens the composer's model menu; choosing a model there tries the failed reply again with it.
   const onUseAnotherModel = useStableCallback((messageId: string) => {
-    retryAfterModelRef.current = messageId;
-    window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.chat-dock [data-model-picker-trigger="true"]')?.click());
+    if (!activeSessionId || !messageId) return;
+    retryAfterModelRef.current = { sessionId: activeSessionId, messageId };
+    window.requestAnimationFrame(() => {
+      const trigger = document.querySelector<HTMLButtonElement>('.chat-dock [data-model-picker-trigger="true"]');
+      if (!trigger || trigger.disabled) {
+        retryAfterModelRef.current = null;
+        return;
+      }
+      trigger.click();
+    });
   });
 
   function handleMessagesScroll() {
@@ -1218,6 +1258,7 @@ export function ChatView({
         )}
         <ChatTurnNotice label={noticeLabel} onRetryStream={streamHealth === 'paused' ? retryStream : undefined} />
         <Composer
+          scopeKey={draftScopeId}
           layout={isNewChat ? 'centered' : 'docked'}
           placeholder={isNewChat ? 'Ask GoodVibes anything' : 'Reply to GoodVibes'}
           draft={draft}
@@ -1254,6 +1295,7 @@ export function ChatView({
             // With no model set up it still opens: its "Not connected" rows are where connecting starts.
             disabled: isStreaming || send.isPending,
             onPick: (registryKey, effort) => selectRoute.mutate({ registryKey, effort }),
+            onDismiss: () => { retryAfterModelRef.current = null; },
             onMakeDefault: () => makeDefault.mutate(),
             makeDefaultPending: makeDefault.isPending,
             onOpenSettings: () => onOpenSettings?.('models'),

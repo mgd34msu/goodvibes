@@ -543,10 +543,10 @@ function httpsOnLines(config: Pick<ConfigManager, 'get'>, plainOrigin: string): 
   const domain = String(config.get('secureAddress.domain') ?? '');
   const secure = source === 'lets-encrypt' && domain ? `https://${domain}:${port}` : sameHost;
   const trust = source === 'local-authority'
-    ? [`  Certificate: GoodVibes' own. Each phone trusts it once: open the link for phones that goodvibes-daemon pair prints (or System, Secure address in the web UI on this computer shows) and follow the page (iPhone and Android; it also says how to remove it). The link carries the certificate's fingerprint, and the page offers the certificate only when it matches; it is never given over ${plainOrigin}.`]
+    ? [`  Certificate: GoodVibes' own. Each phone trusts it once: open the link for phones that goodvibes-daemon pair prints (or Settings, Network & Devices, Secure address in the web UI on this computer shows) and follow the page (iPhone and Android; it also says how to remove it). The link carries the certificate's fingerprint, and the page offers the certificate only when it matches; it is never given over ${plainOrigin}.`]
     : source === 'lets-encrypt'
       ? [`  Certificate: Let's Encrypt for ${domain} and every name under it, asked for and renewed by the daemon (its DNS records written with the Cloudflare token in cloudflare.apiTokenRef, CLOUDFLARE_API_TOKEN or the stored secret). Nothing is installed on the phones.`,
-        '  Let\'s Encrypt publishes the name in public logs. The daemon reports the outcome, the address record and the router check on the Secure address screen (Settings, General, Secure address).']
+        '  Let\'s Encrypt publishes the name in public logs. The daemon reports the outcome, the address record and the router check on the Secure address screen (Settings, Network & Devices, Secure address).']
       : [`  Certificate: yours (${String(config.get('secureAddress.certFile') ?? '')}), read again when the file changes; you are told a fortnight before it ends. Nothing is installed on the phones that trust its signer.`];
   return [
     `  https on your network: ${secure} (a second listener; ${plainOrigin} keeps working as before)`,

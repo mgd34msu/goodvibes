@@ -256,6 +256,7 @@ async function fetchJsonCheck(
         'Content-Type': 'application/json',
       },
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      redirect: 'error',
       signal: AbortSignal.timeout(5000),
     });
     const body = await response.text();
@@ -332,6 +333,7 @@ async function probeRequest(
         ...(init.json ? { 'Content-Type': 'application/json' } : {}),
       },
       body: init.body,
+      redirect: 'error',
       signal: AbortSignal.timeout(KNOWLEDGE_PROBE_TIMEOUT_MS),
     });
     return { ok: true, value: { status: response.status, body: await response.text() } };

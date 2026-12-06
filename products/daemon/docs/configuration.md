@@ -2,10 +2,10 @@
 
 The daemon's `config` commands read and write settings on this machine. They work
 without a running daemon and do not accept the remote `--host`, `--port`, or
-`--token` options. Use the same selected homes and workspace as the daemon whose
+`--token` options. Use the same selected homes as the daemon whose
 settings you intend to change.
 
-## Homes and workspace
+## Homes
 
 The tree root is the directory containing `.goodvibes`. The daemon identity
 directory is a separate selection:
@@ -29,31 +29,38 @@ See [CLI ownership](../src/cli/configuration.ts) and
 
 ## Settings files and precedence
 
-The daemon keeps its own surface settings in the `daemon-host` directory, so a
-preference chosen in the terminal app (such as `permissions.mode`) does not
-change what the daemon's own sessions may do. Its first start with that file
-begins from a copy of the terminal app's file, which it read before; after
-that the two are separate. Its workspace state stays in the `tui` directory,
-and its daemon-owned settings have a separate store.
+The daemon keeps its own client-scoped surface settings in the `daemon-host` directory
+(for example `telemetry.otelMode`, `display.*`, or `update.intervalMinutes`), so a local
+preference chosen in the terminal app does not change the daemon's own surface file. Its
+first start with that file begins from a copy of the terminal app's file, which it read
+before; after that the two are separate. Its workspace state stays in the `tui` directory,
+and its daemon-owned settings (including `service.*`, `permissions.mode`,
+`provider.model`, and `provider.reasoningEffort`) have a separate store.
 See the [surface declaration](../src/config/surface.ts).
 
 | Settings tier | File | Role |
 | --- | --- | --- |
 | Global surface | `<tree-root>/.goodvibes/daemon-host/settings.json` | Local surface preferences |
-| Project surface | `<workspace>/.goodvibes/daemon-host/settings.json` | Workspace overrides of surface preferences |
-| Shared | `<tree-root>/.goodvibes/shared/settings.json` | The shared speech settings listed below |
+| Shared | `<tree-root>/.goodvibes/shared/settings.json` | The six shared settings listed below |
 | Daemon | `<daemon-identity-directory>/settings.json` | Settings owned by the daemon |
 
-Settings start with schema defaults, then load the global and project surface
-files. The shared tier overlays only `tts.provider`, `tts.voice`, `tts.speed`,
-`tts.llmProvider`, and `tts.llmModel`. The daemon tier overlays daemon-owned keys
-after those files. An absent stored value leaves the earlier value in effect.
-Launch overrides take precedence over the resolved settings.
+`<project>/.goodvibes/settings.json` applies only per-project inside terminal or
+Agent sessions and daemon-hosted project turns—never to `goodvibes-daemon`'s own
+settings (the daemon runs from its own internal home folder and has no working
+folder).
+
+Settings start with schema defaults, then load the global surface file.
+The shared tier overlays only `provider.decisionRouter`, `tts.provider`,
+`tts.voice`, `tts.speed`, `tts.llmProvider`, and `tts.llmModel`. The daemon tier
+overlays daemon-owned keys after those files. An absent stored value leaves the
+earlier value in effect. Launch overrides take precedence over the resolved settings.
 
 This is a precedence rule for the keys each tier owns, not permission for every
-tier to override every key. In particular, the current shared-file reader does
-not automatically load `provider.model` or `provider.reasoningEffort` as shared
-defaults. Ordinary `config set` writes those keys to the global surface file.
+tier to override every key. In particular, `provider.model`,
+`provider.reasoningEffort`, `permissions.mode`, and `service.*` are daemon-owned
+keys rather than shared-file or surface-local keys: ordinary `config set` writes
+them to the daemon settings file (`<daemon-identity-directory>/settings.json`),
+and every program on the machine reads that one value.
 See [settings loading and writes](../../../packages/engine/platform/src/platform/config/manager.ts),
 [shared settings](../../../packages/engine/platform/src/platform/config/shared-config-tier.ts),
 and [key ownership](../../../packages/engine/platform/src/platform/config/config-ownership.ts).
@@ -79,20 +86,20 @@ The owning key determines where a persistent `set` writes:
 
 | Key group | Destination |
 | --- | --- |
-| Daemon-owned keys, including `controlPlane.*`, `surfaces.*`, `hostedSessions.*`, `cluster.*`, `judgment.*`, `push.*` and `cloudflare.*` | Daemon settings file |
-| The five shared speech keys | Shared settings file |
-| Other builtin keys, including model and local presentation settings | Global surface settings file |
+| Daemon-owned keys, including `controlPlane.*`, `surfaces.*`, `hostedSessions.*`, `cluster.*`, `judgment.*`, `push.*`, `cloudflare.*`, `service.*`, `permissions.mode`, `provider.model`, and `provider.reasoningEffort` | Daemon settings file |
+| The six shared keys (`provider.decisionRouter`, `tts.provider`, `tts.voice`, `tts.speed`, `tts.llmProvider`, `tts.llmModel`) | Shared settings file |
+| Other client-scoped builtin keys, including `telemetry.otelMode`, `update.intervalMinutes`, and local presentation settings (`display.*`) | Global surface settings file |
 
 The ownership source defines the complete set: every settings domain states
 whether the daemon or each client acts on it. Because the terminal app and the
 agent read daemon-owned keys from the same daemon settings file, a decision-model,
 web-push or Cloudflare setting saved from any product configures the daemon. The
-CLI has no project-write flag
-and does not edit the project settings file. A project value can therefore
-override a global `set` when settings are next loaded. `unset` removes the global
-preference and applicable daemon or shared preference, and resets the command's
-current value. It also leaves project settings untouched; an existing project
-override can return on reload.
+CLI has no project-write flag and neither reads nor edits per-project
+`<project>/.goodvibes/settings.json` files (those apply only inside terminal or
+Agent sessions and daemon-hosted project turns, never to `goodvibes-daemon`'s
+own settings). `unset` removes the global preference and applicable daemon or
+shared preference, returning `goodvibes-daemon`'s effective value to the schema
+default.
 
 See the [daemon settings store](../../../packages/engine/platform/src/platform/config/daemon-config-tier.ts).
 

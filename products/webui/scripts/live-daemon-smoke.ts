@@ -41,6 +41,67 @@ if (typeof (globalThis as { localStorage?: unknown }).localStorage === 'undefine
   };
 }
 
+// The webui authenticates on the direct route via the HttpOnly `goodvibes_session` cookie
+// bound by POST /api/browser-session (in-memory bearers are intentionally restricted to the
+// relay route so a relay token can never leak over direct HTTP). In this headless lane there
+// is no browser cookie jar, so provide a minimal per-origin in-memory cookie jar around fetch
+// for the booted daemon URL, just like the localStorage stand-in above.
+function installDaemonCookieJar(originUrl: string): () => void {
+  const daemonOrigin = new URL(originUrl).origin;
+  const cookies = new Map<string, string>();
+  const originalFetch = globalThis.fetch;
+  const wrappedFetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const rawUrl = typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+    let sameOrigin = false;
+    try {
+      sameOrigin = new URL(rawUrl).origin === daemonOrigin;
+    } catch {
+      sameOrigin = false;
+    }
+    let nextInput = input;
+    let nextInit = init;
+    if (sameOrigin) {
+      const headers = new Headers(input instanceof Request ? input.headers : undefined);
+      if (init?.headers) {
+        new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+      }
+      if (!headers.has('origin')) headers.set('origin', daemonOrigin);
+      if (cookies.size > 0 && !headers.has('cookie')) {
+        headers.set('cookie', Array.from(cookies.entries()).map(([k, v]) => `${k}=${v}`).join('; '));
+      }
+      if (input instanceof Request) {
+        nextInput = new Request(input, { ...init, headers });
+        nextInit = undefined;
+      } else {
+        nextInit = { ...init, headers };
+      }
+    }
+    const response = await originalFetch(nextInput, nextInit);
+    if (sameOrigin && typeof response.headers.getSetCookie === 'function') {
+      for (const line of response.headers.getSetCookie()) {
+        const pair = line.split(';')[0]?.trim();
+        if (!pair) continue;
+        const eq = pair.indexOf('=');
+        if (eq <= 0) continue;
+        const name = pair.slice(0, eq).trim();
+        const value = pair.slice(eq + 1).trim();
+        if (value.length === 0 || /;\s*max-age=0\b/i.test(line)) {
+          cookies.delete(name);
+        } else {
+          cookies.set(name, value);
+        }
+      }
+    }
+    return response;
+  };
+  globalThis.fetch = Object.assign(wrappedFetch, originalFetch);
+  return () => { globalThis.fetch = originalFetch; };
+}
+
 const TOKEN = 'live-smoke-bearer-token';
 const SESSION_TITLE = `live-smoke-${Date.now()}`;
 
@@ -153,45 +214,51 @@ async function main(): Promise<void> {
     log('booting a real daemon (isolated home, ephemeral loopback port)…');
     daemon = await bootDaemon({ homeDirectory: home, workingDir: work, port: 0, token: TOKEN });
     log(`daemon up at ${daemon.url}`);
+    const restoreFetch = installDaemonCookieJar(daemon.url);
 
     // Point the webui's engine client at the real daemon, THEN import it (it reads the base URL
     // at module evaluation). A loopback http origin is a secure context, so the engine transport
     // guard does not fire.
     process.env.VITE_GOODVIBES_BASE_URL = daemon.url;
     const { client: engine } = await import('../src/lib/goodvibes');
+    const { setExplicitAuthToken } = await import('../src/lib/goodvibes/auth');
     const { SESSION_UPDATE_WIRE_EVENT } = await import('../src/lib/sessions-union');
-    await engine.auth.setToken(TOKEN);
+    try {
+      await setExplicitAuthToken(TOKEN);
 
-    // 1) A real authenticated request/response round-trip through the webui client.
-    log('control.status round-trip…');
-    const status = await engine.operator.control.status();
-    assert.ok(status && typeof status === 'object', 'control.status returned a snapshot object');
+      // 1) A real authenticated request/response round-trip through the webui client.
+      log('control.status round-trip…');
+      const status = await engine.operator.control.status();
+      assert.ok(status && typeof status === 'object', 'control.status returned a snapshot object');
 
-    // 2) A real mutating round-trip: create a session, then read it back from the list.
-    log('creating a session…');
-    const created = await engine.operator.invoke('sessions.create', { title: SESSION_TITLE });
-    const createdId = createdSessionId(created);
+      // 2) A real mutating round-trip: create a session, then read it back from the list.
+      log('creating a session…');
+      const created = await engine.operator.invoke('sessions.create', { title: SESSION_TITLE });
+      const createdId = createdSessionId(created);
 
-    log('listing sessions and asserting the new one is present…');
-    const listed = await engine.operator.invoke('sessions.list', {});
-    const found = listedSessionIds(listed).includes(createdId);
-    assert.ok(found, `the created session (${createdId}) appears in the real daemon's session list`);
+      log('listing sessions and asserting the new one is present…');
+      const listed = await engine.operator.invoke('sessions.list', {});
+      const found = listedSessionIds(listed).includes(createdId);
+      assert.ok(found, `the created session (${createdId}) appears in the real daemon's session list`);
 
-    // 3) Real streamed state: open the live control-plane SSE against the daemon and assert
-    //    the stream genuinely opens (onReady from a real process, over Bun's streaming fetch).
-    //    Require the close response AND its matching session-update frame within the window.
-    log('opening the live event stream and driving a mutation…');
-    await requireSessionCloseReceipt({
-      sessionId: createdId,
-      eventName: SESSION_UPDATE_WIRE_EVENT,
-      close: () => engine.operator.invoke('sessions.close', { sessionId: createdId }),
-      open: (handlers) => engine.streams.open(
-        '/api/control-plane/events?domains=session',
-        handlers,
-        { reconnect: { enabled: false, baseDelayMs: 0, maxDelayMs: 0, backoffFactor: 1, maxAttempts: 0 } },
-      ),
-    });
-    log('close acknowledged and matching closed-session frame received over the live stream');
+      // 3) Real streamed state: open the live control-plane SSE against the daemon and assert
+      //    the stream genuinely opens (onReady from a real process, over Bun's streaming fetch).
+      //    Require the close response AND its matching session-update frame within the window.
+      log('opening the live event stream and driving a mutation…');
+      await requireSessionCloseReceipt({
+        sessionId: createdId,
+        eventName: SESSION_UPDATE_WIRE_EVENT,
+        close: () => engine.operator.invoke('sessions.close', { sessionId: createdId }),
+        open: (handlers) => engine.streams.open(
+          '/api/control-plane/events?domains=session',
+          handlers,
+          { reconnect: { enabled: false, baseDelayMs: 0, maxDelayMs: 0, backoffFactor: 1, maxAttempts: 0 } },
+        ),
+      });
+      log('close acknowledged and matching closed-session frame received over the live stream');
+    } finally {
+      restoreFetch();
+    }
 
     process.stdout.write('\nLive-daemon smoke: PASS\n');
   } finally {

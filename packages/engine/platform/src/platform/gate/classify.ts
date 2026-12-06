@@ -556,28 +556,41 @@ export interface OwnerOnlyCallFacts {
  * time: never remembered.
  */
 export function reachesProductPastGate(toolName: string, args: Record<string, unknown>,
-  definition: Pick<ToolDefinition, 'subjects' | 'sideEffects'> | undefined, directory: string | undefined, homes: readonly string[] | undefined,
+  definition: Pick<ToolDefinition, 'subjects' | 'sideEffects' | 'writesFiles'> | undefined, directory: string | undefined, homes: readonly string[] | undefined,
   probe?: ProductReachProbe): boolean {
   if (reachesPastTheGate(callCommands(toolName, args, definition), directory, homes ?? [], probe ?? {})) return true;
   return writesUnderProductHome(toolName, args, definition, directory, homes ?? [], probe ?? {});
 }
 
 /**
- * Whether a file-writing tool (`write`, `edit`, or one declaring `write_fs`) names a path under a GoodVibes home or one
- * of the installed product's own files (its programs, the hashes the installer recorded for them): as the path is
- * given and where it really is (links followed through the probe). The same reach a command has, for the tool that
- * writes without a command.
+ * Whether a file-writing tool (`write`, `edit`, one declaring `write_fs`, or one declaring `writesFiles`) names a path
+ * under a GoodVibes home or one of the installed product's own files (its programs, the hashes the installer recorded
+ * for them): as the path is given and where it really is (links followed through the probe). The same reach a command
+ * has, for the tool that writes without a command.
  */
-function writesUnderProductHome(toolName: string, args: Record<string, unknown>, definition: Pick<ToolDefinition, 'sideEffects'> | undefined,
+function writesUnderProductHome(toolName: string, args: Record<string, unknown>, definition: Pick<ToolDefinition, 'sideEffects' | 'writesFiles'> | undefined,
   directory: string | undefined, homes: readonly string[], probe: ProductReachProbe): boolean {
-  const writes = toolName === 'write' || toolName === 'edit' || definition?.sideEffects?.includes('write_fs') === true;
-  if (!writes || homes.length === 0) return false;
+  const writes = toolName === 'write' || toolName === 'edit' || toolName === 'exec' || definition?.sideEffects?.includes('write_fs') === true;
+  const declared = declaredWrittenFiles(args, definition);
+  if (declared === undefined) return homes.length > 0;
+  if ((!writes && declared.length === 0) || homes.length === 0) return false;
   const within = (path: string, home: string): boolean => {
     const rel = relative(home, path);
     return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
   };
-  return extractPathArgs(args).some((raw) => {
-    const given = raw.startsWith('~/') && probe.home ? resolve(probe.home, raw.slice(2)) : resolve(directory ?? '/', raw);
+  return [...(writes ? extractPathArgs(args) : []), ...declared].some((raw) => {
+    let given: string;
+    if (raw === '~') {
+      if (!probe.home) return true;
+      given = resolve(probe.home);
+    } else if (raw.startsWith('~/')) {
+      if (!probe.home) return true;
+      given = resolve(probe.home, raw.slice(2));
+    } else if (raw.startsWith('~')) {
+      return true;
+    } else {
+      given = resolve(directory ?? '/', raw);
+    }
     const real = probe.realPath ? probe.realPath(given) : given;
     return homes.some((home) => within(given, resolve(home)) || within(real, resolve(home)));
   });
@@ -589,25 +602,46 @@ function writesUnderProductHome(toolName: string, args: Record<string, unknown>,
  * runs without this gate seeing what it runs then (product-commands.ts `writesRunByItself`).
  */
 export function installsRunByItself(toolName: string, args: Record<string, unknown>,
-  definition: Pick<ToolDefinition, 'sideEffects' | 'writesFiles'> | undefined, directory: string | undefined, searchPath: readonly string[] = []): boolean {
-  const writes = toolName === 'write' || toolName === 'edit' || definition?.sideEffects?.includes('write_fs') === true;
+  definition: Pick<ToolDefinition, 'sideEffects' | 'writesFiles'> | undefined, directory: string | undefined,
+  searchPath: readonly string[] = [], probe?: ProductReachProbe | undefined): boolean {
+  const writes = toolName === 'write' || toolName === 'edit' || toolName === 'exec' || definition?.sideEffects?.includes('write_fs') === true;
   const declared = declaredWrittenFiles(args, definition);
+  if (declared === undefined) return true;
   if (!writes && declared.length === 0) return false;
-  return writesRunByItself([...(writes ? extractPathArgs(args) : []), ...declared], directory, searchPath);
+  return writesRunByItself([...(writes ? extractPathArgs(args) : []), ...declared], directory, searchPath, probe);
 }
 
 /**
  * The files a call writes as its definition declares them (`writesFiles`: a capability's path input that it writes),
- * read at the declared paths for the value the call names; none when it declares none for that value.
+ * read at the declared paths for the value the call names; none when it declares none for that value, or `undefined`
+ * when the dispatch field or a declared path holds a non-string value that cannot be read (callers fail closed).
  */
-function declaredWrittenFiles(args: Record<string, unknown>, definition: Pick<ToolDefinition, 'writesFiles'> | undefined): string[] {
+function declaredWrittenFiles(args: Record<string, unknown>, definition: Pick<ToolDefinition, 'writesFiles'> | undefined): string[] | undefined {
   const declared = definition?.writesFiles;
   if (!declared) return [];
   const named = argumentValues(args, declared.field);
-  if (named === undefined || named.length !== 1) return [];
-  const paths = declared.paths[named[0]!] ?? [];
+  if (named === undefined) return undefined;
+  if (named.length === 0) return [];
+  const paths: ToolArgumentPath[] = [];
+  for (const value of named) {
+    const normalized = value.trim().toLowerCase();
+    const key = Object.keys(declared.paths).find((candidate) => candidate.trim().toLowerCase() === normalized);
+    if (key !== undefined) paths.push(...declared.paths[key]!);
+  }
+  if (paths.length === 0) return [];
   // An input may name several files, one per line or separated by commas (capabilities/path-inputs.ts reads it so).
-  return paths.flatMap((path) => argumentValues(args, path) ?? []).flatMap((value) => value.split(/[\n,]/)).map((value) => value.trim()).filter(Boolean);
+  const out: string[] = [];
+  for (const path of paths) {
+    const values = argumentValues(args, path);
+    if (values === undefined) return undefined;
+    for (const value of values) {
+      for (const piece of value.split(/[\n,]/)) {
+        const trimmed = piece.trim();
+        if (trimmed.length > 0) out.push(trimmed);
+      }
+    }
+  }
+  return out;
 }
 
 /** The definition fields the owner-only list is recognised from. */
@@ -693,8 +727,11 @@ function namesOneOf(args: Record<string, unknown>, field: string, values: readon
 export function callCommands(toolName: string, args: Record<string, unknown>, definition?: Pick<ToolDefinition, 'subjects' | 'sideEffects'> | undefined): ShellCommandAt[] {
   const runs = toolName === 'exec' || definition?.sideEffects?.includes('exec') === true;
   const commands: ShellCommandAt[] = runs ? execShellCommandsAt(args) : [];
+  const callEnv = Object.prototype.hasOwnProperty.call(args, 'env') ? args['env'] : undefined;
   for (const text of declaredValues(args, definition?.subjects?.commands) ?? []) {
-    if (!commands.some((entry) => entry.text === text && entry.cwd === undefined)) commands.push({ text });
+    if (!commands.some((entry) => entry.text === text && entry.cwd === undefined && entry.env === callEnv)) {
+      commands.push(callEnv !== undefined ? { text, env: callEnv } : { text });
+    }
   }
   return commands;
 }
@@ -738,10 +775,15 @@ function asAct(label: string): string {
  */
 export function refusedByArguments(args: Record<string, unknown>, acts: NonNullable<OwnerOnlyDefinition['ownerActs']>): boolean {
   if (!acts.refusedWhen) return false;
-  for (const value of argumentValues(args, acts.field) ?? []) {
-    const rule = Object.hasOwn(acts.refusedWhen, value.trim()) ? acts.refusedWhen[value.trim()] : undefined;
+  const values = argumentValues(args, acts.field);
+  if (values === undefined) return Object.keys(acts.refusedWhen).length > 0;
+  for (const value of values) {
+    const normalized = value.trim().toLowerCase();
+    const key = Object.keys(acts.refusedWhen).find((candidate) => candidate.trim().toLowerCase() === normalized);
+    const rule = key !== undefined ? acts.refusedWhen[key] : undefined;
     if (!rule) continue;
-    const named = argumentValues(args, rule.path) ?? [];
+    const named = argumentValues(args, rule.path);
+    if (named === undefined) return true;
     if (named.some((arg) => rule.prefixes.some((prefix) => arg.trim() === prefix || arg.trim().startsWith(`${prefix}.`)))) return true;
   }
   return false;
@@ -773,8 +815,14 @@ export function ownerActOnce(args: Record<string, unknown>, definition: OwnerOnl
 export function ownerActWordsOf(args: Record<string, unknown>, definition: OwnerOnlyDefinition | undefined): string | undefined {
   const acts = definition?.ownerActs;
   if (!acts?.words) return undefined;
-  const value = acts.field.split('.').reduce<unknown>((node, key) => (node !== null && typeof node === 'object' ? (node as Record<string, unknown>)[key] : undefined), args);
-  const words = typeof value === 'string' ? acts.words[value] : undefined;
+  const value = acts.field.split('.').reduce<unknown>(
+    (node, key) => (node !== null && typeof node === 'object' && Object.hasOwn(node, key) ? (node as Record<string, unknown>)[key] : undefined),
+    args,
+  );
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  const key = Object.keys(acts.words).find((candidate) => candidate.trim().toLowerCase() === normalized);
+  const words = key !== undefined ? acts.words[key] : undefined;
   return words ? asAct(words) : undefined;
 }
 
@@ -807,7 +855,7 @@ export function ownerOnlyCause(toolName: string, args: Record<string, unknown>,
     return { kind: 'loosen-security', because: 'it runs one of GoodVibes\' own programs or touches GoodVibes\' own files, which can change your protections where this check cannot see' };
   }
   // A file written that runs by itself later (a git hook, `.envrc`, a package script, a shell start-up file, ...).
-  if (installsRunByItself(toolName, args, definition, directory, facts.searchPath)) {
+  if (installsRunByItself(toolName, args, definition, directory, facts.searchPath, facts.productProbe)) {
     return { kind: 'loosen-security', because: 'it writes a file whose commands run by themselves later, outside this check' };
   }
   const decisions = definition?.ownerDecisions;

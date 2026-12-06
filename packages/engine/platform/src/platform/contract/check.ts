@@ -476,16 +476,21 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
   const assignedFiles = new Set(input.contract.reviewInventory ? assignedReviewPaths(input.contract.reviewInventory, unit.files) : []);
   const inspectedFiles = new Set((evidence.sourceReads ?? []).filter(read => read.returnedLines > 0)
     .map(read => input.contract.projectRoot ? reviewProjectPath(input.contract.projectRoot, read.path) : read.path));
-  const baseCheck: UnitCheck = {
-    ...(chosen.result === 'pass' && unit.role === 'research' && input.contract.reviewInventory && evidence.orchestration
-      && typeof evidence.orchestration === 'object' && !Array.isArray(evidence.orchestration) && Array.isArray(evidence.orchestration['currentFiles'])
-      ? { reviewedFiles: evidence.orchestration['currentFiles'].flatMap(file => {
+  const computeReviewedFiles = (): UnitCheck['reviewedFiles'] => (
+    unit.role === 'research' && input.contract.reviewInventory && evidence.orchestration
+    && typeof evidence.orchestration === 'object' && !Array.isArray(evidence.orchestration) && Array.isArray(evidence.orchestration['currentFiles'])
+      ? evidence.orchestration['currentFiles'].flatMap(file => {
         if (!file || typeof file !== 'object' || Array.isArray(file) || file['operation'] !== 'read-current-file' || file['source'] !== 'native-host-filesystem'
           || file['success'] !== true || typeof file['path'] !== 'string'
           || !assignedFiles.has(file['path']) || !inspectedFiles.has(file['path'])) return [];
         const descriptor = reviewedFileFromObservation(file);
         return descriptor ? [descriptor] : [];
-      }) } : {}),
+      })
+      : undefined
+  );
+  const initialReviewedFiles = chosen.result === 'pass' ? computeReviewedFiles() : undefined;
+  const baseCheck: UnitCheck = {
+    ...(initialReviewedFiles === undefined ? {} : { reviewedFiles: initialReviewedFiles }),
     id: checkId,
     at: input.now,
     trigger: input.trigger,
@@ -544,50 +549,88 @@ async function runUnitCheckWithModel(input: UnitCheckInput): Promise<UnitCheckOu
       && qualityReadings.unsupported_claims.outcome !== 'act'
       && qualityFinding?.nonePicked === true
       && (input.native === undefined || qualityFinding.decisionId !== undefined);
-    const effectiveNudgeQuality = unlocalizedNonDecisiveUnsupported
-      ? chosen.nudgeQuality.filter(item => item !== 'unsupported_claims')
-      : chosen.nudgeQuality;
     const effectiveQualityProblems = unlocalizedNonDecisiveUnsupported
       ? qualityProblems.filter(item => item !== 'unsupported_claims')
       : qualityProblems;
-    const dropQualityKind = unlocalizedNonDecisiveUnsupported && effectiveNudgeQuality.length === 0;
-    const effectiveNudgeKinds = dropQualityKind
-      ? chosen.nudgeKinds.filter(kind => kind !== 'quality')
-      : chosen.nudgeKinds;
-    const effectiveProblems = dropQualityKind
-      ? kinds.filter(kind => kind !== 'quality')
+    const effectiveQualityUnshown = unlocalizedNonDecisiveUnsupported
+      ? qualityUnshown.filter(item => item !== 'unsupported_claims')
+      : qualityUnshown;
+    const effectiveProblems = unlocalizedNonDecisiveUnsupported
+      ? problemKinds({
+          unmet: goalVerdict === 'unmet' || [...verdicts].some(([id, verdict]) => verdict === 'unmet' && !regressed.has(id)),
+          unshown: goalVerdict === 'unshown' || effectiveQualityUnshown.length > 0 || [...verdicts.values()].includes('unshown') || unverified.length > 0,
+          regression: regressions.length > 0,
+          quality: effectiveQualityProblems.length > 0,
+          gate: failing.length > 0,
+          claims: claimsDidFail,
+        })
       : kinds;
-    if (unlocalizedNonDecisiveUnsupported && effectiveNudgeKinds.length === 0) {
+    const effectiveFindings: Findings = unlocalizedNonDecisiveUnsupported
+      ? { ...findings, qualityProblems: effectiveQualityProblems, qualityUnshown: effectiveQualityUnshown, kinds: effectiveProblems }
+      : findings;
+    const effectiveChosen = unlocalizedNonDecisiveUnsupported
+      ? chooseResult(input, effectiveFindings, qualityReadings)
+      : chosen;
+    const effectiveNudgeKinds = effectiveChosen.nudgeKinds;
+    const effectiveNudgeQuality = effectiveChosen.nudgeQuality;
+    if (unlocalizedNonDecisiveUnsupported && effectiveChosen.result === 'pass') {
       result = 'pass';
       stall = undefined;
-      check = { ...baseCheck, result: 'pass', problems: [], qualityProblems: [], decisionIds };
+      const promotedReviewedFiles = computeReviewedFiles();
+      const { evidenceDigest: _droppedDigest, ...baseWithoutDigest } = baseCheck;
+      check = {
+        ...baseWithoutDigest,
+        ...(promotedReviewedFiles === undefined ? {} : { reviewedFiles: promotedReviewedFiles }),
+        result: 'pass',
+        problems: [],
+        qualityProblems: [],
+        decisionIds,
+      };
     } else {
       if (unlocalizedNonDecisiveUnsupported) {
-        check = { ...check, problems: effectiveProblems, qualityProblems: effectiveQualityProblems };
+        const { evidenceDigest: existingDigest, ...baseWithoutDigest } = baseCheck;
+        const effectiveNeedsSavedHold = nativeBinding && effectiveChosen.result !== 'pass' && effectiveProblems.includes('unshown');
+        const updatedBase: UnitCheck = {
+          ...baseWithoutDigest,
+          problems: effectiveProblems,
+          qualityProblems: effectiveQualityProblems,
+          ...(effectiveNeedsSavedHold
+            ? { evidenceDigest: existingDigest ?? hashState(judgeState(unit, evidence)) }
+            : {}),
+        };
+        result = effectiveChosen.result;
+        stall = undefined;
+        if (result === 'nudge') {
+          stall = detectStall(unit, standingOf({ criteria: withReadings(unit, checkId, verdicts) }, updatedBase), regressions, settings) ?? undefined;
+          if (stall !== undefined) result = 'stall';
+        }
+        check = { ...updatedBase, result };
       }
-      const nudgeFindings: NudgeFindings = {
-        checkNumber: checkNumberOf(checkId),
-        kinds: effectiveNudgeKinds,
-        verdicts,
-        regressions,
-        goalVerdict,
-        qualityProblems: effectiveNudgeQuality,
-        qualityUnshown,
-        failedGates: failing,
-        ...(rationales.size === 0 ? {} : { rationales }),
-        ...(evidence.claims === undefined ? {} : { claims: { missingPaths: evidence.claims.missingPaths, noChanges: evidence.claims.missingPaths.length === 0 && claimsDidFail } }),
-      };
-      nudge = { text: buildNudge(unit, nudgeFindings), kinds: effectiveNudgeKinds, criterionIds: nudgedCriteria(findings, effectiveNudgeKinds) };
-      if (unverified.length) nudge = { ...nudge, text: nudge.text + '\n\nRequired checks still need current execution evidence:\n'
-        + unverified.map(gate => `- ${gate.gate}: ${unverifiedGateAdvice(gate)}`).join('\n') };
-      const host = evidence.orchestration;
-      const requirements = host && typeof host === 'object' && !Array.isArray(host) ? host['requirements'] : undefined;
-      const comparisons = requirements && typeof requirements === 'object' && !Array.isArray(requirements)
-        ? requirements['sourceJsonReferenceComparisons'] : undefined;
-      if (Array.isArray(comparisons) && comparisons.length) nudge = { ...nudge, text: nudge.text
-        + '\n\nActual native host arithmetic over complete byte-bound JSON references and retained returned observations (not semantic approval or worker script execution):\n'
-        + JSON.stringify(comparisons) };
-      for (const finding of [goalFinding, unlocalizedNonDecisiveUnsupported ? undefined : qualityFinding]) if (finding?.text !== undefined) nudge = { ...nudge, text: nudge.text + '\n\n' + finding.text };
+      if (effectiveNudgeKinds.length > 0) {
+        const nudgeFindings: NudgeFindings = {
+          checkNumber: checkNumberOf(checkId),
+          kinds: effectiveNudgeKinds,
+          verdicts,
+          regressions,
+          goalVerdict,
+          qualityProblems: effectiveNudgeQuality,
+          qualityUnshown: effectiveQualityUnshown,
+          failedGates: failing,
+          ...(rationales.size === 0 ? {} : { rationales }),
+          ...(evidence.claims === undefined ? {} : { claims: { missingPaths: evidence.claims.missingPaths, noChanges: evidence.claims.missingPaths.length === 0 && claimsDidFail } }),
+        };
+        nudge = { text: buildNudge(unit, nudgeFindings), kinds: effectiveNudgeKinds, criterionIds: nudgedCriteria(effectiveFindings, effectiveNudgeKinds) };
+        if (unverified.length) nudge = { ...nudge, text: nudge.text + '\n\nRequired checks still need current execution evidence:\n'
+          + unverified.map(gate => `- ${gate.gate}: ${unverifiedGateAdvice(gate)}`).join('\n') };
+        const host = evidence.orchestration;
+        const requirements = host && typeof host === 'object' && !Array.isArray(host) ? host['requirements'] : undefined;
+        const comparisons = requirements && typeof requirements === 'object' && !Array.isArray(requirements)
+          ? requirements['sourceJsonReferenceComparisons'] : undefined;
+        if (Array.isArray(comparisons) && comparisons.length) nudge = { ...nudge, text: nudge.text
+          + '\n\nActual native host arithmetic over complete byte-bound JSON references and retained returned observations (not semantic approval or worker script execution):\n'
+          + JSON.stringify(comparisons) };
+        for (const finding of [goalFinding, unlocalizedNonDecisiveUnsupported ? undefined : qualityFinding]) if (finding?.text !== undefined) nudge = { ...nudge, text: nudge.text + '\n\n' + finding.text };
+      }
     }
   }
 

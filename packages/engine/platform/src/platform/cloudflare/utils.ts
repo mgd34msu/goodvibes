@@ -1,5 +1,6 @@
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
+import { isLoopbackHost } from '../utils/reachable-base-url.js';
 import { COMPONENT_ORDER, DEFAULT_COMPONENTS } from './constants.js';
 import type {
   CloudflareAccountLike,
@@ -330,8 +331,22 @@ export function clean(value: string | undefined): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+function stripTrailingChar(value: string, charCode: number): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === charCode) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function trimEdgeChar(value: string, charCode: number): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) === charCode) start += 1;
+  while (end > start && value.charCodeAt(end - 1) === charCode) end -= 1;
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
 export function stripTrailingSlash(value: string): string {
-  return value.replace(/\/+$/, '');
+  return stripTrailingChar(value, 47 /* '/' */);
 }
 
 export function hostnameFromUrl(value: string): string {
@@ -345,11 +360,28 @@ export function hostnameFromUrl(value: string): string {
 }
 
 export function normalizeHostname(value: string | undefined): string {
-  const trimmed = clean(value).replace(/\.+$/, '');
+  const trimmed = stripTrailingChar(clean(value), 46 /* '.' */);
   if (!trimmed) return '';
-  if (/^https?:\/\//i.test(trimmed)) return hostnameFromUrl(trimmed).toLowerCase();
+  if (/^https?:\/\//i.test(trimmed)) {
+    const parsedHost = stripTrailingChar(hostnameFromUrl(trimmed).toLowerCase(), 46 /* '.' */);
+    return parsedHost.startsWith('[') && parsedHost.endsWith(']')
+      ? parsedHost.slice(1, -1)
+      : parsedHost;
+  }
   const withoutPath = trimmed.split('/')[0] ?? '';
-  return withoutPath.split(':')[0]?.toLowerCase() ?? '';
+  if (withoutPath.startsWith('[')) {
+    const closing = withoutPath.indexOf(']');
+    if (closing > 1) {
+      return withoutPath.slice(1, closing).toLowerCase();
+    }
+  }
+  const firstColon = withoutPath.indexOf(':');
+  const lastColon = withoutPath.lastIndexOf(':');
+  if (firstColon !== -1 && firstColon !== lastColon) {
+    return withoutPath.toLowerCase();
+  }
+  const host = firstColon === -1 ? withoutPath : withoutPath.slice(0, firstColon);
+  return stripTrailingChar(host.toLowerCase(), 46 /* '.' */);
 }
 
 export function hostnameBelongsToZone(hostname: string, zoneName: string): boolean {
@@ -361,6 +393,9 @@ export function hostnameBelongsToZone(hostname: string, zoneName: string): boole
 export function isPlaceholderHostname(hostname: string): boolean {
   const normalized = normalizeHostname(hostname);
   return normalized === 'example.com' ||
+    normalized === 'example.net' ||
+    normalized === 'example.org' ||
+    normalized === 'example.test' ||
     normalized.endsWith('.example.com') ||
     normalized.endsWith('.example.net') ||
     normalized.endsWith('.example.org') ||
@@ -369,14 +404,11 @@ export function isPlaceholderHostname(hostname: string): boolean {
 
 export function isLocalHostname(hostname: string): boolean {
   const normalized = normalizeHostname(hostname);
-  return normalized === 'localhost' ||
-    normalized === '127.0.0.1' ||
-    normalized === '::1' ||
-    normalized.endsWith('.localhost');
+  return isLoopbackHost(normalized);
 }
 
 export function deriveZoneHostname(label: string, zoneName: string): string {
-  const normalizedLabel = clean(label).toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'goodvibes';
+  const normalizedLabel = trimEdgeChar(clean(label).toLowerCase().replace(/[^a-z0-9-]+/g, '-'), 45 /* '-' */) || 'goodvibes';
   return `${normalizedLabel}.${normalizeHostname(zoneName)}`;
 }
 
@@ -390,9 +422,48 @@ export function requireKvNamespaceId(namespace: CloudflareKvNamespaceLike): stri
   throw new CloudflareControlPlaneError('Cloudflare KV namespace did not include an id.', 'CLOUDFLARE_KV_NAMESPACE_ID_MISSING', 502);
 }
 
+const MAX_CLOUDFLARE_RESPONSE_TEXT_BYTES = 64 * 1024;
+
 export async function safeResponseText(response: Response): Promise<string> {
   try {
-    return await response.text();
+    const reader = response.body?.getReader();
+    if (!reader) {
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      return new TextDecoder().decode(bytes.byteLength > MAX_CLOUDFLARE_RESPONSE_TEXT_BYTES ? bytes.subarray(0, MAX_CLOUDFLARE_RESPONSE_TEXT_BYTES) : bytes);
+    }
+    const decoder = new TextDecoder();
+    let totalBytes = 0;
+    let text = '';
+    let completed = false;
+    let cancelled = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          completed = true;
+          break;
+        }
+        if (!value || value.byteLength === 0) continue;
+        if (totalBytes + value.byteLength > MAX_CLOUDFLARE_RESPONSE_TEXT_BYTES) {
+          const remaining = MAX_CLOUDFLARE_RESPONSE_TEXT_BYTES - totalBytes;
+          if (remaining > 0) {
+            text += decoder.decode(value.subarray(0, remaining), { stream: true });
+          }
+          cancelled = true;
+          await reader.cancel().catch(() => undefined);
+          break;
+        }
+        totalBytes += value.byteLength;
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+      return text;
+    } finally {
+      if (!completed && !cancelled) {
+        await reader.cancel().catch(() => undefined);
+      }
+      reader.releaseLock();
+    }
   } catch (err) {
     logger.warn('safeResponseText: failed to read response text', { error: summarizeError(err) });
     return response.statusText;

@@ -29,10 +29,20 @@ import {
   inferArtifactKind,
   sanitizeArtifactFilename,
 } from './types.js';
-import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { isIP } from 'node:net';
 import { withTurnMaker } from './turn-maker.js';
 import { keepReachable } from '@goodvibes/engine/daemon-api';
-import { checkDestination, DestinationRefusedError, pinnedFetch, type CheckedDestination } from '../runtime/network/destination.js';
+import {
+  checkDestination,
+  classifyResolvedAddress,
+  DestinationRefusedError,
+  isCloudMetadataAddress,
+  pinnedFetch,
+  systemResolver,
+  type CheckedDestination,
+  type ResolvedAddress,
+  type ResolvedAddressRange,
+} from '../runtime/network/destination.js';
 
 /** Caller-owned publication fence; never populated from artifact metadata. */
 export interface ArtifactWriteOwnership {
@@ -69,7 +79,46 @@ function isExpired(record: ArtifactRecord, now: number): boolean {
 const DEFAULT_ARTIFACT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_MAX_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 const REMOTE_FETCH_MODES = new Set<ArtifactFetchMode>(['public-only', 'allow-private-hosts']);
+const REMOTE_ARTIFACT_FETCH_TIMEOUT_MS = 30_000;
+const PRIVATE_ARTIFACT_ALLOWED_RANGES: ReadonlySet<ResolvedAddressRange> = new Set(['loopback', 'private', 'unique-local', 'shared']);
 const STORAGE_ARTIFACT_MAX_BYTES_KEY = 'storage.artifacts.maxBytes' as ConfigKey;
+
+function trimC0AndSpace(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && value.charCodeAt(start) <= 0x20) start += 1;
+  while (end > start && value.charCodeAt(end - 1) <= 0x20) end -= 1;
+  return start === 0 && end === value.length ? value : value.slice(start, end);
+}
+
+function stripTrailingDots(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 46 /* '.' */) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
+/**
+ * Reject encoded IPv4 spellings (hex, octal, decimal integer, short form) before
+ * `new URL()` silently normalizes them to dotted IPv4.
+ */
+function assertNoEncodedIpHost(rawUrl: string, parsed: URL): void {
+  const sanitized = trimC0AndSpace(rawUrl).replace(/[\t\r\n]/g, '');
+  const match = /^https?:[\/\\]*([^/?#\\]+)/i.exec(sanitized);
+  if (!match?.[1]) return;
+  const authority = match[1];
+  const atIndex = authority.lastIndexOf('@');
+  const hostPort = atIndex >= 0 ? authority.slice(atIndex + 1) : authority;
+  if (hostPort.startsWith('[')) return;
+  const colonIndex = hostPort.indexOf(':');
+  const rawHost = stripTrailingDots((colonIndex >= 0 ? hostPort.slice(0, colonIndex) : hostPort).trim().toLowerCase());
+  const parsedHost = stripTrailingDots(parsed.hostname.toLowerCase().replace(/^\[|\]$/g, ''));
+  if (rawHost && isIP(parsedHost) === 4 && rawHost !== parsedHost) {
+    throw Object.assign(
+      new Error(`Artifact URI blocked by SSRF policy: host "${rawHost}" uses encoded IP representation`),
+      { status: 400 },
+    );
+  }
+}
 
 function resolveArtifactRootDir(config: ArtifactStoreConfig): string {
   const controlPlaneDir = typeof config.configManager?.getControlPlaneConfigDir === 'function'
@@ -1048,36 +1097,88 @@ export class ArtifactStore {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw Object.assign(new Error(`Unsupported artifact URI scheme: ${parsed.protocol}`), { status: 400 });
     }
+    assertNoEncodedIpHost(uri, parsed);
 
-    let current = parsed.toString();
+    let currentUrl = parsed;
+    let sawPublicHop = false;
     for (let redirectCount = 0; redirectCount < 5; redirectCount += 1) {
+      if (currentUrl.protocol !== 'http:' && currentUrl.protocol !== 'https:') {
+        throw Object.assign(new Error(`Unsupported artifact URI scheme: ${currentUrl.protocol}`), { status: 400 });
+      }
+      if (currentUrl.username || currentUrl.password) {
+        throw Object.assign(
+          new Error('Artifact URI blocked by SSRF policy: URL must not include credentials'),
+          { status: 400, code: 'DESTINATION_REFUSED' },
+        );
+      }
+      const current = currentUrl.toString();
+      const effectiveMode: ArtifactFetchMode = fetchMode === 'allow-private-hosts' && !sawPublicHop
+        ? 'allow-private-hosts'
+        : 'public-only';
       if (allowPrivateHosts && !this.allowsPrivateHostFetches()) {
         throw Object.assign(new Error('Private-host remote artifact fetches are disabled by config.'), { status: 400 });
       }
-      this.assertRemoteHostAllowed(current, fetchMode);
-      const init: RequestInit = { method: 'GET', redirect: 'manual', ...(signal ? { signal } : {}) };
-      // Public-only: the host is resolved and every answer checked, and the
-      // request goes to an address that passed, so a public name that resolves
-      // to loopback or a private network is refused rather than fetched.
-      const response = fetchMode === 'public-only'
-        ? await pinnedFetch(current, init, (await this.checkPublicDestination(current, signal)).addresses)
-        : await instrumentedFetch(current, init);
+      this.assertRemoteHostAllowed(current, effectiveMode);
+      const timeoutSignal = AbortSignal.timeout(REMOTE_ARTIFACT_FETCH_TIMEOUT_MS);
+      const hopSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+      const init: RequestInit = { method: 'GET', redirect: 'manual', signal: hopSignal };
+      // Public-only (and any redirect after a public origin): every DNS answer
+      // must be public. In allow-private-hosts mode, DNS answers are still
+      // resolved, pinned, and refused for cloud metadata, link-local,
+      // unspecified, multicast, or reserved ranges.
+      let addresses: readonly ResolvedAddress[];
+      if (effectiveMode === 'public-only') {
+        addresses = (await this.checkPublicDestination(current, hopSignal)).addresses;
+        sawPublicHop = true;
+      } else {
+        const resolved = await this.checkPrivateAllowedDestination(currentUrl, hopSignal);
+        addresses = resolved.addresses;
+        if (resolved.isPublic) sawPublicHop = true;
+      }
+      const response = await pinnedFetch(current, init, addresses);
       if ([301, 302, 303, 307, 308].includes(response.status)) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => undefined);
         const location = response.headers.get('location');
         if (!location) throw new Error(`Artifact URI redirect missing location header: ${current}`);
-        current = new URL(location, current).toString();
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch {
+          throw Object.assign(new Error(`Artifact URI redirect pointed to an invalid URL: ${current}`), { status: 400 });
+        }
+        if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+          throw Object.assign(new Error(`Unsupported artifact URI redirect scheme: ${nextUrl.protocol}`), { status: 400 });
+        }
+        const sanitizedLocation = trimC0AndSpace(location).replace(/[\t\r\n]/g, '');
+        const schemeMatch = /^(https?):([\/\\]*)/i.exec(sanitizedLocation);
+        if (schemeMatch) {
+          const targetScheme = `${schemeMatch[1]!.toLowerCase()}:`;
+          const slashes = schemeMatch[2]!;
+          if (slashes.length >= 2 || targetScheme !== currentUrl.protocol) {
+            assertNoEncodedIpHost(sanitizedLocation, nextUrl);
+          }
+        } else if (/^[\/\\]{2}/.test(sanitizedLocation)) {
+          assertNoEncodedIpHost(`${currentUrl.protocol}//${sanitizedLocation.replace(/^[\/\\]+/, '')}`, nextUrl);
+        }
+        currentUrl = nextUrl;
         continue;
       }
       if (!response.ok) {
-        await response.body?.cancel();
+        await response.body?.cancel().catch(() => undefined);
         throw new Error(`Artifact URI fetch failed (${response.status}) for ${current}`);
       }
-      const contentLength = Number(response.headers.get('content-length') ?? NaN);
       const maxBytes = this.getMaxBytes();
-      if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-        await response.body?.cancel();
-        throw new Error(`Remote artifact exceeds the ${maxBytes}-byte limit.`);
+      let contentLength: number | undefined;
+      if (!response.headers.has('transfer-encoding')) {
+        const rawLength = response.headers.get('content-length')?.trim();
+        if (rawLength && /^\d+$/.test(rawLength)) {
+          const parsedLength = Number(rawLength);
+          if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+            await response.body?.cancel().catch(() => undefined);
+            throw new Error(`Remote artifact exceeds the ${maxBytes}-byte limit.`);
+          }
+          contentLength = parsedLength;
+        }
       }
       const filename = sanitizeArtifactFilename(
         filenameOverride
@@ -1087,6 +1188,9 @@ export class ArtifactStore {
       );
       if (!response.body) {
         const arrayBuffer = await response.arrayBuffer();
+        if (arrayBuffer.byteLength > maxBytes) {
+          throw new Error(`Remote artifact exceeds the ${maxBytes}-byte limit.`);
+        }
         return {
           buffer: Buffer.from(arrayBuffer),
           mimeType: normalizeMimeType(mimeTypeOverride ?? response.headers.get('content-type') ?? undefined, filename),
@@ -1096,7 +1200,7 @@ export class ArtifactStore {
       }
       return {
         stream: response.body,
-        ...(Number.isFinite(contentLength) ? { sizeBytes: contentLength } : {}),
+        ...(contentLength !== undefined ? { sizeBytes: contentLength } : {}),
         mimeType: normalizeMimeType(mimeTypeOverride ?? response.headers.get('content-type') ?? undefined, filename),
         filename,
         sourceUri: current,
@@ -1129,6 +1233,55 @@ export class ArtifactStore {
     }
   }
 
+  /** Resolve an allow-private-hosts hop, refusing cloud metadata, link-local, unspecified, multicast, and reserved addresses. */
+  private async checkPrivateAllowedDestination(
+    parsed: URL,
+    signal: AbortSignal | undefined,
+  ): Promise<{ readonly addresses: readonly ResolvedAddress[]; readonly isPublic: boolean }> {
+    if (parsed.username || parsed.password) {
+      throw Object.assign(
+        new Error('Artifact URI blocked by SSRF policy: URL must not include credentials'),
+        { status: 400, code: 'DESTINATION_REFUSED' },
+      );
+    }
+    const host = parsed.hostname.replace(/^\[|\]$/g, '');
+    signal?.throwIfAborted();
+    let answers: readonly ResolvedAddress[];
+    const ipFamily = isIP(host);
+    if (ipFamily !== 0) {
+      answers = [{ address: host, family: ipFamily }];
+    } else {
+      try {
+        answers = await systemResolver(host);
+      } catch (error) {
+        throw Object.assign(
+          new Error(`Artifact URI host "${host}" did not resolve (${error instanceof Error ? error.message : String(error)})`),
+          { status: 400, code: 'DESTINATION_REFUSED' },
+        );
+      }
+    }
+    if (answers.length === 0) {
+      throw Object.assign(
+        new Error(`Artifact URI host "${host}" resolved to no address`),
+        { status: 400, code: 'DESTINATION_REFUSED' },
+      );
+    }
+    let allPublic = true;
+    for (const answer of answers) {
+      const range = classifyResolvedAddress(answer.address);
+      if (range === null) continue;
+      allPublic = false;
+      if (isCloudMetadataAddress(answer.address) || !PRIVATE_ARTIFACT_ALLOWED_RANGES.has(range)) {
+        const effectiveRange = isCloudMetadataAddress(answer.address) ? 'metadata' : range;
+        throw Object.assign(
+          new Error(`Artifact URI blocked by SSRF policy: host "${host}" resolves to ${answer.address}, a ${effectiveRange} address`),
+          { status: 400, code: 'DESTINATION_REFUSED' },
+        );
+      }
+    }
+    return { addresses: answers, isPublic: allPublic };
+  }
+
   private assertRemoteHostAllowed(uri: string, fetchMode: ArtifactFetchMode): void {
     const hostname = extractHostname(uri);
     if (!hostname) {
@@ -1139,8 +1292,19 @@ export class ArtifactStore {
       blockedHosts: [...this.blockedHosts],
     });
     const allowPrivateHosts = fetchMode === 'allow-private-hosts';
-    if (result.tier === 'blocked' && (!allowPrivateHosts || !result.isSsrf)) {
-      throw Object.assign(new Error(`Artifact URI blocked by SSRF policy: ${result.reason}`), { status: 400 });
+    if (result.tier === 'blocked') {
+      if (!allowPrivateHosts || !result.isSsrf) {
+        throw Object.assign(new Error(`Artifact URI blocked by SSRF policy: ${result.reason}`), { status: 400 });
+      }
+      const bare = stripTrailingDots(hostname.toLowerCase().replace(/^\[|\]$/g, ''));
+      if (isIP(bare) === 0) {
+        // Encoded IP bypasses or other non-literal SSRF blocks are never allowed.
+        throw Object.assign(new Error(`Artifact URI blocked by SSRF policy: ${result.reason}`), { status: 400 });
+      }
+      const range = classifyResolvedAddress(bare);
+      if (isCloudMetadataAddress(bare) || (range !== null && !PRIVATE_ARTIFACT_ALLOWED_RANGES.has(range))) {
+        throw Object.assign(new Error(`Artifact URI blocked by SSRF policy: ${result.reason}`), { status: 400 });
+      }
     }
     // A loopback host is not a public host: 'public-only' refuses it, and
     // only 'allow-private-hosts' lets the store reach this machine.

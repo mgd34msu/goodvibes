@@ -47,7 +47,7 @@ export async function describeHtmlReadabilityAvailability(): Promise<HtmlReadabi
 
 function normalizeText(value: string | undefined | null): string {
   return (value ?? '').replace(/\u0000/g, ' ').replace(/\r\n?/g, '\n')
-    .replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/[ \t]{2,}/g, ' ').trim();
+    .replace(/[ \t]{2,}/g, ' ').replace(/[ \t]$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
 }
 
 function uniqueText(values: Iterable<string>, limit: number): string[] {

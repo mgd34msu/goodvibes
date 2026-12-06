@@ -119,7 +119,8 @@ export function installOccasionsNudging(deps: OccasionsBootDeps): OccasionsNudge
   let timer: ReturnType<typeof setTimeout> | undefined;
   const intervalMs = (): number => {
     const minutes = Number(deps.configManager.get('occasions.sweepIntervalMinutes'));
-    return (Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_IDLE_PULL_MINUTES) * 60_000;
+    const computed = (Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_IDLE_PULL_MINUTES) * 60_000;
+    return Math.min(2_147_483_647, Math.max(1, Math.round(computed)));
   };
   const arm = (): void => {
     if (stopped) return;

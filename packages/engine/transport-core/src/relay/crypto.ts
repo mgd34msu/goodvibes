@@ -83,7 +83,9 @@ export function toBase64Url(bytes: Uint8Array<ArrayBuffer>): string {
 
 /** Decode unpadded (or padded) base64url to bytes. Throws on invalid input. */
 export function fromBase64Url(text: string): Uint8Array<ArrayBuffer> {
-  const clean = text.replace(/=+$/, '');
+  let cleanEnd = text.length;
+  while (cleanEnd > 0 && text.charCodeAt(cleanEnd - 1) === 61 /* '=' */) cleanEnd -= 1;
+  const clean = cleanEnd === text.length ? text : text.slice(0, cleanEnd);
   const len = clean.length;
   const fullGroups = Math.floor(len / 4);
   const remainder = len - fullGroups * 4;

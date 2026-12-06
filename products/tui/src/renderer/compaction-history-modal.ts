@@ -4,7 +4,7 @@
  * Renders past compaction events sourced from the platform's compaction event
  * log (`getCompactionEvents()`) together with pre-compaction snapshot ids from
  * `listCompactionSnapshots()` so users can inspect what compaction removed and
- * roll back via `/session compaction-restore <#|latest|snapshot-id>`.
+ * roll back from the command palette or Sessions place.
  */
 
 import { getCompactionEvents, listCompactionSnapshots } from '@goodvibes/engine/platform/platform/core';
@@ -50,9 +50,9 @@ function fmtN(n: number): string {
 
 /**
  * Build a plain-text compaction history summary suitable for ctx.print().
- * Useful as the output of /session compactions when not in overlay mode.
  */
-export function buildCompactionHistoryText(sessionId?: string): string {
+export function buildCompactionHistoryText(sessionId?: string, paletteKey?: string): string {
+  const key = paletteKey?.trim() || 'Ctrl+P';
   const allEvents = getCompactionEvents();
   const events = sessionId ? allEvents.filter((ev) => !ev.sessionId || ev.sessionId === sessionId) : allEvents;
   const snapshots = listCompactionSnapshots(sessionId);
@@ -81,7 +81,7 @@ export function buildCompactionHistoryText(sessionId?: string): string {
       };
       lines.push('  ' + formatCompactionEvent(ev, ordered.length - i, null));
     }
-    lines.push('  Restore with: /session compaction-restore <#|latest|snapshot-id>');
+    lines.push(`  Restore from the command palette (${key} → Restore conversation before a compaction) or This conversation → Controls.`);
     return lines.join('\n');
   }
 
@@ -96,7 +96,7 @@ export function buildCompactionHistoryText(sessionId?: string): string {
     lines.push('  ' + formatCompactionEvent(ev, ordered.length - i, getCompactionQualityScore(ev.timestamp)));
   }
   if (hasSnapshot || snapshots.length > 0) {
-    lines.push('  Restore with: /session compaction-restore <#|latest|snapshot-id>');
+    lines.push(`  Restore from the command palette (${key} → Restore conversation before a compaction) or This conversation → Controls.`);
   }
   return lines.join('\n');
 }

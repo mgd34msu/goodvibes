@@ -36,20 +36,24 @@ export function isFocusable(value: unknown): value is Focusable {
   return typeof value === 'object' && value !== null && 'focused' in value && typeof (value as { focused: unknown }).focused === 'boolean';
 }
 
+/** Unicode bidirectional override and isolate controls that can spoof displayed terminal text. */
+const BIDI_CONTROL_RE = /[\u202a-\u202e\u2066-\u2069]/g;
+
 /**
  * Strip all terminal escape sequences (OSC including OSC 8, CSI including SGR,
- * DCS/APC/PM/SOS, 2-byte/nF ESC, C0/DEL, and bare C1 bytes) to a fixed point
- * via the unified VT500 sanitizer in `@goodvibes/engine/contracts`.
+ * DCS/APC/PM/SOS, 2-byte/nF ESC, C0/DEL, bare C1 bytes, and Unicode bidi controls)
+ * to a fixed point via the unified VT500 sanitizer in `@goodvibes/engine/contracts`.
  */
 export function sanitizeTerminalPlainText(input: string): string {
-  return stripAllAnsi(stripCursorMarker(input));
+  return stripAllAnsi(stripCursorMarker(input)).replace(BIDI_CONTROL_RE, '');
 }
 
 /**
  * Strip blocked terminal program-status / hijack sequences (OSC 0/1/2/9/52/777,
- * DCS/APC/PM/SOS, non-SGR CSI, SGR conceal 8, C0/DEL/C1 controls) to a fixed point
- * via the unified VT500 sanitizer in `@goodvibes/engine/contracts`, preserving safe
- * SGR color escapes, safe terminated OSC 8 hyperlinks, and optional {@link CURSOR_MARKER}.
+ * DCS/APC/PM/SOS, non-SGR CSI, SGR conceal 8, C0/DEL/C1 controls, and Unicode
+ * bidi controls) to a fixed point via the unified VT500 sanitizer in
+ * `@goodvibes/engine/contracts`, preserving safe SGR color escapes, safe
+ * terminated OSC 8 hyperlinks, and optional {@link CURSOR_MARKER}.
  */
 export function sanitizeTerminalOutput(input: string, options: { readonly preserveCursorMarker?: boolean | undefined } = {}): string {
   if (options.preserveCursorMarker === true && input.includes(CURSOR_MARKER)) {
@@ -65,18 +69,18 @@ export function sanitizeTerminalOutput(input: string, options: { readonly preser
       offsets.push(cursorPos);
     }
     const sanitized = sanitizeTerminalSegment(parts.join(''), { allowSgr: true, allowOsc8: true, offsets });
-    if (sanitized.offsets.length === 0) return sanitized.text;
-    // Assemble rebuilt string in one O(|text| + |offsets|) forward pass.
+    if (sanitized.offsets.length === 0) return sanitized.text.replace(BIDI_CONTROL_RE, '');
+    // Assemble rebuilt string in one O(|text| + |offsets|) forward pass, stripping bidi per slice so marker positions stay exact.
     const chunks: string[] = [];
     let prev = 0;
     for (const pos of sanitized.offsets) {
-      chunks.push(sanitized.text.slice(prev, pos), CURSOR_MARKER);
+      chunks.push(sanitized.text.slice(prev, pos).replace(BIDI_CONTROL_RE, ''), CURSOR_MARKER);
       prev = pos;
     }
-    chunks.push(sanitized.text.slice(prev));
+    chunks.push(sanitized.text.slice(prev).replace(BIDI_CONTROL_RE, ''));
     return chunks.join('');
   }
-  return sanitizeTerminalSegment(input, { allowSgr: true, allowOsc8: true }).text;
+  return sanitizeTerminalSegment(input, { allowSgr: true, allowOsc8: true }).text.replace(BIDI_CONTROL_RE, '');
 }
 
 /** Remove all {@link CURSOR_MARKER} occurrences from a rendered line. */

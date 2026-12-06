@@ -87,7 +87,6 @@ export const METRIC_LABEL_ALLOWLIST = new Set<string>([
 export const DEFAULT_ERROR_LIMIT = 250;
 export const DEFAULT_SPAN_LIMIT = 250;
 
-const NANOSECONDS_PER_MILLISECOND = 1_000_000;
 const AGGREGATION_TEMPORALITY_CUMULATIVE = 2;
 const EMPTY_TRACE_DOCUMENT = { resourceSpans: [] };
 const EMPTY_LOG_DOCUMENT = { resourceLogs: [] };
@@ -448,7 +447,7 @@ export function buildOtlpLogDocumentFromRecords(records: readonly TelemetryRecor
           {
             scope: { name: `${SERVICE_NAME}/telemetry` },
             logRecords: records.map((record) => ({
-              timeUnixNano: String(record.timestamp * NANOSECONDS_PER_MILLISECOND),
+              timeUnixNano: msToUnixNanoString(record.timestamp),
               severityNumber: toOtlpSeverityNumber(record.severity),
               severityText: record.severity.toUpperCase(),
               body: { stringValue: record.message },
@@ -486,8 +485,11 @@ export function buildOtlpMetricDocumentFromState(
   ingestedMetrics: readonly Record<string, unknown>[] = [],
 ): Record<string, unknown> {
   const now = Date.now();
-  const nowUnixNano = String(now * NANOSECONDS_PER_MILLISECOND);
-  const startUnixNano = String(Math.max(0, state.session.startedAt ?? now) * NANOSECONDS_PER_MILLISECOND);
+  const nowUnixNano = msToUnixNanoString(now);
+  const startedAt = typeof state.session.startedAt === 'number' && Number.isFinite(state.session.startedAt)
+    ? state.session.startedAt
+    : now;
+  const startUnixNano = msToUnixNanoString(startedAt);
   const metrics = [
     {
       name: 'goodvibes.telemetry.events.total',

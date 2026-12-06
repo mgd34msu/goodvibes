@@ -226,6 +226,7 @@ export class LMStudioProvider implements LLMProvider {
     try {
       response = await this.nativeFetch(this.nativeChatUrl, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           accept: 'text/event-stream',
           'content-type': 'application/json',

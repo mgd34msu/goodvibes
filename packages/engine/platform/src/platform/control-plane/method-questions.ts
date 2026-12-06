@@ -52,6 +52,7 @@ export const METHOD_QUESTIONS: Readonly<Record<string, string>> = {
   'fleet.interrupt': 'Interrupt an agent in the middle of a step?',
   'fleet.resume': 'Let a stopped agent carry on?',
   'fleet.steer': 'Send a message to a running agent?',
+  'fleet.clean': 'Stop orphaned or hung background jobs?',
   'acp.sessions.create': 'Start another coding agent (Claude Code, Codex, opencode) working on its own in a folder?',
   'judgment.battery.run': 'Run a set of browser checks with a model judging them?',
   'worktrees.setup.run': 'Run a worktree\'s setup commands again?',

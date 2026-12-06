@@ -6,6 +6,7 @@ import { readBrowserLaunchCause } from './launch-reading.js';
 import { mkdirSync, readlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { OwnedScope, StillRunningError } from '../utils/owned-work.js';
+import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { findOriginalBrowserPage, observeBrowserPageConnection, type BrowserPageConnection } from './browser-page-connection.js';
@@ -560,6 +561,7 @@ export class BrowserSessionManager {
         ignoreDefaultArgs: [...SUPPRESSED_DEFAULT_ARGS],
         viewport: options.viewport ?? { width: 1280, height: 900 },
         timeout: LAUNCH_DEADLINE_MS,
+        env: inheritedEnvWithoutCredentials(),
       });
     } catch (error) {
       if (error instanceof Error && error.name === 'TimeoutError') throw launchDeadlineFailure(error.message, provision.executablePath);
@@ -610,7 +612,7 @@ export class BrowserSessionManager {
     current();
     if (!reachable) {
       throw new BrowserSessionError(
-        `No browser is listening at ${requestedEndpoint} (tried ${candidates.join(', ')}).`,
+        `No browser is listening at ${cdpEndpointOrigin(requestedEndpoint)} (tried ${candidates.map((candidate) => cdpEndpointOrigin(candidate)).join(', ')}).`,
         'Start the browser with a remote debugging port (chromium --remote-debugging-port=9222 --user-data-dir=<profile>) and pass that port, or use action:"launch" to have the agent start its own browser with a saved profile.',
       );
     }
@@ -682,7 +684,7 @@ export class BrowserSessionManager {
       current();
       const context = selected?.context ?? contexts[0];
       if (!context) throw new BrowserSessionError(
-        `The browser at ${requestedEndpoint} exposed no browsing context to attach to.`,
+        `The browser at ${cdpEndpointOrigin(requestedEndpoint)} exposed no browsing context to attach to.`,
         'Open a tab in that browser and attach again.',
       );
       const info = this.register({

@@ -33,6 +33,12 @@ export interface SlashCommandHint {
 
 export interface ComposerProps {
   /**
+   * Identifies the active chat/route/lifetime scope. Changing it remounts
+   * per-chat dictation (`MicButton`) so recordings, transcriptions, and errors
+   * never leak across chat switches or New Chat.
+   */
+  scopeKey?: string;
+  /**
    * 'centered' on a new chat (the composer sits under the greeting), 'docked'
    * in a conversation (pinned to the bottom above the safe area).
    */
@@ -197,6 +203,7 @@ function SlashMenu({ commands, activeIndex, onSelect, menuId, optionIdPrefix }: 
 // ─── Composer ─────────────────────────────────────────────────────────────────
 
 export function Composer({
+  scopeKey,
   layout = 'docked',
   placeholder = 'Message GoodVibes',
   draft,
@@ -346,13 +353,17 @@ export function Composer({
       steerHoldTimerRef.current = null;
     }
   }, []);
-  // Never fire a steer after the composer is gone.
-  useEffect(() => () => {
-    if (steerHoldTimerRef.current !== null) {
-      window.clearTimeout(steerHoldTimerRef.current);
-      steerHoldTimerRef.current = null;
-    }
-  }, []);
+  // Never fire a steer after the composer is gone or the chat scope changed.
+  useEffect(() => {
+    steerHoldFiredRef.current = false;
+    return () => {
+      if (steerHoldTimerRef.current !== null) {
+        window.clearTimeout(steerHoldTimerRef.current);
+        steerHoldTimerRef.current = null;
+      }
+      steerHoldFiredRef.current = false;
+    };
+  }, [scopeKey]);
   const suppressClickAfterSteerHold = useCallback((event: ReactMouseEvent<HTMLButtonElement>) => {
     if (steerHoldFiredRef.current) {
       steerHoldFiredRef.current = false;
@@ -402,15 +413,21 @@ export function Composer({
     composerRef.current?.focus();
   }
 
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
   // Dictated transcript lands in the draft for REVIEW BEFORE SENDING, appended after any
   // text already typed, never auto-sent.
   const handleTranscript = useCallback(
     (text: string) => {
       if (!text) return;
-      onDraftChange(draft.trim() ? `${draft.trimEnd()} ${text}` : text);
+      const current = draftRef.current;
+      const next = current.trim() ? `${current.trimEnd()} ${text}` : text;
+      draftRef.current = next;
+      onDraftChange(next);
       composerRef.current?.focus();
     },
-    [draft, onDraftChange, composerRef],
+    [onDraftChange, composerRef],
   );
 
   const activeSlashOptionId =
@@ -508,7 +525,7 @@ export function Composer({
           <div className="composer-toolbar__end">
             {harnessPicker && <HarnessPicker {...harnessPicker} boxRef={boxRef} />}
             <ModelPicker {...modelPicker} boxRef={boxRef} />
-            <MicButton onTranscript={handleTranscript} disabled={isSendPending} />
+            <MicButton key={scopeKey} onTranscript={handleTranscript} disabled={isSendPending} />
             <VoiceSettings />
             {queueing && (
               <button

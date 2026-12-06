@@ -114,7 +114,7 @@ export const SETUP_SMOKE_USER_RUN_EVIDENCE: Readonly<Record<string, readonly str
 /** The user-run checks whose output is not in these evidence fields. */
 export function missingUserRunEvidence(userRunChecks: readonly string[], evidenceFieldIds: readonly string[]): readonly string[] {
   const saved = new Set(evidenceFieldIds);
-  return userRunChecks.filter((check) => !(SETUP_SMOKE_USER_RUN_EVIDENCE[check] ?? []).some((field) => saved.has(field)));
+  return userRunChecks.filter((check) => !(Object.hasOwn(SETUP_SMOKE_USER_RUN_EVIDENCE, check) ? SETUP_SMOKE_USER_RUN_EVIDENCE[check]! : []).some((field) => saved.has(field)));
 }
 
 export type SetupSmokeResult = 'blocked' | 'ready-for-user-run' | 'passed';
@@ -532,11 +532,12 @@ export function setupSmokeEvidenceHistory(listed: SetupSmokeEvidenceList): Recor
       saveRoute: DEFAULT_AGENT_SETUP_WIZARD_SAVE_SMOKE_ROUTE,
     };
   }
-  const resultCounts = artifacts.reduce<Record<string, number>>((counts, artifact) => {
+  const counts = new Map<string, number>();
+  for (const artifact of artifacts) {
     const result = setupSmokeArtifactResult(artifact);
-    counts[result] = (counts[result] ?? 0) + 1;
-    return counts;
-  }, {});
+    counts.set(result, (counts.get(result) ?? 0) + 1);
+  }
+  const resultCounts: Record<string, number> = Object.fromEntries(counts);
   return {
     status: 'available',
     total: artifacts.length,
@@ -563,11 +564,12 @@ export function setupWizardSmokeHistory(listed: SetupSmokeEvidenceList): AgentSe
   }
   const artifacts = listed.artifacts;
   if (artifacts.length === 0) return emptyAgentSetupSmokeHistory();
-  const resultCounts = artifacts.reduce<Record<string, number>>((counts, artifact) => {
+  const counts = new Map<string, number>();
+  for (const artifact of artifacts) {
     const result = setupSmokeArtifactResult(artifact);
-    counts[result] = (counts[result] ?? 0) + 1;
-    return counts;
-  }, {});
+    counts.set(result, (counts.get(result) ?? 0) + 1);
+  }
+  const resultCounts: Record<string, number> = Object.fromEntries(counts);
   return {
     status: 'available',
     total: artifacts.length,

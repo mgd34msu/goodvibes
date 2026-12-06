@@ -494,16 +494,42 @@ async function main(prepared: PreparedShellCliRuntime) {
   });
 
   let renderRequested = false;
-  const renderScheduler = createRenderScheduler(
+  let renderTimer: ReturnType<typeof setTimeout> | null = null;
+  let renderDisposed = false;
+  const clearRenderTimer = (): void => {
+    if (renderTimer !== null) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
+  };
+  const rawRenderScheduler = createRenderScheduler(
     () => {
+      clearRenderTimer();
       renderRequested = false;
       renderFrame();
     },
     (flush) => {
-      setTimeout(flush, 16);
+      if (renderDisposed) return;
+      clearRenderTimer();
+      renderTimer = setTimeout(() => {
+        renderTimer = null;
+        flush();
+      }, 16);
+      renderTimer.unref?.();
     },
-    () => lifecycle.isTerminalRestored() || externalEditorOpen,
+    () => renderDisposed || lifecycle.isTerminalRestored() || externalEditorOpen,
   );
+  const renderScheduler = {
+    schedule: rawRenderScheduler.schedule,
+    flushNow: (): void => {
+      clearRenderTimer();
+      rawRenderScheduler.flushNow();
+    },
+  };
+  unsubs.push(() => {
+    renderDisposed = true;
+    clearRenderTimer();
+  });
   deferredRender.set(() => {
     renderRequested = true;
     renderScheduler.schedule();

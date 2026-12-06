@@ -642,8 +642,11 @@ export function exportAgentRuntimeProfileTemplate(
   options: AgentRuntimeProfileTemplateExportOptions = {},
 ): AgentRuntimeProfileTemplateSummary {
   const template = withOptionalVibe(resolveAgentRuntimeProfileTemplate(templateId, baseHomeDirectory), options);
-  const target = outputPath.trim();
-  if (!target) throw new Error('Template export path is required.');
+  const rawTarget = outputPath.trim();
+  if (!rawTarget) throw new Error('Template export path is required.');
+  const target = options.shellPaths?.workingDirectory
+    ? resolve(options.shellPaths.workingDirectory, rawTarget)
+    : rawTarget;
   mkdirSync(dirname(target), { recursive: true });
   writeFileSync(target, `${JSON.stringify(templateFilePayload(template), null, 2)}\n`, 'utf-8');
   return { ...summarizeTemplate(template), path: target };
@@ -652,10 +655,11 @@ export function exportAgentRuntimeProfileTemplate(
 export function importAgentRuntimeProfileTemplate(
   baseHomeDirectory: string,
   sourcePath: string,
-  options: { readonly replace?: boolean | undefined } = {},
+  options: { readonly replace?: boolean | undefined; readonly workingDirectory?: string | undefined } = {},
 ): AgentRuntimeProfileTemplateSummary {
-  const source = sourcePath.trim();
-  if (!source) throw new Error('Template import path is required.');
+  const rawSource = sourcePath.trim();
+  if (!rawSource) throw new Error('Template import path is required.');
+  const source = options.workingDirectory ? resolve(options.workingDirectory, rawSource) : rawSource;
   const parsed = parseStarterTemplate(JSON.parse(readFileSync(source, 'utf-8')), 'local');
   assertNotBuiltinTemplateId(parsed.id, 'import');
   const root = getAgentRuntimeProfileTemplatesRoot(baseHomeDirectory);

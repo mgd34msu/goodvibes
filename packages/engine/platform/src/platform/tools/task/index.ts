@@ -109,7 +109,9 @@ export function createTaskTool(registry: CrossSessionTaskRegistry, options: Task
       const sessionId = options.resolveSessionId?.().trim() || LEGACY_TASK_NAMESPACE;
       // Read-only selector: which session's refs to display. Defaults to ours.
       const readSessionId = input.sessionId?.trim() || sessionId;
-      if (options.ownSessionOnly === true && readSessionId !== sessionId && readSessionId !== LEGACY_TASK_NAMESPACE) {
+      const visibleToSession = (targetSessionId: string): boolean =>
+        options.ownSessionOnly !== true || targetSessionId === sessionId || targetSessionId === LEGACY_TASK_NAMESPACE;
+      if (!visibleToSession(readSessionId)) {
         return { success: false, error: 'Another conversation\'s tasks are not read from here: this conversation reads its own, and the ones kept before tasks had an owner.' };
       }
       const view = input.view ?? 'summary';
@@ -162,10 +164,12 @@ export function createTaskTool(registry: CrossSessionTaskRegistry, options: Task
           if (!input.taskId) return { success: false, error: 'show requires taskId.' };
           const ref = registry.getRef(readSessionId, input.taskId);
           if (!ref) return { success: false, error: `Unknown task ref: ${readSessionId}:${input.taskId}` };
+          const dependencies = registry.getDependencies(readSessionId, input.taskId).filter((dep) => visibleToSession(dep.sessionId));
+          const dependents = registry.getDependents(readSessionId, input.taskId).filter((dep) => visibleToSession(dep.sessionId));
           return ok({
             ref: view === 'full' ? ref : summarizeRef(ref),
-            dependencies: registry.getDependencies(readSessionId, input.taskId),
-            dependents: registry.getDependents(readSessionId, input.taskId),
+            dependencies,
+            dependents,
           });
         }
 
@@ -191,12 +195,16 @@ export function createTaskTool(registry: CrossSessionTaskRegistry, options: Task
           if (!input.taskId || !input.dependsOnTaskId) {
             return { success: false, error: 'depend requires taskId and dependsOnTaskId.' };
           }
+          const dependsOnSessionId = input.dependsOnSessionId?.trim() || sessionId;
+          if (options.ownSessionOnly === true && dependsOnSessionId !== sessionId && dependsOnSessionId !== LEGACY_TASK_NAMESPACE) {
+            return { success: false, error: 'Another conversation\'s tasks cannot be referenced from here: this conversation uses its own, and the ones kept before tasks had an owner.' };
+          }
           const ref = registry.getRef(sessionId, input.taskId);
           if (!ref) return { success: false, error: `Unknown task ref: ${sessionId}:${input.taskId}` };
           const result = registry.linkTask(
             ref,
             {
-              sessionId: input.dependsOnSessionId?.trim() || sessionId,
+              sessionId: dependsOnSessionId,
               taskId: input.dependsOnTaskId,
             },
             input.reason,
@@ -204,7 +212,7 @@ export function createTaskTool(registry: CrossSessionTaskRegistry, options: Task
           if (!result.ok) return { success: false, error: result.error ?? 'dependency link failed' };
           return ok({
             ref,
-            dependencies: registry.getDependencies(sessionId, input.taskId),
+            dependencies: registry.getDependencies(sessionId, input.taskId).filter((dep) => visibleToSession(dep.sessionId)),
           });
         }
 
@@ -215,6 +223,7 @@ export function createTaskTool(registry: CrossSessionTaskRegistry, options: Task
             scope: input.scope ?? 'task',
             requestedAt: Date.now(),
             ...(input.reason ? { reason: input.reason } : {}),
+            ...(options.ownSessionOnly === true ? { sameSessionOnly: true } : {}),
           });
           if (!result.ok) return { success: false, error: result.error ?? 'cancel failed' };
           return ok(result);
@@ -224,21 +233,31 @@ export function createTaskTool(registry: CrossSessionTaskRegistry, options: Task
           if (!input.taskId || !input.toSessionId) {
             return { success: false, error: 'handoff requires taskId and toSessionId.' };
           }
+          const toSessionId = input.toSessionId.trim();
+          if (!toSessionId) {
+            return { success: false, error: 'handoff requires taskId and toSessionId.' };
+          }
+          if (options.ownSessionOnly === true && toSessionId !== sessionId) {
+            return { success: false, error: 'Cross-conversation task handoffs are not allowed from here: this conversation can only hand off tasks within its own session.' };
+          }
           if (!registry.getRef(sessionId, input.taskId)) {
             return { success: false, error: `Unknown task ref: ${sessionId}:${input.taskId}. Create it with mode=create first.` };
           }
           const result = registry.initiateHandoff(
             { sessionId, taskId: input.taskId },
             sessionId,
-            input.toSessionId,
+            toSessionId,
             input.reason,
           );
           if (!result.ok) return { success: false, error: result.error ?? 'handoff failed' };
-          return ok({ handoffId: result.handoffId, status: 'blocked', next: `Session ${input.toSessionId} accepts it with mode=acknowledge; you can take it back with mode=withdraw handoffId=${result.handoffId}.` });
+          return ok({ handoffId: result.handoffId, status: 'blocked', next: `Session ${toSessionId} accepts it with mode=acknowledge; you can take it back with mode=withdraw handoffId=${result.handoffId}.` });
         }
 
         if (input.mode === 'handoffs') {
-          const handoffs = registry.getHandoffs();
+          const allHandoffs = registry.getHandoffs();
+          const handoffs = options.ownSessionOnly === true
+            ? allHandoffs.filter((handoff) => handoff.fromSessionId === sessionId || handoff.toSessionId === sessionId)
+            : allHandoffs;
           const awaiting = handoffs.filter((handoff) => handoff.toSessionId === sessionId && !handoff.acknowledged);
           return ok({
             view,
@@ -253,6 +272,9 @@ export function createTaskTool(registry: CrossSessionTaskRegistry, options: Task
           const handoff = registry.getHandoffs().find((record) => record.handoffId === input.handoffId);
           if (!handoff) return { success: false, error: `Unknown handoff: ${input.handoffId}. Nothing was changed. List handoffs with mode=handoffs.` };
           if (handoff.toSessionId !== sessionId) {
+            if (options.ownSessionOnly === true) {
+              return { success: false, error: `Unknown handoff: ${input.handoffId}. Nothing was changed. List handoffs with mode=handoffs.` };
+            }
             return { success: false, error: `Handoff ${input.handoffId} is addressed to session ${handoff.toSessionId}; only that session can acknowledge it. Nothing was changed.` };
           }
           if (handoff.acknowledged) {
@@ -266,6 +288,12 @@ export function createTaskTool(registry: CrossSessionTaskRegistry, options: Task
 
         if (input.mode === 'withdraw') {
           if (!input.handoffId) return { success: false, error: 'withdraw requires handoffId (see mode=handoffs).' };
+          if (options.ownSessionOnly === true) {
+            const handoff = registry.getHandoffs().find((record) => record.handoffId === input.handoffId);
+            if (!handoff || handoff.fromSessionId !== sessionId) {
+              return { success: false, error: `Unknown handoff: ${input.handoffId}. Nothing was changed. List handoffs with mode=handoffs.` };
+            }
+          }
           const result = registry.withdrawHandoff(input.handoffId, sessionId);
           if (!result.ok) return { success: false, error: result.error ?? 'withdraw failed' };
           return ok({ handoffId: input.handoffId, withdrawn: true, taskRef: result.handoff?.taskRef, status: result.status });

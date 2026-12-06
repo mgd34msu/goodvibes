@@ -95,5 +95,5 @@ export function settingDomainForPhrase(query: string): string | undefined {
 /** The guided flow for a key's domain, when it has one. */
 export function settingDomainRelatedCommand(key: string): SettingDomainVocabulary['relatedCommand'] {
   const domain = key.split('.')[0] ?? '';
-  return SETTING_DOMAIN_VOCABULARY[domain]?.relatedCommand;
+  return Object.hasOwn(SETTING_DOMAIN_VOCABULARY, domain) ? SETTING_DOMAIN_VOCABULARY[domain]?.relatedCommand : undefined;
 }

@@ -449,6 +449,17 @@ function queueMessageIdOf(input: CreateDaemonBatchJobInput): string | undefined 
   return input.source?.kind === 'cloudflare-queue' ? input.source.id : undefined;
 }
 
+interface LiveInFlightEntry {
+  readonly promise: Promise<DaemonBatchJob>;
+  readonly controller: AbortController;
+  activeCallers: number;
+  settled: boolean;
+}
+
+function abortErrorOf(signal: AbortSignal): unknown {
+  return signal.reason !== undefined ? signal.reason : new DOMException('The operation was aborted.', 'AbortError');
+}
+
 export class DaemonBatchManager {
   private readonly files: BatchJobFiles;
   private jobs: Record<string, DaemonBatchJob> | null = null;
@@ -457,9 +468,9 @@ export class DaemonBatchManager {
   /**
    * Live fallback requests still waiting on the provider, by queue message id:
    * a redelivery of that message while its first request runs gets the same
-   * job instead of a second paid request.
+   * job instead of a second paid request, with ref-counted caller cancellation.
    */
-  private readonly liveInFlight = new Map<string, Promise<DaemonBatchJob>>();
+  private readonly liveInFlight = new Map<string, LiveInFlightEntry>();
   private interval: ReturnType<typeof setInterval> | null = null;
   private ticking: Promise<DaemonBatchTickResult> | null = null;
 
@@ -604,17 +615,36 @@ export class DaemonBatchManager {
       }
     }
     if (runLive) {
+      if (options.signal?.aborted) throw abortErrorOf(options.signal);
       const redelivered = this.findQueueRedelivery(input);
       if (redelivered) return redelivered;
       const queueMessageId = queueMessageIdOf(input);
       if (!queueMessageId) return this.runLiveJob(input, provider, model, providerInstance, options.signal);
       const running = this.liveInFlight.get(queueMessageId);
-      if (running) return running;
-      // The job is stored before this promise settles, so the entry is gone only once the job can be found.
-      const started = this.runLiveJob(input, provider, model, providerInstance, options.signal)
-        .finally(() => { this.liveInFlight.delete(queueMessageId); });
-      this.liveInFlight.set(queueMessageId, started);
-      return started;
+      if (running && !running.controller.signal.aborted) {
+        return this.attachLiveCaller(running, options.signal);
+      }
+      // Decouple the shared provider call from any single caller's AbortSignal:
+      // abort it only once every attached caller has aborted.
+      const controller = new AbortController();
+      const entry: LiveInFlightEntry = {
+        controller,
+        activeCallers: 0,
+        settled: false,
+        promise: Promise.resolve() as unknown as Promise<DaemonBatchJob>,
+      };
+      const started = this.runLiveJob(input, provider, model, providerInstance, controller.signal)
+        .finally(() => {
+          entry.settled = true;
+          if (this.liveInFlight.get(queueMessageId) === entry) {
+            this.liveInFlight.delete(queueMessageId);
+          }
+        });
+      // Prevent unhandled rejection when all callers aborted before the underlying call rejects.
+      started.catch(() => undefined);
+      const liveEntry: LiveInFlightEntry = Object.assign(entry, { promise: started });
+      this.liveInFlight.set(queueMessageId, liveEntry);
+      return this.attachLiveCaller(liveEntry, options.signal);
     }
 
     const jobs = this.load();
@@ -645,6 +675,51 @@ export class DaemonBatchManager {
       return this.jobs?.[job.id] ?? job;
     }
     return job;
+  }
+
+  private attachLiveCaller(entry: LiveInFlightEntry, signal: AbortSignal | undefined): Promise<DaemonBatchJob> {
+    if (signal?.aborted) {
+      return Promise.reject(abortErrorOf(signal));
+    }
+    entry.activeCallers += 1;
+    if (!signal) {
+      return entry.promise.finally(() => {
+        entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+      });
+    }
+    return new Promise<DaemonBatchJob>((resolve, reject) => {
+      let done = false;
+      const cleanup = (): void => {
+        signal.removeEventListener('abort', onAbort);
+      };
+      const onAbort = (): void => {
+        if (done) return;
+        done = true;
+        cleanup();
+        entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+        if (entry.activeCallers === 0 && !entry.settled) {
+          entry.controller.abort(abortErrorOf(signal));
+        }
+        reject(abortErrorOf(signal));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      entry.promise.then(
+        (job) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+          resolve(job);
+        },
+        (error: unknown) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          entry.activeCallers = Math.max(0, entry.activeCallers - 1);
+          reject(error);
+        },
+      );
+    });
   }
 
   /** A queue redelivers a message whose first attempt may have committed before the reply was lost: the same queue message is the same job. */
@@ -713,12 +788,16 @@ export class DaemonBatchManager {
     }
   }
 
-  /** A job by its id, or by the queue job id a Cloudflare Worker answered at enqueue (`source.id`). */
-  async getJob(jobId: string): Promise<DaemonBatchJob | null> {
+  private findJob(jobId: string): DaemonBatchJob | null {
     const jobs = this.load();
     return jobs[jobId]
       ?? Object.values(jobs).find((job) => job.source?.kind === 'cloudflare-queue' && job.source.id === jobId)
       ?? null;
+  }
+
+  /** A job by its id, or by the queue job id a Cloudflare Worker answered at enqueue (`source.id`). */
+  async getJob(jobId: string): Promise<DaemonBatchJob | null> {
+    return this.findJob(jobId);
   }
 
   async listJobs(limit = 100): Promise<readonly DaemonBatchJob[]> {
@@ -728,25 +807,25 @@ export class DaemonBatchManager {
   }
 
   async cancelJob(jobId: string): Promise<DaemonBatchJob> {
-    const job = this.load()[jobId];
+    const job = this.findJob(jobId);
     if (!job) throw new DaemonBatchError(`Batch job '${jobId}' was not found.`, 'BATCH_JOB_NOT_FOUND', 404);
     if (isTerminal(job.status)) {
       // A cancel whose save failed earlier is saved now, so a retry of the cancel does what it says.
-      if (this.unsaved.has(jobId) && !this.save(job)) {
+      if (this.unsaved.has(job.id) && !this.save(job)) {
         throw this.storeWriteError(undefined, `the job is ${job.status} in this daemon but not saved`, 'cancel it again');
       }
       return job;
     }
     if (job.status === 'queued' || job.status === 'submitting') {
-      const cancelled = this.transition(jobId, 'cancelled', { completedAt: now() });
-      if (cancelled && this.unsaved.has(jobId)) {
+      const cancelled = this.transition(job.id, 'cancelled', { completedAt: now() });
+      if (cancelled && this.unsaved.has(job.id)) {
         throw this.storeWriteError(undefined, 'the job is cancelled in this daemon but not saved, so a restart would queue it again', 'cancel it again');
       }
       return cancelled ?? job;
     }
     const providerBatchId = job.providerBatchId ?? '';
     throw new DaemonBatchError(
-      `Batch job '${jobId}' is already in provider batch '${providerBatchId}', which the provider runs as a whole.`,
+      `Batch job '${job.id}' is already in provider batch '${providerBatchId}', which the provider runs as a whole.`,
       'BATCH_JOB_ALREADY_SUBMITTED',
       409,
       {

@@ -32,8 +32,8 @@
  * Output (committed): contracts/artifacts/python/homeassistant_operator_client.py
  *
  * Usage:
- *   bun scripts/generate-homeassistant-client.ts          # regenerate
- *   bun scripts/generate-homeassistant-client.ts --check  # exit 1 on drift
+ *   bun packages/engine/scripts/generate-homeassistant-client.ts          # regenerate
+ *   bun packages/engine/scripts/generate-homeassistant-client.ts --check  # exit 1 on drift
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -222,7 +222,7 @@ export function render(contract: OperatorContractManifest): string {
     '"""GENERATED. Do not edit. Regenerate with `bun run refresh:contracts`.',
     '',
     'Mechanical transport layer for the GoodVibes Home Assistant integration,',
-    'emitted from the operator contract by scripts/generate-homeassistant-client.ts.',
+    'emitted from the operator contract by packages/engine/scripts/generate-homeassistant-client.ts.',
     'Covers only the REST subset HA consumes; the webhook, conversation stream,',
     'and surface health probe are not operator methods and stay hand-written.',
     '',

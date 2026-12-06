@@ -66,7 +66,7 @@ function describeReadFailures(failures: AgentReadFailures): string[] {
       settingKeys.push(id.slice('config:'.length));
       continue;
     }
-    warnings.push(`Could not read ${READ_FAILURE_LABELS[id] ?? id}: ${reason}. It is shown as empty, which may not be what is stored.`);
+    warnings.push(`Could not read ${Object.hasOwn(READ_FAILURE_LABELS, id) ? READ_FAILURE_LABELS[id]! : id}: ${reason}. It is shown as empty, which may not be what is stored.`);
   }
   if (settingKeys.length > 0) {
     warnings.push(`Could not read ${settingKeys.length} setting(s) (${settingKeys.join(', ')}); the values shown for them are defaults, not what is stored.`);

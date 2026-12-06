@@ -8,14 +8,14 @@ import { PAYMENT_CARDS_LIST, PAYMENT_SHOPS_LIST, REPEAT_PURCHASES_LIST } from '@
 import { defineList, type ListRow } from '../command-actions/lists.js';
 import { runDaemonCapability, type DaemonCapabilityBinding } from '../command-actions/capability-actions.js';
 import type { CommandActionContext } from '../command-actions/types.js';
-import { stripDangerousAnsi } from '../ansi-sanitize.js';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 
 function text(value: unknown): string {
-  return stripDangerousAnsi(String(value ?? '')).replace(/\x1b\[[0-9;]*m/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '');
+  return stripAllAnsi(String(value ?? '')).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
 }
 
 function rowsOf(data: Readonly<Record<string, unknown>> | undefined, field: string): readonly Readonly<Record<string, unknown>>[] {
-  const rows = data?.[field];
+  const rows = data && Object.hasOwn(data, field) ? data[field] : undefined;
   return Array.isArray(rows) ? rows.filter((row): row is Readonly<Record<string, unknown>> => row !== null && typeof row === 'object') : [];
 }
 

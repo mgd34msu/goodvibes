@@ -204,7 +204,7 @@ function getPublishedState(options: VerifyPublishedOptions): PublishedState[] {
  *
  * A partial state at EXACTLY the version being cut is the shape a mid-loop
  * publish failure leaves behind (say the judgment package up and the engine not), and it is exactly
- * what `scripts/publish-packages.ts` converges: its per-package `isPublished`
+ * what `packages/engine/scripts/publish-packages.ts` converges: its per-package `isPublished`
  * skip means a re-run finishes the remaining packages and touches none of the
  * ones already up. Refusing that state permanently wedged the release, the
  * only way forward was a hand-cut version bump.

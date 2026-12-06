@@ -37,7 +37,7 @@ function forgotten(result: RemoveTuiHostPairingResult, host: string, tokenId: st
 export async function unpairTuiHost(options: NativeHostCredentialOptions): Promise<TuiHostPairingResult> {
   const home = typeof options.homeDirectory === 'function' ? options.homeDirectory() : options.homeDirectory;
   const host = resolveTuiHostOrigin(options.configManager);
-  if (!host) return { status: 'blocked', message: 'No host is selected, so there is no credential to forget. Set controlPlane.publicBaseUrl (or pass --url) to name the host.' };
+  if (!host) return { status: 'blocked', message: 'No host is selected, so there is no credential to forget. Set daemon.connectedHost.url or controlPlane.publicBaseUrl (or pass --url) to name the host.' };
   const state = readTuiHostPairing(home, host);
   if (state.status === 'unavailable') return { status: 'blocked', host, message: `${state.reason} Nothing was forgotten.` };
   if (state.status === 'missing') return { status: 'blocked', host, message: 'No device credential is stored for this host; nothing to forget.' };

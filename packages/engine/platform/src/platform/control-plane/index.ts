@@ -243,6 +243,17 @@ export type {
 // these the way it attaches every other handler-registered group.
 export { registerHostedSessionGatewayMethods } from './routes/hosted-sessions.js';
 export type { HostedSessionVerbService } from './routes/hosted-sessions.js';
+export { createFleetCleanHandler } from './routes/fleet-clean.js';
+export type { FleetCleanMatch, FleetCleanOptions, FleetCleanRegistry, FleetCleanResult } from './routes/fleet-clean.js';
+export {
+  resolveClientOriginFromInvocation,
+  evaluateOriginAlive,
+  withEvaluatedOriginAlive,
+  isValidProcessOrigin,
+  withInvocationClientOrigin,
+  currentInvocationClientOrigin,
+  isDetachedSurviveHostedSession,
+} from './origin-liveness.js';
 // skills.* CRUD verb registration over the canonical SkillService (see routes/skills.ts).
 export { registerDevicesGatewayMethods } from './routes/devices.js';
 export type { DevicesGatewayService } from './routes/devices.js';

@@ -1,4 +1,5 @@
 import { shellSplit } from './shell-split.js';
+import { isEnvAssignmentToken } from '../runtime/permissions/normalization/canonicalizer.js';
 
 /** Read declared literal runner commands; custom scripts and compound shells remain unresolved. */
 export function declaredTestRunner(manifest: Record<string, unknown>): string | undefined {
@@ -21,7 +22,7 @@ export function declaredTestRunner(manifest: Record<string, unknown>): string | 
     }
     if (quote) return undefined;
     const words = shellSplit(script);
-    const assignments = () => { while (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0] ?? '')) words.shift(); };
+    const assignments = () => { while (isEnvAssignmentToken(words[0] ?? '')) words.shift(); };
     assignments();
     if (words[0] === 'env' || words[0] === 'cross-env') { words.shift(); assignments(); }
     if (words[0] === 'npx' || words[0] === 'bunx') {

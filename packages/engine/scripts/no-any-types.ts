@@ -25,7 +25,7 @@
 //
 // Usage:
 //   bun run any:check
-//   bun scripts/no-any-types.ts
+//   bun packages/engine/scripts/no-any-types.ts
 
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import type { Dirent } from 'node:fs';
@@ -218,7 +218,6 @@ console.error(
   '  1. Named type (preferred)\n' +
   '  2. `unknown` + narrowing\n' +
   '  3. Generic parameter <T>\n' +
-  '  4. `Record<string, unknown>`\n' +
-  '  5. eslint-disable-next-line @typescript-eslint/no-explicit-any  (with justification comment)\n',
+  '  4. `Record<string, unknown>`\n',
 );
 process.exit(1);

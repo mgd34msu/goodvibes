@@ -14,6 +14,11 @@
  * condition that backing off cannot fix.
  */
 
+import { DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseText } from '../../utils/bounded-response.js';
+
+const TELEGRAM_DEFAULT_TIMEOUT_MS = 30_000;
+const TELEGRAM_LONG_POLL_GRACE_MS = 15_000;
+
 /** A Telegram API failure with the fields the supervisor branches on. */
 export class TelegramApiError extends Error {
   /** Telegram's `error_code` (409 conflict, 401 unauthorized, 429 flood, …). */
@@ -112,15 +117,25 @@ export class TelegramBotApi {
     body: Record<string, unknown>,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    const pollTimeoutSeconds = typeof body.timeout === 'number' && Number.isFinite(body.timeout) && body.timeout > 0
+      ? body.timeout
+      : 0;
+    const timeoutMs = pollTimeoutSeconds > 0
+      ? Math.max(TELEGRAM_DEFAULT_TIMEOUT_MS, pollTimeoutSeconds * 1000 + TELEGRAM_LONG_POLL_GRACE_MS)
+      : TELEGRAM_DEFAULT_TIMEOUT_MS;
+    const effectiveSignal = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+      : AbortSignal.timeout(timeoutMs);
     let response: Response;
     try {
       response = await this.fetchImpl(
         `${this.baseUrl}/bot${encodeURIComponent(this.token)}/${method}`,
         {
           method: 'POST',
+          redirect: 'manual',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
-          ...(signal ? { signal } : {}),
+          signal: effectiveSignal,
         },
       );
     } catch (error) {
@@ -132,7 +147,17 @@ export class TelegramBotApi {
       );
     }
 
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await readBoundedResponseText(response, DEFAULT_MAX_RESPONSE_BYTES, `Telegram ${method}`);
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (error instanceof Error && error.name === 'AbortError') throw error;
+      throw new TelegramApiError(
+        `Telegram ${method} failed: ${error instanceof Error ? error.message : String(error)}`,
+        { errorCode: response.status, httpStatus: response.status, description: `HTTP ${response.status}` },
+      );
+    }
     let parsed: unknown = null;
     if (text) {
       try { parsed = JSON.parse(text) as unknown; }

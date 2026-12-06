@@ -22,6 +22,8 @@ import {
   getSessionLineageTracker,
   type OrchestratorCoreServices,
 } from './orchestrator-runtime.js';
+import { currentTurn, inputOriginIsOwnerDirect } from '../security/turn-boundary.js';
+import { markedInputParty, turnInputParty, withInputParty, withoutInputMark, type TurnInputParty } from '../security/turn-input-party.js';
 import {
   guestCaller,
   MAX_TURN_REQUESTS,
@@ -131,6 +133,38 @@ export function recordOrchestratorTurnRequest(
   }
 }
 
+/** Guest provenance captured when a steer is submitted (kept off the public TurnSteerEntry shape). */
+const steerGuestProvenance = new WeakMap<TurnSteerEntry, GuestCaller>();
+/** Turn input party captured when a steer is submitted (kept off the public TurnSteerEntry shape). */
+const steerPartyProvenance = new WeakMap<TurnSteerEntry, TurnInputParty>();
+/** Turn input party captured when a message is queued (kept off the public QueuedOrchestratorMessage shape). */
+const queuedPartyProvenance = new WeakMap<QueuedOrchestratorMessage, TurnInputParty>();
+
+function readSteerGuest(steer: TurnSteerEntry): GuestCaller | undefined {
+  return steerGuestProvenance.get(steer) ?? (steer as { readonly guest?: GuestCaller | undefined }).guest;
+}
+
+function sameTurnParty(a: TurnInputParty, b: TurnInputParty): boolean {
+  if (a.party === 'owner') return b.party === 'owner';
+  return b.party === 'other' && a.who === b.who && a.madeFor === b.madeFor;
+}
+
+function partyOfSteerSubmission(options: OrchestratorUserInputOptions | undefined): TurnInputParty {
+  const marked = markedInputParty();
+  if (marked !== undefined) return marked;
+  if (options?.origin !== undefined) {
+    return inputOriginIsOwnerDirect(options.origin)
+      ? { party: 'owner' }
+      : {
+          party: 'other',
+          who: options.origin.surface === 'service'
+            ? 'input an outside caller sent'
+            : `a message on ${options.origin.surface ?? 'unknown'}`,
+        };
+  }
+  return turnInputParty();
+}
+
 /**
  * Put a message into the turn running now: it is added to the conversation before the turn's next request to the
  * model (after the tool calls running finish or are stopped). False when no turn runs, and the caller starts one
@@ -142,24 +176,73 @@ export function steerOrchestratorRunningTurn(
   options?: OrchestratorUserInputOptions | undefined,
 ): boolean {
   if (host.isDisposed() || !text.trim() || !host.isTurnInFlight()) return false;
-  host.turnSteers.push({ text, ...(options ? { options } : {}) });
+  const guest = guestCaller();
+  const party = partyOfSteerSubmission(options);
+  const entry: TurnSteerEntry & { readonly guest?: GuestCaller | undefined } = {
+    text,
+    ...(options ? { options } : {}),
+    ...(guest ? { guest } : {}),
+  };
+  if (guest) steerGuestProvenance.set(entry, guest);
+  steerPartyProvenance.set(entry, party);
+  host.turnSteers.push(entry);
   host.requestRender();
   return true;
 }
 
-/** The messages sent into the running turn since its last request, for the turn loop to add before its next one. */
+/**
+ * The messages sent into the running turn since its last request, for the turn loop to add before its next one.
+ * A guest or mismatched-authority steer (e.g. non-owner `sessions.steer` against an owner-direct turn, or vice
+ * versa) is never folded into the running turn: it stays in `turnSteers` so `requeueUntakenOrchestratorSteers`
+ * runs it as its own appropriately-scoped turn once the running turn ends.
+ */
 export function takeOrchestratorTurnSteers(turnSteers: TurnSteerEntry[]): readonly string[] {
-  return turnSteers.splice(0).map((steer) => steer.text);
+  const activeGuest = guestCaller();
+  const activeOwnerDirect = inputOriginIsOwnerDirect(currentTurn()?.origin);
+  const activeParty = turnInputParty();
+  const taken: string[] = [];
+  const remaining: TurnSteerEntry[] = [];
+  for (const steer of turnSteers.splice(0)) {
+    const steerGuest = readSteerGuest(steer);
+    let samePrincipal: boolean;
+    if (steerGuest !== undefined || activeGuest !== undefined) {
+      samePrincipal = steerGuest !== undefined
+        && activeGuest !== undefined
+        && steerGuest.actor.id === activeGuest.actor.id
+        && steerGuest.surface === activeGuest.surface;
+    } else {
+      const steerOwnerDirect = inputOriginIsOwnerDirect(steer.options?.origin);
+      const steerParty = steerPartyProvenance.get(steer) ?? partyOfSteerSubmission(steer.options);
+      samePrincipal = steerOwnerDirect === activeOwnerDirect && sameTurnParty(steerParty, activeParty);
+    }
+    if (samePrincipal) {
+      taken.push(steer.text);
+    } else {
+      remaining.push(steer);
+    }
+  }
+  if (remaining.length > 0) turnSteers.push(...remaining);
+  return taken;
 }
 
 /** A message sent into a turn that ended before its next request runs as the next turn, ahead of the queue. */
 export function requeueUntakenOrchestratorSteers(
-  host: Pick<OrchestratorQueueHost, 'isTurnInFlight' | 'turnSteers' | 'nextQueuedMessageId' | 'messageQueue' | 'runtimeBus' | 'getSessionId'>,
+  host: Pick<OrchestratorQueueHost, 'isDisposed' | 'isTurnInFlight' | 'turnSteers' | 'nextQueuedMessageId' | 'messageQueue' | 'runtimeBus' | 'getSessionId'>,
 ): void {
-  if (host.isTurnInFlight()) return;
+  if (host.isDisposed() || host.isTurnInFlight()) return;
   for (const steer of host.turnSteers.splice(0).reverse()) {
     const id = host.nextQueuedMessageId();
-    host.messageQueue.unshift({ id, queuedAt: Date.now(), text: steer.text, options: steer.options });
+    const guest = readSteerGuest(steer);
+    const party = steerPartyProvenance.get(steer);
+    const queued: QueuedOrchestratorMessage = {
+      id,
+      queuedAt: Date.now(),
+      text: steer.text,
+      options: steer.options,
+      ...(guest ? { guest } : {}),
+    };
+    if (party !== undefined) queuedPartyProvenance.set(queued, party);
+    host.messageQueue.unshift(queued);
     emitOrchestratorQueueChange(host, 'enqueued', id);
   }
 }
@@ -174,9 +257,12 @@ export async function drainOrchestratorMessageQueue(host: OrchestratorQueueHost)
   requeueUntakenOrchestratorSteers(host);
   while (!host.isDisposed() && host.messageQueue.length > 0 && !host.isTurnOccupied()) {
     const next = host.messageQueue.shift()!;
+    const nextParty = queuedPartyProvenance.get(next);
     emitOrchestratorQueueChange(host, 'delivered', next.id);
     try {
-      await host.runScopedTurn(next.text, next.content, next.options, next.nativeTurn, undefined, next.guest);
+      const runQueued = (): Promise<void> =>
+        host.runScopedTurn(next.text, next.content, next.options, next.nativeTurn, undefined, next.guest);
+      await (nextParty !== undefined ? withInputParty(nextParty, runQueued) : withoutInputMark(runQueued));
       next.settlement?.resolve();
     } catch (error) {
       next.settlement?.reject(error);
@@ -200,6 +286,7 @@ export async function handleOrchestratorUserInput(
 ): Promise<void> {
   // Read now: a queued message runs later, inside whatever turn drains the queue.
   const callerGuest = guestCaller();
+  const callerParty = markedInputParty();
   const nativeProjectId = host.getNativeConversationProjectId();
   // Authenticate and detach before any queue, transcript, or event mutation.
   if (options?.nativeConversationTurnPermit) {
@@ -231,7 +318,7 @@ export async function handleOrchestratorUserInput(
         settlement = { resolve, reject };
       });
     }
-    host.messageQueue.push({
+    const queued: QueuedOrchestratorMessage = {
       id,
       queuedAt: Date.now(),
       text,
@@ -240,7 +327,9 @@ export async function handleOrchestratorUserInput(
       nativeTurn,
       settlement,
       ...(callerGuest ? { guest: callerGuest } : {}),
-    });
+    };
+    if (callerParty !== undefined) queuedPartyProvenance.set(queued, callerParty);
+    host.messageQueue.push(queued);
     emitOrchestratorQueueChange(host, 'enqueued', id);
     host.requestRender();
     return settled;
@@ -314,7 +403,7 @@ export async function resumeOrchestratorBackgroundWork(
     + '\nReconcile these outcomes with the original request. Recover unfinished authorized work using tools and deliver all requested output. An internal failure does not cancel the request.';
   // The recovery turn continues that request, under that request's own input surface and authority.
   try {
-    await host.runScopedTurn(
+    const runRecovery = (): Promise<void> => host.runScopedTurn(
       request.text,
       request.content,
       request.origin
@@ -324,14 +413,17 @@ export async function resumeOrchestratorBackgroundWork(
       evidence,
       request.guest,
     );
+    await (request.party !== undefined ? withInputParty(request.party, runRecovery) : withoutInputMark(runRecovery));
   } finally {
     // Retire the background batch before the queued user's startThinking()
     // cancels pending background work; otherwise it requeues this finished batch.
-    if (host.messageQueue.length) {
+    if (host.messageQueue.length > 0 || host.turnSteers.length > 0) {
       setImmediate(() => {
-        void drainOrchestratorMessageQueue(host).catch((error) =>
-          logger.warn('Queued turn failed after background recovery', { error: summarizeError(error) }),
-        );
+        withoutInputMark(() => {
+          void drainOrchestratorMessageQueue(host).catch((error) =>
+            logger.warn('Queued turn failed after background recovery', { error: summarizeError(error) }),
+          );
+        });
       });
     }
   }

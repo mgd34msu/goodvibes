@@ -460,7 +460,7 @@ describe('Wave 1.3: TypeScript codemode QuickJS-WASM sandbox', () => {
         loadValue: () => undefined,
         listStoreKeys: () => [],
       },
-      { timeoutMs: 800, maxMemoryMb: 64, maxOutputTokens: 2_000 },
+      { timeoutMs: 2_000, maxMemoryMb: 64, maxOutputTokens: 2_000 },
     );
     expect(asyncSpinRes.success).toBe(false);
     expect(asyncSpinRes.error).toMatch(/timeout/i);

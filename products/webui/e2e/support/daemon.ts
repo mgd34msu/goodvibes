@@ -15,7 +15,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, type Server } from 'node:http';
-import { createServer as createNetServer } from 'node:net';
+import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,15 +46,85 @@ export interface RealDaemon {
   stop(): Promise<void>;
 }
 
-function freePort(): Promise<number> {
-  return new Promise((done, fail) => {
+let nextWorkerPortOffset = 0;
+
+function tryBindPort(port: number): Promise<NetServer | null> {
+  return new Promise((done) => {
     const server = createNetServer();
-    server.once('error', fail);
-    server.listen(0, '127.0.0.1', () => {
+    server.once('error', () => done(null));
+    server.listen(port, '127.0.0.1', () => done(server));
+  });
+}
+
+/**
+ * Allocate `count` distinct loopback ports held simultaneously until all are
+ * reserved. Under Playwright, each parallel worker uses a disjoint port slice
+ * (falling back to OS ephemeral ports) so 4 workers never collide.
+ */
+async function allocateDistinctPorts(count: number): Promise<number[]> {
+  const workerRaw = process.env['TEST_PARALLEL_INDEX'] ?? process.env['TEST_WORKER_INDEX'] ?? '';
+  const workerIndex = /^\d+$/.test(workerRaw) ? Number(workerRaw) : -1;
+  const held: NetServer[] = [];
+  try {
+    if (workerIndex >= 0) {
+      const rangeBase = 20_000 + (workerIndex % 16) * 200;
+      for (let tries = 0; held.length < count && tries < 100; tries++) {
+        const candidate = rangeBase + ((nextWorkerPortOffset++) % 200);
+        const bound = await tryBindPort(candidate);
+        if (bound) held.push(bound);
+      }
+    }
+    while (held.length < count) {
+      const bound = await tryBindPort(0);
+      if (!bound) throw new Error('Could not bind an ephemeral loopback port for the e2e daemon');
+      held.push(bound);
+    }
+    return held.map((server) => {
       const address = server.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      server.close(() => done(port));
+      return typeof address === 'object' && address ? address.port : 0;
     });
+  } finally {
+    await Promise.all(held.map((server) => new Promise<void>((done) => server.close(() => done()))));
+  }
+}
+
+function killChild(child: ChildProcess, signal: NodeJS.Signals): void {
+  try {
+    if (process.platform !== 'win32' && child.pid !== undefined) {
+      process.kill(-child.pid, signal);
+      return;
+    }
+  } catch { /* fall through to direct kill */ }
+  try { child.kill(signal); } catch { /* already gone */ }
+}
+
+async function stopChild(child: ChildProcess | undefined): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise<void>((done) => {
+    child.once('exit', () => done());
+  });
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    killChild(child, 'SIGTERM');
+    killTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        killChild(child, 'SIGKILL');
+      }
+    }, 3_000);
+    killTimer.unref?.();
+    await exited;
+  } finally {
+    if (killTimer !== undefined) clearTimeout(killTimer);
+    if (process.platform !== 'win32' && child.pid !== undefined) {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* process group already gone */ }
+    }
+  }
+}
+
+function closeHttpServer(server: Server): Promise<void> {
+  return new Promise<void>((done) => {
+    server.close(() => done());
+    server.closeAllConnections?.();
   });
 }
 
@@ -143,79 +213,126 @@ export async function startRealDaemon(options: {
   /** A host name the web UI is also served at over plain http (`web.publicBaseUrl`), as a phone on the local network reaches it. */
   publicHost?: string;
 } = {}): Promise<RealDaemon> {
-  const before = listeningPorts();
   const model = await startModel(options.commands ?? []);
+  const modelPort = Number(new URL(model.baseURL).port);
   const root = mkdtempSync(join(tmpdir(), 'gv-webui-e2e-'));
-  const home = join(root, 'home');
-  const workspace = join(root, 'workspace');
-  const daemonHome = join(home, '.goodvibes', 'daemon');
-  const tmp = join(root, 'tmp');
-  for (const dir of [home, workspace, daemonHome, tmp, join(home, '.config'), join(home, '.cache'), join(home, '.local/share'), join(home, '.local/state')]) mkdirSync(dir, { recursive: true });
-  const ports = { controlPlane: await freePort(), http: await freePort(), web: await freePort() };
-  const publicUrl = options.publicHost ? `http://${options.publicHost}:${ports.controlPlane}` : undefined;
-  writeFileSync(join(daemonHome, 'settings.json'), JSON.stringify({
-    controlPlane: { host: '127.0.0.1', port: ports.controlPlane, webui: { serve: true, bundleDir: E2E_DIST_DIR } },
-    httpListener: { host: '127.0.0.1', port: ports.http },
-    web: { host: '127.0.0.1', port: ports.web, ...(publicUrl ? { publicBaseUrl: publicUrl } : {}) },
-  }, null, 2));
-  // The model setting and the provider file, in each surface's settings as the apps on this machine write them.
-  for (const surface of ['tui', 'agent', 'daemon-host']) {
-    const dir = join(home, '.goodvibes', surface);
-    mkdirSync(join(dir, 'providers'), { recursive: true });
-    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ provider: { model: `e2efake:${MODEL_ID}` } }, null, 2));
-    writeFileSync(join(dir, 'providers', 'e2efake.json'), JSON.stringify({
-      name: 'e2efake', displayName: 'E2E scripted model', type: 'openai-compat', baseURL: model.baseURL, apiKeyEnv: 'E2E_FAKE_API_KEY',
-      models: [{ id: MODEL_ID, displayName: MODEL_ID, description: 'scripted', contextWindow: 200000, capabilities: { toolCalling: true, codeEditing: true, reasoning: false, multimodal: false } }],
-    }, null, 2));
-  }
-  const own = new Set([ports.controlPlane, ports.http, ports.web, Number(new URL(model.baseURL).port)]);
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', TERM: 'dumb', TZ: 'UTC', NO_COLOR: '1',
-    HOME: home, USERPROFILE: home, GOODVIBES_HOME: home, GOODVIBES_DAEMON_HOME: daemonHome,
-    XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache'),
-    XDG_STATE_HOME: join(home, '.local/state'), XDG_RUNTIME_DIR: tmp, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
-    E2E_FAKE_API_KEY: 'e2e-local-key',
-    BUN_OPTIONS: `--preload ${NETWORK_GUARD} --preload ${PORT_GUARD}`,
-    DAEMON_GUARD_DENY_PORTS: before.filter((port) => !own.has(port)).join(','),
-  };
-  const child: ChildProcess = spawn('bun', ['--no-env-file', DAEMON_ENTRY, 'serve', '--port', String(ports.controlPlane), '--hostname', '127.0.0.1'], {
-    cwd: workspace, env, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  let output = '';
-  await new Promise<void>((done, fail) => {
-    const seen = (chunk: Buffer) => {
-      output += chunk.toString('utf8');
-      if (/host started \((ready|degraded)\)/.test(output)) done();
+  let activeChild: ChildProcess | undefined;
+  try {
+    const home = join(root, 'home');
+    const workspace = join(root, 'workspace');
+    const daemonHome = join(home, '.goodvibes', 'daemon');
+    const tmp = join(root, 'tmp');
+    for (const dir of [home, workspace, daemonHome, tmp, join(home, '.config'), join(home, '.cache'), join(home, '.local/share'), join(home, '.local/state')]) mkdirSync(dir, { recursive: true });
+    // The model setting and the provider file, in each surface's settings as the apps on this machine write them.
+    for (const surface of ['tui', 'agent', 'daemon-host']) {
+      const dir = join(home, '.goodvibes', surface);
+      mkdirSync(join(dir, 'providers'), { recursive: true });
+      writeFileSync(join(dir, 'settings.json'), JSON.stringify({ provider: { model: `e2efake:${MODEL_ID}` } }, null, 2));
+      writeFileSync(join(dir, 'providers', 'e2efake.json'), JSON.stringify({
+        name: 'e2efake', displayName: 'E2E scripted model', type: 'openai-compat', baseURL: model.baseURL, apiKeyEnv: 'E2E_FAKE_API_KEY',
+        models: [{ id: MODEL_ID, displayName: MODEL_ID, description: 'scripted', contextWindow: 200000, capabilities: { toolCalling: true, codeEditing: true, reasoning: false, multimodal: false } }],
+      }, null, 2));
+    }
+
+    const MAX_BIND_ATTEMPTS = 4;
+    let ports: { controlPlane: number; http: number; web: number } | undefined;
+    let publicUrl: string | undefined;
+    for (let attempt = 1; attempt <= MAX_BIND_ATTEMPTS; attempt++) {
+      const before = listeningPorts();
+      const [controlPlane, http, web] = await allocateDistinctPorts(3);
+      ports = { controlPlane: controlPlane!, http: http!, web: web! };
+      publicUrl = options.publicHost ? `http://${options.publicHost}:${ports.controlPlane}` : undefined;
+      writeFileSync(join(daemonHome, 'settings.json'), JSON.stringify({
+        controlPlane: { host: '127.0.0.1', port: ports.controlPlane, webui: { serve: true, bundleDir: E2E_DIST_DIR } },
+        httpListener: { host: '127.0.0.1', port: ports.http },
+        web: { host: '127.0.0.1', port: ports.web, ...(publicUrl ? { publicBaseUrl: publicUrl } : {}) },
+      }, null, 2));
+      const own = new Set([ports.controlPlane, ports.http, ports.web, modelPort]);
+      const env: Record<string, string> = {
+        PATH: process.env.PATH ?? '/usr/bin:/bin', LANG: 'C.UTF-8', TERM: 'dumb', TZ: 'UTC', NO_COLOR: '1',
+        HOME: home, USERPROFILE: home, GOODVIBES_HOME: home, GOODVIBES_DAEMON_HOME: daemonHome,
+        XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local/share'), XDG_CACHE_HOME: join(home, '.cache'),
+        XDG_STATE_HOME: join(home, '.local/state'), XDG_RUNTIME_DIR: tmp, TMPDIR: tmp, TMP: tmp, TEMP: tmp,
+        E2E_FAKE_API_KEY: 'e2e-local-key',
+        BUN_OPTIONS: `--preload ${NETWORK_GUARD} --preload ${PORT_GUARD}`,
+        DAEMON_GUARD_DENY_PORTS: before.filter((port) => !own.has(port)).join(','),
+      };
+      const child: ChildProcess = spawn('bun', ['--no-env-file', DAEMON_ENTRY, 'serve', '--port', String(ports.controlPlane), '--hostname', '127.0.0.1'], {
+        cwd: workspace, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32',
+      });
+      activeChild = child;
+      let output = '';
+      try {
+        await new Promise<void>((done, fail) => {
+          const detachListeners = () => {
+            child.stdout?.off('data', onStdout);
+            child.stderr?.off('data', onStderr);
+            child.off('error', onError);
+            child.off('exit', onExit);
+          };
+          const onStdout = (chunk: Buffer) => {
+            output += chunk.toString('utf8');
+            if (/host started \((ready|degraded)\)/.test(output)) {
+              detachListeners();
+              child.stdout?.resume();
+              child.stderr?.resume();
+              done();
+            }
+          };
+          const onStderr = (chunk: Buffer) => { output += chunk.toString('utf8'); };
+          const onError = (error: Error) => {
+            detachListeners();
+            fail(error);
+          };
+          const onExit = (code: number | null) => {
+            detachListeners();
+            fail(new Error(`the daemon exited ${code} before it was ready: ${output.slice(-1500)}`));
+          };
+          child.stdout?.on('data', onStdout);
+          child.stderr?.on('data', onStderr);
+          child.once('error', onError);
+          child.once('exit', onExit);
+        });
+        break;
+      } catch (error) {
+        await stopChild(child);
+        activeChild = undefined;
+        const bindConflict = /EADDRINUSE|address already in use|Failed to start server/i.test(output);
+        if (bindConflict && attempt < MAX_BIND_ATTEMPTS) continue;
+        throw error;
+      }
+    }
+
+    const child = activeChild!;
+    const baseUrl = `http://127.0.0.1:${ports!.controlPlane}`;
+    const tokens = JSON.parse(readFileSync(join(daemonHome, 'operator-tokens.json'), 'utf8')) as { token?: string; operator?: { token?: string }; tokens?: { token?: string }[] };
+    const ownerToken = [tokens.token, tokens.operator?.token, ...(tokens.tokens ?? []).map((entry) => entry.token)].find((entry): entry is string => typeof entry === 'string' && entry.length > 0);
+    if (!ownerToken) throw new Error('the daemon wrote no operator token');
+    const api: RealDaemon['api'] = async (token, method, path, body) => {
+      const response = await fetch(`${baseUrl}${path}`, {
+        method, headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      const text = await response.text();
+      let parsed: unknown = text;
+      try { parsed = JSON.parse(text); } catch { /* not JSON */ }
+      return { status: response.status, body: parsed, text };
     };
-    child.stdout?.on('data', seen);
-    child.stderr?.on('data', (chunk: Buffer) => { output += chunk.toString('utf8'); });
-    child.once('exit', (code) => fail(new Error(`the daemon exited ${code} before it was ready: ${output.slice(-1500)}`)));
-  });
-  const baseUrl = `http://127.0.0.1:${ports.controlPlane}`;
-  const tokens = JSON.parse(readFileSync(join(daemonHome, 'operator-tokens.json'), 'utf8')) as { token?: string; operator?: { token?: string }; tokens?: { token?: string }[] };
-  const ownerToken = [tokens.token, tokens.operator?.token, ...(tokens.tokens ?? []).map((entry) => entry.token)].find((entry): entry is string => typeof entry === 'string' && entry.length > 0);
-  if (!ownerToken) throw new Error('the daemon wrote no operator token');
-  const api: RealDaemon['api'] = async (token, method, path, body) => {
-    const response = await fetch(`${baseUrl}${path}`, {
-      method, headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-    const text = await response.text();
-    let parsed: unknown = text;
-    try { parsed = JSON.parse(text); } catch { /* not JSON */ }
-    return { status: response.status, body: parsed, text };
-  };
-  return {
-    baseUrl, publicUrl, ownerToken, api,
-    invoke: (token, method, body = {}) => api(token, 'POST', `/api/control-plane/methods/${method}/invoke`, { body }),
-    async stop() {
-      const exited = child.exitCode === null ? new Promise<void>((done) => child.once('exit', () => done())) : Promise.resolve();
-      child.kill('SIGTERM');
-      await exited;
-      await new Promise<void>((done) => model.server.close(() => done()));
-      rmSync(root, { recursive: true, force: true });
-    },
-  };
+    return {
+      baseUrl, publicUrl, ownerToken, api,
+      invoke: (token, method, body = {}) => api(token, 'POST', `/api/control-plane/methods/${method}/invoke`, { body }),
+      async stop() {
+        await stopChild(child);
+        await closeHttpServer(model.server);
+        rmSync(root, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    await stopChild(activeChild);
+    await closeHttpServer(model.server).catch(() => undefined);
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 /**

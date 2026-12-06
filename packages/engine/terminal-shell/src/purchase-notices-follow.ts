@@ -12,6 +12,7 @@
  * daemon announces; nothing waits on a clock.
  */
 import { subscribeDaemonEventFrames } from '@goodvibes/engine/platform/platform/runtime/client';
+import { stripAllAnsi } from './ansi-sanitize.js';
 
 /** A notice the inbox holds that only tells: a purchase item whose one option is OK. */
 export function isPurchaseNotice(item: Readonly<Record<string, unknown>>): boolean {
@@ -38,7 +39,7 @@ export interface PurchaseNoticesFollowOptions {
   readonly record: (notice: { readonly key: string; readonly title: string; readonly body: string; readonly timestamp: number; readonly domain: string }) => void;
 }
 
-const plain = (value: unknown): string => (typeof value === 'string' ? value.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]+/g, ' ').trim() : '');
+const plain = (value: unknown): string => (typeof value === 'string' ? stripAllAnsi(value).replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim() : '');
 
 /** Follow the daemon's purchase notices for this program; returns the stop. */
 export function followPurchaseNotices(options: PurchaseNoticesFollowOptions): () => void {
@@ -63,7 +64,7 @@ export function followPurchaseNotices(options: PurchaseNoticesFollowOptions): ()
           // Listed by what it is about: a purchase under payments, anything else the daemon left to read under daemon.
           domain: purchase ? 'payments' : 'daemon',
           title: plain(presentation.title) || plain(item.title) || (purchase ? 'Purchase update' : 'Notice'),
-          body: typeof item.detail === 'string' ? item.detail.split('\n').map(plain).join('\n').trim() : '',
+          body: typeof item.detail === 'string' ? stripAllAnsi(item.detail).split('\n').map(plain).join('\n').trim() : '',
           timestamp: typeof item.createdAt === 'number' ? item.createdAt : Date.now(),
         });
         // A notice needs no answer, and this program never answers one by itself: an answer in the owner inbox is the

@@ -59,12 +59,14 @@ function openSelection(host: SettingsPickerHost, title: string, items: Selection
 /** A choice is a list: each value in words with what it does, opening on the one in force. */
 export function openEnumPicker(host: SettingsPickerHost, entry: ScreenEntry): void {
   const { setting } = entry;
-  const meanings = enumDescriptionsFor(host.viewed)[setting.key] ?? {};
+  const descriptions = enumDescriptionsFor(host.viewed);
+  const meanings = Object.hasOwn(descriptions, setting.key) ? descriptions[setting.key] : undefined;
   const items: SelectionItem[] = (setting.enumValues ?? []).map((value) => {
-    const meaning = meanings[value];
+    const meaning = meanings && Object.hasOwn(meanings, value) ? meanings[value] : undefined;
+    const enumLabel = setting.enumLabels && Object.hasOwn(setting.enumLabels, value) ? setting.enumLabels[value] : undefined;
     return {
       id: value,
-      label: setting.enumLabels?.[value] ?? settingChoiceWords(setting.key, value),
+      label: enumLabel ?? settingChoiceWords(setting.key, value),
       ...(meaning ? { detail: meaning } : {}),
       ...(value === programDefaultOf(setting) ? { right: 'default' } : {}),
       primaryAction: 'select' as const,
@@ -153,7 +155,7 @@ export function openModelPicker(host: SettingsPickerHost, entry: ScreenEntry): v
     const provider = String(host.valueOf(providerKey) ?? '');
     items = [empty, ...models.filter((model) => !provider || model.provider === provider).map((model) => ({ id: model.id, label: model.displayName ?? model.id, category: model.provider, primaryAction: 'select' as const }))];
   }
-  if (items.length === 0) { host.setMessage(`No model is listed in ${programName(host.own)} to choose from: Models & Routing sets one up.`); return; }
+  if (items.length === 0) { host.setMessage(`No model is listed in ${programName(host.own)} to choose from: Models and providers sets one up.`); return; }
   openSelection(host, getSettingLabel(entry), items, current || (items[0]?.id ?? undefined), (id) => {
     const value = id === '__empty__' ? '' : id;
     if (value !== current) void host.write(host.targetOf(entry), value);

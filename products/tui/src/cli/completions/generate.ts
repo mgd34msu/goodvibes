@@ -55,7 +55,7 @@ export const GLOBAL_FLAGS: readonly CompletionFlag[] = GOODVIBES_CLI_CATALOG.glo
 });
 
 /** Flags whose value is a directory. */
-const DIRECTORY_FLAGS: ReadonlySet<string> = new Set(['--cd', '--daemon-home']);
+const DIRECTORY_FLAGS: ReadonlySet<string> = new Set(['--working-dir', '--cd', '-C', '--daemon-home']);
 
 /** The TUI's table in the shared generator's shape. */
 export function tuiCompletionTable(binary = 'goodvibes'): CompletionTable {
@@ -67,17 +67,24 @@ export function tuiCompletionTable(binary = 'goodvibes'): CompletionTable {
       description: command.line,
       subcommands: command.subcommands,
     })),
-    globalFlags: GLOBAL_FLAGS.map((flag) => ({
-      tokens: [flag.name, ...(flag.aliases ?? []), ...(flag.short !== undefined ? [flag.short] : [])],
-      takesValue: flag.takesValue,
-      ...(flag.valueEnum !== undefined ? { valueEnum: flag.valueEnum } : {}),
-      ...(DIRECTORY_FLAGS.has(flag.name) ? { directory: true } : {}),
-      description: flag.description,
-    })),
+    globalFlags: GLOBAL_FLAGS.map((flag) => {
+      const tokens = [flag.name, ...(flag.aliases ?? []), ...(flag.short !== undefined ? [flag.short] : [])];
+      return {
+        tokens,
+        takesValue: flag.takesValue,
+        ...(flag.valueEnum !== undefined ? { valueEnum: flag.valueEnum } : {}),
+        ...(tokens.some((token) => DIRECTORY_FLAGS.has(token)) ? { directory: true } : {}),
+        description: flag.description,
+      };
+    }),
   };
 }
 
 /** `goodvibes completion <shell>`; a missing or unsupported shell is a usage refusal (exit 2). */
-export function runTuiCompletion(args: readonly string[], binary = 'goodvibes'): CompletionCommandResult {
-  return runCompletionCommand(args, tuiCompletionTable(binary));
+export function runTuiCompletion(
+  args: readonly string[],
+  binary = 'goodvibes',
+  literalArgs: readonly string[] = [],
+): CompletionCommandResult {
+  return runCompletionCommand(args, tuiCompletionTable(binary), literalArgs);
 }

@@ -17,7 +17,7 @@ things your client will see is described with it:
 
 ## Getting it
 
-`@goodvibes/engine` is not published to npm or any other package registry.
+`@goodvibes/engine` is not published to npm by default (npm publication is opt-in via `PUBLISH_NPM=true` on tagged releases). When not installed from npm, consume it from a release-tag checkout via `"@goodvibes/engine": "workspace:*"` as described below.
 
 - **A client that talks to the daemon over HTTP needs no package.** The daemon's
   operator API is plain HTTP with a bearer token, plus Server-Sent Events and

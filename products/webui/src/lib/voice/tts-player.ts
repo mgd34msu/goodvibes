@@ -14,6 +14,8 @@
  * in, so tests drive it with a fake sink and never touch real audio hardware.
  */
 
+import { subscribeActiveRoute } from '../active-route';
+import { subscribeClientLifetime } from '../client-lifetime';
 import { scheduleTtsRequests, type TtsRun, type TtsScheduleOptions } from './request-policy';
 
 /**
@@ -287,3 +289,5 @@ export class TtsEngine {
 
 /** The process-wide engine: one voice at a time across every Speak control. */
 export const ttsEngine = new TtsEngine();
+subscribeClientLifetime(() => ttsEngine.stop());
+subscribeActiveRoute(() => ttsEngine.stop());

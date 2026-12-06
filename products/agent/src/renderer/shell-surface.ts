@@ -9,6 +9,7 @@ import { UIFactory } from './ui-factory.ts';
 import { renderStatusLine, type StatusChip } from './status-line.ts';
 import { type ThrobberState } from './throbber.ts';
 import { type BackToBottomState } from './back-to-bottom.ts';
+import { tagFooterLine } from './footer-targets.ts';
 
 /**
  * shell-surface.ts, everything under the transcript, top to bottom:
@@ -203,6 +204,7 @@ export const { buildShellFooter, estimateShellFooterHeight } = createShellFooter
   blankRow,
   renderStatusLine,
   renderThrobberLine,
+  decorateStatus: (line) => tagFooterLine(line, 'usage'),
   cost: (options) => statusCostText(options.usage, options.model, options.pricing),
   barColor: (options) => composerModeStyle(options).color,
   powerNote: (options) => options.powerNote,

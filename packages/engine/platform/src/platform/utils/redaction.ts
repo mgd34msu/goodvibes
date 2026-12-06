@@ -60,10 +60,10 @@ export function firstIssuerCredentialIndex(text: string): number {
  * JSON object, so each starting `eyJ`) is a bearer credential with or without
  * the word in front of it.
  */
-const CREDENTIAL_CANDIDATE_SHAPES: ReadonlyArray<{ pattern: RegExp; marker: string }> = [
+const CREDENTIAL_CANDIDATE_SHAPES: ReadonlyArray<{ pattern: RegExp; marker: string; captureGroup?: number }> = [
   { pattern: /\bsk-[A-Za-z0-9_-]{20,}/g, marker: '[REDACTED_API_KEY]' },
   { pattern: /\bkey-[A-Za-z0-9_-]{16,}/g, marker: '[REDACTED_API_KEY]' },
-  { pattern: /(?<=Bearer\s+)[A-Za-z0-9._~+/-]+=*/gi, marker: '[REDACTED_TOKEN]' },
+  { pattern: /\bBearer\s+([A-Za-z0-9._~+/-]+=*)/gi, marker: '[REDACTED_TOKEN]', captureGroup: 1 },
   { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, marker: '[REDACTED_TOKEN]' },
 ];
 
@@ -75,16 +75,34 @@ export interface CredentialCandidate {
   readonly marker: string;
 }
 
+const TRAILING_BEARER_WORD_RE = /(?:^|[^A-Za-z0-9_])bearer$/i;
+
 /**
  * The spans of `text` in a credential candidate shape, in text order, with
  * overlaps removed (the earlier span wins, and at the same start the longer).
  */
 export function findCredentialCandidates(text: string): CredentialCandidate[] {
   const found: CredentialCandidate[] = [];
-  for (const { pattern, marker } of CREDENTIAL_CANDIDATE_SHAPES) {
-    for (const match of text.matchAll(pattern)) {
-      if (match[0].length === 0) continue;
-      found.push({ start: match.index, end: match.index + match[0].length, value: match[0], marker });
+  for (const { pattern, marker, captureGroup } of CREDENTIAL_CANDIDATE_SHAPES) {
+    const re = new RegExp(pattern.source, pattern.flags);
+    for (let match = re.exec(text); match !== null; match = re.exec(text)) {
+      const token = captureGroup !== undefined ? match[captureGroup] : match[0];
+      if (token && token.length > 0) {
+        const end = match.index + match[0].length;
+        const start = captureGroup !== undefined ? end - token.length : match.index;
+        found.push({ start, end, value: token, marker });
+        // Rewind when a consuming `Bearer <token>` match ended on a word-bounded
+        // `Bearer` (e.g. `Bearer Bearer <secret>` or `Bearer a/Bearer <secret>`)
+        // so the following real token is still inspected in strict O(n) time.
+        if (captureGroup !== undefined && TRAILING_BEARER_WORD_RE.test(token)) {
+          const rewindTo = end - 6; // 'bearer'.length
+          if (rewindTo > match.index) {
+            re.lastIndex = rewindTo;
+          }
+        }
+      } else if (match[0].length === 0) {
+        re.lastIndex = match.index + 1;
+      }
     }
   }
   found.sort((a, b) => a.start - b.start || b.end - a.end);
@@ -581,7 +599,12 @@ export async function redactSensitiveDataAsync(text: string, options: RedactionO
   if (options.purpose === 'export' && !isClassicOperation()) return redactExportText(text, options);
   // Synchronous: nothing can change between the start and the end, so the
   // caller's own check runs once, before the result is handed back.
-  const result = redactClassicText(text, options.secretValues);
+  let result: string;
+  try {
+    result = redactClassicText(text, options.secretValues);
+  } catch {
+    result = '[REDACTED]';
+  }
   options.assertCurrent?.();
   return result;
 }
@@ -926,6 +949,134 @@ function isProtectedStructuredKeyInContexts(
   return pathContexts.some((ctx) => isProtectedStructuredKey(key, ctx));
 }
 
+/**
+ * Shared sibling sensitivity inspection used by both `maskStructuredValue` and
+ * `redactStructuredDataAsync`: inspects enumerable `secret` and key-name sibling
+ * descriptors (zero getter invocation, failing closed on accessors/Proxies) so
+ * `{ key: "api_key", value: "..." }` or `{ secret: true, value: "..." }` pins
+ * sibling value fields as secret/profile.
+ */
+function inspectSiblingSensitivity(
+  entries: readonly [string, PropertyDescriptor][],
+  pathContexts: readonly (readonly string[])[],
+): {
+  readonly siblingValueSensitivity: 'secret' | 'owner_profile' | undefined;
+  readonly siblingKeyContexts: readonly (readonly string[])[] | undefined;
+} {
+  let siblingValueSensitivity: 'secret' | 'owner_profile' | undefined;
+  const primaryBareSiblingParsed: string[][] = [];
+  const nameBareSiblingParsed: string[][] = [];
+  const dottedSiblingParsed: string[][] = [];
+  for (const [sibKey, sibDesc] of entries) {
+    if (!sibDesc.enumerable) continue;
+    const normSib = structuredFieldName(sibKey);
+    if (normSib === 'secret') {
+      if (!('value' in sibDesc) || sibDesc.value === true) {
+        siblingValueSensitivity = 'secret';
+      } else if (sibDesc.value !== null && typeof sibDesc.value === 'object') {
+        if (isOrInheritsFromProxy(sibDesc.value)) {
+          siblingValueSensitivity = 'secret';
+        } else {
+          const unboxedSecret = tryUnboxPrimitiveObject(sibDesc.value);
+          if (unboxedSecret.kind === 'fake' || (unboxedSecret.kind === 'primitive' && unboxedSecret.value === true)) {
+            siblingValueSensitivity = 'secret';
+          }
+        }
+      }
+      continue;
+    }
+    if (!STRUCTURED_SIBLING_KEY_FIELDS.has(normSib)) continue;
+    if (!('value' in sibDesc)) {
+      siblingValueSensitivity = 'secret';
+      continue;
+    }
+    let rawSibName: string | undefined;
+    if (typeof sibDesc.value === 'string') {
+      rawSibName = sibDesc.value;
+    } else if (sibDesc.value !== null && typeof sibDesc.value === 'object') {
+      if (isOrInheritsFromProxy(sibDesc.value)) {
+        siblingValueSensitivity = 'secret';
+        continue;
+      }
+      const unboxedSib = tryUnboxString(sibDesc.value);
+      if (unboxedSib.kind === 'fake') {
+        siblingValueSensitivity = 'secret';
+        continue;
+      }
+      if (unboxedSib.kind === 'string') rawSibName = unboxedSib.value;
+    }
+    if (rawSibName === undefined) continue;
+    const sibName = rawSibName.trim();
+    if (sibName.length === 0) continue;
+    const parsedSegs = splitStructuredPathSegments(sibName);
+    if (parsedSegs.length > 0) {
+      if (sibKey.includes('.')) dottedSiblingParsed.push(parsedSegs);
+      else if (normSib === 'name') nameBareSiblingParsed.push(parsedSegs);
+      else primaryBareSiblingParsed.push(parsedSegs);
+    }
+    if (siblingValueSensitivity !== 'secret') {
+      const sibKind = withheldFieldKind(structuredFieldName(sibName));
+      if (sibKind === 'secret' || isProtectedStructuredKeyInContexts(sibName, pathContexts)) {
+        siblingValueSensitivity = 'secret';
+      } else if (sibKind === 'owner_profile') {
+        siblingValueSensitivity = 'owner_profile';
+      }
+    }
+  }
+  let siblingKeyContexts: readonly (readonly string[])[] | undefined;
+  if (primaryBareSiblingParsed.length > 0 || nameBareSiblingParsed.length > 0 || dottedSiblingParsed.length > 0) {
+    const combined: (readonly string[])[] = [];
+    const seenCtx = new Set<string>();
+    const pushCtx = (ctx: readonly string[], limit = MAX_STRUCTURED_PATH_CONTEXTS): void => {
+      if (combined.length >= limit) return;
+      const sig = JSON.stringify(ctx);
+      if (seenCtx.has(sig)) return;
+      seenCtx.add(sig);
+      combined.push(ctx);
+    };
+    const parentPinLimit = Math.floor(MAX_STRUCTURED_PATH_CONTEXTS / 2);
+    for (const base of pathContexts) {
+      if (base.length > 0) pushCtx(base, parentPinLimit);
+    }
+    for (const parsed of primaryBareSiblingParsed) pushCtx(parsed.slice(-8));
+    for (const parsed of nameBareSiblingParsed) pushCtx(parsed.slice(-8));
+    const bareSiblingParsed = [...primaryBareSiblingParsed, ...nameBareSiblingParsed];
+    for (const base of pathContexts) {
+      if (base.length === 0) continue;
+      for (const parsed of bareSiblingParsed) pushCtx([...base, ...parsed].slice(-8));
+      if (combined.length >= MAX_STRUCTURED_PATH_CONTEXTS) break;
+    }
+    for (const parsed of dottedSiblingParsed) pushCtx(parsed.slice(-8));
+    for (const base of pathContexts) {
+      if (base.length === 0) continue;
+      for (const parsed of dottedSiblingParsed) pushCtx([...base, ...parsed].slice(-8));
+      if (combined.length >= MAX_STRUCTURED_PATH_CONTEXTS) break;
+    }
+    for (const base of pathContexts) {
+      if (base.length > 0) pushCtx(base);
+    }
+    if (combined.length > 0) siblingKeyContexts = combined;
+  }
+  return { siblingValueSensitivity, siblingKeyContexts };
+}
+
+/** Allocate a collision-free output key in amortized O(1) using `nextSuffixBySafeKey`. */
+function allocateUniqueOutputKey(
+  output: Record<string, unknown>,
+  safeKey: string,
+  nextSuffixBySafeKey: Map<string, number>,
+): string {
+  let outputKey = safeKey;
+  if (Object.hasOwn(output, outputKey)) {
+    let suffix = nextSuffixBySafeKey.get(safeKey) ?? 1;
+    do {
+      outputKey = `${safeKey} [${suffix++}]`;
+    } while (Object.hasOwn(output, outputKey));
+    nextSuffixBySafeKey.set(safeKey, suffix);
+  }
+  return outputKey;
+}
+
 function maskStructuredValue(value: unknown, secrets: readonly string[], anonymize: boolean, strictNames = false, unknownText = false): unknown {
   const seen = new WeakSet<object>();
   const budget = { remaining: MAX_STRUCTURED_REDACTION_NODES };
@@ -1064,100 +1215,7 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
       }
       // Inspect sibling `secret: true` and `key`/`configKey`/`secretKey`/`name` descriptors (zero getter
       // invocation, failing closed on accessors/Proxies) so key/value records pin secret/profile values.
-      let siblingValueSensitivity: 'secret' | 'owner_profile' | undefined;
-      const primaryBareSiblingParsed: string[][] = [];
-      const nameBareSiblingParsed: string[][] = [];
-      const dottedSiblingParsed: string[][] = [];
-      for (const [sibKey, sibDesc] of entries) {
-        if (!sibDesc.enumerable) continue;
-        const normSib = structuredFieldName(sibKey);
-        if (normSib === 'secret') {
-          if (!('value' in sibDesc) || sibDesc.value === true) {
-            siblingValueSensitivity = 'secret';
-          } else if (sibDesc.value !== null && typeof sibDesc.value === 'object') {
-            if (isOrInheritsFromProxy(sibDesc.value)) {
-              siblingValueSensitivity = 'secret';
-            } else {
-              const unboxedSecret = tryUnboxPrimitiveObject(sibDesc.value);
-              if (unboxedSecret.kind === 'fake' || (unboxedSecret.kind === 'primitive' && unboxedSecret.value === true)) {
-                siblingValueSensitivity = 'secret';
-              }
-            }
-          }
-          continue;
-        }
-        if (!STRUCTURED_SIBLING_KEY_FIELDS.has(normSib)) continue;
-        if (!('value' in sibDesc)) {
-          siblingValueSensitivity = 'secret';
-          continue;
-        }
-        let rawSibName: string | undefined;
-        if (typeof sibDesc.value === 'string') {
-          rawSibName = sibDesc.value;
-        } else if (sibDesc.value !== null && typeof sibDesc.value === 'object') {
-          if (isOrInheritsFromProxy(sibDesc.value)) {
-            siblingValueSensitivity = 'secret';
-            continue;
-          }
-          const unboxedSib = tryUnboxString(sibDesc.value);
-          if (unboxedSib.kind === 'fake') {
-            siblingValueSensitivity = 'secret';
-            continue;
-          }
-          if (unboxedSib.kind === 'string') rawSibName = unboxedSib.value;
-        }
-        if (rawSibName === undefined) continue;
-        const sibName = rawSibName.trim();
-        if (sibName.length === 0) continue;
-        const parsedSegs = splitStructuredPathSegments(sibName);
-        if (parsedSegs.length > 0) {
-          if (sibKey.includes('.')) dottedSiblingParsed.push(parsedSegs);
-          else if (normSib === 'name') nameBareSiblingParsed.push(parsedSegs);
-          else primaryBareSiblingParsed.push(parsedSegs);
-        }
-        if (siblingValueSensitivity !== 'secret') {
-          const sibKind = withheldFieldKind(structuredFieldName(sibName));
-          if (sibKind === 'secret' || isProtectedStructuredKeyInContexts(sibName, pathContexts)) {
-            siblingValueSensitivity = 'secret';
-          } else if (sibKind === 'owner_profile') {
-            siblingValueSensitivity = 'owner_profile';
-          }
-        }
-      }
-      let siblingKeyContexts: readonly (readonly string[])[] | undefined;
-      if (primaryBareSiblingParsed.length > 0 || nameBareSiblingParsed.length > 0 || dottedSiblingParsed.length > 0) {
-        const combined: (readonly string[])[] = [];
-        const seenCtx = new Set<string>();
-        const pushCtx = (ctx: readonly string[], limit = MAX_STRUCTURED_PATH_CONTEXTS): void => {
-          if (combined.length >= limit) return;
-          const sig = JSON.stringify(ctx);
-          if (seenCtx.has(sig)) return;
-          seenCtx.add(sig);
-          combined.push(ctx);
-        };
-        const parentPinLimit = Math.floor(MAX_STRUCTURED_PATH_CONTEXTS / 2);
-        for (const base of pathContexts) {
-          if (base.length > 0) pushCtx(base, parentPinLimit);
-        }
-        for (const parsed of primaryBareSiblingParsed) pushCtx(parsed.slice(-8));
-        for (const parsed of nameBareSiblingParsed) pushCtx(parsed.slice(-8));
-        const bareSiblingParsed = [...primaryBareSiblingParsed, ...nameBareSiblingParsed];
-        for (const base of pathContexts) {
-          if (base.length === 0) continue;
-          for (const parsed of bareSiblingParsed) pushCtx([...base, ...parsed].slice(-8));
-          if (combined.length >= MAX_STRUCTURED_PATH_CONTEXTS) break;
-        }
-        for (const parsed of dottedSiblingParsed) pushCtx(parsed.slice(-8));
-        for (const base of pathContexts) {
-          if (base.length === 0) continue;
-          for (const parsed of dottedSiblingParsed) pushCtx([...base, ...parsed].slice(-8));
-          if (combined.length >= MAX_STRUCTURED_PATH_CONTEXTS) break;
-        }
-        for (const base of pathContexts) {
-          if (base.length > 0) pushCtx(base);
-        }
-        if (combined.length > 0) siblingKeyContexts = combined;
-      }
+      const { siblingValueSensitivity, siblingKeyContexts } = inspectSiblingSensitivity(entries, pathContexts);
       const result: Record<string, unknown> = {};
       const nextSuffixBySafeKey = new Map<string, number>();
       for (const [key, descriptor] of entries) {
@@ -1165,14 +1223,7 @@ function maskStructuredValue(value: unknown, secrets: readonly string[], anonymi
         // A name that itself carries credential material is written masked, and
         // its value withheld; masked names that collide keep separate slots.
         const safeKey = text(key);
-        let outputKey = safeKey;
-        if (Object.hasOwn(result, outputKey)) {
-          let suffix = nextSuffixBySafeKey.get(safeKey) ?? 1;
-          do {
-            outputKey = `${safeKey} [${suffix++}]`;
-          } while (Object.hasOwn(result, outputKey));
-          nextSuffixBySafeKey.set(safeKey, suffix);
-        }
+        const outputKey = allocateUniqueOutputKey(result, safeKey, nextSuffixBySafeKey);
         Object.defineProperty(result, outputKey, {
           value: safeKey === key
             ? field(key, descriptor, pathContexts, siblingValueSensitivity, siblingKeyContexts)
@@ -1363,7 +1414,12 @@ export async function redactStructuredDataAsync(value: unknown, options: Structu
   }
   type FieldReading = { readonly kind: 'reference'; readonly safeKey: string; readonly value: unknown }
     | { readonly kind: 'semantic'; readonly safeKey: string; readonly fieldKind: FieldKind | undefined };
-  async function visit(entry: unknown, path: readonly string[] = [], schemaPath: readonly (string | null)[] = []): Promise<unknown> {
+  async function visit(
+    entry: unknown,
+    path: readonly string[] = [],
+    schemaPath: readonly (string | null)[] = [],
+    pathContexts: readonly (readonly string[])[] = [[]],
+  ): Promise<unknown> {
     assertCurrent();
     if (typeof entry === 'string') {
       // A fixed credential-reference sentinel, never a raw secret value.
@@ -1391,14 +1447,16 @@ export async function redactStructuredDataAsync(value: unknown, options: Structu
       if (cost > visitBudget.remaining) throw new Error('Structured redaction node budget exceeded');
       visitBudget.remaining -= cost;
       const output: unknown[] = [];
-      for (const [index, child] of entry.entries()) output.push(await visit(child, [...path, String(index)], [...schemaPath, null]));
+      for (const [index, child] of entry.entries()) output.push(await visit(child, [...path, String(index)], [...schemaPath, null], pathContexts));
       return output;
     }
     if (entry !== null && typeof entry === 'object') {
       const entries = Object.entries(Object.getOwnPropertyDescriptors(entry));
       if (entries.length > visitBudget.remaining) throw new Error('Structured redaction node budget exceeded');
       visitBudget.remaining -= entries.length;
+      const { siblingValueSensitivity, siblingKeyContexts } = inspectSiblingSensitivity(entries, pathContexts);
       const output: Record<string, unknown> = {};
+      const nextSuffixBySafeKey = new Map<string, number>();
       for (let offset = 0; offset < entries.length; offset += 4) {
         const batch = entries.slice(offset, offset + 4);
         // Drain the bounded group even when one source is retired while awaiting.
@@ -1427,12 +1485,30 @@ export async function redactStructuredDataAsync(value: unknown, options: Structu
           if (result === undefined || result.status === 'rejected') throw new Error('Field reading source is no longer current');
           const reading = result.value, { safeKey } = reading;
           const child: unknown = descriptor.value;
-          let outputKey = safeKey, suffix = 1;
-          while (Object.hasOwn(output, outputKey)) outputKey = `${safeKey} [${suffix++}]`;
-          Object.defineProperty(output, outputKey, { value: reading.kind === 'reference' ? reading.value
-            : child === '<redacted>' ? child : reading.fieldKind === undefined ? '[REDACTED]'
-              : reading.fieldKind === 'secret' ? protectedFieldValue(child)
-                : reading.fieldKind === 'owner_profile' ? '[REDACTED_PROFILE]' : await visit(child, [...path, key], [...schemaPath, key]), enumerable: true });
+          const outputKey = allocateUniqueOutputKey(output, safeKey, nextSuffixBySafeKey);
+          const isSiblingValueField = STRUCTURED_SIBLING_VALUE_FIELDS.has(structuredFieldName(key));
+          const childContexts = isSiblingValueField && siblingKeyContexts !== undefined
+            ? siblingKeyContexts
+            : appendStructuredPathContexts(pathContexts, splitStructuredPathSegments(key));
+          const resolvedValue = reading.kind === 'reference'
+            ? reading.value
+            : child === '<redacted>'
+              ? child
+              : reading.fieldKind === undefined
+                ? '[REDACTED]'
+                : reading.fieldKind === 'owner_profile' || (isSiblingValueField && siblingValueSensitivity === 'owner_profile')
+                  ? '[REDACTED_PROFILE]'
+                  : reading.fieldKind === 'secret'
+                    || isProtectedStructuredKeyInContexts(key, pathContexts)
+                    || (isSiblingValueField && siblingValueSensitivity === 'secret')
+                    ? protectedFieldValue(child)
+                    : await visit(child, [...path, key], [...schemaPath, key], childContexts);
+          Object.defineProperty(output, outputKey, {
+            value: resolvedValue,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
         }
       }
       return output;

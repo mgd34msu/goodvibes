@@ -89,13 +89,48 @@ export interface InstallOptions {
   readonly onProgress?: (message: string) => void;
 }
 
+const GCLOUD_MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024;
+const GCLOUD_MAX_REDIRECTS = 5;
+
 /** The archive's size in bytes from a HEAD of its address (the last Content-Length of the redirects), or undefined. */
 async function archiveSizeBytes(port: GoogleCommandPort, url: string): Promise<number | undefined> {
-  const head = await port.run('curl', ['-fsSIL', url]);
+  const head = await port.run('curl', [
+    '-fsSIL',
+    '--proto', '=https',
+    '--proto-redir', '=https',
+    '--max-redirs', String(GCLOUD_MAX_REDIRECTS),
+    url,
+  ]);
   if (head.spawnError || head.timedOut || head.code !== 0) return undefined;
   const lengths = [...head.stdout.matchAll(/^content-length:\s*(\d+)/gim)].map((match) => Number(match[1]));
   const bytes = lengths[lengths.length - 1];
   return bytes !== undefined && bytes > 0 ? bytes : undefined;
+}
+
+/** Validate `tar -tzf` entries before extraction: reject traversal, absolute/drive paths, NULs, or entries outside `google-cloud-sdk/`. */
+function validateGcloudArchiveListing(stdout: string): string | null {
+  const entries = stdout.split(/\r?\n/).filter((line) => line.length > 0);
+  if (entries.length === 0) {
+    return 'The Google Cloud CLI archive is empty.';
+  }
+  for (const entry of entries) {
+    if (entry.includes('\0')) {
+      return 'The Google Cloud CLI archive contains an unsafe NUL byte in a member path.';
+    }
+    const normalized = entry.replace(/\\/g, '/');
+    if (normalized.startsWith('/') || /^[a-zA-Z]:/.test(normalized)) {
+      return `The Google Cloud CLI archive contains an absolute or drive-prefixed path: ${entry}`;
+    }
+    if (normalized.split('/').includes('..')) {
+      return `The Google Cloud CLI archive contains a path traversal entry: ${entry}`;
+    }
+    let stripped = normalized;
+    while (stripped.startsWith('./')) stripped = stripped.slice(2);
+    if (stripped !== 'google-cloud-sdk' && !stripped.startsWith('google-cloud-sdk/')) {
+      return `The Google Cloud CLI archive contains an entry outside google-cloud-sdk/: ${entry}`;
+    }
+  }
+  return null;
 }
 
 /** Says the download at each quarter it passes, from the bytes received against the archive's size. */
@@ -154,20 +189,37 @@ export async function installGcloud(port: GoogleCommandPort, options: InstallOpt
   // to Google's own host is the integrity check on it.
   const downloadUrl = `https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/${archive}`;
   const tarballPath = `${homeDirectory}/${archive}`;
+  const stagingDir = `${homeDirectory}/.google-cloud-sdk-staging-${crypto.randomUUID()}`;
   const say = options.onProgress;
   // What is being installed, how big, and where, said before the download starts and at each step.
   const sizeBytes = say ? await archiveSizeBytes(port, downloadUrl) : undefined;
   const lead = `Installing Google Cloud SDK${sizeBytes !== undefined ? `, ${Math.round(sizeBytes / 1_000_000)} MB` : ''}`;
   try {
     say?.(`${lead}, into ~/google-cloud-sdk: downloading`);
-    // With progress asked for and a port that streams, each quarter of the download is said;
-    // otherwise curl, where -f makes an HTTP error fail the download rather than be saved as the "archive".
+    // Always prefer the port's own hardened downloader when available; fall back to
+    // curl locked strictly to HTTPS redirects and bounded archive size.
     let downloadProblem: string | null;
-    if (say && port.download) {
-      const streamed = await port.download(downloadUrl, tarballPath, downloadProgress(say, lead, sizeBytes));
+    if (port.download) {
+      const onProgress = say ? downloadProgress(say, lead, sizeBytes) : () => {};
+      const streamed = await port.download(downloadUrl, tarballPath, onProgress);
       downloadProblem = streamed.ok ? null : streamed.problem;
     } else {
-      downloadProblem = commandProblem(await port.run('curl', ['-fsSL', '-o', tarballPath, downloadUrl], { timeoutMs: 300_000 }), 'Downloading the Google Cloud CLI archive');
+      downloadProblem = commandProblem(
+        await port.run(
+          'curl',
+          [
+            '-fsSL',
+            '--proto', '=https',
+            '--proto-redir', '=https',
+            '--max-redirs', String(GCLOUD_MAX_REDIRECTS),
+            '--max-filesize', String(GCLOUD_MAX_ARCHIVE_BYTES),
+            '-o', tarballPath,
+            downloadUrl,
+          ],
+          { timeoutMs: 300_000 },
+        ),
+        'Downloading the Google Cloud CLI archive',
+      );
     }
     if (downloadProblem) {
       return {
@@ -178,7 +230,35 @@ export async function installGcloud(port: GoogleCommandPort, options: InstallOpt
     }
 
     say?.(`${lead}: unpacking`);
-    const extract = await port.run('tar', ['-xzf', tarballPath, '-C', homeDirectory], { timeoutMs: 300_000 });
+    const listed = await port.run('tar', ['-tzf', tarballPath], { timeoutMs: 60_000 });
+    const listProblem = commandProblem(listed, 'Listing the Google Cloud CLI archive');
+    if (listProblem) {
+      return {
+        ok: false,
+        problem: listProblem,
+        fix: 'Make sure the downloaded archive is a valid gzip tarball and that the home directory is writable.',
+      };
+    }
+    const listingValidationProblem = validateGcloudArchiveListing(listed.stdout);
+    if (listingValidationProblem) {
+      return {
+        ok: false,
+        problem: listingValidationProblem,
+        fix: 'Re-download the official Google Cloud CLI archive from https://cloud.google.com/sdk/docs/install.',
+      };
+    }
+
+    const mkdirStage = await port.run('mkdir', ['-p', stagingDir], { timeoutMs: 30_000 });
+    const mkdirProblem = commandProblem(mkdirStage, 'Creating staging directory for the Google Cloud CLI archive');
+    if (mkdirProblem) {
+      return {
+        ok: false,
+        problem: mkdirProblem,
+        fix: 'Make sure the home directory is writable.',
+      };
+    }
+
+    const extract = await port.run('tar', ['--no-same-owner', '-xzf', tarballPath, '-C', stagingDir], { timeoutMs: 300_000 });
     const extractProblem = commandProblem(extract, 'Extracting the Google Cloud CLI archive');
     if (extractProblem) {
       return {
@@ -187,9 +267,21 @@ export async function installGcloud(port: GoogleCommandPort, options: InstallOpt
         fix: 'Make sure the downloaded archive is a valid gzip tarball and that the home directory is writable.',
       };
     }
+
+    const targetDir = `${homeDirectory}/google-cloud-sdk`;
+    await port.run('rm', ['-rf', targetDir], { timeoutMs: 60_000 });
+    const move = await port.run('mv', [`${stagingDir}/google-cloud-sdk`, targetDir], { timeoutMs: 60_000 });
+    const moveProblem = commandProblem(move, 'Moving the extracted Google Cloud CLI into place');
+    if (moveProblem) {
+      return {
+        ok: false,
+        problem: moveProblem,
+        fix: 'Make sure the home directory is writable and does not hold a locked google-cloud-sdk directory.',
+      };
+    }
   } finally {
-    // The archive is over 100 MB and is of no use once extracted.
-    await port.run('rm', ['-f', tarballPath]).catch(() => undefined);
+    // The archive is over 100 MB and is of no use once extracted; also clean up any staging directory.
+    await port.run('rm', ['-rf', tarballPath, stagingDir]).catch(() => undefined);
   }
 
   const installScript = `${homeDirectory}/google-cloud-sdk/install.sh`;

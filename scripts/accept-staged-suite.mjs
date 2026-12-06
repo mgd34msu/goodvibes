@@ -117,7 +117,7 @@ export async function acceptStagedSuite({ directory, ...input }) {
       // The installer owns WORKDIR, verification, publication, service setup,
       // opt-out persistence and uninstall. Override only its existing fetch port.
       const base = `https://github.com/${repository}/releases/download/${tag}/`;
-      const wrapper = `#!/bin/sh\nGOODVIBES_INSTALL_SH_LIB=1\n. ${shellQuote(immutable)}\nfetch() {\n  case "$1" in ${shellQuote(base)}*) staged_name=\${1#${shellQuote(base)}} ;; *) fail 'Unadmitted staged release URL' ;; esac\n  case "$staged_name" in ''|*[!A-Za-z0-9_.-]*) fail 'Invalid staged release asset' ;; esac\n  [ ! -f "$2" ] || return 0\n  cp ${shellQuote(admitted.root)}/"$staged_name" "$2"\n}\nmain "$@"\n`;
+      const wrapper = `#!/bin/sh\nGOODVIBES_INSTALL_SH_LIB=1\n. ${shellQuote(immutable)}\nfetch() {\n  case "$1" in ${shellQuote(base)}*) staged_name=\${1#${shellQuote(base)}} ;; *) fail INSTALL_E901 'Unadmitted staged release URL' ;; esac\n  case "$staged_name" in ''|*[!A-Za-z0-9_.-]*) fail INSTALL_E902 'Invalid staged release asset' ;; esac\n  [ ! -f "$2" ] || return 0\n  cp ${shellQuote(admitted.root)}/"$staged_name" "$2"\n}\nmain "$@"\n`;
       writeFileSync(installer, wrapper, { flag: 'wx', mode: 0o600 });
       if (input.scenario === 'upgrade-previous') feed = await startStagedReleaseFeed(admitted, tag);
       return { readers, installer, published: { url: `git:${source}:scripts/install.sh`, bytes } };

@@ -11,6 +11,7 @@ import {
   REMOTE_ARTIFACTS_LIST, REMOTE_CONNECTIONS_LIST, REMOTE_POOL_RUNNERS_LIST, REMOTE_POOLS_LIST, REMOTE_RUNNERS_LIST, REMOTE_SUPERVISED_LIST, REPLAY_RUNS_LIST,
 } from '@goodvibes/engine/platform/platform/capabilities';
 import { replayLedgerOf, type DeterministicReplayEngine } from '@goodvibes/engine/platform/platform/core';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { defineList, type ListRow } from '../command-actions/lists.js';
 import { runDaemonCapability, type DaemonCapabilityBinding } from '../command-actions/capability-actions.js';
 import type { CommandActionContext } from '../command-actions/types.js';
@@ -23,8 +24,8 @@ import type { AgentContractServices, AgentTeamServices, EvalSuiteServices } from
 
 const text = (value: unknown): string => typeof value === 'string' ? value : '';
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-/** Text from another machine (a runner's label, task or error), with control characters taken out. */
-const plain = (value: unknown): string => text(value).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+/** Text from another machine (a runner's label, task or error), with ANSI, control, and bidi characters taken out. */
+const plain = (value: unknown): string => stripAllAnsi(text(value)).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
 
 /** What a program's replay engine says for the Recorded runs list: the runs, newest first, and the one loaded. */
 export function recordedRunsOf(engine: DeterministicReplayEngine): {
@@ -35,11 +36,12 @@ export function recordedRunsOf(engine: DeterministicReplayEngine): {
   const snap = engine.getSnapshot();
   const ledger = replayLedgerOf(engine);
   const runs = [...(ledger?.listRunIds() ?? [])].reverse();
-  const started: Record<string, { at: number; events: number }> = {};
+  const started = new Map<string, { at: number; events: number }>();
   for (const [runId, about] of ledger?.listRunStarts?.() ?? []) {
-    if (Number.isFinite(about.startedAt)) started[runId] = { at: about.startedAt, events: about.events };
+    if (Number.isFinite(about.startedAt)) started.set(runId, { at: about.startedAt, events: about.events });
   }
-  return snap.status === 'idle' || !snap.runId ? { runs, started } : { runs, started, loaded: snap.runId, rev: snap.currentRev, total: snap.totalRevisions };
+  const startedRecord: Record<string, { at: number; events: number }> = Object.fromEntries(started);
+  return snap.status === 'idle' || !snap.runId ? { runs, started: startedRecord } : { runs, started: startedRecord, loaded: snap.runId, rev: snap.currentRev, total: snap.totalRevisions };
 }
 
 /**

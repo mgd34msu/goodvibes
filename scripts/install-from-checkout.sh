@@ -60,7 +60,7 @@ getconf GNU_LIBC_VERSION >/dev/null 2>&1 || { echo 'A glibc Linux distribution i
 work=$(mktemp -d -t goodvibes-bootstrap.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/bin"
-fetch() { curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 --retry 3 "$1" -o "$2"; }
+fetch() { curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 180 --retry 3 "$1" -o "$2"; }
 verify() {
   local hash
   hash=$(awk -v name="$2" '$2 == name || $2 == "*"name { print $1 }' "$1")
@@ -73,8 +73,12 @@ verify() {
 # The compiler version is the checkout's own `engines.bun`, the one CI builds and tests with.
 bun_version=$(sed -n 's/.*"bun": *"\([0-9][0-9.]*\)".*/\1/p' "$root/package.json" | head -n 1)
 [[ $bun_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Cannot read engines.bun from $root/package.json; restore that file from the repository and run again." >&2; exit 1; }
-if command -v bun >/dev/null && [[ $(bun --version) == "$bun_version" ]]; then
-  cp -- "$(command -v bun)" "$work/bin/bun"
+bun_exec=""
+if command -v bun >/dev/null \
+  && [[ $(bun --version 2>/dev/null || true) == "$bun_version" ]] \
+  && bun_exec=$(bun --no-env-file --config=/dev/null -e 'console.log(process.execPath)' 2>/dev/null) \
+  && [[ -f $bun_exec ]]; then
+  cp -- "$bun_exec" "$work/bin/bun"
 else
   asset="bun-linux-$bun_arch.zip"
   base="https://github.com/oven-sh/bun/releases/download/bun-v$bun_version"
@@ -85,8 +89,12 @@ else
   unzip -q "$work/$asset" -d "$work"
   cp -- "$work/bun-linux-$bun_arch/bun" "$work/bin/bun"
 fi
-if command -v node >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'; then
-  cp -- "$(command -v node)" "$work/bin/node"
+node_exec=""
+if command -v node >/dev/null \
+  && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' 2>/dev/null \
+  && node_exec=$(node -p 'process.execPath' 2>/dev/null) \
+  && [[ -f $node_exec ]]; then
+  cp -- "$node_exec" "$work/bin/node"
 else
   echo 'Downloading the latest Node 22 runtime...'
   base=https://nodejs.org/dist/latest-v22.x

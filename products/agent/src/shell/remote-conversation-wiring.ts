@@ -132,6 +132,7 @@ export async function postNativeMirrorAttach(
     method: 'POST',
     headers: { Authorization: `Bearer ${connection.token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ body }),
+    redirect: 'error',
     signal,
   });
   if (!response.ok) return { ok: false };
@@ -453,7 +454,7 @@ export function installRemoteConversationRouting(
       if (frame.type === 'TOOL_RECEIVED' || frame.type === 'TOOL_EXECUTING') {
         const tool = frame.payload?.['tool'];
         if (typeof tool === 'string') activity.noteTool(tool);
-      } else if (frame.type === 'TOOL_SUCCEEDED' || frame.type === 'TOOL_FAILED') {
+      } else if (frame.type === 'TOOL_SUCCEEDED' || frame.type === 'TOOL_FAILED' || frame.type === 'TOOL_CANCELLED') {
         activity.noteTool(null);
       }
       noteHostedTurn(frame);

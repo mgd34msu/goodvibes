@@ -34,7 +34,7 @@ beforeEach(() => {
     const binary = `${command}-linux-x64`;
     const retire = command === 'goodvibes' ? 'if [ "$FIXTURE_RETIRE_PREFIX" = 1 ]; then mv "$HOME/bin" "$HOME/retired-bin"; mkdir "$HOME/bin"; printf foreign > "$HOME/bin/foreign"; fi; ' : '';
     writeFileSync(join(assets, binary), `#!/bin/sh\ncase "$1" in --version) ${retire}echo '${command} ${version}' ;; webui) echo 'http://127.0.0.1:3421' ;; check-install-reader) exec "$FIXTURE_REAL_BUN" "$FIXTURE_READER_CLI" "$@" ;; esac\n`);
-    writeFileSync(join(assets, binary + '.bun'), '#!/bin/sh\n[ "$1" = -e ] || exit 77\nexec "$FIXTURE_REAL_BUN" "$@"\n');
+    writeFileSync(join(assets, binary + '.bun'), '#!/bin/sh\n[ "$1" = --no-env-file ] && [ "$2" = --config=/dev/null ] && [ "$3" = -e ] || exit 77\nexec "$FIXTURE_REAL_BUN" "$@"\n');
     writeFileSync(join(assets, binary + '.bun.json'), JSON.stringify({ version: '1.3.14', target: 'linux-x64', source: 'build-interpreter', sha256: digest(join(assets, binary + '.bun')), upstreamSource: 'https://github.com/oven-sh/bun/tree/bun-v1.3.14' }));
     writeFileSync(join(assets, binary + '.bun.LICENSE.md'), 'Fixture runtime notice');
   }
@@ -109,7 +109,7 @@ test('a release installs every product from verified assets of the authorised re
   expect(transactionLeftovers()).toEqual([]);
 });
 
-test.each([['corrupt', 'INSTALL_E011']])('a %s release asset stops before replacing an existing install', (problem, id) => {
+test.each([['missing', undefined], ['corrupt', 'INSTALL_E011'], ['duplicate', 'INSTALL_E010']] as const)('a %s release asset stops before replacing an existing install', (problem, id) => {
   originalProgram();
   const bundle = join(assets, `goodvibes-webui-bundle-${version}.tar.gz`);
   if (problem === 'missing') rmSync(bundle);

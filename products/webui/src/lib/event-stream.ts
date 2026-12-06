@@ -23,7 +23,13 @@ import { useSyncExternalStore } from 'react';
 import type { RuntimeEventDomain } from '@goodvibes/engine/contracts';
 import { createStreamTextAssembler, type StreamTextAssembler } from '@goodvibes/engine/transport-core/event-envelope';
 import { client as platformClient, DEFAULT_SSE_RECONNECT } from './goodvibes';
-import { getClientLifetime, subscribeClientLifetime, type ClientLifetime } from './client-lifetime';
+import {
+  getClientLifetime,
+  hasSignInSync,
+  isRouteAndLifetimeCurrent,
+  subscribeClientLifetime,
+  type ClientLifetime,
+} from './client-lifetime';
 import { getActiveRoute, subscribeActiveRoute, type ConnectionRoute } from './relay-connection';
 import { readStreamGapDropped } from '@goodvibes/engine/transport-core/errors';
 import { noteRelayOverflow } from './relay-stream-overflow';
@@ -160,13 +166,18 @@ function completeTurnFrame(streamText: StreamTextAssembler, frame: unknown): unk
 function openLane(lane: LaneRecord, domains: string): void {
   shutLane(lane);
   const controller = new AbortController();
+  const startLifetime = getClientLifetime();
+  const startRoute = getActiveRoute();
   lane.controller = controller;
   lane.openDomains = domains;
   lane.attempted = domains;
-  lane.lifetime = getClientLifetime();
-  lane.route = getActiveRoute();
+  lane.lifetime = startLifetime;
+  lane.route = startRoute;
   setState(lane, CONNECTING);
-  const current = () => lane.controller === controller && !controller.signal.aborted;
+  const current = () =>
+    lane.controller === controller
+    && !controller.signal.aborted
+    && isRouteAndLifetimeCurrent(startLifetime, startRoute);
   const text = MESSAGES[lane.name];
   const streamText = createStreamTextAssembler();
 
@@ -238,9 +249,11 @@ function openLane(lane: LaneRecord, domains: string): void {
 }
 
 function reconcileLane(lane: LaneRecord, force: boolean): void {
-  if (lane.subscribers.size === 0) {
+  if (lane.subscribers.size === 0 || !hasSignInSync()) {
     shutLane(lane);
     lane.attempted = null;
+    lane.lifetime = null;
+    lane.route = null;
     setState(lane, IDLE);
     return;
   }
@@ -264,12 +277,26 @@ function reconcileSoon(): void {
   });
 }
 
+function resetLanesForIdentityOrRouteChange(): void {
+  for (const lane of [lanes.app, lanes.detail]) {
+    shutLane(lane);
+    lane.attempted = null;
+    lane.lifetime = null;
+    lane.route = null;
+    for (const subscriber of lane.subscribers) subscriber.sawReady = false;
+    setState(lane, IDLE);
+  }
+  reconcileSoon();
+}
+
 function watchIdentity(): void {
   if (watchingIdentity) return;
   watchingIdentity = true;
-  // A new credential or route means the open connections were made for another identity or path.
-  subscribeClientLifetime(reconcileSoon);
-  subscribeActiveRoute(reconcileSoon);
+  // A new credential or route means the open connections were made for another identity or path:
+  // tear down both lanes synchronously so stale relay close/overflow microtasks cannot fire,
+  // then reconcile on the next microtask (which opens only while signed in).
+  subscribeClientLifetime(resetLanesForIdentityOrRouteChange);
+  subscribeActiveRoute(resetLanesForIdentityOrRouteChange);
 }
 
 /** Subscribe to live frames. Returns the unsubscribe function. */
@@ -282,7 +309,17 @@ export function subscribeEvents(spec: EventSubscription): () => void {
   // A subscriber that joins a lane already live is told at once, as if it had seen the ready.
   if (lane.state.status === 'live' && lane.openDomains !== null && spec.domains.every((domain) => lane.openDomains?.split(',').includes(domain))) {
     subscriber.sawReady = true;
-    queueMicrotask(() => { if (lane.subscribers.has(subscriber) && lane.state.status === 'live') spec.onReady?.(false); });
+    const startLifetime = getClientLifetime();
+    const startRoute = getActiveRoute();
+    queueMicrotask(() => {
+      if (
+        lane.subscribers.has(subscriber)
+        && lane.state.status === 'live'
+        && isRouteAndLifetimeCurrent(startLifetime, startRoute)
+      ) {
+        spec.onReady?.(false);
+      }
+    });
   }
   reconcileSoon();
   return () => {
@@ -302,6 +339,7 @@ export function subscribeEventStreamState(listener: () => void): () => void {
  * calls it when the daemon answers again, so live updates come back without a reload.
  */
 export function reviveEventStreams(): void {
+  if (!hasSignInSync()) return;
   for (const lane of [lanes.app, lanes.detail]) {
     if (lane.state.status !== 'ended' || lane.state.final || lane.subscribers.size === 0) continue;
     reconcileLane(lane, true);

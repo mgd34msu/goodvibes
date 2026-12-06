@@ -66,7 +66,7 @@ const NAMED_KEYS: Readonly<Record<string, string>> = {
 /** The keycap text for a key name ("enter" → "⏎", "Up/Down" → "↑↓", "d" → "d"). */
 function keycapLabel(key: string): string {
   const lower = key.toLowerCase();
-  const named = NAMED_KEYS[lower] ?? NAMED_KEYS[key];
+  const named = Object.hasOwn(NAMED_KEYS, lower) ? NAMED_KEYS[lower] : (Object.hasOwn(NAMED_KEYS, key) ? NAMED_KEYS[key] : undefined);
   if (named) return named;
   if (/^(ctrl|shift|alt|meta)\+/i.test(key)) return lower;
   return key;
@@ -76,7 +76,7 @@ function keycapLabel(key: string): string {
 function isKeyToken(token: string): boolean {
   if ([...token].length === 1) return true;
   const lower = token.toLowerCase();
-  if (NAMED_KEYS[lower] !== undefined || NAMED_KEYS[token] !== undefined) return true;
+  if (Object.hasOwn(NAMED_KEYS, lower) || Object.hasOwn(NAMED_KEYS, token)) return true;
   if (/^\d-\d$/.test(token)) return true;
   if (/^(ctrl|shift|alt|meta)\+\S+$/i.test(token)) return true;
   if (/^f\d{1,2}$/i.test(token)) return true;

@@ -100,6 +100,7 @@ import {
   uploadWorker,
   type WorkerUploadResult,
 } from './worker-settings.js';
+import { checkDestination, pinnedFetch } from '../runtime/network/destination.js';
 import {
   resolveAccountId as _resolveAccountId,
   resolveWorkerName as _resolveWorkerName,
@@ -144,10 +145,16 @@ function writeStateFor(directory: string | undefined): CloudflareWriteState {
   return state;
 }
 
-function httpsOrigin(value: string): string | null {
+function normalizeWorkerBaseUrl(value: string): { readonly baseUrl: string; readonly origin: string } | null {
   try {
-    const url = new URL(value);
-    return url.protocol === 'https:' ? url.origin : null;
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '' || parsed.search !== '' || parsed.hash !== '') {
+      return null;
+    }
+    let end = parsed.pathname.length;
+    while (end > 0 && parsed.pathname.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+    const normalizedPath = end === parsed.pathname.length ? parsed.pathname : parsed.pathname.slice(0, end);
+    return { baseUrl: `${parsed.origin}${normalizedPath}`, origin: parsed.origin };
   } catch {
     return null;
   }
@@ -156,10 +163,12 @@ function httpsOrigin(value: string): string | null {
 export class CloudflareControlPlaneManager {
   private readonly createClient: (apiToken: string) => Promise<CloudflareApiClient>;
   private readonly fetchImpl: typeof fetch;
+  private readonly hasCustomFetch: boolean;
 
   constructor(private readonly options: CloudflareControlPlaneOptions) {
     this.createClient = options.createClient ?? createCloudflareApiClient;
     this.fetchImpl = options.fetch ?? fetch;
+    this.hasCustomFetch = options.fetch !== undefined;
   }
 
   async describeStatus(): Promise<CloudflareControlPlaneStatus> {
@@ -598,8 +607,12 @@ export class CloudflareControlPlaneManager {
     // Verification and the stored config both need an https Worker URL, so a
     // URL that can never work is refused before anything is written.
     const requestedWorkerBaseUrl = stripTrailingSlash(clean(input.workerBaseUrl) || config.workerBaseUrl);
-    if (components.workers && requestedWorkerBaseUrl && (clean(input.workerBaseUrl) || input.verify !== false) && !httpsOrigin(requestedWorkerBaseUrl)) {
-      throw new CloudflareControlPlaneError('cloudflare.workerBaseUrl must be an https URL.', 'CLOUDFLARE_WORKER_URL_INVALID', 400);
+    if (components.workers && requestedWorkerBaseUrl && (clean(input.workerBaseUrl) || input.verify !== false) && !normalizeWorkerBaseUrl(requestedWorkerBaseUrl)) {
+      throw new CloudflareControlPlaneError(
+        'cloudflare.workerBaseUrl must be a plain https URL without credentials, query parameters, or fragments.',
+        'CLOUDFLARE_WORKER_URL_INVALID',
+        400,
+      );
     }
 
     const apiToken = await this.resolveApiToken(input);
@@ -1123,16 +1136,21 @@ export class CloudflareControlPlaneManager {
   }
 
   private async verifyWorker(workerBaseUrl: string, workerClientToken: string, trustedBaseUrls: readonly string[]): Promise<CloudflareVerifyResult> {
-    const origin = httpsOrigin(workerBaseUrl);
-    if (!origin) {
-      throw new CloudflareControlPlaneError('cloudflare.workerBaseUrl must be an https URL.', 'CLOUDFLARE_WORKER_URL_INVALID', 400);
+    const normalized = normalizeWorkerBaseUrl(workerBaseUrl);
+    if (!normalized) {
+      throw new CloudflareControlPlaneError(
+        'cloudflare.workerBaseUrl must be a plain https URL without credentials, query parameters, or fragments.',
+        'CLOUDFLARE_WORKER_URL_INVALID',
+        400,
+      );
     }
-    const health = await this.fetchWorker(`${workerBaseUrl}/batch/health`);
-    const mayAuthenticate = trustedBaseUrls.some((trusted) => httpsOrigin(trusted) === origin);
+    const { baseUrl, origin } = normalized;
+    const health = await this.fetchWorker(`${baseUrl}/batch/health`);
+    const mayAuthenticate = trustedBaseUrls.some((trusted) => normalizeWorkerBaseUrl(trusted)?.origin === origin);
     const proxy = !workerClientToken
-      ? await this.fetchWorker(`${workerBaseUrl}/api/batch/config`)
+      ? await this.fetchWorker(`${baseUrl}/api/batch/config`)
       : mayAuthenticate
-        ? await this.fetchWorker(`${workerBaseUrl}/api/batch/config`, workerClientToken)
+        ? await this.fetchWorker(`${baseUrl}/api/batch/config`, workerClientToken)
         : {
             ok: false,
             status: 0,
@@ -1420,15 +1438,22 @@ export class CloudflareControlPlaneManager {
 
   private async fetchWorker(url: string, bearerToken?: string): Promise<{ readonly ok: boolean; readonly status: number; readonly error?: string }> {
     try {
+      const signal = AbortSignal.timeout(WORKER_FETCH_TIMEOUT_MS);
+      const destination = await checkDestination(url, 'artifact-fetch', { signal });
       const headers = new Headers();
       if (bearerToken) headers.set('Authorization', `Bearer ${bearerToken}`);
-      // Bounded, and no redirects: the Worker URL can come from a request, and
-      // a hung or redirecting host must neither stall provisioning nor receive
-      // the bearer header at a different address.
-      const response = await this.fetchImpl(url, { headers, redirect: 'manual', signal: AbortSignal.timeout(WORKER_FETCH_TIMEOUT_MS) });
-      return response.ok
-        ? { ok: true, status: response.status }
-        : { ok: false, status: response.status, error: await safeResponseText(response) };
+      // Bounded, SSRF-checked, and no redirects: the Worker URL can come from a
+      // request, and an internal, hung, or redirecting host must neither be
+      // reached nor receive the bearer header at a different address.
+      const init: RequestInit = { headers, redirect: 'manual', signal };
+      const response = this.hasCustomFetch
+        ? await this.fetchImpl(destination.url.href, init)
+        : await pinnedFetch(destination.url.href, init, destination.addresses);
+      if (response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return { ok: true, status: response.status };
+      }
+      return { ok: false, status: response.status, error: await safeResponseText(response) };
     } catch (error: unknown) {
       return { ok: false, status: 0, error: summarizeError(error) };
     }

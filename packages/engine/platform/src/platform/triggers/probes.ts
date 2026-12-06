@@ -17,6 +17,7 @@ import { open } from 'node:fs/promises';
 import { isIP } from 'node:net';
 import type { TriggerProbe, TriggerValue } from './types.js';
 import { isCallerReachablePrivateAddress, pinnedFetch } from '../runtime/network/destination.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
 import { assertHttpScheme, resolveCheckedAddresses } from '../tools/fetch/pinned-request.js';
 import {
   ALLOWED_PRIVATE_HOSTS_SETTING,
@@ -98,6 +99,7 @@ async function readBounded(response: Response, maxBytes: number): Promise<string
     return text + decoder.decode();
   } finally {
     await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
 }
 
@@ -160,8 +162,19 @@ export function probeHostRefusal(url: string, policy: ProbeHostPolicy = STRICTES
 /** Most redirects a probe follows, as many as the fetch tool follows. */
 const PROBE_MAX_REDIRECTS = 10;
 const PROBE_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
-/** Request headers not sent on after a redirect to another origin. */
-const CREDENTIAL_HEADERS: ReadonlySet<string> = new Set(['authorization', 'cookie', 'proxy-authorization']);
+/** Public request metadata headers allowed to follow a redirect to another origin; all other caller headers are stripped. */
+const CROSS_ORIGIN_SAFE_HEADERS: ReadonlySet<string> = new Set([
+  'accept',
+  'accept-encoding',
+  'accept-language',
+  'cache-control',
+  'content-length',
+  'content-type',
+  'if-modified-since',
+  'if-none-match',
+  'range',
+  'user-agent',
+]);
 
 /**
  * An http probe's request, admitted as the fetch tool admits one: the written
@@ -189,6 +202,9 @@ async function admittedProbeFetch(url: string, init: RequestInit, policy: ProbeH
       // A server may not choose an internal destination.
       emitSsrfDeny(host, current, trust.reason);
       throw new Error(`Redirect blocked: ${trust.reason}`);
+    } else if (trust.tier !== 'localhost') {
+      // Once a redirect leaves loopback for a non-loopback host, never allow bouncing back into loopback.
+      writtenLoopbackAllowed = false;
     }
     const addresses = await resolveCheckedAddresses(current, {
       trustTierConfig,
@@ -207,15 +223,18 @@ async function admittedProbeFetch(url: string, init: RequestInit, policy: ProbeH
     if (next.protocol !== 'http:' && next.protocol !== 'https:') {
       throw new Error(`Redirect blocked: the server redirected to a ${next.protocol} URL; only http(s) targets are followed`);
     }
+    if (next.username !== '' || next.password !== '') {
+      throw new Error('Redirect blocked: the server redirected to a URL carrying embedded credentials');
+    }
     if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === 'POST')) {
-      method = 'GET';
+      method = response.status === 303 && method === 'HEAD' ? 'HEAD' : 'GET';
       body = null;
       headers.delete('content-type');
       headers.delete('content-length');
     }
     if (next.origin !== new URL(current).origin) {
       const kept = new Headers();
-      headers.forEach((value, name) => { if (!CREDENTIAL_HEADERS.has(name.toLowerCase())) kept.set(name, value); });
+      headers.forEach((value, name) => { if (CROSS_ORIGIN_SAFE_HEADERS.has(name.toLowerCase())) kept.set(name, value); });
       headers = kept;
     }
     current = next.toString();
@@ -255,7 +274,7 @@ export function createDefaultProbeIo(options: {
           text: async () => {
             try { return await readBounded(response, HTTP_PROBE_MAX_BYTES); } catch (error) { throw timedOut(error); } finally { clearTimeout(timer); }
           },
-          close: () => { clearTimeout(timer); controller.abort(); },
+          close: () => { clearTimeout(timer); controller.abort(); void cancelResponseBody(response); },
         };
       } catch (error) {
         throw timedOut(error);

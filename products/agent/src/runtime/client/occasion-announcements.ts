@@ -57,7 +57,9 @@ export async function watchOccasionAnnouncements(options: WatchOccasionAnnouncem
   const ended = (): void => { if (!closed) { closed = true; options.onEnded(); } };
   try {
     // With this program's registration: the operator token alone is a script and hears none of the owner's occasions.
-    const close = await openRawServerSentEventStream(programFetch(options.fetchImpl ?? globalThis.fetch), url.toString(), {
+    const baseFetch = options.fetchImpl ?? globalThis.fetch;
+    const noRedirectFetch: typeof fetch = ((input, init) => baseFetch(input, { ...init, redirect: 'error' })) as typeof fetch;
+    const close = await openRawServerSentEventStream(programFetch(noRedirectFetch), url.toString(), {
       onReady: () => { greetings += 1; if (greetings > 1 && !closed) options.onBack?.(); },
       onEvent: ({ name: domain, payload }) => {
         if (domain === 'deliveries' && isOccasionWaitingFrame(payload)) options.onWaiting();

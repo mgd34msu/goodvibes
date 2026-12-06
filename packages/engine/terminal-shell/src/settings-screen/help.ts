@@ -240,7 +240,9 @@ export function flagHelp(state: HelpState, flag: ScreenFlag, entry: ScreenEntry 
     ...(entry ? ownerLines(state, entry) : []),
   ];
   const value = entry?.currentValue;
-  const meaning = typeof value === 'string' ? enumDescriptionsFor(state.viewed)[feature.enablement.key]?.[value] : undefined;
+  const descriptions = enumDescriptionsFor(state.viewed);
+  const keyDescriptions = Object.hasOwn(descriptions, feature.enablement.key) ? descriptions[feature.enablement.key] : undefined;
+  const meaning = typeof value === 'string' && keyDescriptions && Object.hasOwn(keyDescriptions, value) ? keyDescriptions[value] : undefined;
   if (meaning && entry) lines.push(helpText(`${formatValue(entry)}: ${meaning}`));
   lines.push(helpText(feature.restartRequired ? `Takes effect the next time ${programName(state.viewed)} starts.` : 'Takes effect at once.'));
   lines.push(helpText(`The default is ${feature.defaultEnabled ? 'On' : 'Off'}.`));

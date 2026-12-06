@@ -1,8 +1,8 @@
 # Decision models
 
-Every `judgment.*` setting is in one advanced section, **Models and
-providers, Decision models (advanced)**, in both terminal programs (`/settings`,
-or `/settings decision-models`) and in the web UI's Settings; search finds each
+Every `judgment.*` setting is in one advanced section, **Models & Routing,
+Decision models**, in both terminal programs (`/settings`,
+or `/settings open decision-models`) and in the web UI's Settings; search finds each
 by its name or key.
 
 Choose **Decision provider** and **Decision model** in that category to configure
@@ -11,22 +11,29 @@ model. The terminal setup asks for the deployment endpoint and a credential
 reference. Use an environment-variable name or secret-store entry name, never
 the key value. Local deployments can explicitly select no authentication.
 
-**Decision fallback chain** adds, edits, removes, and orders backup targets.
+**Backup decision models** adds, edits, removes, and orders backup targets.
 Each target can use its own model, protocol, endpoint, and credential reference.
 WebUI provides editable fallback rows and an Advanced JSON view.
 
-**Decision deadline (ms)** (`judgment.decisionDeadlineMs`, default 1500) bounds
-a decision that you or a tool call wait on. When no answer arrives in time, that
-decision takes its stated fallback, such as asking you; a target that misses the
-deadline three times in a row is skipped for a minute. A target whose address
-refuses the connection is not asked a second time for the same decision.
+**Jev request timeout** (`judgment.timeoutMs`, default `30000`; `0` uses `30000`) bounds
+how long one attempt at one decision target may go without its answer before that
+target is treated as not answering, so the next target or the decision's own fallback
+is used; a target that fails three times in a row is skipped for a minute. A target
+whose address refuses the connection is not asked a second time for the same decision.
 
-**When the decision model is missing or fails** (`judgment.policy`, in the same
-section): while a set decision model gives no usable answer, a call it would read
-or decide is decided as Ask me decides it (**Hybrid (default)**; held to the end
-of the run in Just vibes) or is refused with the reason in every mode
-(**Decision Model Only**). With no decision model set, Jev decides behaves as Ask
-me whatever this setting.
+**Jev fallback policy** (`judgment.policy`, in the same
+section):
+
+- **Hybrid (default)**: while a set decision model gives no usable answer, a call
+  it would read or decide is decided as Ask me decides it (held to the end of the
+  run in Just vibes).
+- **Decision Model Only**: while a set decision model fails, a call it would decide
+  is refused with the reason in every mode.
+- **No Decision Model**: no decision model is asked (reported with
+  `reason: 'selected'`), as with none set; every decision takes its fallback
+  (asking you, or held in Just vibes).
+
+With no decision model set, Jev decides behaves as Ask me whatever this setting.
 
 When the set decision model gives no usable answer, for any reason (unreachable,
 too slow, a request too large for it, an HTTP error, a refused or missing key, a
@@ -123,7 +130,7 @@ limits and payment steps are put to you by the payment windows in every mode,
 `yolo` included. What is left is a judgment
 call.
 
-**One setting decides who answers a judgment call: When GoodVibes asks**
+**One setting decides who answers a judgment call: Approval mode**
 (`permissions.mode`), one of five modes:
 
 - **Ask me** (`ask-me`): you answer the risky ones. With a working decision
@@ -203,7 +210,7 @@ The five modes are listed under "How much you are asked" above.
   the rebindable `cycle-permission-mode`.
 - **For one launch:** `--just-vibes` or `--yolo` on `goodvibes` or
   `goodvibes-agent` picks a mode without changing settings.
-- **For good:** `/settings` (When GoodVibes asks) saves the default; a channel
+- **For good:** `/settings` (Approval mode) saves the default; a channel
   profile can set one per channel.
 - **Waiting for you, Decisions** (the menu) lists what Jev decided for you, and
   for each one lets you turn it into a standing rule (never, always, or always
@@ -220,7 +227,7 @@ The five modes are listed under "How much you are asked" above.
 
 ## Decision Router
 
-Choose **Provider → Decision Router categories** in the terminal settings to
+Choose **Models & Routing → Decision router** in the terminal settings to
 assign each category an answer provider, model and effort level. Set **General**
 as the catch-all; unassigned categories use General. WebUI provides the same
 category controls, custom categories and routing-context limits. Advanced
@@ -233,7 +240,7 @@ the conversation and tool history.
 
 ## Call-volume alerts
 
-In **Settings → Judgment → Decision Call-volume Alerts**, edit
+In **Settings → Models & Routing → Decision models** (Jev volume alerts), edit
 `judgment.volumeMonitor` to enable local alerts and set budgets. For example:
 
 ```json

@@ -220,8 +220,6 @@ export async function runFinalAnswerReview(params: {
     addPassages(evidenceOutput, 'context.evidence.output', 'current final answer');
     (primary?.artifacts ?? []).forEach((artifact, index) => addPassages(artifact.content,
       `context.evidence.evidence.currentArtifacts[${index}].content`, `current artifact ${artifact.path}`));
-    const findingAbort = new AbortController();
-    const findingSignal = AbortSignal.any([run.abort.signal, findingAbort.signal]);
     const pendingFindings = passed ? [] : (Object.keys(readings) as ('unfinished' | 'unsupported')[])
       .filter(key => criterionVerdict(readings[key]) === 'unmet').map(async (key): Promise<CompletionFinding> => {
         const finding = completionFinding(key);
@@ -236,21 +234,22 @@ export async function runFinalAnswerReview(params: {
         try {
           const selected = await responseFinding.select(
             meteredPort(nativeContractPort(contract, context.native, judgmentPort('contract.check.final-answer-finding'), run.abort.signal), reviewUsage),
-            { issue: finding.issue, evidence: state, candidateReferenceMeaning: 'Each candidate locates an exact complete passage in the supplied shared evidence. source is its path in this selection request; start/end are UTF-16 offsets into that original string, before trimming surrounding whitespace. quotePrefix is only a bounded search aid. Inspect the entire referenced passage and its context, including qualifiers after the prefix. No original answer or artifact text has been truncated or removed.' }, candidates, { site: 'contract.check.final-answer-finding', signal: findingSignal },
+            { issue: finding.issue, evidence: state, candidateReferenceMeaning: 'Each candidate locates an exact complete passage in the supplied shared evidence. source is its path in this selection request; start/end are UTF-16 offsets into that original string, before trimming surrounding whitespace. quotePrefix is only a bounded search aid. Inspect the entire referenced passage and its context, including qualifiers after the prefix. No original answer or artifact text has been truncated or removed.' }, candidates, { site: 'contract.check.final-answer-finding', signal: run.abort.signal },
           );
           const passage = passages.get(selected.pick.choice);
           selected.recordAction('Localize a rejected final-answer finding; no publication permission is granted.');
           return { ...finding, assessment: readings[key].verdict === 'yes' && readings[key].outcome === 'act' ? 'confirmed' : 'unresolved', localization: passage ? selected.outcome === 'act' ? 'established' : 'candidate-to-investigate' : 'unavailable', ...(passage ? { passage } : {}) };
-        } catch (error) {
+        } catch {
           run.abort.signal.throwIfAborted();
-          // A failed lookup is a verifier failure, not a new task defect.
-          // The outer native retry retains this candidate and accepted work.
-          findingAbort.abort(error);
-          throw error;
+          // Optional passage localization failure must not discard or overturn an already-decided refusal.
+          return {
+            ...finding,
+            assessment: readings[key].verdict === 'yes' && readings[key].outcome === 'act' ? 'confirmed' : 'unresolved',
+            localization: 'unavailable',
+          };
         }
       });
     const localized = await Promise.allSettled(pendingFindings);
-    if (findingAbort.signal.aborted) throw findingAbort.signal.reason;
     const lookupFailure = localized.find(result => result.status === 'rejected');
     if (lookupFailure?.status === 'rejected') throw lookupFailure.reason;
     const findings = localized.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
@@ -307,11 +306,18 @@ export async function runGoalObligationCheck(params: {
       id: `obligation-${index}`,
       content: { reference: `original request at character ${passage.start}`, quote: passage.quote },
     }));
-    const selected = await responseFinding.select(meteredPort(nativeContractPort(contract, context.native, judgmentPort('contract.check.goal-obligation-finding'), run.abort.signal), usage),
-      { issue: 'The original goal contains an obligation not established by the literal checked criteria. Locate that exact original obligation; this does not prove its actual work is absent.', evidence: { originalSource: state, reading: goalProof.reading } },
-      candidates, { site: 'contract.check.goal-obligation-finding', signal: run.abort.signal });
-    const passage = candidates.find(candidate => candidate.id === selected.pick.choice)?.content;
-    selected.recordAction('Identify the original obligation to investigate against retained work, not another complete draft or a new whole-task assignment.');
+    let passage: { readonly reference: string; readonly quote: string } | undefined;
+    try {
+      const selected = await responseFinding.select(meteredPort(nativeContractPort(contract, context.native, judgmentPort('contract.check.goal-obligation-finding'), run.abort.signal), usage),
+        { issue: 'The original goal contains an obligation not established by the literal checked criteria. Locate that exact original obligation; this does not prove its actual work is absent.', evidence: { originalSource: state, reading: goalProof.reading } },
+        candidates, { site: 'contract.check.goal-obligation-finding', signal: run.abort.signal });
+      passage = candidates.find(candidate => candidate.id === selected.pick.choice)?.content;
+      selected.recordAction('Identify the original obligation to investigate against retained work, not another complete draft or a new whole-task assignment.');
+    } catch {
+      run.abort.signal.throwIfAborted();
+      // Optional localization failure must not discard an already-decided goal-obligation refusal.
+      passage = undefined;
+    }
     const goalFinding: CompletionFinding = { ...completionFinding('unfinished'), assessment: 'unresolved',
       issue: 'The checked criteria do not yet establish every original goal obligation; this does not establish that accepted work is missing.',
       repair: 'Compare the quoted original obligation with retained primary observations and completed work first. Add only demonstrated missing work or the specific missing evidence; do not repeat accepted inspections or redraft the whole result.',

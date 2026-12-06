@@ -1,29 +1,36 @@
 # Entry point guide
 
-Install the `@goodvibes/engine` package. Its explicit import subpaths include
-`@goodvibes/engine/platform` for client factories and runtime services,
-`@goodvibes/engine/contracts` for contracts, and
-`@goodvibes/engine/errors` for errors. These are modules of one engine
+`@goodvibes/engine` is not published to npm or any other package registry by
+default: typed TypeScript consumers depend on it as a workspace package
+(`"@goodvibes/engine": "workspace:*"`) from a checkout of this repository at
+the release tag they target (after `bun install` and `bun run build` at the
+root; see [Getting it](../README.md#getting-it)). Clients that talk to the
+daemon over HTTP, SSE, or WebSocket need no package at all.
+
+Its explicit import subpaths include `@goodvibes/engine/platform` for client
+factories and runtime services, `@goodvibes/engine/contracts` for contracts,
+and `@goodvibes/engine/errors` for errors. These are modules of one engine
 package, rather than separately installed packages. The entry-point column
-below is an import path; the install column always names the package root.
+below is an import path; the dependency column names how a consumer resolves
+the package root.
 
 See the [Published Surface Matrix](./surfaces.md) for the two-tier model: full surface (Bun) vs. companion surface (Hermes / browser / Workers).
 
 ## Consumer decision matrix
 
-| Consumer | Entry point (import path) | Install | Read |
+| Consumer | Entry point (import path) | Dependency | Read |
 |---|---|---|---|
-| Bun service (TUI, daemon) | `@goodvibes/engine/platform` | `bun add @goodvibes/engine` | [Getting started](./getting-started.md) |
-| Bun CLI app | `@goodvibes/engine/platform` | `bun add @goodvibes/engine` | [Getting started](./getting-started.md) |
-| Bun server host (daemon routes) | `@goodvibes/engine/platform/daemon` | `bun add @goodvibes/engine` | [Daemon embedding](./daemon-embedding.md) |
-| React Native app (Hermes) | `@goodvibes/engine/platform/react-native` | `npm install @goodvibes/engine` | [React Native integration](./react-native-integration.md) |
-| Expo app | `@goodvibes/engine/platform/expo` | `npm install @goodvibes/engine` | [Expo integration](./expo-integration.md) |
-| Browser SPA needing all operator methods | `@goodvibes/engine/platform/browser` | `npm install @goodvibes/engine` | [Browser integration](./browser-integration.md) |
-| Base knowledge/wiki WebUI | `@goodvibes/engine/platform/browser/knowledge` | `npm install @goodvibes/engine` | [Web UI integration](./web-ui-integration.md) |
-| Home Assistant panel | `@goodvibes/engine/platform/browser/homeassistant` | `npm install @goodvibes/engine` | [Browser integration](./browser-integration.md) |
-| Agent knowledge browser panel | `@goodvibes/engine/platform/browser/agent` | `npm install @goodvibes/engine` | [Web UI integration](./web-ui-integration.md) |
-| Web app needing the full operator contract | `@goodvibes/engine/platform/web` | `npm install @goodvibes/engine` | [Web UI integration](./web-ui-integration.md) |
-| Cloudflare Worker batch bridge and provisioning routes | `@goodvibes/engine/platform/workers` plus daemon `/api/cloudflare/*` | `npm install @goodvibes/engine` | [Daemon batch processing](./daemon-batch-processing.md) |
+| Bun service (TUI, daemon) | `@goodvibes/engine/platform` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [Getting started](./getting-started.md) |
+| Bun CLI app | `@goodvibes/engine/platform` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [Getting started](./getting-started.md) |
+| Bun server host (daemon routes) | `@goodvibes/engine/platform/daemon` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [Daemon embedding](./daemon-embedding.md) |
+| React Native app (Hermes) | `@goodvibes/engine/platform/react-native` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [React Native integration](./react-native-integration.md) |
+| Expo app | `@goodvibes/engine/platform/expo` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [Expo integration](./expo-integration.md) |
+| Browser SPA needing all operator methods | `@goodvibes/engine/platform/browser` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [Browser integration](./browser-integration.md) |
+| Base knowledge/wiki WebUI | `@goodvibes/engine/platform/browser/knowledge` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [Web UI integration](./web-ui-integration.md) |
+| Home Assistant panel | `@goodvibes/engine/platform/browser/homeassistant` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [Browser integration](./browser-integration.md) |
+| Agent knowledge browser panel | `@goodvibes/engine/platform/browser/agent` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [Web UI integration](./web-ui-integration.md) |
+| Web app needing the full operator contract | `@goodvibes/engine/platform/web` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [Web UI integration](./web-ui-integration.md) |
+| Cloudflare Worker batch bridge and provisioning routes | `@goodvibes/engine/platform/workers` plus daemon `/api/cloudflare/*` | Workspace checkout (`"@goodvibes/engine": "workspace:*"`) | [Daemon batch processing](./daemon-batch-processing.md) |
 | iOS native | JSON contracts via `/contracts/operator-contract.json` and `/contracts/peer-contract.json` | N/A | [iOS integration](./ios-integration.md) |
 | Android native | JSON contracts via `/contracts/operator-contract.json` and `/contracts/peer-contract.json` | N/A | [Android integration](./android-integration.md) |
 

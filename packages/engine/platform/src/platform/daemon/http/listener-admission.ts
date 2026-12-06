@@ -91,7 +91,7 @@ export interface ListenerAdmissionInput {
 }
 
 /** Where a person lets this daemon answer other machines and phones: the control, on the daemon's machine. */
-const SERVE_OTHER_MACHINES_NEXT = 'On the daemon\'s machine, open Settings, then Secure address, and choose "Serve other machines"';
+const SERVE_OTHER_MACHINES_NEXT = 'On the daemon\'s machine, open Settings, Network & Devices, Secure address, and choose "Serve other machines"';
 
 /** The refusal for a request this listener does not serve, or null to let it through. */
 export function refuseUnservedListenerRequest(req: Request, input: ListenerAdmissionInput): Response | null {

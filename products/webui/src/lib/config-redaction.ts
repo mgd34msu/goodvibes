@@ -145,7 +145,7 @@ function titleCase(value: string): string {
 /** Category label for a config key's top-level namespace, TUI-parity where a mapping exists. */
 export function categoryLabelForKey(key: string): string {
   const namespace = key.split('.')[0] ?? key;
-  return CATEGORY_LABELS[namespace] ?? titleCase(namespace);
+  return (Object.hasOwn(CATEGORY_LABELS, namespace) ? CATEGORY_LABELS[namespace] : undefined) ?? titleCase(namespace);
 }
 
 // ---------------------------------------------------------------------------

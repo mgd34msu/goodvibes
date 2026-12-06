@@ -34,10 +34,11 @@ cached provider does not grant protected-source access.
 ## Logs and lifecycle history
 
 Fatal boot diagnostics do not depend on an activity logger being initialized.
-The engine activity logger, when initialized, writes
-`<working directory>/.goodvibes/logs/activity.md` and rotates at 10 MiB to
-`activity.md.1`. Do not assume a composed process has initialized that sink or that
-a service's working directory equals your shell cwd. Inspect stderr/journal first.
+The daemon's engine activity logger, when initialized, writes
+`<daemon home>/records/.goodvibes/logs/activity.md` (default
+`~/.goodvibes/daemon/records/.goodvibes/logs/activity.md`) and rotates at 10 MiB to
+`activity.md.1`. Do not assume a composed process has initialized that sink.
+Inspect stderr/journal first.
 
 The CLI reads local `daemon-lifecycle.json` and `daemon-receipts.json` under
 `<home>/.goodvibes/tui/control-plane/`, derived from its selected config directory.

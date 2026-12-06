@@ -1,7 +1,7 @@
 import { assertMemoryOperationCurrent, awaitMemoryOperation, type MemoryOperationOptions } from './memory-operation.js';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
-import { mkdirSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import type { Database, SQLQueryBindings } from 'bun:sqlite';
 import { createRequire } from 'node:module';
 import type { MemoryClass, MemoryRecord, MemoryReviewState, MemoryScope } from './memory-store.js';
@@ -191,14 +191,25 @@ export class SqliteVecMemoryIndex {
     this.errorIsEmbedding = false;
     this.platformLimitReason = undefined;
     try {
-      if (this.dbPath !== ':memory:') {
-        mkdirSync(dirname(this.dbPath), { recursive: true });
+      if (this.dbPath !== ':memory:' && !this.dbPath.startsWith('file::memory:')) {
+        mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 });
+        if (!existsSync(this.dbPath)) closeSync(openSync(this.dbPath, 'a', 0o600));
       }
       this.db = new (bunSqliteDatabase())(this.dbPath);
       const opened = this.db;
       // Another process may hold a write on this file (a rebuild batch): wait
       // briefly rather than failing the write as soon as it is refused.
       opened.run('PRAGMA busy_timeout = 5000');
+      if (this.dbPath !== ':memory:' && !this.dbPath.startsWith('file::memory:')) {
+        try {
+          opened.run('PRAGMA journal_mode = WAL');
+        } catch (walErr) {
+          // A first open racing another process's can get SQLITE_BUSY here without
+          // the busy handler; that process is setting the same mode.
+          if ((walErr as { code?: string }).code !== 'SQLITE_BUSY') throw walErr;
+        }
+        opened.run('PRAGMA synchronous = NORMAL');
+      }
       try {
         this.loadExtension(opened);
         this.usePureTsFallback = false;
@@ -228,7 +239,7 @@ export class SqliteVecMemoryIndex {
             this.db?.run('DROP TABLE IF EXISTS memory_vector_ids');
             this.db?.run('DROP TABLE IF EXISTS memory_vector_meta');
             this.createSchema();
-          })();
+          }).immediate();
         } }],
         closeDb: () => {
           this.db?.close();
@@ -645,7 +656,7 @@ export class SqliteVecMemoryIndex {
         db.query(
           'INSERT INTO memory_vector_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
         ).run('vector_backend', activeBackend);
-      })();
+      }).immediate();
       logger.info('Memory vector index backend changed; cleared stale revisions for re-embedding', {
         previousBackend: storedBackend ?? 'unknown',
         activeBackend,
@@ -759,14 +770,14 @@ export class SqliteVecMemoryIndex {
         stamp.run(revision, space, record.updatedAt, Date.now(), rowid);
       }
       this.deleteIdsIn(db, removed);
-    })();
+    }).immediate();
     if (!this.errorIsEmbedding) this.error = undefined;
   }
 
   private deleteIds(recordIds: readonly string[]): void {
     const db = this.db;
     if (!db || recordIds.length === 0) return;
-    db.transaction(() => this.deleteIdsIn(db, recordIds))();
+    db.transaction(() => this.deleteIdsIn(db, recordIds)).immediate();
   }
 
   private deleteIdsIn(db: Database, recordIds: readonly string[]): void {

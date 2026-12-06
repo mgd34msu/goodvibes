@@ -66,6 +66,7 @@ export function adaptHostedAcpAgent(hosted: HostedAcpAgent, now: number): Proces
       steerable: live,
     },
     ...(hosted.sessionId ? { sessionRef: { sessionId: hosted.sessionId } } : {}),
+    ...(hosted.cwd ? { projectRoot: hosted.cwd } : {}),
     raw: hosted,
   };
 }

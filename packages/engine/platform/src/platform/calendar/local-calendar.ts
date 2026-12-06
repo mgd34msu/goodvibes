@@ -19,8 +19,18 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { dirname, join } from 'node:path';
+import {
+  classifyResolvedAddress,
+  isCloudMetadataAddress,
+  pinnedFetch,
+  systemResolver,
+  type ResolvedAddress,
+  type ResolvedAddressRange,
+} from '../runtime/network/destination.js';
 import { writeDocument } from '../utils/atomic-json-store.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
 import { containsIssuerCredential } from '../utils/redaction.js';
 import { postToPublicWebhook } from '../utils/url-safety.js';
 import { resolveGoodVibesDaemonHome } from '../config/goodvibes-home.js';
@@ -289,7 +299,8 @@ export class LocalCalendarEvents {
 
   create(input: LocalEventInput): LocalEvent {
     const title = input.title.trim();
-    const start = input.start.trim();
+    const start = assertCleanDateField(input.start, 'start');
+    const end = input.end !== undefined ? assertCleanDateField(input.end, 'end') || undefined : undefined;
     if (!title) throw new Error('An event needs a title.');
     if (!start) throw new Error('An event needs a start.');
     if (secretLike([title, input.notes ?? '', input.location ?? ''])) throw new Error('A calendar event cannot keep a secret-looking value; remove the sensitive text.');
@@ -297,7 +308,7 @@ export class LocalCalendarEvents {
     const now = new Date().toISOString();
     const event: LocalEvent = {
       id: nextId(title, new Set(read.entries.map((entry) => entry.id))), title, start,
-      end: input.end?.trim() || undefined, allDay: !start.includes('T'), location: input.location?.trim() || undefined,
+      end, allDay: !start.includes('T'), location: input.location?.trim() || undefined,
       notes: input.notes?.trim() || undefined, createdAt: now, updatedAt: now,
     };
     writeStore(this.path, 'events', read, [...read.entries, event]);
@@ -310,11 +321,16 @@ export class LocalCalendarEvents {
     const existing = read.entries.find((entry) => entry.id.toLowerCase() === lookup);
     if (!existing) return null;
     const title = changes.title?.trim() || existing.title;
-    const start = changes.start?.trim() || existing.start;
+    const start = changes.start !== undefined
+      ? (assertCleanDateField(changes.start, 'start') || existing.start)
+      : existing.start;
+    const end = changes.end !== undefined
+      ? (assertCleanDateField(changes.end, 'end') || undefined)
+      : undefined;
     if (secretLike([title, changes.notes ?? '', changes.location ?? ''])) throw new Error('A calendar event cannot keep a secret-looking value; remove the sensitive text.');
     const changed: LocalEvent = {
       ...existing, title, start, allDay: !start.includes('T'),
-      ...(changes.end !== undefined ? { end: changes.end.trim() || undefined } : {}),
+      ...(changes.end !== undefined ? { end } : {}),
       ...(changes.location !== undefined ? { location: changes.location.trim() || undefined } : {}),
       ...(changes.notes !== undefined ? { notes: changes.notes.trim() || undefined } : {}),
       updatedAt: new Date().toISOString(),
@@ -379,8 +395,27 @@ export class LocalCalendarEvents {
 
 // ── iCalendar writing (the stored forms: all day, UTC, a named zone, floating) ──
 
+function assertCleanDateField(value: string, field: 'start' | 'end'): string {
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error(`An event ${field} cannot contain line breaks or control characters.`);
+  }
+  return value.trim();
+}
+
+function stripIcsControlChars(value: string): string {
+  return value.replace(/[\x00-\x1f\x7f]/g, '');
+}
+
+function sanitizeIcsParamValue(value: string): string {
+  return stripIcsControlChars(value).replace(/[;:"\r\n]/g, '');
+}
+
 function escapeText(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+    .replace(/\r\n|\r|\n/g, '\\n');
 }
 function foldLine(line: string): string {
   const bytes = new TextEncoder().encode(line);
@@ -399,22 +434,30 @@ function foldLine(line: string): string {
   return chunks.join('\r\n ');
 }
 function compactDateTime(value: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(value.trim());
-  if (!match) return value.replace(/[-:]/g, '');
+  const clean = stripIcsControlChars(value).trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/.exec(clean);
+  if (!match) return clean.replace(/[-:]/g, '');
   const [, y, mo, d, h, mi, s] = match;
-  return `${y}${mo}${d}T${h}${mi}${s ?? '00'}${value.trim().endsWith('Z') ? 'Z' : ''}`;
+  return `${y}${mo}${d}T${h}${mi}${s ?? '00'}${clean.endsWith('Z') ? 'Z' : ''}`;
 }
-const compactDate = (value: string): string => value.trim().slice(0, 10).replace(/-/g, '');
-const line = (name: string, value: string, params?: string): string => foldLine(`${params ? `${name};${params}` : name}:${value}`);
+const compactDate = (value: string): string => stripIcsControlChars(value).trim().slice(0, 10).replace(/-/g, '');
+const line = (name: string, value: string, params?: string): string => {
+  const safeName = stripIcsControlChars(name);
+  const safeValue = stripIcsControlChars(value);
+  const safeParams = params !== undefined ? stripIcsControlChars(params) : undefined;
+  return foldLine(`${safeParams ? `${safeName};${safeParams}` : safeName}:${safeValue}`);
+};
 function timeLine(name: 'DTSTART' | 'DTEND', value: string, event: LocalEvent): string {
   if (event.allDay || !value.includes('T')) return line(name, compactDate(value), 'VALUE=DATE');
   if (value.trim().endsWith('Z')) return line(name, compactDateTime(value));
-  if (event.tzid) return line(name, compactDateTime(value), `TZID=${event.tzid}`);
+  const tzid = event.tzid ? sanitizeIcsParamValue(event.tzid) : '';
+  if (tzid) return line(name, compactDateTime(value), `TZID=${tzid}`);
   return line(name, compactDateTime(value));
 }
 function listLine(name: 'EXDATE' | 'RDATE', value: EventDateTime): string {
   if (value.kind === 'date') return line(name, compactDate(value.value), 'VALUE=DATE');
-  if (value.zone === 'tzid' && value.tzid) return line(name, compactDateTime(value.value), `TZID=${value.tzid}`);
+  const tzid = value.zone === 'tzid' && value.tzid ? sanitizeIcsParamValue(value.tzid) : '';
+  if (tzid) return line(name, compactDateTime(value.value), `TZID=${tzid}`);
   return line(name, compactDateTime(value.value));
 }
 function renderIcs(events: readonly LocalEvent[]): string {
@@ -427,7 +470,10 @@ function renderIcs(events: readonly LocalEvent[]): string {
     if (event.end) lines.push(timeLine('DTEND', event.end, event));
     if (event.notes) lines.push(line('DESCRIPTION', escapeText(event.notes)));
     if (event.location) lines.push(line('LOCATION', escapeText(event.location)));
-    if (event.recurrence?.rule) lines.push(line('RRULE', event.recurrence.rule));
+    if (event.recurrence?.rule) {
+      const cleanRule = stripIcsControlChars(event.recurrence.rule).trim();
+      if (cleanRule) lines.push(line('RRULE', cleanRule));
+    }
     for (const value of event.recurrence?.exdates ?? []) lines.push(listLine('EXDATE', value));
     for (const value of event.recurrence?.rdates ?? []) lines.push(listLine('RDATE', value));
     lines.push('END:VEVENT');
@@ -507,15 +553,119 @@ export interface FeedOccurrence {
 
 const FEED_TIMEOUT_MS = 30_000;
 const FEED_MAX_BYTES = 5 * 1024 * 1024;
+const FEED_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+const PRIVATE_FEED_ALLOWED_RANGES: ReadonlySet<ResolvedAddressRange> = new Set(['loopback', 'private', 'unique-local', 'shared']);
+
+function hasEncodedFeedIpHost(rawUrl: string, parsed: URL): boolean {
+  const sanitized = rawUrl.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').replace(/[\t\r\n]/g, '');
+  const match = /^https?:[\/\\]*([^/?#\\]+)/i.exec(sanitized);
+  if (!match?.[1]) return false;
+  const authority = match[1];
+  const atIndex = authority.lastIndexOf('@');
+  const hostPort = atIndex >= 0 ? authority.slice(atIndex + 1) : authority;
+  if (hostPort.startsWith('[')) return false;
+  const colonIndex = hostPort.indexOf(':');
+  const rawHost = (colonIndex >= 0 ? hostPort.slice(0, colonIndex) : hostPort).trim().toLowerCase().replace(/\.+$/, '');
+  const parsedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  return Boolean(rawHost) && isIP(parsedHost) === 4 && rawHost !== parsedHost;
+}
+
+async function resolvePrivateAllowedFeedHost(
+  parsed: URL,
+  signal: AbortSignal,
+): Promise<{ readonly addresses: readonly ResolvedAddress[]; readonly isPublic: boolean }> {
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  signal.throwIfAborted();
+  let answers: readonly ResolvedAddress[];
+  const ipFamily = isIP(host);
+  if (ipFamily !== 0) {
+    answers = [{ address: host, family: ipFamily }];
+  } else {
+    try {
+      answers = await systemResolver(host);
+    } catch (error) {
+      throw new Error(`The feed address host "${host}" did not resolve (${error instanceof Error ? error.message : String(error)})`);
+    }
+  }
+  if (answers.length === 0) {
+    throw new Error(`The feed address host "${host}" resolved to no address`);
+  }
+  let allPublic = true;
+  for (const answer of answers) {
+    const range = classifyResolvedAddress(answer.address);
+    if (range === null) continue;
+    allPublic = false;
+    if (isCloudMetadataAddress(answer.address) || !PRIVATE_FEED_ALLOWED_RANGES.has(range)) {
+      const effectiveRange = isCloudMetadataAddress(answer.address) ? 'metadata' : range;
+      throw new Error(`The feed address host "${host}" resolves to ${answer.address}, a ${effectiveRange} address`);
+    }
+  }
+  return { addresses: answers, isPublic: allPublic };
+}
+
+async function readFeedUtf8WithinLimit(response: Response, maxBytes: number): Promise<string | null> {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body?.cancel('Feed exceeds limit').catch(() => undefined);
+    return null;
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return bytes.byteLength > maxBytes ? null : new TextDecoder().decode(bytes);
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        await reader.cancel('Feed exceeds limit').catch(() => undefined);
+        return null;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
 
 /** A feed is fetched as an outward request: https or webcal only, a public host unless the owner allowed their network, time and size bounded. */
 export function createFeedFetcher(options: { readonly allowPrivateHosts?: boolean; readonly send?: (url: string, init: RequestInit) => Promise<Response> } = {}): FeedFetcher {
-  const send = options.send ?? (options.allowPrivateHosts ? (url: string, init: RequestInit) => fetch(url, init) : (url: string, init: RequestInit) => postToPublicWebhook(url, init));
-  const target = (raw: string): { url: string } | { problem: string } => {
+  const parseHop = (raw: string, allowWebcalRewrite: boolean): { readonly parsed: URL; readonly url: string } | { readonly problem: string } => {
+    const trimmed = raw.trim();
+    const candidate = allowWebcalRewrite ? trimmed.replace(/^webcals?:\/\//i, 'https://') : trimmed;
     let parsed: URL;
-    try { parsed = new URL(raw.trim().replace(/^webcals?:\/\//i, 'https://')); } catch { return { problem: 'The feed address is not a valid address' }; }
-    if (parsed.protocol !== 'https:') return { problem: `A feed address must use https or webcal, not ${parsed.protocol.replace(/:$/, '')}` };
-    return { url: parsed.toString() };
+    try { parsed = new URL(candidate); } catch { return { problem: 'The feed address is not a valid address' }; }
+    if (parsed.protocol !== 'https:') {
+      return {
+        problem: allowWebcalRewrite
+          ? `A feed address must use https or webcal, not ${parsed.protocol.replace(/:$/, '')}`
+          : `A feed redirect must use https, not ${parsed.protocol.replace(/:$/, '')}`,
+      };
+    }
+    if (parsed.username || parsed.password) {
+      return { problem: 'The feed address must not include credentials' };
+    }
+    if (hasEncodedFeedIpHost(candidate, parsed)) {
+      return { problem: 'The feed address host uses an encoded IP representation' };
+    }
+    return { parsed, url: parsed.toString() };
   };
   return async (request) => {
     try {
@@ -523,25 +673,56 @@ export function createFeedFetcher(options: { readonly allowPrivateHosts?: boolea
       if (request.etag) headers['If-None-Match'] = request.etag;
       if (request.lastModified) headers['If-Modified-Since'] = request.lastModified;
       const signal = AbortSignal.timeout(FEED_TIMEOUT_MS);
-      let at = target(request.url);
+      let at = parseHop(request.url, true);
+      let sawPublicHop = false;
       let response: Response | undefined;
       for (let hop = 0; hop <= 5; hop += 1) {
         if ('problem' in at) return { kind: 'error', message: at.problem };
-        response = await send(at.url, { method: 'GET', headers, signal, redirect: 'manual' });
-        const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
+        const init: RequestInit = { method: 'GET', headers, signal, redirect: 'manual' };
+        if (options.send) {
+          response = await options.send(at.url, init);
+        } else if (options.allowPrivateHosts && !sawPublicHop) {
+          const resolved = await resolvePrivateAllowedFeedHost(at.parsed, signal);
+          if (resolved.isPublic) sawPublicHop = true;
+          response = await pinnedFetch(at.url, init, resolved.addresses, 'opaque-url');
+        } else {
+          response = await postToPublicWebhook(at.url, init);
+          sawPublicHop = true;
+        }
+        const location = FEED_REDIRECT_STATUSES.has(response.status) ? response.headers.get('location') : null;
         if (location === null) break;
-        await response.body?.cancel();
-        at = target(new URL(location, at.url).toString());
+        await cancelResponseBody(response);
+        const sanitizedLocation = location.replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '').replace(/[\t\r\n]/g, '');
+        let resolvedLocation: URL;
+        try {
+          resolvedLocation = new URL(location, at.url);
+        } catch {
+          return { kind: 'error', message: 'The feed redirected to an invalid address' };
+        }
+        const schemeMatch = /^(https?):([\/\\]*)/i.exec(sanitizedLocation);
+        const rawCheck = schemeMatch && (schemeMatch[2]!.length >= 2 || `${schemeMatch[1]!.toLowerCase()}:` !== at.parsed.protocol)
+          ? sanitizedLocation
+          : /^[\/\\]{2}/.test(sanitizedLocation)
+            ? `${at.parsed.protocol}//${sanitizedLocation.replace(/^[\/\\]+/, '')}`
+            : resolvedLocation.toString();
+        if (hasEncodedFeedIpHost(rawCheck, resolvedLocation)) {
+          return { kind: 'error', message: 'The feed address host uses an encoded IP representation' };
+        }
+        at = parseHop(resolvedLocation.toString(), false);
         response = undefined;
       }
       if (!response) return { kind: 'error', message: 'The feed redirected more than 5 times' };
       const validators = { ...(response.headers.get('etag') ? { etag: response.headers.get('etag')! } : {}), ...(response.headers.get('last-modified') ? { lastModified: response.headers.get('last-modified')! } : {}) };
-      if (response.status === 304) return { kind: 'not-modified', ...validators };
-      if (!response.ok) return { kind: 'error', status: response.status, message: response.statusText || `HTTP ${response.status}` };
-      const declared = Number(response.headers.get('content-length'));
-      if (Number.isFinite(declared) && declared > FEED_MAX_BYTES) { await response.body?.cancel(); return { kind: 'error', message: 'The feed is larger than 5 MiB' }; }
-      const body = await response.text();
-      if (body.length > FEED_MAX_BYTES) return { kind: 'error', message: 'The feed is larger than 5 MiB' };
+      if (response.status === 304) {
+        await cancelResponseBody(response);
+        return { kind: 'not-modified', ...validators };
+      }
+      if (!response.ok) {
+        await cancelResponseBody(response);
+        return { kind: 'error', status: response.status, message: response.statusText || `HTTP ${response.status}` };
+      }
+      const body = await readFeedUtf8WithinLimit(response, FEED_MAX_BYTES);
+      if (body === null) return { kind: 'error', message: 'The feed is larger than 5 MiB' };
       return { kind: 'ok', body, ...validators };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

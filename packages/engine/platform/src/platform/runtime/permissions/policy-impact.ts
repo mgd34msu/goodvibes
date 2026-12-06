@@ -57,8 +57,12 @@ function rebuildCall(entry: PermissionAuditEntry): { readonly args: Record<strin
     return { args: { commands: [{ cmd: target }] }, subjects: { commands: [target] } };
   }
   if (entry.tool === 'fetch') {
-    const host = entry.host ?? hostOf(target);
-    return { args: { urls: [{ url: target }] }, subjects: host ? { hosts: [host] } : {} };
+    const subjects: CallSubjects = hostOf(target)
+      ? { hosts: [target] }
+      : entry.host
+        ? { hosts: [entry.host] }
+        : {};
+    return { args: { urls: [{ url: target }] }, subjects };
   }
   return { args: { path: target }, subjects: { paths: [target] } };
 }

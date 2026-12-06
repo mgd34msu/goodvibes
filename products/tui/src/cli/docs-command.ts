@@ -8,6 +8,7 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { splitCommandOption } from '@goodvibes/engine/terminal-shell/cli-arguments';
 
 export interface LlmsIndexSection {
   readonly id: string;
@@ -62,14 +63,35 @@ function locateDocsDir(cwd: string, explicit?: string): string | null {
   return null;
 }
 
-function readByteSlice(filePath: string, start: number, end: number): string {
+function trimIncompleteUtf8Tail(buf: Buffer, length: number): number {
+  if (length <= 0) return 0;
+  const last = buf[length - 1]!;
+  if ((last & 0x80) === 0) return length;
+  let i = length - 1;
+  while (i > 0 && (buf[i]! & 0xc0) === 0x80) {
+    i -= 1;
+  }
+  const lead = buf[i]!;
+  const expected =
+    (lead & 0xe0) === 0xc0 ? 2
+    : (lead & 0xf0) === 0xe0 ? 3
+    : (lead & 0xf8) === 0xf0 ? 4
+    : 0;
+  if (expected > 0 && length - i < expected && i > 0) {
+    return i;
+  }
+  return length;
+}
+
+function readByteSlice(filePath: string, start: number, end: number, trimIncompleteTail: boolean): { readonly content: string; readonly bytesRead: number } {
   const len = Math.max(0, end - start);
-  if (len === 0) return '';
+  if (len === 0) return { content: '', bytesRead: 0 };
   const fd = openSync(filePath, 'r');
   try {
     const buf = Buffer.allocUnsafe(len);
     const read = readSync(fd, buf, 0, len, start);
-    return buf.subarray(0, read).toString('utf8');
+    const trimmed = trimIncompleteTail && read === len ? trimIncompleteUtf8Tail(buf, read) : read;
+    return { content: buf.subarray(0, trimmed).toString('utf8'), bytesRead: trimmed };
   } finally {
     closeSync(fd);
   }
@@ -93,13 +115,35 @@ function scoreSection(sec: LlmsIndexSection, query: string): number {
 export function runDocsCommand(io: DocsCommandIO): number {
   let listOnly = false;
   let tinyOnly = false;
-  let jsonMode = false;
+  const ddIndex = io.args.indexOf('--');
+  const flagScan = ddIndex >= 0 ? io.args.slice(0, ddIndex) : io.args;
+  let jsonMode = flagScan.includes('--json');
   let limitTokens = 4000;
   let offsetBytes = 0;
   const topicParts: string[] = [];
 
+  const emitError = (code: string, error: string, exitCode: number): number => {
+    if (jsonMode) {
+      io.stdout(JSON.stringify({ ok: false, code, error }, null, 2));
+    } else {
+      io.stderr(error);
+    }
+    return exitCode;
+  };
+
+  const parseNonNegativeInt = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : null;
+  };
+
   for (let i = 0; i < io.args.length; i++) {
     const arg = io.args[i]!;
+    if (arg === '--') {
+      topicParts.push(...io.args.slice(i + 1));
+      break;
+    }
     if (arg === '--help' || arg === '-h') {
       io.stdout([
         'Usage: goodvibes docs [topic] [--tiny] [--list] [--limit-tokens N] [--offset BYTES] [--json]',
@@ -116,29 +160,58 @@ export function runDocsCommand(io: DocsCommandIO): number {
     if (arg === '--list') { listOnly = true; continue; }
     if (arg === '--tiny') { tinyOnly = true; continue; }
     if (arg === '--json') { jsonMode = true; continue; }
-    if (arg === '--limit-tokens' && io.args[i + 1]) {
-      const parsed = Number(io.args[++i]);
-      if (Number.isFinite(parsed) && parsed > 0) limitTokens = Math.max(200, Math.floor(parsed));
+    const option = splitCommandOption(arg);
+    if (option.name === '--limit-tokens') {
+      const raw = option.value !== undefined ? option.value : io.args[++i];
+      if (raw === undefined) {
+        return emitError('invalid_option', 'Missing value for --limit-tokens; expected a positive integer.', 2);
+      }
+      const parsed = parseNonNegativeInt(raw);
+      if (parsed === null || parsed <= 0) {
+        return emitError('invalid_option', `Invalid value "${raw}" for --limit-tokens; expected a positive integer.`, 2);
+      }
+      limitTokens = Math.max(200, parsed);
       continue;
     }
-    if (arg === '--offset' && io.args[i + 1]) {
-      const parsed = Number(io.args[++i]);
-      if (Number.isFinite(parsed) && parsed >= 0) offsetBytes = Math.floor(parsed);
+    if (option.name === '--offset') {
+      const raw = option.value !== undefined ? option.value : io.args[++i];
+      if (raw === undefined) {
+        return emitError('invalid_option', 'Missing value for --offset; expected a non-negative integer.', 2);
+      }
+      const parsed = parseNonNegativeInt(raw);
+      if (parsed === null) {
+        return emitError('invalid_option', `Invalid value "${raw}" for --offset; expected a non-negative integer.`, 2);
+      }
+      offsetBytes = parsed;
       continue;
     }
-    if (!arg.startsWith('-')) topicParts.push(arg);
+    if (arg.startsWith('-')) {
+      return emitError('unknown_option', `Unknown option "${arg}". Run \`goodvibes docs --help\` for usage.`, 2);
+    }
+    topicParts.push(arg);
   }
 
   const docsDir = locateDocsDir(io.cwd, io.docsDir);
   if (!docsDir) {
-    io.stderr('Could not find docs/llms-index.json and docs/llms-full.txt in this workspace. Run `bun run llms:generate` from a GoodVibes checkout.');
-    return 1;
+    return emitError(
+      'docs_unavailable',
+      'Could not find docs/llms-index.json and docs/llms-full.txt in this workspace. Run `bun run llms:generate` from a GoodVibes checkout.',
+      1,
+    );
   }
 
   const index = JSON.parse(readFileSync(join(docsDir, 'llms-index.json'), 'utf8')) as LlmsHeadingIndex;
   const fullPath = join(docsDir, 'llms-full.txt');
   const topic = topicParts.join(' ').trim();
   const tinyPath = join(docsDir, 'llms-tiny.txt');
+
+  if (tinyOnly && !existsSync(tinyPath)) {
+    return emitError(
+      'tiny_unavailable',
+      'Could not find docs/llms-tiny.txt in this workspace. Run `bun run llms:generate` from a GoodVibes checkout.',
+      1,
+    );
+  }
 
   if ((tinyOnly || (!listOnly && !topic)) && existsSync(tinyPath)) {
     const tinyText = readFileSync(tinyPath, 'utf8');
@@ -172,17 +245,21 @@ export function runDocsCommand(io: DocsCommandIO): number {
     .map((item) => item.sec);
 
   if (matches.length === 0) {
-    io.stderr(`No documentation section matched "${topic}". Run \`goodvibes docs --list\` to see available topics.`);
-    return 1;
+    return emitError(
+      'topic_not_found',
+      `No documentation section matched "${topic}". Run \`goodvibes docs --list\` to see available topics.`,
+      1,
+    );
   }
 
   const primary = matches[0]!;
   const maxBytes = limitTokens * 4;
   const sliceStart = Math.min(primary.byteEnd, primary.byteStart + offsetBytes);
-  const sliceEnd = Math.min(primary.byteEnd, sliceStart + maxBytes);
-  const content = readByteSlice(fullPath, sliceStart, sliceEnd);
+  const requestedEnd = Math.min(primary.byteEnd, sliceStart + maxBytes);
+  const { content, bytesRead } = readByteSlice(fullPath, sliceStart, requestedEnd, requestedEnd < primary.byteEnd);
+  const sliceEnd = sliceStart + bytesRead;
   const remainingBytes = Math.max(0, primary.byteEnd - sliceEnd);
-  const nextOffset = remainingBytes > 0 ? offsetBytes + (sliceEnd - sliceStart) : null;
+  const nextOffset = remainingBytes > 0 ? offsetBytes + bytesRead : null;
   const nextCommand = nextOffset !== null ? `goodvibes docs ${primary.id} --offset ${nextOffset} --limit-tokens ${limitTokens}` : null;
 
   if (jsonMode) {

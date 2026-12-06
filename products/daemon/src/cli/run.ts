@@ -180,7 +180,7 @@ export async function runDaemonCli(argv: readonly string[], options: DaemonCliOp
     const remoteFlags = { host: cli.flags.host, port: cli.flags.port, token: cli.flags.token, json: cli.flags.json };
     // This machine's operator token as the daemon serves it: the environment override first, as serve takes it.
     const envDaemonToken = readEnvDaemonToken(env);
-    const remote = createDaemonCommandRemote({ configManager: config, daemonHomeDir: daemonHomeDirectory, controlPlaneConfigDir: config.getControlPlaneConfigDir(),
+    const remote = createDaemonCommandRemote({ configManager: config, daemonHomeDir: daemonHomeDirectory, homeDirectory, controlPlaneConfigDir: config.getControlPlaneConfigDir(),
       readToken: (home) => envDaemonToken ?? readOperatorTokenFile(home) });
     switch (cli.command) {
       case 'config': {
@@ -235,6 +235,17 @@ export async function runDaemonCli(argv: readonly string[], options: DaemonCliOp
         const { runSessionsCommand } = await import('../daemon/sessions-command.js');
         return result(await runSessionsCommand({ ...remote, flags: { ...remoteFlags, all: cli.flags.all }, args: cli.commandArgs }));
       }
+      case 'ps': {
+        const { runPsCommand } = await import('../daemon/ps-command.js');
+        return await runPsCommand({
+          ...remote,
+          flags: remoteFlags,
+          args: cli.commandArgs,
+          stdout,
+          stderr,
+          ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+        });
+      }
       case 'pair': {
         const [{ runPairCommand }, { readLegacySharedRevoked, pairingOriginUsesStableHost, refreshStableHostInputs }, { controlPlaneStorePath }, { createShellPathService }, { runWebuiCommand }] = await Promise.all([
           import('../daemon/pair-command.js'),
@@ -264,7 +275,7 @@ export async function runDaemonCli(argv: readonly string[], options: DaemonCliOp
       }
       case 'mcp': {
         const { runMcpCommand } = await import('../daemon/mcp-command.js');
-        return await runMcpCommand({ configManager: config, daemonHomeDir: daemonHomeDirectory,
+        return await runMcpCommand({ configManager: config, daemonHomeDir: daemonHomeDirectory, homeDirectory,
           flags: { ...remoteFlags, categories: cli.flags.categories, allowWrite: cli.flags.allowWrite, allowDestructive: cli.flags.allowDestructive }, args: cli.commandArgs, stderr, fetchImpl: remote.fetchImpl, readToken: remote.readToken,
           workingDirectory: options.cwd ?? process.cwd(),
           input: options.mcpStdio?.input ?? process.stdin, output: options.mcpStdio?.output ?? process.stdout });
@@ -301,7 +312,7 @@ export async function runDaemonCli(argv: readonly string[], options: DaemonCliOp
           import('@goodvibes/engine/terminal-shell/cluster-commands'),
           import('../daemon/send/stdin.js'),
         ]);
-        const answer = await runClusterCommand({ argv: cli.commandArgs, configManager: config, daemonHomeDir: daemonHomeDirectory, fetchImpl: remote.fetchImpl, readToken: remote.readToken,
+        const answer = await runClusterCommand({ argv: cli.commandArgs, configManager: config, daemonHomeDir: daemonHomeDirectory, homeDirectory, fetchImpl: remote.fetchImpl, readToken: remote.readToken,
           readStdin: readAllStdin, stdinIsTty: process.stdin.isTTY === true });
         if (answer.rawOutput) stdout(answer.rawOutput);
         return result(answer);

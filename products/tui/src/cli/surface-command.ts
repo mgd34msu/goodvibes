@@ -6,6 +6,8 @@ import { enableFeatureFlags, getMissingSurfaceFeatureFlags, getServerSurfaceFeat
 import { formatRuntimeEndpointBinding, resolveRuntimeEndpointBinding } from '@goodvibes/engine/terminal-shell';
 import { classifyBindPosture, isNetworkFacing } from '@goodvibes/engine/terminal-shell';
 import type { CliCommandRuntime, RuntimeEndpointId } from '@goodvibes/engine/terminal-shell';
+import { cliCommandRefusal } from '@goodvibes/engine/terminal-shell/cli-output';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import {
   applyTargetEndpointFlagsOrDefault,
   enableEndpointLanDefault,
@@ -56,15 +58,15 @@ type SurfaceTarget =
 
 /** One target table for list, show, check, enable and disable. */
 function resolveSurfaceTarget(target: string): SurfaceTarget | undefined {
-  const endpoint = ENDPOINT_TARGETS[target];
+  const endpoint = Object.hasOwn(ENDPOINT_TARGETS, target) ? ENDPOINT_TARGETS[target] : undefined;
   if (endpoint) return { kind: 'endpoint', endpoint };
   const external = SURFACE_CONFIGS.find(([id]) => id === target);
   return external ? { kind: 'external', id: external[0] } : undefined;
 }
 
-function unknownSurface(target: string): { readonly output: string; readonly exitCode: number } {
+function unknownSurface(runtime: CliCommandRuntime, target: string): { readonly output: string; readonly exitCode: number } {
   const valid = ['web', 'listener', 'control-plane', ...SURFACE_CONFIGS.map(([id]) => id)];
-  return { output: `Unknown surface: ${target}. Valid surfaces: ${valid.join(', ')}.`, exitCode: 2 };
+  return cliCommandRefusal(runtime.cli, 'usage', `Unknown surface: ${target}. Valid surfaces: ${valid.join(', ')}.`);
 }
 
 function missingSurfaceKeys(config: ConfigManager, id: string): string[] {
@@ -110,15 +112,43 @@ function sharedSettingsLeftOn(config: ConfigManager, surfaceId: string): string[
   return lines;
 }
 
+const SURFACES_USAGE = 'Usage: goodvibes surfaces [list|check [<surface>]|show <surface>|enable <surface>|disable <surface>]   (surface: web, listener, control-plane or a channel id)';
+
 export async function handleSurfacesCommand(runtime: CliCommandRuntime): Promise<{ readonly output: string; readonly exitCode: number }> {
-  const [sub = 'list'] = runtime.cli.commandArgs;
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  if (optionArgs.length === 0 && literalArgs.length > 0) {
+    return cliCommandRefusal(runtime.cli, 'usage', SURFACES_USAGE);
+  }
+  const [sub = 'list', ...optionRest] = optionArgs;
+  const rest = [...optionRest, ...literalArgs];
   if (sub !== 'enable' && sub !== 'disable') return await surfacesCommand(runtime);
+  if (rest.length !== 1) {
+    return cliCommandRefusal(runtime.cli, 'usage', `Usage: goodvibes surfaces ${sub} <web|listener|control-plane|surfaceId>`);
+  }
+  if (!resolveSurfaceTarget(rest[0]!)) {
+    return unknownSurface(runtime, rest[0]!);
+  }
   // A surface's settings are the daemon's: while it is reachable they are sent
   // to it, otherwise written to its file for it to read when it starts.
   const { result, refused } = await withDaemonSettingsRoute(runtime, () => surfacesCommand(runtime));
   if (refused.length === 0) return result;
+  const refusedEntries = refused.map(({ key, error }) => ({ key, error: summarizeError(error) }));
+  const refusedLines = refusedEntries.map(({ key, error }) => `The daemon refused ${key}; it was not changed: ${error}`);
+  if (runtime.cli.flags.outputFormat === 'json') {
+    return {
+      output: JSON.stringify({
+        ok: false,
+        kind: 'surface_failed',
+        surface: rest[0],
+        error: refusedLines.join('\n'),
+        refused: refusedEntries,
+      }, null, 2),
+      exitCode: 1,
+    };
+  }
   return {
-    output: [result.output, ...refused.map(({ key, error }) => `The daemon refused ${key}; it was not changed: ${summarizeError(error)}`)].join('\n'),
+    output: [result.output, ...refusedLines].join('\n'),
     exitCode: 1,
   };
 }
@@ -148,19 +178,25 @@ async function ntfyTopicName(runtime: CliCommandRuntime, secrets: ReturnType<typ
 
 async function surfacesCommand(runtime: CliCommandRuntime): Promise<{ readonly output: string; readonly exitCode: number }> {
   const config = runtime.configManager;
-  const [sub = 'list', ...rest] = runtime.cli.commandArgs;
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  if (optionArgs.length === 0 && literalArgs.length > 0) {
+    return cliCommandRefusal(runtime.cli, 'usage', SURFACES_USAGE);
+  }
+  const [sub = 'list', ...optionRest] = optionArgs;
+  const rest = [...optionRest, ...literalArgs];
   const target = rest[0];
   if (sub === 'enable' || sub === 'disable') {
-    if (!target) return { output: `Usage: goodvibes surfaces ${sub} <web|listener|control-plane|surfaceId>`, exitCode: 2 };
+    if (rest.length !== 1 || !target) return cliCommandRefusal(runtime.cli, 'usage', `Usage: goodvibes surfaces ${sub} <web|listener|control-plane|surfaceId>`);
     const resolved = resolveSurfaceTarget(target);
-    if (!resolved) return unknownSurface(target);
+    if (!resolved) return unknownSurface(runtime, target);
     const enabled = sub === 'enable';
     // A refused flag leaves nothing half-applied: the endpoint step runs before the enable
     // writes, and whatever it set before failing is put back.
     const before = snapshotConfig(config, SURFACE_ENABLE_KEYS);
     const refuse = (message: string): { readonly output: string; readonly exitCode: number } => {
       restoreConfig(config, before);
-      return { output: message, exitCode: 2 };
+      return cliCommandRefusal(runtime.cli, 'usage', message);
     };
     /** Endpoints this command moved off their previous binding, for the success line. */
     const reached: RuntimeEndpointId[] = [];
@@ -217,7 +253,11 @@ async function surfacesCommand(runtime: CliCommandRuntime): Promise<{ readonly o
             },
           }));
         } catch (error) {
-          return { output: `Surface not enabled: ntfy. Its topic name could not be stored: ${summarizeError(error)}. Nothing else was changed.`, exitCode: 1 };
+          const errorText = `Surface not enabled: ntfy. Its topic name could not be stored: ${summarizeError(error)}. Nothing else was changed.`;
+          return {
+            output: formatJsonOrText(runtime.cli)({ ok: false, kind: 'surface_failed', surface: 'ntfy', error: errorText }, errorText),
+            exitCode: 1,
+          };
         } finally {
           secrets.close();
         }
@@ -236,10 +276,29 @@ async function surfacesCommand(runtime: CliCommandRuntime): Promise<{ readonly o
       enableServicePosture(config);
     }
     const lines = [`Surface ${enabled ? 'enabled' : 'disabled'}: ${target}`];
+    const endpoints: {
+      readonly endpoint: string;
+      readonly hostMode: string;
+      readonly host: string;
+      readonly port: number;
+      readonly recognized: boolean;
+      readonly posture: string;
+      readonly networkFacing: boolean;
+    }[] = [];
+    let missing: string[] = [];
     if (enabled) {
       for (const endpoint of reached) {
         const binding = resolveRuntimeEndpointBinding(config, endpoint);
         const posture = classifyBindPosture(binding);
+        endpoints.push({
+          endpoint: ENDPOINT_LABELS[endpoint],
+          hostMode: binding.hostMode,
+          host: binding.host,
+          port: binding.port,
+          recognized: binding.recognized,
+          posture: posture.label,
+          networkFacing: posture.networkFacing,
+        });
         lines.push(`  ${ENDPOINT_LABELS[endpoint]}: ${formatRuntimeEndpointBinding(binding)} (${posture.label})`);
         if (posture.networkFacing) {
           lines.push(`  ${ENDPOINT_LABELS[endpoint]} is reachable from other machines on the network. Pass --hostname 127.0.0.1 to keep it on this machine.`);
@@ -250,7 +309,7 @@ async function surfacesCommand(runtime: CliCommandRuntime): Promise<{ readonly o
       }
       if (resolved.kind === 'external') {
         // Enabled is not working: name what the channel still lacks.
-        const missing = missingSurfaceKeys(config, resolved.id);
+        missing = missingSurfaceKeys(config, resolved.id);
         if (missing.length > 0) {
           lines.push(`  still needs: ${missing.join(', ')}. Set each in the TUI with /settings set <key> <value> (a token may be a goodvibes://secrets/ reference), then run goodvibes surfaces check ${resolved.id}.`);
         }
@@ -263,13 +322,31 @@ async function surfacesCommand(runtime: CliCommandRuntime): Promise<{ readonly o
       }
       lines.push('  Its network settings are left as they are; run `goodvibes surfaces list` to see them.');
     }
-    return { output: lines.join('\n'), exitCode: 0 };
+    const payload = {
+      ok: true,
+      action: enabled ? 'enable' : 'disable',
+      surface: target,
+      enabled,
+      ...(endpoints.length > 0 ? { endpoints } : {}),
+      ...(generatedNtfyTopics.length > 0 ? { generatedNtfyTopics } : {}),
+      ...(missing.length > 0 ? { missing } : {}),
+    };
+    return { output: formatJsonOrText(runtime.cli)(payload, lines.join('\n')), exitCode: 0 };
   }
   if (sub !== 'list' && sub !== 'status' && sub !== 'check' && sub !== 'show') {
-    return { output: 'Usage: goodvibes surfaces [list|check [<surface>]|show <surface>|enable <surface>|disable <surface>]   (surface: web, listener, control-plane or a channel id)', exitCode: 2 };
+    return cliCommandRefusal(runtime.cli, 'usage', SURFACES_USAGE);
+  }
+  if ((sub === 'list' || sub === 'status') && rest.length !== 0) {
+    return cliCommandRefusal(runtime.cli, 'usage', `Usage: goodvibes surfaces ${sub}`);
+  }
+  if (sub === 'show' && rest.length !== 1) {
+    return cliCommandRefusal(runtime.cli, 'usage', 'Usage: goodvibes surfaces show <web|listener|control-plane|surfaceId>');
+  }
+  if (sub === 'check' && rest.length > 1) {
+    return cliCommandRefusal(runtime.cli, 'usage', 'Usage: goodvibes surfaces check [<web|listener|control-plane|surfaceId>]');
   }
   const resolved = target ? resolveSurfaceTarget(target) : undefined;
-  if (target && !resolved) return unknownSurface(target);
+  if (target && !resolved) return unknownSurface(runtime, target);
   const endpointTarget = resolved?.kind === 'endpoint' ? resolved.endpoint : undefined;
   const externalTarget = resolved?.kind === 'external' ? resolved.id : undefined;
   const controlPlane = resolveRuntimeEndpointBinding(config, 'controlPlane');

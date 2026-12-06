@@ -391,7 +391,7 @@ export function renderCodeBlock(
   // Header bar: language label
   // No header bar: the language (when the fence names one) sits muted on the
   // right of the first code row, and only when the code leaves room for it.
-  const langLabel = lang;
+  const langLabel = lang.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
   // Only the code's own characters are text: margins, padding, the line-number
   // gutter, the language label and the blank rows framing the block are chrome,
   // so a copy of the block is the code as written.
@@ -420,7 +420,7 @@ export function renderCodeBlock(
     const source = Array.from(codeLines[i] ?? '');
     const oneColumn = source.map((ch) => {
       const code = ch.charCodeAt(0);
-      return code < 32 || code === 127 ? ' ' : ch;
+      return code < 32 || (code >= 0x7f && code <= 0x9f) ? ' ' : ch;
     }).join('');
     const lineNum = String(i + 1).padStart(lineNumW);
 
@@ -431,7 +431,7 @@ export function renderCodeBlock(
         : regexTokenize(oneColumn);
     // Each character's style, when the tokens spell the line (plain otherwise).
     const sourceStyles: Array<Pick<SyntaxToken, 'fg' | 'bold' | 'italic'>> = [];
-    const spelled = tokens.map((tk) => tk.text).join('').replace(/[\x00-\x1f\x7f]/g, ' ');
+    const spelled = tokens.map((tk) => tk.text).join('').replace(/[\x00-\x1f\x7f-\x9f]/g, ' ');
     if (spelled === oneColumn) {
       for (const token of tokens) for (const _ of Array.from(token.text)) sourceStyles.push({ fg: token.fg, bold: token.bold ?? false, italic: token.italic ?? false });
     }
@@ -479,6 +479,7 @@ export function renderCodeBlock(
         const style = styles[cursor] ?? { fg: palette.text };
         cursor++;
         const cw = getDisplayWidth(ch);
+        if (cw <= 0) continue;
         // A wide glyph that does not fit before the text edge ends the row
         // rather than drawing half of itself into the padding.
         if (cx + cw > textEnd) break;
@@ -492,7 +493,14 @@ export function renderCodeBlock(
         const labelX = textEnd - getDisplayWidth(langLabel);
         if (labelX > cx + 1) {
           let lx = labelX;
-          for (const ch of langLabel) line[lx++] = createStyledCell(ch, { fg: palette.textMuted, bg: BG, chrome: true });
+          for (const ch of langLabel) {
+            const cw = getDisplayWidth(ch);
+            if (cw <= 0) continue;
+            if (lx + cw > textEnd) break;
+            line[lx] = createStyledCell(ch, { fg: palette.textMuted, bg: BG, chrome: true });
+            if (cw === 2 && lx + 1 < textEnd) line[lx + 1] = { ...requireDefined(line[lx]), char: '' };
+            lx += cw;
+          }
         }
       }
       lines.push(line);

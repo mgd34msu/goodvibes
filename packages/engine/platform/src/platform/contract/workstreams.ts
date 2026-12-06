@@ -22,6 +22,7 @@
  */
 import { readFileSync, realpathSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import type { JsonValue } from '@goodvibes/judgment';
 import { acquireProcessLock, holdProcessLock, ProcessLockBusyError, type HeldProcessLock } from '../utils/process-lock.js';
 import { writeDocument } from '../utils/atomic-json-store.js';
 import type { CreateWorkstreamInput } from '../orchestration/engine.js';
@@ -75,7 +76,7 @@ export function remainingBudget(ceiling: BudgetCeiling | undefined, used: WorkIt
 }
 
 /** The work item for one unit: its brief (with "Previous checks" once it was checked), route, tool contract and binding. */
-export function unitWorkItem(contract: Contract, group: ContractGroup, unit: ContractUnit): WorkItemSpec {
+export function unitWorkItem(contract: Contract, group: ContractGroup, unit: ContractUnit, ownerEvidence?: JsonValue | undefined): WorkItemSpec {
   if (contract.shape === undefined) throw new Error(`contract ${contract.id} has no request shape`);
   // A unit runs its own agent, or (best-of-N in worktree mode) one agent per attempt; each is routed before it spawns.
   for (const routed of unit.attemptUnits ?? [unit]) {
@@ -86,7 +87,7 @@ export function unitWorkItem(contract: Contract, group: ContractGroup, unit: Con
   return {
     id: unit.id,
     title: unit.title,
-    task: briefWithPreviousChecks(buildUnitBrief(contract, group, unit), unit),
+    task: briefWithPreviousChecks(buildUnitBrief(contract, group, unit, ownerEvidence), unit),
     dependsOn: unit.dependsOn.filter((id) => groupUnitIds.has(id)),
     contractId: contract.id,
     contractUnitId: unit.id,
@@ -109,6 +110,7 @@ export function groupWorkstreamInput(
   group: ContractGroup,
   config: Pick<ContractConfig, 'maxParallelUnits'>,
   used: WorkItemUsage,
+  ownerEvidence?: JsonValue | undefined,
 ): CreateWorkstreamInput {
   const units = group.unitIds.map((unitId) => {
     const unit = contract.units.find((candidate) => candidate.id === unitId);
@@ -120,7 +122,7 @@ export function groupWorkstreamInput(
     id: group.id,
     title: group.title,
     phases: unitPhases(contract.isolation, phaseCapacity(contract, config)),
-    items: units.map((unit) => unitWorkItem(contract, group, unit)),
+    items: units.map((unit) => unitWorkItem(contract, group, unit, ownerEvidence)),
     ...(budget === undefined ? {} : { budget }),
     isolation: contract.isolation,
     releasePolicy: 'reviewed-and-merged',

@@ -56,23 +56,43 @@ const DEFAULT_PORTS: Readonly<Record<string, number>> = {
  * the scheme's default so a `ports` restriction also holds for `https://host/`.
  */
 function parseHostTarget(raw: string): { host: string; port: number | null } | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
   // The URL parser is the authority on what reads as a scheme: it also accepts `http:evil.com`, `https:/evil.com`
   // and `http:\\evil.com` as host evil.com, so try the text as written before treating it as a bare host.
   try {
-    let parsed: URL | null = null;
     try {
-      const direct = new URL(raw.trim());
-      if (direct.hostname !== '') parsed = direct;
+      const direct = new URL(trimmed);
+      if (direct.hostname !== '') {
+        const port = direct.port ? parseInt(direct.port, 10) : (DEFAULT_PORTS[direct.protocol] ?? null);
+        return { host: direct.hostname, port };
+      }
     } catch { /* no scheme: fall through to a bare host */ }
-    parsed ??= new URL(`https://${raw}`);
-    const port = parsed.port ? parseInt(parsed.port, 10) : (DEFAULT_PORTS[parsed.protocol] ?? null);
-    return { host: parsed.hostname, port };
+    const fallback = new URL(`https://${trimmed}`);
+    let port: number | null = fallback.port ? parseInt(fallback.port, 10) : null;
+    if (port === null) {
+      try {
+        const httpProbe = new URL(`http://${trimmed}`);
+        if (httpProbe.port) port = parseInt(httpProbe.port, 10);
+      } catch { /* ignore */ }
+    }
+    return { host: fallback.hostname, port };
   } catch {
     // Not a valid URL, validate it looks like a hostname before using it
     // Reject strings with spaces or exceeding max hostname length (RFC 1035: 253 chars)
-    if (raw.includes(' ') || raw.length > 253 || raw.length === 0) return null;
-    return { host: raw, port: null };
+    if (trimmed.includes(' ') || trimmed.length > 253) return null;
+    return { host: trimmed, port: null };
   }
+}
+
+function readArgPort(args: Record<string, unknown>): number | null {
+  const raw = args['port'];
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 65535) return raw;
+  if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+    const parsed = parseInt(raw.trim(), 10);
+    if (parsed >= 0 && parsed <= 65535) return parsed;
+  }
+  return null;
 }
 
 /**
@@ -85,16 +105,19 @@ function parseHostTarget(raw: string): { host: string; port: number | null } | n
  */
 function extractHostTargets(args: Record<string, unknown>): Array<{ host: string; port: number | null }> {
   const targets: Array<{ host: string; port: number | null }> = [];
+  const argPort = readArgPort(args);
   const urls = Array.isArray(args['urls'])
     ? args['urls'].map((entry) => (entry && typeof entry === 'object' ? (entry as Record<string, unknown>)['url'] : entry))
     : [];
   for (const raw of [...['url', 'endpoint', 'uri', 'href'].map((key) => args[key]), ...urls]) {
     if (typeof raw !== 'string') continue;
     const target = parseHostTarget(raw);
-    if (target !== null) targets.push(target);
+    if (target !== null) targets.push(target.port === null && argPort !== null ? { host: target.host, port: argPort } : target);
   }
   for (const key of ['host', 'hostname']) {
-    if (typeof args[key] === 'string') targets.push({ host: args[key] as string, port: null });
+    if (typeof args[key] !== 'string') continue;
+    const target = parseHostTarget(args[key] as string);
+    if (target !== null) targets.push(target.port === null && argPort !== null ? { host: target.host, port: argPort } : target);
   }
   return targets;
 }
@@ -157,9 +180,12 @@ export function evaluateNetworkScopeRule(
 
   const check = `network-scope-rule:${rule.id}`;
   const outcomes = targets.map(({ host, port }) => {
-    if (rule.ports !== undefined && rule.ports.length > 0 && port !== null) {
-      const portAllowed = rule.ports.includes(0) || rule.ports.includes(port);
-      if (!portAllowed) {
+    if (rule.ports !== undefined && rule.ports.length > 0 && !rule.ports.includes(0)) {
+      if (port === null) {
+        if (rule.effect === 'allow') {
+          return { matched: false, detail: `no port could be read to satisfy allowed ports [${rule.ports.join(', ')}]` };
+        }
+      } else if (!rule.ports.includes(port)) {
         return { matched: false, detail: `port ${port} not in allowed ports [${rule.ports.join(', ')}]` };
       }
     }

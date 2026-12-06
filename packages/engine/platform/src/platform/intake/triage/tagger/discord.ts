@@ -1,3 +1,5 @@
+import { cancelResponseBody } from '../../../utils/bounded-response.js';
+import { encodeSafePathSegment } from '../../../utils/path-segment.js';
 import { TAGS, attempt, current, cutOff, interruption, json, notTried, refusedBy, request, type TaggerGuard, type TaggerHttp,
   type TriageEffectResult, type TriageTagWrite } from './shared.js';
 
@@ -7,12 +9,14 @@ export interface DiscordTagEffect { readonly name: string; readonly reaction?: s
 /** Read-only protocol observation. No caller-defined name or raw provider text is a semantic grant. */
 export async function observeDiscordForumTags(target: { channel: string; message: string }, token: string, guard: TaggerGuard, http: TaggerHttp = fetch): Promise<readonly string[] | null> {
   if (!/^[0-9]+$/.test(target.channel) || !/^[0-9]+$/.test(target.message)) throw new Error('Invalid Discord target');
+  const safeChannel = encodeSafePathSegment(target.channel, 'Discord channel id');
   const headers = { Authorization: `Bot ${token}` };
-  const thread = await json(await request(http, `https://discord.com/api/v10/channels/${target.channel}`, { headers }, guard), guard, 'Discord');
+  const thread = await json(await request(http, `https://discord.com/api/v10/channels/${safeChannel}`, { headers }, guard), guard, 'Discord');
   if (thread.id !== target.channel) throw new Error('Discord answered for a different channel than the one asked for');
   if (thread.type !== 11) return null;
   if (typeof thread.parent_id !== 'string' || !/^[0-9]+$/.test(thread.parent_id)) throw new Error('Discord did not say which forum the thread is in');
-  const parent = await json(await request(http, `https://discord.com/api/v10/channels/${thread.parent_id}`, { headers }, guard), guard, 'Discord');
+  const safeParent = encodeSafePathSegment(thread.parent_id, 'Discord forum id');
+  const parent = await json(await request(http, `https://discord.com/api/v10/channels/${safeParent}`, { headers }, guard), guard, 'Discord');
   if (parent.id !== thread.parent_id) throw new Error('Discord answered for a different forum than the one asked for');
   if (parent.type !== 15 && parent.type !== 16) return null;
   if (!Array.isArray(thread.applied_tags) || thread.applied_tags.some(id => typeof id !== 'string' || !/^[0-9]+$/.test(id))) throw new Error('Discord did not list the thread\'s forum tags');
@@ -35,8 +39,10 @@ export async function applyDiscordTagEffects(target: { channel: string; message:
   http: TaggerHttp = fetch, requireForum = false): Promise<TriageTagWrite> {
   if (!/^[0-9]+$/.test(target.channel) || !/^[0-9]+$/.test(target.message)) throw new Error('Invalid Discord target');
   if ([...add, ...remove].some(effect => effect.reaction !== undefined && !Object.values(TAGS).some(tag => tag.discord === effect.reaction))) throw new Error('Invalid Discord triage reaction');
+  const safeChannel = encodeSafePathSegment(target.channel, 'Discord channel id');
+  const safeMessage = encodeSafePathSegment(target.message, 'Discord message id');
   const headers = { Authorization: `Bot ${token}` };
-  const base = `https://discord.com/api/v10/channels/${target.channel}`;
+  const base = `https://discord.com/api/v10/channels/${safeChannel}`;
   const forumId = (name: string): string | undefined => Object.hasOwn(forumTagIds, name) ? forumTagIds[name] : undefined;
   const mapped = add.map(effect => forumId(effect.name)).filter((id): id is string => id !== undefined);
   if ([...mapped, ...remove.map(effect => forumId(effect.name)).filter((id): id is string => id !== undefined)].some(id => !/^[0-9]+$/.test(id))) {
@@ -85,6 +91,7 @@ export async function applyDiscordTagEffects(target: { channel: string; message:
       const settled = effects.filter(effect => effect.outcome !== 'applied');
       return cutOff(settled, effects.filter(effect => effect.outcome === 'applied'), [], interruption(guard, error));
     }
+    if (typeof response !== 'string') await cancelResponseBody(response);
     if (typeof response !== 'string' && (response.status === 200 || response.status === 204)) return { effects };
     const reason = typeof response === 'string' ? response : refusedBy('Discord', response);
     return { effects: effects.map(effect => effect.outcome === 'applied' ? { ...effect, outcome: 'failed' as const, reason } : effect) };
@@ -93,7 +100,7 @@ export async function applyDiscordTagEffects(target: { channel: string; message:
   async function applyReactions(): Promise<TriageTagWrite> {
     let mine: Set<string>;
     try {
-      const message = await json(await request(http, `${base}/messages/${target.message}`, { headers }, guard), guard, 'Discord');
+      const message = await json(await request(http, `${base}/messages/${safeMessage}`, { headers }, guard), guard, 'Discord');
       const reactions = Array.isArray(message.reactions) ? message.reactions as unknown[] : [];
       mine = new Set(reactions.flatMap(entry => {
         const reaction = entry as { readonly me?: unknown; readonly emoji?: { readonly name?: unknown } } | null;
@@ -103,14 +110,17 @@ export async function applyDiscordTagEffects(target: { channel: string; message:
     const effects: TriageEffectResult[] = [];
     const send = async (effect: DiscordTagEffect, action: 'add' | 'remove'): Promise<boolean> => {
       if (mine.has(effect.reaction!) === (action === 'add')) { effects.push({ tag: effect.name, action, outcome: 'already' }); return true; }
-      const call = () => request(http, `${base}/messages/${target.message}/reactions/${encodeURIComponent(effect.reaction!)}/@me`,
+      const safeReaction = encodeSafePathSegment(effect.reaction!, 'Discord reaction');
+      const call = () => request(http, `${base}/messages/${safeMessage}/reactions/${safeReaction}/@me`,
         { method: action === 'add' ? 'PUT' : 'DELETE', headers }, guard);
       let response = await attempt('Discord', guard, call);
       // Discord rate-limits reaction changes per message. Wait the asked time once.
       if (typeof response !== 'string' && response.status === 429) {
         const waitMs = retryAfterMs(response);
+        await cancelResponseBody(response);
         if (waitMs !== null) { await pause(waitMs, guard.signal); current(guard); response = await attempt('Discord', guard, call); }
       }
+      if (typeof response !== 'string') await cancelResponseBody(response);
       current(guard);
       if (typeof response !== 'string' && (response.status === 200 || response.status === 204)) {
         effects.push({ tag: effect.name, action, outcome: 'applied' }); return true;
@@ -150,6 +160,7 @@ function retryAfterMs(response: Response): number | null {
 }
 
 function pause(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
   return new Promise(resolve => {
     const timer = setTimeout(done, ms);
     function done() { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); }

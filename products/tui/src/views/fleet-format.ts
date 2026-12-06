@@ -14,6 +14,7 @@ import { fleetAttentionText, fleetNodeAttention, fleetStallMarker, fleetUsageTok
 import { fleetStateDisplay } from './fleet-stop.ts';
 import { formatElapsed } from '../utils/format-elapsed.ts';
 import { formatUsd } from '@goodvibes/engine/terminal-shell/format';
+import { formatProcessOrigin } from '@goodvibes/engine/terminal-shell';
 import { truncateDisplay } from '@goodvibes/engine/platform/platform/utils/terminal-width';
 import { contractTree, type ContractView } from '@goodvibes/engine/platform/platform/contract';
 import { cellText } from '../renderer/lane-graph/bead.ts';
@@ -138,6 +139,17 @@ export function renderFleetDetailLines(
   if (node.model) factLines.push(fact('model', node.model, C.info));
   const time = rowTime || (node.elapsedMs > 0 ? formatElapsed(node.elapsedMs) : '');
   if (time) factLines.push(fact('time', time));
+  if (node.origin) {
+    const originText = formatProcessOrigin(node.origin);
+    if (originText !== '-') {
+      const originTone = node.origin.alive === false && node.origin.detached !== true
+        ? (C.warn ?? DEFAULT_VIEW_PALETTE.warn)
+        : C.dim;
+      factLines.push(fact('from', truncateDisplay(originText, Math.max(0, width - 7)), originTone));
+    }
+  }
+  const project = node.projectRoot ?? node.origin?.projectRoot;
+  if (project) factLines.push(fact('project', truncateDisplay(project, Math.max(0, width - 10)), C.dim));
   if (node.progress && (node.progress.filesRead > 0 || node.progress.filesChanged > 0)) {
     factLines.push(fact('files', `${node.progress.filesRead} read · ${node.progress.filesChanged} changed`));
   }

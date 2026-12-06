@@ -4,6 +4,7 @@ import { SlackIntegration } from '../../integrations/index.js';
 import { slackMentionedUserIds } from '../../integrations/slack.js';
 import type { SurfaceAdapterContext } from '../types.js';
 import { summarizeError } from '../../utils/error-display.js';
+import { cancelResponseBody } from '../../utils/bounded-response.js';
 import { fetchWithTimeout } from '../../utils/fetch-with-timeout.js';
 import { resolveSurfaceSecret } from '../../channels/builtin/surface-secrets.js';
 import { hasAttachments, ingressAnswer, ingressAnswerResponse, noticeUnsupportedAttachment, readRecord, readTextBodyWithinLimit, surfaceCredentialAbsent } from '../helpers.js';
@@ -134,13 +135,27 @@ export async function handleSlackSurfacePayload(
     }
     const postToResponseUrl = async (body: Record<string, unknown>, what: string): Promise<void> => {
       if (!responseUrl) return;
-      await fetchWithTimeout(responseUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      }).catch((error: unknown) => logger.warn(`handleSlackSurfaceWebhook: ${what} could not be posted`, {
-        error: summarizeError(error),
-      }));
+      try {
+        const res = await fetchWithTimeout(responseUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          redirect: 'manual',
+        });
+        try {
+          if (!res.ok) {
+            logger.warn(`handleSlackSurfaceWebhook: ${what} returned HTTP ${res.status}`, {
+              status: res.status,
+            });
+          }
+        } finally {
+          await cancelResponseBody(res);
+        }
+      } catch (error: unknown) {
+        logger.warn(`handleSlackSurfaceWebhook: ${what} could not be posted`, {
+          error: summarizeError(error),
+        });
+      }
     };
     // Slack's id for this command: a redelivered command finds it already accepted and starts nothing again.
     const triggerId = typeof bodyRecord.trigger_id === 'string' && bodyRecord.trigger_id ? bodyRecord.trigger_id : undefined;

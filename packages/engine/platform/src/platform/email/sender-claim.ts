@@ -92,9 +92,20 @@ export function describeSenderClaimNeutrally(
   checks: SenderAuthenticationChecks = {},
 ): EmailSenderClaim {
   const trimmed = fromHeader.trim();
-  const angled = /^(.*?)<([^>]*)>\s*$/.exec(trimmed);
-  const claimedDisplayName = angled ? (angled[1] ?? '').trim().replace(/^"(.*)"$/, '$1').trim() : '';
-  const claimedAddress = angled ? (angled[2] ?? '').trim() : trimmed;
+  let claimedDisplayName = '';
+  let claimedAddress = trimmed;
+  if (trimmed.endsWith('>')) {
+    const closeIdx = trimmed.length - 1;
+    const prevGt = trimmed.lastIndexOf('>', closeIdx - 1);
+    const openIdx = trimmed.indexOf('<', prevGt + 1);
+    if (openIdx !== -1) {
+      const rawDisplay = trimmed.slice(0, openIdx).trim();
+      claimedDisplayName = rawDisplay.startsWith('"') && rawDisplay.endsWith('"') && rawDisplay.length >= 2
+        ? rawDisplay.slice(1, -1).trim()
+        : rawDisplay;
+      claimedAddress = trimmed.slice(openIdx + 1, closeIdx).trim();
+    }
+  }
 
   const results = [checks.dkim, checks.spf, checks.dmarc].filter(
     (result): result is NonNullable<typeof result> => result !== undefined,

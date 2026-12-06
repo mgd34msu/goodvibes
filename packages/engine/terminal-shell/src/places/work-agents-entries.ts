@@ -16,6 +16,7 @@
  * from the place offers the daemon's runners. This file holds no terminal
  * code: the web UI draws these lists too (places/browser.ts).
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import type { PlaceAction, PlaceDetailLine, PlaceFollow, PlaceItem, PlaceList } from './place-types.js';
 
 /** A remote runner the daemon knows: one with a contract, or a live connection. */
@@ -259,20 +260,23 @@ export function recordedRunItems(raw: unknown): readonly RecordedRunItem[] {
   const value = record(raw);
   const loaded = text(value['loaded']);
   const started = record(value['started']);
-  return strings(value['runs']).map((id): RecordedRunItem => ({
-    kind: 'recorded-run', id, state: id === loaded ? 'loaded' : 'recorded',
-    ...(typeof record(started[id])['at'] === 'number' ? { at: record(started[id])['at'] as number, events: count(record(started[id])['events']) } : {}),
-    ...(id === loaded && typeof value['rev'] === 'number' ? { rev: value['rev'] } : {}),
-    ...(id === loaded && typeof value['total'] === 'number' ? { total: value['total'] } : {}),
-  }));
+  return strings(value['runs']).map((id): RecordedRunItem => {
+    const startedEntry = Object.hasOwn(started, id) ? record(started[id]) : {};
+    return {
+      kind: 'recorded-run', id, state: id === loaded ? 'loaded' : 'recorded',
+      ...(typeof startedEntry['at'] === 'number' ? { at: startedEntry['at'] as number, events: count(startedEntry['events']) } : {}),
+      ...(id === loaded && typeof value['rev'] === 'number' ? { rev: value['rev'] } : {}),
+      ...(id === loaded && typeof value['total'] === 'number' ? { total: value['total'] } : {}),
+    };
+  });
 }
 
 const text = (value: unknown): string => typeof value === 'string' ? value : '';
 const strings = (value: unknown): readonly string[] => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
 const count = (value: unknown): number => typeof value === 'number' && Number.isFinite(value) ? value : 0;
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-/** Text from another machine (a runner's label, task or error), with control characters taken out. */
-const plain = (value: unknown): string => text(value).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+/** Text from another machine (a runner's label, task or error), with ANSI, control, and bidi characters taken out. */
+const plain = (value: unknown): string => stripAllAnsi(text(value)).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
 
 /** The `data` of the daemon's `remote.list` answer. */
 function listed(output: unknown): Record<string, unknown> {
@@ -325,7 +329,7 @@ export function runnerItems(output: unknown): readonly RunnerItem[] {
       errors: count(connection?.['errorCount'] ?? record(contract['transport'])['errorCount']),
       ...(plain(connection?.['lastError'] ?? record(contract['transport'])['lastError']) ? { lastError: runnerErrorWords(plain(connection?.['lastError'] ?? record(contract['transport'])['lastError'])) } : {}),
       // Whether it is in contact, in words (the supervisor's fresh, stale or offline), then why.
-      ...(session ? { heartbeat: `${CONTACT_WORDS[text(session['heartbeat'])] ?? text(session['heartbeat'])}${text(session['heartbeatDetail']) ? ` (${plain(session['heartbeatDetail'])})` : ''}` } : {}),
+      ...(session ? { heartbeat: `${Object.hasOwn(CONTACT_WORDS, text(session['heartbeat'])) ? CONTACT_WORDS[text(session['heartbeat'])]! : text(session['heartbeat'])}${text(session['heartbeatDetail']) ? ` (${plain(session['heartbeatDetail'])})` : ''}` } : {}),
       recovery: (Array.isArray(session?.['recovery']) ? session['recovery'] as unknown[] : []).map((step) => [plain(record(step)['label']), plain(record(step)['reason'])].filter(Boolean).join(': ')).filter(Boolean),
     });
   }
@@ -437,7 +441,7 @@ const poolsList: PlaceList<WorkAgentItem> = {
     return [
       { label: 'Runners', text: pool.runnerNames.length > 0 ? pool.runnerNames.join(', ') : 'none yet' },
       { label: 'Limit', text: pool.limit !== undefined ? String(pool.limit) : 'none' },
-      { label: 'Holds', text: TRUST_WORDS[pool.trust] ?? (pool.trust || 'not said') },
+      { label: 'Holds', text: Object.hasOwn(TRUST_WORDS, pool.trust) ? TRUST_WORDS[pool.trust]! : (pool.trust || 'not said') },
       { label: 'Usual agent', text: pool.template ?? 'general' },
       ...(pool.description ? [{ label: 'About', text: pool.description }] : []),
     ];
@@ -530,7 +534,7 @@ const yourAgentsList: PlaceList<WorkAgentItem> = {
     const agent = item as YourAgentItem;
     return [
       { label: 'Task', text: agent.task || 'not said' },
-      { label: 'State', text: AGENT_STATUS_WORDS[agent.status] ?? (agent.status || AGENT_STATE_WORDS[agent.state]) },
+      { label: 'State', text: Object.hasOwn(AGENT_STATUS_WORDS, agent.status) ? AGENT_STATUS_WORDS[agent.status]! : (agent.status || AGENT_STATE_WORDS[agent.state]) },
       ...(agent.group ? [{ label: 'Group', text: agent.state === 'ended' ? 'it ran in a group' : 'it runs in a group: stopping the group stops them all' }] : []),
       ...(agent.progress ? [{ label: agent.state === 'ended' ? 'Last heard' : 'Now', text: agent.progress }] : []),
       ...(agent.error ? [{ label: 'What went wrong', text: agent.error, tone: 'warning' as const }] : []),
@@ -592,7 +596,7 @@ const researchList: PlaceList<WorkAgentItem> = {
     const run = item as ResearchRunItem;
     return {
       title: run.title,
-      right: RESEARCH_ROW_WORDS[run.state] ?? run.state,
+      right: Object.hasOwn(RESEARCH_ROW_WORDS, run.state) ? RESEARCH_ROW_WORDS[run.state]! : run.state,
       mark: run.state === 'running' ? 'running' : run.state === 'blocked' || run.state === 'failed' ? 'attention' : run.state === 'completed' ? 'ok' : 'paused',
     };
   },
@@ -600,7 +604,7 @@ const researchList: PlaceList<WorkAgentItem> = {
     const run = item as ResearchRunItem;
     return [
       { label: 'Question', text: run.question || 'not said' },
-      { label: 'Where it stands', text: `${RESEARCH_STATE_WORDS[run.state] ?? run.state}${run.state === 'running' ? `, ${run.progress}% done` : ''}` },
+      { label: 'Where it stands', text: `${Object.hasOwn(RESEARCH_STATE_WORDS, run.state) ? RESEARCH_STATE_WORDS[run.state]! : run.state}${run.state === 'running' ? `, ${run.progress}% done` : ''}` },
       { label: 'Sources', text: `${run.sources} collected` },
       ...(run.note ? [{ label: 'Last note', text: run.note }] : []),
       ...(run.error ? [{ label: 'What went wrong', text: run.error, tone: 'warning' as const }] : []),
@@ -620,7 +624,7 @@ const sourcesList: PlaceList<WorkAgentItem> = {
   row: (item) => {
     const source = item as ResearchSourceItem;
     // The row has room for one short word: "new" until it is judged, then how far it is trusted.
-    return { title: source.title, right: source.credibility === 'unreviewed' ? 'new' : CREDIBILITY_WORDS[source.credibility] ?? source.credibility, mark: source.state === 'rejected' ? 'paused' : source.state === 'used' ? 'ok' : 'waiting' };
+    return { title: source.title, right: source.credibility === 'unreviewed' ? 'new' : (Object.hasOwn(CREDIBILITY_WORDS, source.credibility) ? CREDIBILITY_WORDS[source.credibility]! : source.credibility), mark: source.state === 'rejected' ? 'paused' : source.state === 'used' ? 'ok' : 'waiting' };
   },
   detail: (item) => {
     const source = item as ResearchSourceItem;
@@ -628,8 +632,8 @@ const sourcesList: PlaceList<WorkAgentItem> = {
       { label: 'For the question', text: source.question || 'not said' },
       ...(source.url ? [{ label: 'Address', text: source.url }] : []),
       ...(source.publisher ? [{ label: 'Publisher', text: source.publisher }] : []),
-      { label: 'Trust', text: `${CREDIBILITY_WORDS[source.credibility] ?? source.credibility}${source.score > 0 ? `, score ${source.score}` : ''}` },
-      { label: 'State', text: SOURCE_STATE_WORDS[source.state] ?? source.state },
+      { label: 'Trust', text: `${Object.hasOwn(CREDIBILITY_WORDS, source.credibility) ? CREDIBILITY_WORDS[source.credibility]! : source.credibility}${source.score > 0 ? `, score ${source.score}` : ''}` },
+      { label: 'State', text: Object.hasOwn(SOURCE_STATE_WORDS, source.state) ? SOURCE_STATE_WORDS[source.state]! : source.state },
       { text: '' },
       { label: 'Summary', text: source.summary || 'none' },
     ];
@@ -660,7 +664,7 @@ const handedOffList: PlaceList<WorkAgentItem> = {
   row: (item) => {
     const entry = item as HandedOffItem;
     return {
-      title: entry.task || entry.id, right: HANDED_OFF_ROW_WORDS[entry.state] ?? entry.state,
+      title: entry.task || entry.id, right: Object.hasOwn(HANDED_OFF_ROW_WORDS, entry.state) ? HANDED_OFF_ROW_WORDS[entry.state]! : entry.state,
       mark: entry.state === 'answered' ? 'ok' : entry.state === 'failed' || entry.state === 'gone' || entry.state === 'unreadable' ? 'attention' : 'running',
     };
   },
@@ -669,7 +673,7 @@ const handedOffList: PlaceList<WorkAgentItem> = {
     return [
       { label: 'The work', text: entry.task || 'not said' },
       { label: 'Handed off', text: entry.createdAt ? new Date(entry.createdAt).toLocaleString() : 'not known' },
-      { label: 'Where it stands', text: HANDED_OFF_WORDS[entry.state] ?? entry.state },
+      { label: 'Where it stands', text: Object.hasOwn(HANDED_OFF_WORDS, entry.state) ? HANDED_OFF_WORDS[entry.state]! : entry.state },
       ...(entry.reviewRequested ? [{ label: 'Review', text: 'asked for' }] : []),
       ...(entry.error ? [{ label: 'What went wrong', text: entry.error, tone: 'warning' as const }] : []),
       ...(entry.answer ? [{ text: '' }, { label: 'Latest answer', text: entry.answer }] : []),

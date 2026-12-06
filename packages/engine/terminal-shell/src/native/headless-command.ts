@@ -37,9 +37,11 @@ export async function runHeadlessCommand(
       : await policy.run(read.prompt, mode, controller.signal);
     const lines: string[] = [];
     policy.write(result, cli.flags.outputFormat, (line) => lines.push(line));
-    await new Promise<void>((resolve, reject) => {
-      process.stdout.write(lines.join('\n') + '\n', (error) => (error ? reject(error) : resolve()));
-    });
+    if (lines.length > 0) {
+      await new Promise<void>((resolve, reject) => {
+        process.stdout.write(lines.join('\n') + '\n', (error) => (error ? reject(error) : resolve()));
+      });
+    }
     return controller.signal.aborted ? 130 : result.exitCode;
   } finally {
     process.removeListener('SIGINT', interrupt);

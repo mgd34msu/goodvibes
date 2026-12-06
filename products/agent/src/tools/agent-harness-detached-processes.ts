@@ -15,7 +15,7 @@
  * written to it for a day.
  */
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync, truncateSync, unlinkSync } from 'node:fs';
+import { appendFileSync, closeSync, constants as fsConstants, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync, truncateSync, unlinkSync } from 'node:fs';
 import { uptime } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { ShellPathService } from '@/runtime/index.ts';
@@ -83,8 +83,10 @@ function trimLog(shellPaths: DetachedPaths, path: string): void {
   if (!ownedLogPath(shellPaths, path)) return;
   let fd: number | undefined;
   try {
-    fd = openSync(path, 'r');
-    const size = fstatSync(fd).size;
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return;
+    const size = stat.size;
     if (size <= DETACHED_LOG_CAP_BYTES) return;
     const start = size - DETACHED_LOG_KEEP_BYTES;
     const buffer = Buffer.alloc(DETACHED_LOG_KEEP_BYTES);
@@ -348,8 +350,10 @@ export function stopDetachedProcess(shellPaths: DetachedPaths, record: DetachedP
 export function readDetachedProcessLog(record: DetachedProcessRecord, maxBytes: number): { readonly text: string; readonly bytes: number; readonly truncated: boolean } {
   let fd: number | undefined;
   try {
-    fd = openSync(record.logPath, 'r');
-    const size = fstatSync(fd).size;
+    fd = openSync(record.logPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return { text: '', bytes: 0, truncated: false };
+    const size = stat.size;
     const start = Math.max(0, size - maxBytes);
     const buffer = Buffer.alloc(size - start);
     let got = 0;

@@ -16,12 +16,21 @@
  *   `ConversationManager` transcript for durability and history reads.
  */
 import { randomUUID } from 'node:crypto';
-import { MODEL_NEVER_CAPABILITY_IDS } from '../control-plane/method-risk.js';
 import type { ConversationManager } from '../core/conversation.js';
-import { callShellTexts, neverRunMatchIn, parseNeverRunPattern, type NeverRunPattern } from '../gate/never-run.js';
+import {
+  currentExecutionModeOwner,
+  withExecutionModeOwner,
+  type ExecutionModeOwner,
+} from '../gate/execution-context.js';
 import type { GatePresetName } from '../gate/presets.js';
 import {
+  canonicalizeHarnessGateTarget,
+  createHostedHarnessPolicyDenyCheck,
+  normalizeHarnessApprovalRequestArgs,
+} from '../harnesses/approval-router.js';
+import {
   createHostedHarnessApprovalHandler,
+  type HostedHarnessApprovalDecision,
   type HostedHarnessApprovalHandler,
   type HostedHarnessApprovalRequest,
   type HostedHarnessEvent,
@@ -31,11 +40,17 @@ import {
   type HostedHarnessSelectionId,
   type HostedHarnessSession,
 } from '../harnesses/index.js';
-import type {
-  PermissionCategory,
-  PermissionManager,
-  PermissionPromptRequest,
+import {
+  decideInProject,
+  type PermissionCategory,
+  type PermissionManager,
+  type PermissionPromptRequest,
 } from '../permissions/index.js';
+import {
+  turnInputParty,
+  withInputParty,
+  type TurnInputParty,
+} from '../security/turn-input-party.js';
 import {
   emitStreamDelta,
   emitStreamEnd,
@@ -54,6 +69,9 @@ import {
 import type { RuntimeEventBus } from '../runtime/events/index.js';
 import type { ApprovalRaiser, UserPermissionRuleAccess } from '../runtime/permissions/permission-composition.js';
 import { summarizeError } from '../utils/error-display.js';
+
+const OUTPUT_CAP_CHARS = 64_000;
+const OUTPUT_TRUNCATION_MARKER = `\n[output truncated at ${OUTPUT_CAP_CHARS} characters]`;
 
 function mapApprovalCategory(request: HostedHarnessApprovalRequest): PermissionCategory {
   switch (request.kind) {
@@ -77,76 +95,7 @@ function mapApprovalCategory(request: HostedHarnessApprovalRequest): PermissionC
 export function normalizeHarnessApprovalArgs(
   request: HostedHarnessApprovalRequest,
 ): Record<string, unknown> {
-  const args: Record<string, unknown> = {
-    ...request.input,
-    harnessId: request.harnessId,
-    summary: request.summary,
-  };
-  if (request.kind === 'command') {
-    const existing = typeof args['command'] === 'string' && args['command'].trim().length > 0
-      ? args['command']
-      : undefined;
-    if (!existing) {
-      const candidate = [
-        request.input['cmd'],
-        request.input['pattern'],
-        request.summary,
-      ].find((value): value is string => typeof value === 'string' && value.trim().length > 0);
-      if (candidate !== undefined) {
-        args['command'] = candidate;
-      }
-    }
-  }
-  return args;
-}
-
-function findModelNeverMatch(request: HostedHarnessApprovalRequest): string | undefined {
-  const strippedTool = request.toolName.includes(':')
-    ? request.toolName.slice(request.toolName.indexOf(':') + 1)
-    : request.toolName;
-  const candidates = [
-    request.toolName,
-    strippedTool,
-    request.input['capabilityId'],
-    request.input['capability'],
-    request.input['id'],
-    request.input['method'],
-  ];
-  for (const candidate of candidates) {
-    if (typeof candidate !== 'string') continue;
-    const trimmed = candidate.trim();
-    if (trimmed && MODEL_NEVER_CAPABILITY_IDS.has(trimmed)) {
-      return trimmed;
-    }
-  }
-  return undefined;
-}
-
-function collectNeverRunPatterns(
-  deps: Pick<HostedSessionHarnessApprovalDeps, 'userRuleStore' | 'neverRunPatterns'>,
-  directory: string | undefined,
-): readonly NeverRunPattern[] {
-  const raw: string[] = [];
-  if (deps.userRuleStore) {
-    for (const rule of deps.userRuleStore.rules(directory)) {
-      if (rule.type === 'never-run' && rule.effect === 'deny') {
-        for (const cmd of rule.commands) raw.push(cmd);
-      }
-    }
-  }
-  if (deps.neverRunPatterns) {
-    const configured = typeof deps.neverRunPatterns === 'function'
-      ? deps.neverRunPatterns()
-      : deps.neverRunPatterns;
-    for (const cmd of configured) raw.push(cmd);
-  }
-  if (raw.length === 0) return [];
-  const patterns: NeverRunPattern[] = [];
-  for (const text of raw) {
-    const parsed = parseNeverRunPattern(text);
-    if (parsed) patterns.push(parsed);
-  }
-  return patterns;
+  return normalizeHarnessApprovalRequestArgs(request);
 }
 
 function combineAbortSignals(adapterSignal: AbortSignal, turnSignal: AbortSignal | undefined): AbortSignal {
@@ -194,8 +143,14 @@ export interface HostedSessionHarnessApprovalDeps {
   readonly neverRunPatterns?: readonly string[] | (() => readonly string[]) | undefined;
   /** Optional default workspace root for resolving relative scripts in never-run rules. */
   readonly workspaceRoot?: string | undefined;
+  /** Optional probe for whether the exec sandbox is enabled (used by `reachesProductPastGate`). */
+  readonly sandboxEnabled?: (() => unknown) | undefined;
   /** Optional per-turn abort signal linked with the harness adapter's approval signal. */
   readonly getTurnAbortSignal?: (() => AbortSignal | undefined) | undefined;
+  /** Optional per-turn input party reader so persistent harness event loops never bleed stale ALS across turns. */
+  readonly getTurnInputParty?: (() => TurnInputParty) | undefined;
+  /** Optional per-turn execution mode owner reader for persistent harness event loops. */
+  readonly getExecutionModeOwner?: (() => ExecutionModeOwner | undefined) | undefined;
   /** Optional additional hard policy deny check applied unconditionally across every mode. */
   readonly checkPolicyDeny?: ((request: HostedHarnessApprovalRequest) => string | undefined) | undefined;
 }
@@ -210,30 +165,24 @@ export function createDaemonHostedHarnessApprovalHandler(
   const inner = createHostedHarnessApprovalHandler({
     mode: 'interactive',
     getPermissionMode: (): HostedHarnessPermissionMode => deps.getPermissionMode(),
-    checkPolicyDeny: (request) => {
-      const modelNever = findModelNeverMatch(request);
-      if (modelNever !== undefined) {
-        return `Refused by GoodVibes policy (MODEL_NEVER): models may never execute "${modelNever}" in any permission mode.`;
-      }
-      const normalizedArgs = normalizeHarnessApprovalArgs(request);
-      const directory = request.cwd || deps.workspaceRoot;
-      const patterns = collectNeverRunPatterns(deps, directory);
-      if (patterns.length > 0) {
-        const texts = callShellTexts(request.toolName, normalizedArgs);
-        const match = neverRunMatchIn(texts, patterns, directory);
-        if (match) {
-          return `Your never-run rule "${match.rule}" refuses this call: ${match.why} (${match.command}). It applies in every permission mode, YOLO included.`;
-        }
-      }
-      return deps.checkPolicyDeny?.(request);
-    },
+    checkPolicyDeny: createHostedHarnessPolicyDenyCheck({
+      ...(deps.userRuleStore !== undefined ? { userRuleStore: deps.userRuleStore } : {}),
+      ...(deps.neverRunPatterns !== undefined ? { neverRunPatterns: deps.neverRunPatterns } : {}),
+      ...(deps.workspaceRoot !== undefined ? { workspaceRoot: deps.workspaceRoot } : {}),
+      ...(deps.sandboxEnabled !== undefined ? { sandboxEnabled: deps.sandboxEnabled } : {}),
+      ...(deps.checkPolicyDeny !== undefined ? { extraCheck: deps.checkPolicyDeny } : {}),
+    }),
     evaluateAutonomous: async (request, signal) => {
       const normalizedArgs = normalizeHarnessApprovalArgs(request);
+      const { toolName, definition } = canonicalizeHarnessGateTarget(request);
       const result = await deps.permissionManager.checkDetailed(
-        request.toolName,
+        toolName,
         normalizedArgs,
         undefined,
-        { signal },
+        {
+          signal,
+          ...((definition.sideEffects?.length ?? 0) > 0 ? { definition } : {}),
+        },
       );
       const detail = result.detail ?? result.userReason ?? result.analysis.summary;
       if (result.approved) {
@@ -274,7 +223,12 @@ export function createDaemonHostedHarnessApprovalHandler(
 
   return (request, signal) => {
     const effectiveSignal = combineAbortSignals(signal, deps.getTurnAbortSignal?.());
-    return inner(request, effectiveSignal);
+    const party = deps.getTurnInputParty?.() ?? turnInputParty();
+    const projectDir = deps.workspaceRoot || request.cwd;
+    const modeOwner = deps.getExecutionModeOwner?.() ?? currentExecutionModeOwner();
+    const runScoped = (): Promise<HostedHarnessApprovalDecision> =>
+      withInputParty(party, () => decideInProject(projectDir, () => inner(request, effectiveSignal)));
+    return modeOwner ? withExecutionModeOwner(modeOwner, runScoped) : runScoped();
   };
 }
 
@@ -288,6 +242,7 @@ export interface HostedSessionHarnessBridgeDeps {
   readonly getPermissionMode: () => GatePresetName;
   readonly userRuleStore?: Pick<UserPermissionRuleAccess, 'rules'> | null | undefined;
   readonly neverRunPatterns?: readonly string[] | (() => readonly string[]) | undefined;
+  readonly sandboxEnabled?: (() => unknown) | undefined;
   readonly hostedHarnesses?: HostedHarnessManager | undefined;
   readonly initialHarness?: HostedHarnessSelectionId | undefined;
 }
@@ -301,6 +256,8 @@ export class HostedSessionHarnessBridge {
   private cancelRequested = false;
   private activeTurnId: string | null = null;
   private turnAbort: AbortController | null = null;
+  private activeTurnParty: TurnInputParty | undefined = undefined;
+  private activeModeOwner: ExecutionModeOwner | undefined = undefined;
   private disposed = false;
   private disposalPromise: Promise<void> | null = null;
 
@@ -361,8 +318,15 @@ export class HostedSessionHarnessBridge {
       requestApproval: this.deps.requestApproval,
       workspaceRoot: this.deps.workspaceRoot,
       getTurnAbortSignal: () => this.turnAbort?.signal,
+      getTurnInputParty: () => (
+        this.running && this.activeTurnParty !== undefined
+          ? this.activeTurnParty
+          : { party: 'other', who: 'an unsolicited harness request outside an active turn' }
+      ),
+      getExecutionModeOwner: () => this.activeModeOwner ?? currentExecutionModeOwner(),
       ...(this.deps.userRuleStore !== undefined ? { userRuleStore: this.deps.userRuleStore } : {}),
       ...(this.deps.neverRunPatterns !== undefined ? { neverRunPatterns: this.deps.neverRunPatterns } : {}),
+      ...(this.deps.sandboxEnabled !== undefined ? { sandboxEnabled: this.deps.sandboxEnabled } : {}),
     });
 
     let startedSession: HostedHarnessSession | undefined;
@@ -409,7 +373,14 @@ export class HostedSessionHarnessBridge {
    * events (`TURN_SUBMITTED`, `STREAM_START`, `STREAM_DELTA`, tool events,
    * `STREAM_END`, `TURN_COMPLETED` / `TURN_ERROR` / `TURN_CANCEL`).
    */
-  async runTurn(promptText: string, correlationId?: string): Promise<void> {
+  async runTurn(
+    promptText: string,
+    correlationId?: string,
+    options?: {
+      readonly party?: TurnInputParty | undefined;
+      readonly modeOwner?: ExecutionModeOwner | undefined;
+    },
+  ): Promise<void> {
     if (this.disposed) {
       throw new Error(`Hosted session ${this.deps.sessionId} was disposed before harness turn started.`);
     }
@@ -433,6 +404,8 @@ export class HostedSessionHarnessBridge {
     this.cancelRequested = false;
     this.activeTurnId = turnId;
     this.turnAbort = turnAbort;
+    this.activeTurnParty = options?.party ?? turnInputParty();
+    this.activeModeOwner = options?.modeOwner ?? currentExecutionModeOwner();
     this.deps.conversation.addUserMessage(promptText);
     emitTurnSubmitted(this.deps.runtimeBus, ctx, {
       turnId,
@@ -442,7 +415,9 @@ export class HostedSessionHarnessBridge {
     emitStreamStart(this.deps.runtimeBus, ctx, { turnId });
 
     let accumulated = '';
+    let accumulatedTruncated = false;
     const toolStartedAt = new Map<string, number>();
+    const openSyntheticToolCalls = new Map<string, string[]>();
     let unsubscribe: (() => void) | null = null;
     try {
       const session = await this.ensureHarnessSession(harnessId);
@@ -454,16 +429,37 @@ export class HostedSessionHarnessBridge {
       unsubscribe = session.subscribe((event: HostedHarnessEvent) => {
         switch (event.type) {
           case 'text.delta': {
-            accumulated += event.text;
-            emitStreamDelta(this.deps.runtimeBus, ctx, {
-              turnId,
-              content: event.text,
-              accumulated,
-            });
+            if (accumulatedTruncated) break;
+            let deltaToEmit = '';
+            const room = OUTPUT_CAP_CHARS - accumulated.length;
+            if (room <= 0) {
+              accumulatedTruncated = true;
+              deltaToEmit = OUTPUT_TRUNCATION_MARKER;
+            } else if (event.text.length <= room) {
+              accumulated += event.text;
+              deltaToEmit = event.text;
+            } else {
+              accumulated += event.text.slice(0, room);
+              accumulatedTruncated = true;
+              deltaToEmit = `${event.text.slice(0, room)}${OUTPUT_TRUNCATION_MARKER}`;
+            }
+            if (deltaToEmit) {
+              emitStreamDelta(this.deps.runtimeBus, ctx, {
+                turnId,
+                content: deltaToEmit,
+                accumulated: accumulatedTruncated ? `${accumulated}${OUTPUT_TRUNCATION_MARKER}` : accumulated,
+              });
+            }
             break;
           }
           case 'tool.started': {
-            const callId = event.toolCallId ?? `harness-tool-${randomUUID().slice(0, 8)}`;
+            let callId = event.toolCallId;
+            if (!callId) {
+              callId = `harness-tool-${randomUUID().slice(0, 8)}`;
+              const queue = openSyntheticToolCalls.get(event.toolName);
+              if (queue) queue.push(callId);
+              else openSyntheticToolCalls.set(event.toolName, [callId]);
+            }
             toolStartedAt.set(callId, event.at);
             emitToolReceived(this.deps.runtimeBus, ctx, {
               callId,
@@ -480,7 +476,12 @@ export class HostedSessionHarnessBridge {
             break;
           }
           case 'tool.completed': {
-            const callId = event.toolCallId ?? `harness-tool-${event.toolName}`;
+            let callId = event.toolCallId;
+            if (!callId) {
+              const queue = openSyntheticToolCalls.get(event.toolName);
+              callId = queue?.shift() ?? `harness-tool-${event.toolName}`;
+              if (queue && queue.length === 0) openSyntheticToolCalls.delete(event.toolName);
+            }
             const startedAt = toolStartedAt.get(callId) ?? event.at;
             toolStartedAt.delete(callId);
             const durationMs = Math.max(0, event.at - startedAt);
@@ -511,13 +512,22 @@ export class HostedSessionHarnessBridge {
       });
 
       const result = await session.prompt(promptText);
-      const finalOutput = result.output || accumulated;
+      const cappedAccumulated = accumulatedTruncated
+        ? `${accumulated}${OUTPUT_TRUNCATION_MARKER}`
+        : accumulated;
+      const rawFinalOutput = result.output || cappedAccumulated;
+      const alreadyCapped = rawFinalOutput.length === OUTPUT_CAP_CHARS + OUTPUT_TRUNCATION_MARKER.length
+        && rawFinalOutput.endsWith(OUTPUT_TRUNCATION_MARKER);
+      const finalOutput = rawFinalOutput.length > OUTPUT_CAP_CHARS && !alreadyCapped
+        ? `${rawFinalOutput.slice(0, OUTPUT_CAP_CHARS)}${OUTPUT_TRUNCATION_MARKER}`
+        : rawFinalOutput;
       if (finalOutput && accumulated.length === 0) {
-        accumulated = finalOutput;
+        accumulated = finalOutput.slice(0, OUTPUT_CAP_CHARS);
+        accumulatedTruncated = finalOutput.length > OUTPUT_CAP_CHARS;
         emitStreamDelta(this.deps.runtimeBus, ctx, {
           turnId,
           content: finalOutput,
-          accumulated,
+          accumulated: finalOutput,
         });
       }
       emitStreamEnd(this.deps.runtimeBus, ctx, { turnId });
@@ -542,8 +552,9 @@ export class HostedSessionHarnessBridge {
     } catch (error) {
       emitStreamEnd(this.deps.runtimeBus, ctx, { turnId });
       if (this.cancelRequested) {
-        if (accumulated) {
-          this.deps.conversation.addAssistantMessage(accumulated, { provider: harnessId, model: harnessId });
+        const partialOutput = accumulatedTruncated ? `${accumulated}${OUTPUT_TRUNCATION_MARKER}` : accumulated;
+        if (partialOutput) {
+          this.deps.conversation.addAssistantMessage(partialOutput, { provider: harnessId, model: harnessId });
         }
         emitTurnCancel(this.deps.runtimeBus, ctx, { turnId, stopReason: 'cancelled', reason: 'Cancelled by operator' });
         return;
@@ -562,12 +573,21 @@ export class HostedSessionHarnessBridge {
         this.activeTurnId = null;
         this.cancelRequested = false;
         this.turnAbort = null;
+        this.activeTurnParty = undefined;
+        this.activeModeOwner = undefined;
       }
     }
   }
 
-  steer(text: string): boolean {
+  steer(text: string, party?: TurnInputParty): boolean {
     if (!this.activeSession || !this.running) return false;
+    const active = this.activeTurnParty;
+    if (!active) return false;
+    const steerParty = party ?? turnInputParty();
+    const sameParty = steerParty.party === 'owner'
+      ? active.party === 'owner'
+      : active.party === 'other' && steerParty.who === active.who && steerParty.madeFor === active.madeFor;
+    if (!sameParty) return false;
     return this.activeSession.steer(text).queued;
   }
 

@@ -337,9 +337,9 @@ function ChannelProfileForm({
       <Field label="Provider (optional)">
         <Input type="text" value={provider} onChange={(e) => setProvider(e.target.value)} disabled={submitting} />
       </Field>
-      <Field label="When GoodVibes asks (optional)">
+      <Field label="Approval mode (optional)">
         <Select<PermissionMode | ''>
-          aria-label="When GoodVibes asks (optional)"
+          aria-label="Approval mode (optional)"
           value={permissionMode}
           onChange={setPermissionMode}
           disabled={submitting}

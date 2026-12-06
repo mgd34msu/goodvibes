@@ -379,7 +379,7 @@ export class SqliteDecisionLog implements DecisionLog, Disposable {
     this.flushNotes();
     const before = this.storage().freePages;
     this.#db.query(`PRAGMA incremental_vacuum(${pages})`).all();
-    return before - this.storage().freePages;
+    return Math.max(0, before - this.storage().freePages);
   }
 
   /**

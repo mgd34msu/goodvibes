@@ -46,11 +46,12 @@ function declaredPlatformSubpaths(): ReadonlySet<string> {
   for (const key of Object.keys(manifest.exports)) {
     // The engine's platform subpaths are the engine package's ./platform/platform/* exports.
     if (!key.startsWith('./platform/platform/')) continue;
-    // Only the module root counts: './platform/email' covers the module,
-    // './platform/email/node' is a further entry point within it.
+    // Only the exact module root counts: './platform/platform/email' covers the
+    // module, whereas a nested entry point such as './platform/platform/email/node'
+    // or './platform/platform/principals/types' does not export the root index.ts.
     const rest = key.slice('./platform/platform/'.length);
-    const [head] = rest.split('/');
-    if (head !== undefined && head.length > 0) out.add(head);
+    if (rest.length === 0 || rest.includes('/')) continue;
+    out.add(rest);
   }
   return out;
 }
@@ -69,8 +70,10 @@ function moduleDirectories(): readonly string[] {
 function main(): void {
   const declared = declaredPlatformSubpaths();
   const modules = moduleDirectories();
+  const moduleSet = new Set(modules);
   const undeclared: string[] = [];
   const staleAllowlist: string[] = [];
+  const missingInternal: string[] = [];
 
   for (const name of modules) {
     if (declared.has(name)) {
@@ -79,6 +82,10 @@ function main(): void {
     }
     if (name in INTENTIONALLY_INTERNAL) continue;
     undeclared.push(name);
+  }
+
+  for (const name of Object.keys(INTENTIONALLY_INTERNAL)) {
+    if (!moduleSet.has(name)) missingInternal.push(name);
   }
 
   const problems: string[] = [];
@@ -142,7 +149,7 @@ function main(): void {
       '    "./platform/platform/<name>": "./platform/src/platform/<name>/index.ts"',
       '',
       'or, if it is genuinely internal, name it in INTENTIONALLY_INTERNAL in',
-      'scripts/engine-package-lists.ts with the reason consumers do not need it.',
+      'packages/engine/scripts/engine-package-lists.ts with the reason consumers do not need it.',
       'A source-tree import resolves either way; only a packed tarball (bun run pack:check) proves the entry.',
     );
   }
@@ -152,6 +159,14 @@ function main(): void {
       'These modules are listed as intentionally internal but ARE exported, so the',
       'allowlist entry is now misleading, remove it:',
       ...staleAllowlist.map((name) => `  - platform/${name}`),
+    );
+  }
+
+  if (missingInternal.length > 0) {
+    problems.push(
+      'These modules are listed in INTENTIONALLY_INTERNAL but no longer exist under',
+      'platform/src/platform/<name>/index.ts, so the allowlist entry is stale, remove it:',
+      ...missingInternal.map((name) => `  - platform/${name}`),
     );
   }
 

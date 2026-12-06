@@ -322,7 +322,9 @@ export interface GatewayScopePolicyOwner {
 }
 
 function pathSegments(value: string): string[] {
-  return (value.replace(/\/+$/, '') || '/').split('/');
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  return (end === 0 ? '/' : value.slice(0, end)).split('/');
 }
 
 function segmentsMatchTemplate(templateParts: readonly string[], pathParts: readonly string[]): boolean {

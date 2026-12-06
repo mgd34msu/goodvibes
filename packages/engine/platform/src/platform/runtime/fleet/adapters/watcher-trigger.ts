@@ -88,6 +88,12 @@ export function adaptWatcherTrigger(record: TriggerRecord, now: number): Process
       resumable: record.state === 'circuit-open',
       steerable: false,
     },
+    origin: {
+      program: 'trigger',
+      detached: true,
+      ...(record.definition.workingDirectory ? { projectRoot: record.definition.workingDirectory } : {}),
+    },
+    ...(record.definition.workingDirectory ? { projectRoot: record.definition.workingDirectory } : {}),
     raw: { watcherTrigger: record },
   };
 }

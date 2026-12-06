@@ -7,7 +7,7 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AMBIENT_DECLARATIONS } from './engine-package-lists.ts';
+import { AMBIENT_DECLARATIONS, RUNTIME_ASSETS } from './engine-package-lists.ts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ENGINE_ROOT = resolve(__dirname, '..');
@@ -20,19 +20,6 @@ const DIST_ARTIFACTS = resolve(
   PLATFORM_DIST,
   'contracts/artifacts',
 );
-
-/**
- * Plain JavaScript that must reach dist unchanged.
- *
- * `browser-host.mjs` is the Node process platform/browser spawns to attach to a
- * browser over CDP, Bun's node:http client never raises the upgrade event for
- * a 101 response, so the handshake has to happen in real Node. tsc only emits
- * what it compiles, so a hand-written .mjs asset would exist in src and be
- * absent from the published package, and every attach would fail with "the
- * browser host script is missing". Copying it here, after the build, puts it
- * exactly where browserHostScriptPath looks first.
- */
-const RUNTIME_ASSETS: readonly string[] = ['platform/browser/browser-host.mjs'];
 
 /**
  * Ambient module declarations that must reach dist so CONSUMERS can use them.

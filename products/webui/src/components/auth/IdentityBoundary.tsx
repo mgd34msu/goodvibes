@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { getClientLifetime, subscribeClientLifetime } from '../../lib/client-lifetime';
 import { setChatCallProject } from '../../lib/goodvibes';
 
-/** Each credential generation (token or relay pairing) owns its cache and mounted application; a route flip is not one. */
+/** Each credential, relay pairing, or active-route generation owns its cache and mounted application. */
 export function IdentityBoundary({ children }: { children: ReactNode }) {
   const lifetime = useSyncExternalStore(subscribeClientLifetime, getClientLifetime, getClientLifetime);
   // networkMode 'always': the browser's online flag says whether it has a network

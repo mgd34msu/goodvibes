@@ -24,9 +24,19 @@ export type GitRunner = (cwd: string, args: readonly string[]) => string | null;
 /** Async form of {@link GitRunner}: the daemon event loop keeps serving other sessions while git runs. */
 export type AsyncGitRunner = (cwd: string, args: readonly string[]) => Promise<string | null>;
 
+const STRIPPED_GIT_ENV_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'] as const;
+
+function cleanGitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of STRIPPED_GIT_ENV_VARS) {
+    delete env[key];
+  }
+  return env;
+}
+
 const defaultAsyncGitRunner: AsyncGitRunner = (cwd, args) => new Promise((resolve) => {
   try {
-    execFile('git', ['-C', cwd, ...args], { encoding: 'utf-8', timeout: 5_000, windowsHide: true }, (error, stdout) => {
+    execFile('git', ['-C', cwd, ...args], { encoding: 'utf-8', timeout: 5_000, windowsHide: true, env: cleanGitEnv() }, (error, stdout) => {
       const out = error || typeof stdout !== 'string' ? '' : stdout.trim();
       resolve(out.length > 0 ? out : null);
     });
@@ -41,6 +51,7 @@ const defaultGitRunner: GitRunner = (cwd, args) => {
       encoding: 'utf-8',
       timeout: 5_000,
       windowsHide: true,
+      env: cleanGitEnv(),
     });
     if (result.status !== 0 || typeof result.stdout !== 'string') return null;
     const out = result.stdout.trim();

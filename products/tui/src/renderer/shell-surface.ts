@@ -1,4 +1,5 @@
 import { createShellFooter, statusCostText as priceUsage } from '@goodvibes/engine/terminal-shell/shell-footer';
+import { stripAllAnsi } from '@goodvibes/engine/terminal-shell/ansi-sanitize';
 import type { Line } from '@goodvibes/engine/platform/platform/types';
 import type { SessionPricing } from '@goodvibes/engine/platform/platform/providers';
 import { UIFactory } from './ui-factory.ts';
@@ -190,7 +191,7 @@ export const { buildShellFooter, estimateShellFooterHeight } = createShellFooter
     const t = activeTokens();
     const above: Line[] = [];
     if (options.submissionStatus) {
-      const status = options.submissionStatus.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ');
+      const status = stripAllAnsi(options.submissionStatus).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ');
       for (const line of wrapText(status, Math.max(1, options.width - 6)).slice(0, 4))
         above.push(UIFactory.stringToLine(`   ${line}`, options.width, { fg: t.textMuted }));
     }

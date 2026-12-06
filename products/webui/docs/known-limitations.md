@@ -77,7 +77,7 @@ mistaken for hidden contracts.
   too, they select the text and say "Selected: press Ctrl+C (Cmd+C on a Mac) to
   copy it." The microphone (voice input) and the camera scanner need HTTPS too
   and say so.
-- "Skip for now" on a setup step (Settings, General), Reduce motion and the
+- "Skip for now" on a setup step (Settings, Look & Feel), Reduce motion and the
   code-wrap choice are kept in this browser only.
 
 ## Knowledge/Wiki
@@ -113,7 +113,7 @@ mistaken for hidden contracts.
   sessions" adds the next older page below the ones already shown, and the
   button goes away once the oldest session is on screen. Chat's history search
   looks in two places at once: session titles over the full history
-  (`sessions.search`) and the text of messages (`chat.messages.search`).
+  (`sessions.search`) and the text of messages (`companion.chat.messages.search`).
 - The lists that have no event of their own (mail, calendar, occasions,
   memory and its review queue and consolidation receipts, checkpoints and
   session changes, CI watches, check-ins, who is who and channel profiles,

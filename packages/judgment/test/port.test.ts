@@ -71,4 +71,41 @@ describe('createSystemOnePort', () => {
     const error = await port.ask({ state: 'x', questions: QUESTIONS }).catch((e: unknown) => e);
     expect((error as JudgmentError).kind).toBe('invalid-response');
   });
+
+  test('validates Content-Length strictly, ignores it under Transfer-Encoding, and cancels stalled streams on abort', async () => {
+    let oversizedCancelled = false;
+    const { port: oversizedPort } = portWith(() => new Response(new ReadableStream<Uint8Array>({
+      cancel() { oversizedCancelled = true; },
+    }), { status: 200, headers: { 'content-length': '9999999999999999999999' } }));
+    const oversizedErr = await oversizedPort.ask({ state: 'x', questions: QUESTIONS }).catch((e: unknown) => e);
+    expect((oversizedErr as JudgmentError).kind).toBe('unavailable');
+    expect(oversizedCancelled).toBe(true);
+
+    const { port: chunkedPort } = portWith(() => new Response(
+      JSON.stringify({ model: 'jev-1.13.0', answers: GOOD_ANSWERS, usage: { input_tokens: 1, output_tokens: 1 } }),
+      { status: 200, headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked', 'content-length': '9999999999999999999999' } },
+    ));
+    const chunkedRes = await chunkedPort.ask({ state: 'x', questions: QUESTIONS });
+    expect(chunkedRes.answers.team.choice).toBe('billing');
+
+    let streamCancelled = false;
+    const ac = new AbortController();
+    const config: JudgmentConfig = {
+      signal: ac.signal,
+      endpoint: { kind: 'hosted', baseURL: 'https://judge.test', apiKey: 'test-key' },
+      model: 'jev-1.13.0',
+      timeoutMs: 1_000,
+      retry: { backoffInitialMs: 1, backoffMaxMs: 1 },
+      fetch: async () => new Response(new ReadableStream<Uint8Array>({
+        pull() {
+          ac.abort();
+          return new Promise<void>(() => undefined);
+        },
+        cancel() { streamCancelled = true; },
+      }), { status: 200 }),
+    };
+    const abortErr = await createSystemOnePort(config).ask({ state: 'x', questions: QUESTIONS }).catch((e: unknown) => e);
+    expect((abortErr as JudgmentError).kind).toBe('aborted');
+    expect(streamCancelled).toBe(true);
+  });
 });

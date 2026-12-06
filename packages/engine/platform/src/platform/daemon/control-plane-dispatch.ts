@@ -7,7 +7,12 @@ import { bindRequestContext, createRequestContext, isPrincipalCurrent } from './
 import { hasArtifactMaker, withArtifactMaker } from '../artifacts/turn-maker.js';
 import { reachFilterOf } from '../control-plane/caller-reach.js';
 import { callReachesKnowledge } from '../knowledge/knowledge-reach.js';
-import { withRecordReach } from '@goodvibes/engine/daemon-api';
+import { readClientOriginHeaders, withRecordReach } from '@goodvibes/engine/daemon-api';
+import {
+  currentInvocationClientOrigin,
+  resolveClientOriginFromInvocation,
+  withInvocationClientOrigin,
+} from '../control-plane/origin-liveness.js';
 import { PROJECT_FOLDER_NOT_REACHABLE, unreachableFolderWords } from '../workspace/unreachable-folder-words.js';
 import { resolveGatewayPathTemplate } from './helpers.js';
 import { markForAdmission } from './http/request-router.js';
@@ -57,10 +62,38 @@ import {
   type WebSocketControlPlaneCallInput,
 } from './control-plane-types.js';
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
+function stripOwnerDecidesSuffix(said: string): string {
+  let end = said.trimEnd().length;
+  if (end > 0 && said[end - 1] === '.') end -= 1;
+  const lower = said.slice(0, end).toLowerCase();
+  const suffix = lower.endsWith('the owner decides that change')
+    ? 'the owner decides that change'
+    : lower.endsWith('the owner decides it')
+      ? 'the owner decides it'
+      : null;
+  if (suffix === null) return said.trim();
+  end -= suffix.length;
+  while (end > 0) {
+    const ch = said[end - 1]!;
+    if (ch === ':' || ch === ';' || ch === ',' || ch === '.' || /\s/.test(ch)) {
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+  return said.slice(0, end).trim();
+}
+
 /** The `{param}` values of a path template in a path, decoded; undefined when the path does not fit the template. */
 function pathParamsOf(template: string, pathname: string): Record<string, string> | undefined {
-  const want = (template.replace(/\/+$/, '') || '/').split('/');
-  const have = (pathname.replace(/\/+$/, '') || '/').split('/');
+  const want = (stripTrailingSlashes(template) || '/').split('/');
+  const have = (stripTrailingSlashes(pathname) || '/').split('/');
   if (want.length !== have.length) return undefined;
   const params: Record<string, string> = {};
   for (let index = 0; index < want.length; index += 1) {
@@ -136,7 +169,15 @@ export class ControlPlaneDispatchHelper implements ControlPlaneWsDispatcher {
     if (hasDotSegment(input.path)) {
       return { status: 400, ok: false, body: refusalBody('The path contains a "." or ".." segment; send the final path.', 'INVALID_ARGUMENT', 400) };
     }
-    const url = new URL(`http://${this.context.host}:${this.context.port}${input.path.startsWith('/') ? input.path : `/${input.path}`}`);
+    const urlHost = this.context.host.includes(':') && !this.context.host.startsWith('[')
+      ? `[${this.context.host}]`
+      : this.context.host;
+    let url: URL;
+    try {
+      url = new URL(`http://${urlHost}:${this.context.port}${input.path.startsWith('/') ? input.path : `/${input.path}`}`);
+    } catch {
+      return { status: 400, ok: false, body: refusalBody('The request path is not a valid URL.', 'INVALID_ARGUMENT', 400) };
+    }
     const matchedDescriptor = this.context.gatewayMethods.findByHttpBinding(input.method, url.pathname);
     // A socket's method-and-path call of a method the owner decides (its risk class, method-owner-decision.ts) goes
     // through the dispatch as that method's call, as the REST door does: decided there, once, and served on a yes.
@@ -144,15 +185,29 @@ export class ControlPlaneDispatchHelper implements ControlPlaneWsDispatcher {
       const params = pathParamsOf(matchedDescriptor.http.path, url.pathname);
       if (params) {
         const body = input.body !== null && typeof input.body === 'object' && !Array.isArray(input.body) ? input.body as Record<string, unknown> : {};
+        const principalId = input.principal?.principalId;
+        const connectionId = input.caller?.startsWith('connection:') ? input.caller.slice('connection:'.length) : undefined;
+        const clientOrigin = input.headers
+          ? readClientOriginHeaders(new Request(url.toString(), { headers: input.headers }))
+          : undefined;
+        const call = clientOrigin || input.registration
+          ? {
+            ...(clientOrigin ? { clientOrigin } : {}),
+            ...(input.registration ? { registration: input.registration } : {}),
+          }
+          : undefined;
         return this.invokeGatewayMethodCall({
           authToken: input.authToken, methodId: matchedDescriptor.id, ...(input.signal ? { signal: input.signal } : {}),
           query: { ...(input.query ?? {}), ...params }, body: { ...body, ...params },
           ...(input.principal ? { principal: input.principal } : {}),
           context: {
+            ...(principalId ? { principalId } : {}),
             ...(input.context?.principalKind ? { principalKind: input.context.principalKind } : {}),
             ...(input.context?.admin !== undefined ? { admin: input.context.admin } : {}),
             ...(input.context?.scopes ? { scopes: input.context.scopes } : {}),
+            ...(connectionId ? { connectionId } : {}),
             ...(input.headers?.['x-goodvibes-explicit-user-request'] === 'true' ? { explicitUserRequest: true } : {}),
+            ...(call ? { call } : {}),
           },
         });
       }
@@ -224,7 +279,37 @@ export class ControlPlaneDispatchHelper implements ControlPlaneWsDispatcher {
       // caller may reach, the owner's shared things, the owner's decision, its list answers filtered): the router sends it
       // through every one, as it does a request over the wire. A call the dispatch decided and checked already is served.
       if (input.decided !== true) markForAdmission(request);
-      const response = await this.context.dispatchApiRoutes(request) ?? Response.json({ error: 'Not found' }, { status: 404 });
+      const dispatchDirect = () => this.context.dispatchApiRoutes(request);
+      const directOrigin = input.decided !== true && currentInvocationClientOrigin() === undefined
+        ? (() => {
+            const headersOrigin = readClientOriginHeaders(request);
+            const wsBody = input.body !== null && typeof input.body === 'object' && !Array.isArray(input.body)
+              ? input.body as Record<string, unknown>
+              : undefined;
+            const wsWorkingDir = typeof wsBody?.['workingDirectory'] === 'string' ? wsBody['workingDirectory'] : undefined;
+            const resolved = resolveClientOriginFromInvocation({
+              context: {
+                principalId: input.principal?.principalId,
+                principalKind: input.context?.principalKind,
+                admin: input.context?.admin,
+                scopes: input.context?.scopes,
+                ...(input.principal?.credentialKind ? { credentialKind: input.principal.credentialKind } : {}),
+                ...(input.principal?.transport ? { transport: input.principal.transport } : {}),
+                ...(input.context?.actor ? { actor: input.context.actor } : {}),
+                ...(headersOrigin || input.registration ? {
+                  call: {
+                    ...(headersOrigin ? { clientOrigin: headersOrigin } : {}),
+                    ...(input.registration ? { registration: input.registration } : {}),
+                  },
+                } : {}),
+              },
+            }, wsWorkingDir ? { projectRoot: wsWorkingDir } : undefined);
+            return Object.keys(resolved).length > 0 ? resolved : undefined;
+          })()
+        : undefined;
+      const response = await (directOrigin !== undefined
+        ? withInvocationClientOrigin(directOrigin, dispatchDirect)
+        : dispatchDirect()) ?? Response.json({ error: 'Not found' }, { status: 404 });
       // A streaming response cannot be delivered over the request/response call
       // frame, refuse honestly (and tear the producer down) instead of
       // buffering an endless body via text().
@@ -340,7 +425,7 @@ export class ControlPlaneDispatchHelper implements ControlPlaneWsDispatcher {
         if (!makesOwnerOnlyAct({ actor: principal?.actor, credentialKind: principal?.credentialKind ?? undefined,
           registration: input.context?.call?.registration, ownersOwnTurn: ownersOwnTurnCall(input, principal) })) {
           const said = (result.body as { readonly error?: unknown }).error;
-          const reason = typeof said === 'string' ? said.replace(/[\s:;,.]*the owner decides (that change|it)\.?\s*$/i, '').trim() : input.methodId;
+          const reason = typeof said === 'string' ? stripOwnerDecidesSuffix(said) : input.methodId;
           return { status: 403, ok: false, body: refusalBody(ownerOnlyActWords(`This change (${reason})`, OWNER_ONLY_WHERE[ownerOnlyMethodArea(input.methodId)]), OWNER_ONLY_ACT, 403) };
         }
         return this.dispatchGatewayMethodCall({ ...input, ownerDecisionNeeded: true }, principal);
@@ -389,7 +474,32 @@ export class ControlPlaneDispatchHelper implements ControlPlaneWsDispatcher {
     // And every step of it that reads the owner's mode or rules does so for the project the call names (checked above:
     // permissions/call-project.ts `decideInProject`; permissions/owner-is-asked.ts), never the daemon's own settings alone.
     const callProject = input.context?.call?.project;
-    const asCaller = <T>(fn: () => T): T => decideInProject(callProject, () => callParty ? asCallOutsideTurn(fn, callParty) : fn());
+    const bodyWorkingDir = input.body !== null && typeof input.body === 'object' && !Array.isArray(input.body)
+      && typeof (input.body as Record<string, unknown>)['workingDirectory'] === 'string'
+      ? (input.body as Record<string, unknown>)['workingDirectory'] as string
+      : undefined;
+    const resolvedInvocationOrigin = resolveClientOriginFromInvocation({
+      context: {
+        principalId: context?.principalId ?? authenticated?.principalId,
+        principalKind: context?.principalKind,
+        admin: context?.admin,
+        scopes: context?.scopes,
+        clientKind: context?.clientKind,
+        ...(authenticated?.credentialKind ? { credentialKind: authenticated.credentialKind } : {}),
+        ...(authenticated?.transport ? { transport: authenticated.transport } : {}),
+        ...(context?.actor ? { actor: context.actor } : {}),
+        ...(input.context?.call ? { call: input.context.call } : {}),
+      },
+    }, bodyWorkingDir ? { projectRoot: bodyWorkingDir } : undefined);
+    const ambientOrigin = input.daemonTurn === true && currentInvocationClientOrigin() !== undefined
+      ? currentInvocationClientOrigin()
+      : Object.keys(resolvedInvocationOrigin).length > 0
+        ? resolvedInvocationOrigin
+        : undefined;
+    const asCaller = <T>(fn: () => T): T => withInvocationClientOrigin(
+      ambientOrigin,
+      () => decideInProject(callProject, () => callParty ? asCallOutsideTurn(fn, callParty) : fn()),
+    );
 
     if (heldMethod || this.context.gatewayMethods.hasHandler(input.methodId)) {
       // ONE contract: no call arm is unbounded. The registered-handler branch
@@ -562,6 +672,10 @@ export class ControlPlaneDispatchHelper implements ControlPlaneWsDispatcher {
         ...(context?.explicitUserRequest === true ? { 'x-goodvibes-explicit-user-request': 'true' } : {}),
         ...(input.context?.call?.project ? { 'x-goodvibes-project': encodeURIComponent(input.context.call.project) } : {}),
         ...(input.context?.call?.sessionId ? { 'x-goodvibes-session': encodeURIComponent(input.context.call.sessionId) } : {}),
+        ...(input.context?.call?.clientOrigin?.program ? { 'x-goodvibes-client-program': encodeURIComponent(input.context.call.clientOrigin.program) } : {}),
+        ...(input.context?.call?.clientOrigin?.pid !== undefined ? { 'x-goodvibes-client-pid': String(input.context.call.clientOrigin.pid) } : {}),
+        ...(input.context?.call?.clientOrigin?.host ? { 'x-goodvibes-client-host': encodeURIComponent(input.context.call.clientOrigin.host) } : {}),
+        ...(input.context?.call?.clientOrigin?.startedAt !== undefined ? { 'x-goodvibes-client-started-at': String(input.context.call.clientOrigin.startedAt) } : {}),
       },
       // Which program of the caller asked, as the router checked its registration: bound to the request in process, never
       // a header (a conversation it registers is its own).

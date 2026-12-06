@@ -1,3 +1,4 @@
+import { intersectScopes, scopeMatches } from '@goodvibes/engine/daemon-api/route-helpers';
 import type { UserAuthManager, SettingsSessionAuthority } from '../security/user-auth.js';
 import { LOCAL_OWNER_CREDENTIAL, isPairingTokenShape, type NativeCredential, type SettingsPairingAuthority } from '../pairing/pairing-token-store.js';
 import { PairingStoreFaultedError, SettingsAuthorityUnavailableError, runSynchronousSettingsOperation } from '../security/settings-authority.js';
@@ -326,7 +327,7 @@ export class ControlPlaneAuthHelper {
       this.recordRefusedCredential(req);
       return authenticationRequiredResponse('Send this daemon a valid remote peer token (Authorization: Bearer) issued when the peer was paired; pair the peer again if its token was revoked or expired.');
     }
-    if (scope && !auth.token.scopes.includes(scope)) {
+    if (scope && !auth.token.scopes.some((granted) => scopeMatches(granted, scope))) {
       return jsonErrorResponse({ error: `Remote peer token missing required scope: ${scope}`, code: 'MISSING_SCOPE',
         state: `this peer token does not carry ${scope}`, next: [`Issue the peer a token with ${scope}`] }, { status: 403 });
     }
@@ -478,8 +479,8 @@ export class ControlPlaneAuthHelper {
         || fresh.authorityRevision !== expected.authorityRevision) return null;
       const granted = this.getGrantedGatewayScopes(true);
       if (built?.granted === granted) return built.snapshot;
-      const ceiling = new Set(capturedScopes ?? expected.scopes);
-      const scopes = ceiling.has('*') ? granted : granted.includes('*') ? [...ceiling] : granted.filter(scope => ceiling.has(scope));
+      const ceiling = capturedScopes ?? expected.scopes;
+      const scopes = intersectScopes(ceiling, granted);
       const snapshot: NativePairedSnapshot = Object.freeze({ ...fresh, scopes: Object.freeze([...scopes].sort()) });
       built = { granted, snapshot };
       return snapshot;

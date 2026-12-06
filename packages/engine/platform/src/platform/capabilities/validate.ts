@@ -45,7 +45,9 @@ export function checkCapabilityInputs(entry: Pick<CapabilityEntry, 'id' | 'input
     }
     if (Array.isArray(input.choices)) {
       const choices = input.choices as readonly FixedChoice[];
-      for (const part of value.split('\n')) {
+      const repeats = input.typed !== undefined && 'repeats' in input.typed && input.typed.repeats === true;
+      const parts = repeats ? value.split('\n') : [value];
+      for (const part of parts) {
         if (!choices.some((choice) => choice.value === part)) {
           return { ok: false, input: input.id, problem: `${input.id} of ${entry.id} is one of ${choices.map((choice) => `${choice.value} (${choice.label})`).join(', ')}, not "${part}".` };
         }

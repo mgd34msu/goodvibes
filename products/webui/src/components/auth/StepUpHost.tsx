@@ -21,6 +21,8 @@ import { ShieldCheck } from 'lucide-react';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
 import { client as platformClient } from '../../lib/goodvibes';
+import { subscribeClientLifetime } from '../../lib/client-lifetime';
+import { getActiveRoute, subscribeActiveRoute } from '../../lib/relay-connection';
 import {
   describeStepUpError,
   runAssertion,
@@ -82,9 +84,20 @@ export function StepUpHost() {
     }
   }, [open]);
 
+  const cancelAll = useCallback(() => {
+    // Drain the queue first so settling the active request never opens a queued one.
+    for (const waiting of queueRef.current.splice(0)) {
+      waiting.releaseAbort();
+      waiting.resolve(null);
+    }
+    const current = requestRef.current;
+    if (current) settle(current, null);
+    else verificationRef.current?.controller.abort();
+  }, [settle]);
+
   const prompter = useCallback<StepUpPrompter>((context) => {
     const signal = context.signal;
-    if (signal?.aborted) return Promise.resolve(null);
+    if (signal?.aborted || getActiveRoute() !== 'relay') return Promise.resolve(null);
     return new Promise<string | null>((resolve) => {
       const onAbort = () => settle(ownedRequest, null);
       const ownedRequest: StepUpRequest = { context, resolve,
@@ -98,7 +111,13 @@ export function StepUpHost() {
 
   useEffect(() => {
     registerStepUpPrompter(prompter);
+    const unsubRoute = subscribeActiveRoute(() => {
+      if (getActiveRoute() !== 'relay') cancelAll();
+    });
+    const unsubLifetime = subscribeClientLifetime(cancelAll);
     return () => {
+      unsubRoute();
+      unsubLifetime();
       registerStepUpPrompter(null);
       const ownedRequest = requestRef.current;
       requestRef.current = null;
@@ -107,12 +126,12 @@ export function StepUpHost() {
       ownedRequest?.resolve(null);
       for (const waiting of queueRef.current.splice(0)) { waiting.releaseAbort(); waiting.resolve(null); }
     };
-  }, [prompter]);
+  }, [prompter, cancelAll]);
 
   const verify = useCallback((ownedRequest: StepUpRequest) => {
-    if (requestRef.current !== ownedRequest || verificationRef.current) return;
+    if (requestRef.current !== ownedRequest || verificationRef.current || getActiveRoute() !== 'relay') return;
     const controller = new AbortController();
-    const isCurrent = () => requestRef.current === ownedRequest && !controller.signal.aborted;
+    const isCurrent = () => requestRef.current === ownedRequest && !controller.signal.aborted && getActiveRoute() === 'relay';
     setRunning(true);
     setError(null);
     const completion = Promise.resolve().then(async () => {

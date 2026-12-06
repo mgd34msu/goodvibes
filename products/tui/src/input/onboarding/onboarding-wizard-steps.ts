@@ -352,7 +352,7 @@ export function buildDefaultModelStep(controller: OnboardingWizardControllerLike
     const primarySelectionField: OnboardingWizardModelPickerFieldDefinition = {
       kind: 'modelPicker',
       id: 'default-model.primary-model',
-      label: 'Model for new conversations',
+      label: 'Default model',
       hint: "Open the nested model picker for the shell's main routing target.",
       target: 'main',
       defaultSelection: {
@@ -364,7 +364,7 @@ export function buildDefaultModelStep(controller: OnboardingWizardControllerLike
     const reasoningField: OnboardingWizardRadioFieldDefinition = {
       kind: 'radio',
       id: 'default-model.reasoning',
-      label: 'Reasoning effort',
+      label: 'Thinking effort',
       hint: 'Use the shell reasoning default that matches the current provider routing.',
       options: REASONING_OPTIONS,
       defaultValue: normalizeText(routing?.primaryReasoningEffort) || 'medium',
@@ -377,8 +377,8 @@ export function buildDefaultModelStep(controller: OnboardingWizardControllerLike
       description: 'Choose the default model routing the shell should use after onboarding.',
       summaryTitle: 'Default model summary',
       summaryLines: [
-        `Main: ${modelSelectionLabel(controller.modelSelectionState.get('main') ?? primarySelectionField.defaultSelection)}`,
-        `Reasoning: ${controller.getFieldValueLabel(reasoningField)}`,
+        `Default model: ${modelSelectionLabel(controller.modelSelectionState.get('main') ?? primarySelectionField.defaultSelection)}`,
+        `Thinking effort: ${controller.getFieldValueLabel(reasoningField)}`,
       ],
       fields: [
         primarySelectionField,
@@ -466,7 +466,7 @@ const SURFACE_AUTO_START_OPTIONS: readonly OnboardingWizardRadioOption[] = [
   {
     id: 'no',
     label: 'No',
-    hint: 'Save these settings but leave the surface idle until it is enabled from Settings > Surfaces.',
+    hint: 'Save these settings but leave the surface idle until it is enabled from Settings → Channels & Mail.',
   },
 ];
 
@@ -544,14 +544,14 @@ function buildExternalSurfaceStep(
         `Secret policy: ${controller.getStringFieldValue('external-services.secret-policy', controller.runtimeSnapshot?.runtimeDefaults.secretStoragePolicy ?? 'preferred_secure')}`,
         autoStartValue === 'yes'
           ? 'The surface will be enabled after apply.'
-          : 'Start it later from Settings > Surfaces by turning Enabled on.',
+          : 'Start it later from Settings → Channels & Mail by turning Enabled on.',
       ],
       fields: [
         {
           kind: 'radio',
           id: autoStartFieldId,
           label: 'Auto-start this surface',
-          hint: `Yes turns on ${surface.enabledConfigKey}. No saves setup values but keeps the surface off until Settings > Surfaces enables it.`,
+          hint: `Yes turns on ${surface.enabledConfigKey}. No saves setup values but keeps the surface off until Settings → Channels & Mail enables it.`,
           options: SURFACE_AUTO_START_OPTIONS,
           defaultValue: autoStartDefault,
         },
@@ -570,7 +570,12 @@ export function buildAccessStep(controller: OnboardingWizardControllerLike): Onb
     };
   }
 
+export function defaultOnboardingPermissionMode(controller: OnboardingWizardControllerLike): ReturnType<typeof normalizePermissionMode> {
+    return normalizePermissionMode(controller.runtimeSnapshot?.runtimeDefaults.permissionsMode ?? 'jev-decides');
+  }
+
 export function buildExperienceStep(controller: OnboardingWizardControllerLike): OnboardingWizardStepDefinition {
+    const defaultPermissionMode = defaultOnboardingPermissionMode(controller);
     return {
       id: 'experience',
       title: 'Shell experience',
@@ -578,15 +583,15 @@ export function buildExperienceStep(controller: OnboardingWizardControllerLike):
       description: 'Tune review noise, guidance, and permission posture for day-to-day use.',
       summaryTitle: 'Experience posture',
       summaryLines: [
-        `Human-in-the-Loop (HITL): ${controller.getStringFieldValue('experience.hitl', controller.runtimeSnapshot?.runtimeDefaults.behavior.hitlMode ?? 'balanced')}`,
-        `Guidance: ${controller.getStringFieldValue('experience.guidance', controller.runtimeSnapshot?.runtimeDefaults.behavior.guidanceMode ?? 'minimal')}`,
-        `Permissions: ${controller.getStringFieldValue('experience.permissions', controller.runtimeSnapshot?.runtimeDefaults.permissionsMode ?? 'prompt')}`,
+        `Supervision verbosity: ${controller.getStringFieldValue('experience.hitl', controller.runtimeSnapshot?.runtimeDefaults.behavior.hitlMode ?? 'balanced')}`,
+        `Guidance level: ${controller.getStringFieldValue('experience.guidance', controller.runtimeSnapshot?.runtimeDefaults.behavior.guidanceMode ?? 'minimal')}`,
+        `Approval mode: ${controller.getStringFieldValue('experience.permissions', defaultPermissionMode)}`,
       ],
       fields: [
         {
           kind: 'radio',
           id: 'experience.hitl',
-          label: 'How much GoodVibes tells you',
+          label: 'Supervision verbosity',
           hint: 'Choose how much operational activity should be surfaced.',
           options: HITL_MODE_OPTIONS,
           defaultValue: controller.runtimeSnapshot?.runtimeDefaults.behavior.hitlMode ?? 'balanced',
@@ -594,7 +599,7 @@ export function buildExperienceStep(controller: OnboardingWizardControllerLike):
         {
           kind: 'radio',
           id: 'experience.guidance',
-          label: 'How much guidance it gives',
+          label: 'Guidance level',
           hint: 'Choose how much explanation the shell should provide.',
           options: GUIDANCE_MODE_OPTIONS,
           defaultValue: controller.runtimeSnapshot?.runtimeDefaults.behavior.guidanceMode ?? 'minimal',
@@ -602,10 +607,10 @@ export function buildExperienceStep(controller: OnboardingWizardControllerLike):
         {
           kind: 'radio',
           id: 'experience.permissions',
-          label: 'Who decides when it should ask',
+          label: 'Approval mode',
           hint: 'Choose owner-reviewed safety, Jev-reviewed safety, or unrestricted YOLO execution.',
           options: PERMISSION_MODE_OPTIONS,
-          defaultValue: normalizePermissionMode(controller.runtimeSnapshot?.runtimeDefaults.permissionsMode),
+          defaultValue: defaultPermissionMode,
         },
       ],
     };
@@ -724,7 +729,7 @@ export function buildNetworkStep(controller: OnboardingWizardControllerLike): On
       const cpOff = controlPlaneRemote && String(controller.runtimeSnapshot?.config.controlPlane?.tls?.mode ?? 'off') === 'off';
       const hlOff = listenerEnabled && String(controller.runtimeSnapshot?.config.httpListener?.tls?.mode ?? 'off') === 'off';
       if (cpOff || hlOff) { const a = [cpOff ? 'control plane' : '', hlOff ? 'HTTP listener' : ''].filter(Boolean).join(' and '); fields.push({ kind: 'status', id: 'network.tls-warn', label: `TLS off: ${a} transmits plaintext`, defaultValue: 'Warning', hint: `The ${a} is network-reachable but TLS is off. Traffic travels in plaintext. Enable TLS or use a terminating reverse proxy.` }); }
-      if (listenerEnabled) { fields.push({ kind: 'status', id: 'network.cors-note', label: 'Browser CORS is off by default', defaultValue: 'Info', hint: 'The webhook/control-plane HTTP listener honors controlPlane.cors.enabled and controlPlane.cors.allowedOrigins. Set both from Settings > Control Plane (or /settings open controlPlane) to allow browser origins, then restart the daemon. CORS stays off until you enable it.' }); }
+      if (listenerEnabled) { fields.push({ kind: 'status', id: 'network.cors-note', label: 'Browser CORS is off by default', defaultValue: 'Info', hint: 'The webhook/control-plane HTTP listener honors controlPlane.cors.enabled and controlPlane.cors.allowedOrigins. Set both from Settings > Network & Devices > Network (or /settings open controlPlane) to allow browser origins, then restart the daemon. CORS stays off until you enable it.' }); }
     }
     return {
       id: 'network',

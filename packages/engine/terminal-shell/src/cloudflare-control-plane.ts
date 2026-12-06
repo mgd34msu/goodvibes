@@ -336,7 +336,7 @@ export function createCloudflareRouteClient(options: CloudflareRouteClientOption
     const headers = new Headers(init.headers);
     headers.set('Authorization', `Bearer ${endpoint.token}`);
     if (init.body !== undefined) headers.set('Content-Type', 'application/json');
-    const response = await (options.fetch ?? fetch)(`${endpoint.baseUrl}${path}`, { ...init, headers });
+    const response = await (options.fetch ?? fetch)(`${endpoint.baseUrl}${path}`, { ...init, headers, redirect: 'error' });
     return await readJsonResponse<T>(response);
   };
 

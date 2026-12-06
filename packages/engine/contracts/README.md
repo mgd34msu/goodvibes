@@ -2,7 +2,7 @@
 
 Public runtime-neutral GoodVibes contract module for operator and peer artifacts, generated ids, lookup helpers, and schema exports.
 
-Most applications should install `@goodvibes/engine` and import `@goodvibes/engine/platform/contracts`. These modules are subpath exports of the engine package.
+Most workspace applications depend on `"@goodvibes/engine": "workspace:*"` from a release-tag checkout (npm publishing is opt-in via `PUBLISH_NPM=true`) and import `@goodvibes/engine/platform/contracts`. These modules are subpath exports of the engine package.
 
 Consumer import:
 

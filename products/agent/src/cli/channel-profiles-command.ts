@@ -186,9 +186,38 @@ async function handleChannelProfilesDelete(runtime: CliCommandRuntime, args: rea
   };
 }
 
+const CHANNEL_PROFILES_VALUED_FLAGS: ReadonlySet<string> = new Set(['--channel-id', '--model', '--permission-mode', '--provider']);
+
+function extractChannelProfilesSubcommand(args: readonly string[]): {
+  readonly sub: string | undefined;
+  readonly rest: readonly string[];
+  readonly hasLiteralAfterMissingSub: boolean;
+} {
+  let ddIndex = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === '--') {
+      ddIndex = i;
+      break;
+    }
+    if (!token.startsWith('--')) {
+      return { sub: token, rest: [...args.slice(0, i), ...args.slice(i + 1)], hasLiteralAfterMissingSub: false };
+    }
+    if (token.includes('=')) continue;
+    if (CHANNEL_PROFILES_VALUED_FLAGS.has(token)) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('--')) i += 1;
+    }
+  }
+  return { sub: undefined, rest: args, hasLiteralAfterMissingSub: ddIndex >= 0 && ddIndex + 1 < args.length };
+}
+
 export async function handleChannelProfilesCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
-  const [sub = 'list', ...rest] = commandArgsWithLiteralMarker(runtime.cli);
-  switch (sub.toLowerCase()) {
+  const { sub, rest, hasLiteralAfterMissingSub } = extractChannelProfilesSubcommand(commandArgsWithLiteralMarker(runtime.cli));
+  if (hasLiteralAfterMissingSub || (sub === undefined && rest.length > 0)) {
+    return usageFailure(runtime, CHANNEL_PROFILES_USAGE);
+  }
+  switch ((sub ?? 'list').toLowerCase()) {
     case 'list':
       return handleChannelProfilesList(runtime);
     case 'get':

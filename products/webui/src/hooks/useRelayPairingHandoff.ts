@@ -32,6 +32,7 @@ import {
   stripRelayPairingFragment,
   type RelayPairingPayload,
 } from '../lib/relay-pairing';
+import { getClientLifetime, subscribeClientLifetime, type ClientLifetime } from '../lib/client-lifetime';
 
 export type RelayPairingHandoffStatus = 'idle' | 'pending' | 'stored' | 'error';
 
@@ -53,8 +54,22 @@ type RelayOutcome =
   | { readonly status: 'error'; readonly error: unknown };
 
 // `outcome` is the remembered result of the hand-off; a remount reports it instead of
-// reading as idle, and never decodes the code a second time.
-const capture: { done: boolean; outcome: RelayOutcome | null; code: string | null } = { done: false, outcome: null, code: null };
+// reading as idle, and never decodes the code a second time. Once settled, any later
+// client lifetime transition (unpairRelay, sign-out, account switch) clears the outcome
+// while keeping `done = true` so the scrubbed fragment is never re-run.
+const capture: {
+  done: boolean;
+  outcome: RelayOutcome | null;
+  code: string | null;
+  settledLifetime: ClientLifetime | null;
+} = { done: false, outcome: null, code: null, settledLifetime: null };
+
+subscribeClientLifetime(() => {
+  if (capture.settledLifetime === null || capture.settledLifetime === getClientLifetime()) return;
+  capture.outcome = null;
+  capture.code = null;
+  capture.settledLifetime = null;
+});
 
 function captureRelayPairingCode(): string | null {
   if (!capture.done) {
@@ -72,6 +87,7 @@ export function resetRelayPairingCaptureForTest(): void {
   capture.done = false;
   capture.outcome = null;
   capture.code = null;
+  capture.settledLifetime = null;
 }
 
 /** Decode the captured code into a pending offer, at most once per capture. Stores nothing. */
@@ -88,6 +104,7 @@ function offerRelayPairingCode(code: string): RelayOutcome {
     outcome = { status: 'error', error };
   }
   capture.outcome = outcome;
+  if (outcome.status !== 'pending') capture.settledLifetime = getClientLifetime();
   return outcome;
 }
 
@@ -102,23 +119,31 @@ export function useRelayPairingHandoff(): RelayPairingHandoff {
   const [view, setView] = useState(() => viewOf(capture.outcome));
 
   useEffect(() => {
-    if (code === null) return;
+    if (code === null || capture.code === null) return;
     setView(viewOf(offerRelayPairingCode(code)));
     // Mount-once: the code was captured synchronously above; a later hash change is not
     // a new hand-off.
   }, [code]);
+
+  useEffect(() => subscribeClientLifetime(() => {
+    if (capture.outcome === null && capture.code === null) {
+      setView(viewOf(null));
+    }
+  }), []);
 
   const confirm = useCallback(() => {
     const outcome = capture.outcome;
     if (outcome?.status !== 'pending') return;
     storeRelayPairing(outcome.pairing);
     capture.outcome = { status: 'stored', pairing: outcome.pairing };
+    capture.settledLifetime = getClientLifetime();
     setView(viewOf(capture.outcome));
   }, []);
 
   const dismiss = useCallback(() => {
     if (capture.outcome?.status !== 'pending') return;
     capture.outcome = { status: 'dismissed' };
+    capture.settledLifetime = getClientLifetime();
     setView(viewOf(capture.outcome));
   }, []);
 

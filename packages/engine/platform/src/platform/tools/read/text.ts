@@ -199,7 +199,7 @@ export function formatContent(
     const start = Math.max(0, range.start - 1);
     const end = Math.min(lines.length, range.end);
     slice = lines.slice(start, end);
-    startLine = range.start;
+    startLine = start + 1;
   } else {
     slice = lines;
     startLine = 1;

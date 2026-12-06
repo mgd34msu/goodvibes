@@ -33,6 +33,8 @@ import type { RegisterSharedSessionInput, SharedSessionRecord } from '../../cont
 import { readClientCompatibilityFloor } from '../../control-plane/client-compatibility.js';
 import type { DaemonReceipt } from '../../daemon/receipts.js';
 import { classifySpineFailure, type SpineResult, type SpineTransport } from './client.js';
+import { encodeSafePathSegment } from '../../utils/path-segment.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson, readBoundedResponseText } from '../../utils/bounded-response.js';
 import { programCallHeadersFor } from '../client/call-context.js';
 
 const DEFAULT_REGISTER_TIMEOUT_MS = 1_500;
@@ -84,7 +86,7 @@ function summarizeError(error: unknown): string {
 }
 
 async function readResponseBody(response: Response): Promise<unknown> {
-  const text = await response.text();
+  const text = await readBoundedResponseText(response, DEFAULT_MAX_RESPONSE_BYTES, 'Session spine');
   if (!text.trim()) return {};
   try {
     return JSON.parse(text) as unknown;
@@ -135,6 +137,7 @@ export async function postSessionSpineRegister(
   try {
     const response = await fetch(`${connection.baseUrl}/api/sessions/register`, {
       method: 'POST',
+      redirect: 'manual',
       headers: {
         authorization: `Bearer ${connection.token}`,
         'content-type': 'application/json',
@@ -169,11 +172,13 @@ export async function postSessionSpineClose(
 ): Promise<SessionSpineCloseResult> {
   if (connection.unavailable !== undefined) return unavailableFailure(connection.unavailable);
   if (!connection.token) return missingTokenFailure(connection);
+  const encodedSessionId = encodeSafePathSegment(sessionId, 'session id');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS);
   try {
-    const response = await fetch(`${connection.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/close`, {
+    const response = await fetch(`${connection.baseUrl}/api/sessions/${encodedSessionId}/close`, {
       method: 'POST',
+      redirect: 'manual',
       headers: { authorization: `Bearer ${connection.token}` },
       signal: controller.signal,
     });
@@ -328,13 +333,18 @@ async function readStatusBody(
     // With the program's registration: an owner alert kept as a receipt goes to the owner's own programs only, and the
     // operator token alone is a script (daemon-api control-routes.ts `ownerReader`).
     const response = await fetch(url, {
+      redirect: 'manual',
       headers: { ...(await programCallHeadersFor(connection.baseUrl, connection.token ?? undefined)), ...(connection.token ? { authorization: `Bearer ${connection.token}` } : {}) },
       signal: controller.signal,
     });
-    if (!response.ok) return null;
+    if (!response.ok) {
+      await cancelResponseBody(response);
+      return null;
+    }
     try {
-      return await response.json();
+      return await readBoundedResponseJson(response, DEFAULT_MAX_RESPONSE_BYTES, 'Session spine status');
     } catch {
+      await cancelResponseBody(response);
       return null;
     }
   } catch {

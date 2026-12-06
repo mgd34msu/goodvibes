@@ -115,7 +115,7 @@ export function createSettingsLayout<Modal extends SettingsLayoutModal>(policy: 
   return { renderSettingsModal };
 }
 
-/** The topic rail: the seven topics in the web UI's order and words. */
+/** The topic rail: the twelve topics in the web UI's order and words. */
 export function settingsTopicRailRows(options: {
   readonly topics: readonly { readonly label: string }[];
   readonly topicIndex: number;

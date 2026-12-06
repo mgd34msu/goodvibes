@@ -860,8 +860,10 @@ async function fetchOne(
         : err instanceof Error
           ? err.message
           : summarizeError(err);
-    logger.warn('fetch tool: request failed', { url: sanitizeUrlForLog(urlInput.url),
-      error: message.replaceAll(urlInput.url, sanitizeUrlForLog(urlInput.url)).replaceAll(effectiveUrl, sanitizeUrlForLog(effectiveUrl)) });
+    const sanitizedInputUrl = sanitizeUrlForLog(urlInput.url);
+    const sanitizedEffectiveUrl = sanitizeUrlForLog(effectiveUrl);
+    logger.warn('fetch tool: request failed', { url: sanitizedInputUrl,
+      error: message.replaceAll(urlInput.url, () => sanitizedInputUrl).replaceAll(effectiveUrl, () => sanitizedEffectiveUrl) });
     return { url: urlInput.url, error: message, duration_ms: durationMs,
       ...(cancelled ? { cancelled: true } : {}),
       ...(isTimeout ? { timed_out: true } : {}),

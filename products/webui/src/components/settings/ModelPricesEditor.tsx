@@ -45,7 +45,7 @@ export function ModelPricesEditor({ value, onCommit, initialModelKey, readLatest
   const table = readModelPriceTable(value);
   const rows = modelPriceRows(table);
   const [draft, setDraft] = useState<ModelPriceDraft>(() =>
-    initialModelKey && !(initialModelKey in table)
+    initialModelKey && !Object.hasOwn(table, initialModelKey)
       ? { ...EMPTY_MODEL_PRICE_DRAFT, modelKey: initialModelKey }
       : EMPTY_MODEL_PRICE_DRAFT,
   );

@@ -28,6 +28,8 @@ import { withRetry, type RetryConfig } from '../utils/retry.js';
 import { trackDeliveredOutput } from './stream-delivery.js';
 import { logger } from '../utils/logger.js';
 import { fetchWithTimeout, instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson, readBoundedResponseText } from '../utils/bounded-response.js';
+import { encodeSafeMultiSegmentPath, encodeSafePathSegment } from '../utils/path-segment.js';
 import { instrumentedLlmCall } from '../runtime/llm-observability.js';
 import {
   toGeminiFunctionDeclarations,
@@ -66,6 +68,7 @@ interface GeminiResponseBody {
   usageMetadata?: {
     promptTokenCount?: number | undefined;
     candidatesTokenCount?: number | undefined;
+    thoughtsTokenCount?: number | undefined;
     cachedContentTokenCount?: number | undefined;
   };
 }
@@ -250,9 +253,11 @@ export class GeminiProvider implements LLMProvider {
 
   private async deleteCachedContent(name: string): Promise<void> {
     try {
-      const res = await fetchWithTimeout(`${GEMINI_API_BASE}/${name}`, {
+      const safeName = encodeSafeMultiSegmentPath(name, 'Gemini cached content name');
+      const res = await fetchWithTimeout(`${GEMINI_API_BASE}/${safeName}`, {
         method: 'DELETE',
         headers: { 'x-goog-api-key': this.apiKey },
+        redirect: 'manual',
       });
       await res.body?.cancel().catch(() => {});
       if (!res.ok && res.status !== 404) logger.warn('[Gemini] Cache deletion failed', { name, status: res.status });
@@ -300,16 +305,23 @@ export class GeminiProvider implements LLMProvider {
           'x-goog-api-key': this.apiKey,
         },
         body: JSON.stringify(cacheBody),
+        redirect: 'manual',
       });
 
       if (res.ok) {
-        const data = await res.json() as { name: string; expireTime: string };
+        const data = await readBoundedResponseJson<{ name: string; expireTime: string }>(res, DEFAULT_MAX_RESPONSE_BYTES, 'Gemini cachedContents');
         this.rememberCachedContent(key, data.name, new Date(data.expireTime).getTime());
 
         logger.info(`[Gemini] Created cache: ${data.name} (expires ${data.expireTime})`);
         return data.name;
       }
-      rejection = { status: res.status, text: await res.text().catch(() => '') };
+      rejection = {
+        status: res.status,
+        text: await readBoundedResponseText(res, 64 * 1024, 'Gemini cachedContents').catch(async () => {
+          await cancelResponseBody(res);
+          return '';
+        }),
+      };
     } catch (err) {
       if (err instanceof ProviderAttemptDeniedError) throw err;
       logger.warn('[Gemini] Cache creation error', { error: summarizeError(err) });
@@ -332,6 +344,7 @@ export class GeminiProvider implements LLMProvider {
 
   async chat(params: ChatRequest): Promise<ChatResponse> {
     const { messages, tools, model, maxTokens, signal, systemPrompt, dynamicSystemPrompt, onRetry } = params;
+    const safeModel = encodeSafePathSegment(model, 'Gemini model');
     const { onDelta, canRetry } = trackDeliveredOutput(params.onDelta);
 
     return (await instrumentedLlmCall(() => withRetry(async () => {
@@ -392,7 +405,7 @@ export class GeminiProvider implements LLMProvider {
       }
 
       // Always use streaming endpoint; parse NDJSON chunks
-      const url = `${GEMINI_API_BASE}/models/${model}:streamGenerateContent?alt=sse`;
+      const url = `${GEMINI_API_BASE}/models/${safeModel}:streamGenerateContent?alt=sse`;
 
       if (params.beforeAttempt) await revalidateProviderAttempt(params.beforeAttempt);
       let res: Response;
@@ -404,6 +417,7 @@ export class GeminiProvider implements LLMProvider {
             'x-goog-api-key': this.apiKey,
           },
           body: JSON.stringify(body),
+          redirect: 'manual',
           ...(signal !== undefined ? { signal } : {}),
         } as RequestInit);
       } catch (err: unknown) {
@@ -415,7 +429,10 @@ export class GeminiProvider implements LLMProvider {
       }
 
       if (!res.ok) {
-        const text = await res.text().catch(() => 'unknown error');
+        const text = await readBoundedResponseText(res, 64 * 1024, 'Gemini chat').catch(async () => {
+          await cancelResponseBody(res);
+          return 'unknown error';
+        });
         const effortHint = reasoningRejectionHint(res.status, text, thinking.level);
         const retryAfterMs = parseRateLimitHeaders(res.headers)?.retryAfterMs;
         throw new ProviderError(`Gemini API error ${res.status}: ${text}${effortHint}`, {
@@ -437,8 +454,10 @@ export class GeminiProvider implements LLMProvider {
       // Accumulate state from streaming chunks
       const allParts: GeminiPart[] = [];
       // promptTokenCount includes the cached tokens; inputTokens below is the fresh input only.
+      // Gemini 2.5/3 bills thoughtsTokenCount separately from candidatesTokenCount, so track both cumulatively.
       let promptTokens = 0;
-      let outputTokens = 0;
+      let candidatesTokens = 0;
+      let thoughtsTokens = 0;
       let cacheReadTokens = 0;
       let lastFinishReason = '';
       // Written by processSseLine and read after the stream ends.
@@ -506,15 +525,20 @@ export class GeminiProvider implements LLMProvider {
 
         if (chunk.usageMetadata) {
           promptTokens = chunk.usageMetadata.promptTokenCount ?? promptTokens;
-          outputTokens = chunk.usageMetadata.candidatesTokenCount ?? outputTokens;
+          candidatesTokens = chunk.usageMetadata.candidatesTokenCount ?? candidatesTokens;
+          thoughtsTokens = chunk.usageMetadata.thoughtsTokenCount ?? thoughtsTokens;
           cacheReadTokens = chunk.usageMetadata.cachedContentTokenCount ?? cacheReadTokens;
         }
       };
 
+      let completed = false;
       try {
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            completed = true;
+            break;
+          }
 
           for (const line of sseBuffer.feed(value)) processSseLine(line);
         }
@@ -525,6 +549,7 @@ export class GeminiProvider implements LLMProvider {
         // for compliant servers.
         for (const line of sseBuffer.flush()) processSseLine(line);
       } finally {
+        if (!completed) await reader.cancel().catch(() => undefined);
         reader.releaseLock();
       }
 
@@ -572,6 +597,7 @@ export class GeminiProvider implements LLMProvider {
         : mapGeminiStopReason(lastFinishReason);
 
       const inputTokens = Math.max(0, promptTokens - cacheReadTokens);
+      const outputTokens = candidatesTokens + thoughtsTokens;
       this.cacheHitTracker.recordTurn({
         inputTokens,
         cacheReadTokens,
@@ -601,19 +627,23 @@ export class GeminiProvider implements LLMProvider {
       content: { parts: [{ text: request.text }] },
     };
     if (request.dimensions) {
-      body['embedContentConfig'] = { outputDimensionality: request.dimensions };
+      body['outputDimensionality'] = request.dimensions;
     }
 
+    const safeModel = encodeSafePathSegment(model, 'Gemini embedding model');
+    const timeout = AbortSignal.timeout(60_000);
+    const signal = request.signal !== undefined ? AbortSignal.any([request.signal, timeout]) : timeout;
     let res: Response;
     try {
-      res = await instrumentedFetch(`${GEMINI_API_BASE}/models/${model}:embedContent`, {
+      res = await instrumentedFetch(`${GEMINI_API_BASE}/models/${safeModel}:embedContent`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-goog-api-key': this.apiKey,
         },
         body: JSON.stringify(body),
-        ...(request.signal !== undefined ? { signal: request.signal } : {}),
+        redirect: 'manual',
+        signal,
       } as RequestInit);
     } catch (error: unknown) {
       throw toProviderError(error, {
@@ -624,7 +654,10 @@ export class GeminiProvider implements LLMProvider {
     }
 
     if (!res.ok) {
-      const text = await res.text().catch(() => 'unknown error');
+      const text = await readBoundedResponseText(res, 64 * 1024, 'Gemini embeddings').catch(async () => {
+        await cancelResponseBody(res);
+        return 'unknown error';
+      });
       throw new ProviderError(`Gemini embeddings API error ${res.status}: ${text}`, {
         statusCode: res.status,
         provider: this.name,
@@ -633,7 +666,7 @@ export class GeminiProvider implements LLMProvider {
       });
     }
 
-    const data = await res.json() as { embedding?: { values?: number[] } };
+    const data = await readBoundedResponseJson<{ embedding?: { values?: number[] } }>(res, 16 * 1024 * 1024, 'Gemini embeddings');
     const values = data.embedding?.values ?? [];
     return {
       vector: Float32Array.from(values),

@@ -167,7 +167,6 @@ function ReceiptRow({ receipt }: { receipt: CheckinReceipt }) {
   const details = [
     receipt.decisionReason ? `Reason: ${receipt.decisionReason}` : '',
     receipt.deliveredMessage ? `Message: ${receipt.deliveredMessage}` : '',
-    receipt.outcome === 'partial' && receipt.error ? receipt.error : '',
   ].filter(Boolean);
   return (
     <li className="gv-row checkin-receipt">

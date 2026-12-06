@@ -10,6 +10,7 @@
 import { Fragment, type ReactNode } from 'react';
 import { Bell, X } from 'lucide-react';
 import { useDaemonReceipts } from '../../hooks/useDaemonReceipts';
+import { safeHttpUrl } from '../../lib/safe-url';
 import { IconButton } from '../ui/IconButton';
 import '../../styles/components/status.css';
 
@@ -18,16 +19,24 @@ import '../../styles/components/status.css';
 // linkified; everything else renders verbatim.
 const URL_SPLIT = /(https?:\/\/[^\s]+)/g;
 const URL_HEAD = /^https?:\/\//;
+const TRAILING_PUNCT = /[.,;:!?)]+$/;
 
 function renderReceiptText(text: string): ReactNode {
   // split with a capturing group keeps the URL runs as their own array entries.
-  return text.split(URL_SPLIT).map((part, index) =>
-    URL_HEAD.test(part) ? (
-      <a key={index} href={part} target="_blank" rel="noreferrer noopener">{part}</a>
-    ) : (
-      <Fragment key={index}>{part}</Fragment>
-    ),
-  );
+  return text.split(URL_SPLIT).map((part, index) => {
+    if (!URL_HEAD.test(part)) return <Fragment key={index}>{part}</Fragment>;
+    const trailingMatch = TRAILING_PUNCT.exec(part);
+    const trailing = trailingMatch ? trailingMatch[0] : '';
+    const candidate = trailing ? part.slice(0, -trailing.length) : part;
+    const href = safeHttpUrl(candidate);
+    if (!href) return <Fragment key={index}>{part}</Fragment>;
+    return (
+      <Fragment key={index}>
+        <a href={href} target="_blank" rel="noreferrer noopener">{candidate}</a>
+        {trailing}
+      </Fragment>
+    );
+  });
 }
 
 export interface DaemonReceiptsProps {

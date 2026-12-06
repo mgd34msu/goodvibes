@@ -62,6 +62,7 @@ export function createDaemonNativeWorkExecutionActivation(options: NativeWorkExe
         ...options.acpHost.fleetOwnership()] });
     let detachFleet = options.processRegistry?.attachNativeFleetSource?.({
       id: options.projectId,
+      projectRoot: options.projectRoot,
       agentManager: graph.agentManager,
       messageBus: graph.agentMessageBus,
     });
@@ -130,6 +131,7 @@ export function createDaemonNativeWorkExecutionActivation(options: NativeWorkExe
       const detachNative = options.contractOperator?.attachNative(owner.runner);
       detachFleet = options.processRegistry?.attachNativeFleetSource?.({
         id: options.projectId,
+        projectRoot: options.projectRoot,
         agentManager: graph.agentManager,
         messageBus: graph.agentMessageBus,
         contractRunner: owner.runner,

@@ -106,7 +106,7 @@ export function describePermissionModeInForce(
   const autoApprove = fromSettings && configManager.get('behavior.autoApprove' as ConfigKey) === true;
   const chosen = normalizePermissionMode(fromSettings ? configManager.get('permissions.mode' as ConfigKey) : input.chosen);
   if (autoApprove && chosen !== 'yolo') {
-    return { chosen, mode: 'yolo', reason: '"Approve every tool request without asking" is on in your settings, which means YOLO; choosing your setting for when GoodVibes asks in /settings clears it' };
+    return { chosen, mode: 'yolo', reason: '"Auto-approve tools" is on in your settings, which means YOLO; choosing Approval mode in /settings clears it' };
   }
   const why = chosen === 'jev-decides'
     ? readinessReason(configManager, { ...(input.explicitlyChosen === true ? { chosen: true } : {}), ...(input.env ? { env: input.env } : {}) })

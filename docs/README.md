@@ -27,7 +27,7 @@ leads to everything deeper.
 - [Session durability](../products/tui/docs/session-durability.md): the saved session and the crash snapshot offered at the next start.
 - [Saving and uploading a session](../products/tui/docs/share-command.md): saving this conversation as a file and uploading it for a link, formats and redaction.
 - [Voice and live TTS](../products/tui/docs/voice-and-live-tts.md): spoken answers and the speech providers.
-- [Sandbox](../products/tui/docs/sandbox.md): how shell commands are contained on Linux.
+- [Sandbox](../products/tui/docs/sandbox.md): how shell commands and stdio MCP servers are contained (bubblewrap on Linux, Seatbelt on macOS), plus egress domain proxy and secret injection.
 - [Accessibility](../products/tui/docs/accessibility.md): using the terminal app with a screen reader.
 
 ## Use the Agent (`goodvibes-agent`)
@@ -38,7 +38,7 @@ leads to everything deeper.
 - [Personal operations and task routing](../products/agent/docs/personal-operations-and-routing.md): how a personal request (mail, calendar, reminders, notes) is routed to the right job.
 - [Providers and routing](../products/agent/docs/providers-and-routing.md): which model answers and how to change it.
 - [Model catalog search](../products/agent/docs/model-catalog-search.md): how the Agent finds and compares models.
-- [Knowledge, artifacts and multimodal](../products/agent/docs/knowledge-artifacts-and-multimodal.md): Agent Knowledge, the Agent's own store, and files and images.
+- [Knowledge, artifacts and multimodal](../products/agent/docs/knowledge-artifacts-and-multimodal.md): Agent Knowledge (backed by the daemon's single shared `knowledge-wiki.sqlite` store via `/api/goodvibes-agent/knowledge/*`), and files and images.
 - [Voice and live TTS](../products/agent/docs/voice-and-live-tts.md): spoken turns in the Agent.
 - [Connected host](../products/agent/docs/connected-host.md): the daemon the Agent works through and what it provides.
 - [Pairing the Agent with a daemon](../products/agent/docs/setup-explicit-pairing.md): when pairing is needed and how to do it.
@@ -142,6 +142,8 @@ leads to everything deeper.
 
 ## Releases
 
+- [3.10.0](releases/3.10.0.md), [3.8.0](releases/3.8.0.md), [3.7.0](releases/3.7.0.md): recent major releases (3.9.0–3.9.3 details are in the [suite changelog](../packages/engine/CHANGELOG.md)).
+- [3.6.18](releases/3.6.18.md) back to [3.6.0](releases/3.6.0.md): the 3.6 release series.
 - [3.5.0](releases/3.5.0.md), [3.4.8](releases/3.4.8.md), [3.4.6](releases/3.4.6.md), [3.4.5](releases/3.4.5.md), [3.4.4](releases/3.4.4.md), [3.4.3](releases/3.4.3.md), [3.4.2](releases/3.4.2.md), [3.4.1](releases/3.4.1.md), [3.4.0](releases/3.4.0.md): what changed in each 3.4 and 3.5 release.
 - [3.3.4](releases/3.3.4.md), [3.3.3](releases/3.3.3.md), [3.3.2](releases/3.3.2.md), [3.3.1](releases/3.3.1.md), [3.3.0](releases/3.3.0.md), [3.2.0](releases/3.2.0.md): what changed in each 3.2 and 3.3 release.
 - [3.1.6](releases/3.1.6.md), [3.1.5](releases/3.1.5.md), [3.1.4](releases/3.1.4.md), [3.1.3](releases/3.1.3.md), [3.1.2](releases/3.1.2.md), [3.1.1](releases/3.1.1.md), [3.1.0](releases/3.1.0.md), [3.0.0](releases/3.0.0.md): what changed in each 3.0 and 3.1 release.

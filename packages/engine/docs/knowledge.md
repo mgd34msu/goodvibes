@@ -1012,7 +1012,8 @@ depending on one exact URL spelling.
 The GraphQL service exposes query access over the knowledge store:
 
 - `knowledge.graphql.schema`
-- `knowledge.graphql.execute`
+- `knowledge.graphql.query`
+- `knowledge.graphql.mutate`
 
 The schema is backed by the same sources, nodes, edges, issues, extractions,
 usage records, candidates, reports, jobs, runs, and schedules.

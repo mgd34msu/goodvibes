@@ -11,6 +11,7 @@ import {
 } from '../tools/exec/credential-env.js';
 import { resolveRuntimeSandboxPlan, type ExecSandboxPlan, type ExecSandboxRuntime } from '../tools/exec/sandbox.js';
 import { SANDBOX_RUNTIME_BIN, withSandboxRuntimes } from '../tools/exec/sandbox-runtimes.js';
+import { withModelCommandMark } from '../tools/exec/model-command-mark.js';
 import { OwnedScope, mergeCloseReports, NOTHING_RUNNING, type CloseReport } from '../utils/owned-work.js';
 
 // ---------------------------------------------------------------------------
@@ -208,12 +209,13 @@ export class AutomationCommands {
       // stop() ran while the scrub was being read: nothing may start that stop() cannot kill.
       if (run.stopped || this.#closed) return { started: false, reason: 'stopped', message: 'Automation was stopped before the command started.' };
       const rawRunEnv: Record<string, string> = { ...env, ...request.env };
-      const runEnv: Record<string, string> = request.sandboxed
+      const strippedEnv: Record<string, string> = request.sandboxed
         ? Object.fromEntries(
             Object.entries(stripDynamicLinkerEnv(rawRunEnv)).filter((pair): pair is [string, string] => pair[1] !== undefined),
           )
         : rawRunEnv;
-      if (request.sandboxed && request.env?.PATH === undefined) runEnv.PATH = `${SANDBOX_RUNTIME_BIN}:${runEnv.PATH ?? '/usr/bin:/bin'}`;
+      if (request.sandboxed && request.env?.PATH === undefined) strippedEnv.PATH = `${SANDBOX_RUNTIME_BIN}:${strippedEnv.PATH ?? '/usr/bin:/bin'}`;
+      const runEnv: Record<string, string> = withModelCommandMark(strippedEnv);
       const effectiveCwd = this.#cwd ?? process.cwd();
       const proc = request.spawn
         ? request.spawn([...request.argv], {

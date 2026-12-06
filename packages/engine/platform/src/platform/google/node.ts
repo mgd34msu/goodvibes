@@ -21,11 +21,14 @@
  * it. A consumer asks for these by name, from here.
  */
 
-import { createWriteStream, existsSync, readFileSync } from 'node:fs';
+import { createWriteStream, existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { once } from 'node:events';
+import { isLoopbackHost } from '@goodvibes/engine/transport-http/paths';
+import { classifyResolvedAddress } from '../runtime/network/destination.js';
 import type { GoogleFilePort } from './credential-adoption.js';
 import type { GoogleCommandPort } from './types.js';
 import { GCLOUD_DEFAULT_TIMEOUT_MS } from './gcloud.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
 import { runProcess } from '../utils/process-runner.js';
 import {
   classifyLoopbackRedirect,
@@ -50,6 +53,26 @@ export const nodeGoogleFilePort: GoogleFilePort = {
   },
 };
 
+const DOWNLOAD_TIMEOUT_MS = 300_000;
+const DOWNLOAD_MAX_REDIRECTS = 5;
+export const DOWNLOAD_MAX_BYTES = 1024 * 1024 * 1024;
+const DOWNLOAD_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function assertSafeDownloadUrl(targetUrl: string, baseUrl?: string): string {
+  const parsed = baseUrl ? new URL(targetUrl, baseUrl) : new URL(targetUrl);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`download URL must use https (got ${parsed.protocol})`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('download URL must not include credentials');
+  }
+  const bare = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (!bare || isLoopbackHost(bare) || classifyResolvedAddress(bare) !== null) {
+    throw new Error(`download URL targets a non-public host (${bare || 'empty'})`);
+  }
+  return parsed.toString();
+}
+
 /**
  * The real command port. gcloud and its installer are shell launchers that
  * start Python as a child, so the shared runner owns the command: it starts in
@@ -57,15 +80,28 @@ export const nodeGoogleFilePort: GoogleFilePort = {
  * call returns at the timeout with the output read so far instead of waiting
  * for a grandchild that still holds the pipes.
  */
-export function createProcessCommandPort(signal?: AbortSignal): GoogleCommandPort {
+export interface ProcessCommandPortOptions {
+  readonly maxDownloadBytes?: number;
+}
+
+export function createProcessCommandPort(
+  signal?: AbortSignal,
+  portOptions?: ProcessCommandPortOptions,
+): GoogleCommandPort {
+  const maxDownloadBytes = portOptions?.maxDownloadBytes ?? DOWNLOAD_MAX_BYTES;
   // `signal`: a run the person stopped (google.stop) ends the command under way and starts no other.
   return {
     async run(command, args, options) {
       try {
+        const isTar = command.split(/[\\/]/).pop() === 'tar';
+        const env: Record<string, string | undefined> | undefined = options?.env || isTar
+          ? { ...(isTar ? { TAR_OPTIONS: undefined } : {}), ...(options?.env ?? {}) }
+          : undefined;
         const result = await runProcess({
           args: [command, ...args],
           timeoutMs: options?.timeoutMs ?? GCLOUD_DEFAULT_TIMEOUT_MS,
-          ...(options?.env ? { env: { ...options.env } } : {}),
+          scrubCredentials: true,
+          ...(env ? { env } : {}),
           ...(signal ? { signal } : {}),
         });
         return {
@@ -89,25 +125,101 @@ export function createProcessCommandPort(signal?: AbortSignal): GoogleCommandPor
     // progress back when its output is a pipe). An HTTP error is a failure, never saved as the file.
     async download(url, path, onProgress) {
       try {
-        const response = await fetch(url, { redirect: 'follow', ...(signal ? { signal } : {}) });
-        if (!response.ok || !response.body) return { ok: false, problem: `Downloading ${url} failed: HTTP ${response.status}.` };
+        const timeout = AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
+        const downloadSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        let currentUrl = assertSafeDownloadUrl(url);
+        let response: Response;
+        for (let hop = 0; ; hop += 1) {
+          response = await fetch(currentUrl, { redirect: 'manual', signal: downloadSignal });
+          if (DOWNLOAD_REDIRECT_STATUSES.has(response.status)) {
+            const location = response.headers.get('location');
+            await cancelResponseBody(response);
+            if (!location) {
+              return { ok: false, problem: `Downloading ${url} failed: HTTP ${response.status} redirect missing Location header.` };
+            }
+            if (hop >= DOWNLOAD_MAX_REDIRECTS) {
+              return { ok: false, problem: `Downloading ${url} failed: too many redirects (limit ${DOWNLOAD_MAX_REDIRECTS}).` };
+            }
+            currentUrl = assertSafeDownloadUrl(location, currentUrl);
+            continue;
+          }
+          break;
+        }
+        if (!response.ok || !response.body) {
+          await cancelResponseBody(response);
+          return { ok: false, problem: `Downloading ${url} failed: HTTP ${response.status}.` };
+        }
         const length = Number(response.headers.get('content-length'));
         const total = Number.isFinite(length) && length > 0 ? length : undefined;
+        const hasTransferEncoding = Boolean(response.headers.get('transfer-encoding')?.trim());
+        if (!hasTransferEncoding && total !== undefined && total > maxDownloadBytes) {
+          await cancelResponseBody(response);
+          return {
+            ok: false,
+            problem: `Downloading ${url} failed: Content-Length (${total} bytes) exceeds maximum allowed size (${maxDownloadBytes} bytes).`,
+          };
+        }
         const out = createWriteStream(path);
+        let writeError: Error | undefined;
+        let rejectWrite!: (err: Error) => void;
+        const writeFailed = new Promise<never>((_resolve, reject) => {
+          rejectWrite = reject;
+        });
+        writeFailed.catch(() => undefined);
+        const onOutError = (err: Error): void => {
+          if (!writeError) {
+            writeError = err;
+            rejectWrite(err);
+          }
+        };
+        out.on('error', onOutError);
+        const closed = out.closed
+          ? Promise.resolve()
+          : new Promise<void>((resolve) => {
+              out.once('close', () => resolve());
+            });
         let received = 0;
+        let completed = false;
         const reader = response.body.getReader();
         try {
           for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
+            if (writeError) throw writeError;
+            const { done, value } = await Promise.race([reader.read(), writeFailed]);
+            if (done) {
+              completed = true;
+              break;
+            }
+            if (writeError) throw writeError;
             received += value.byteLength;
-            if (!out.write(value)) await once(out, 'drain');
+            if (received > maxDownloadBytes) {
+              throw new Error(`download exceeded maximum allowed size (${maxDownloadBytes} bytes)`);
+            }
+            if (!out.write(value)) {
+              const drained = once(out, 'drain');
+              drained.catch(() => undefined);
+              await Promise.race([drained, writeFailed]);
+            }
             onProgress(received, total);
           }
+          await new Promise<void>((resolve, reject) => {
+            if (writeError) { reject(writeError); return; }
+            out.once('finish', () => resolve());
+            writeFailed.then(undefined, reject);
+            out.end();
+          });
         } finally {
+          if (!completed) await reader.cancel().catch(() => undefined);
           reader.releaseLock();
-          out.end();
-          await once(out, 'close');
+          if (!completed || writeError) {
+            out.destroy();
+          } else if (!out.writableEnded) {
+            out.end();
+          }
+          await closed;
+          out.off('error', onOutError);
+          if (!completed || writeError) {
+            try { unlinkSync(path); } catch { /* partial file may not exist */ }
+          }
         }
         return { ok: true };
       } catch (error) {
@@ -229,23 +341,44 @@ export interface FetchCalDavHttpPortOptions {
 
 async function readCappedText(response: Response, maxBytes: number): Promise<string> {
   const reader = response.body?.getReader();
-  if (!reader) return '';
-  const decoder = new TextDecoder();
-  let received = 0;
-  let text = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    received += value.byteLength;
-    if (received > maxBytes) {
-      await reader.cancel().catch(() => undefined);
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
       const error = new Error(`the response is larger than ${maxBytes} bytes`);
       error.name = CALDAV_BODY_TOO_LARGE_ERROR;
       throw error;
     }
-    text += decoder.decode(value, { stream: true });
+    return new TextDecoder().decode(bytes);
   }
-  return text + decoder.decode();
+  const decoder = new TextDecoder();
+  let received = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      received += value.byteLength;
+      if (received > maxBytes) {
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        const error = new Error(`the response is larger than ${maxBytes} bytes`);
+        error.name = CALDAV_BODY_TOO_LARGE_ERROR;
+        throw error;
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    return text + decoder.decode();
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
 }
 
 /** Most same-origin redirects the port follows for one request. */

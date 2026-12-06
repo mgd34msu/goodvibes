@@ -684,8 +684,8 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
           "label": "Package a diagnostic bug bundle",
           "word": "bundle",
           "line": "/bug bundle [<bug description...>]",
-          "sentence": "Create a secret-scrubbed diagnostic bug bundle {lasts}.",
-          "done": "Created a secret-scrubbed diagnostic bug bundle {lasts}.",
+          "sentence": "Create a secret-scrubbed diagnostic bug bundle.",
+          "done": "Created a secret-scrubbed diagnostic bug bundle.",
           "touches": "this-machine",
           "lasts": "kept",
           "risk": "none",
@@ -1445,7 +1445,8 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
                 {
                   "value": "global",
                   "label": "All your projects",
-                  "help": "Kept in ~/.config/mcp/mcp.json."
+                  "help": "Kept in ~/.config/mcp/mcp.json.",
+                  "risk": "loosens-a-protection"
                 }
               ],
               "required": {
@@ -8022,7 +8023,7 @@ export const COMMAND_ACTIONS: CommandActionsSnapshot = {
       }
     },
     "models.backups": {
-      "terminalOnly": "Backup models are kept in this terminal app's settings."
+      "terminalOnly": "Fallback models are kept in the daemon's settings."
     },
     "models.pinned": {
       "method": "capabilities.run",

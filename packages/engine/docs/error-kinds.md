@@ -107,9 +107,9 @@ Every error thrown by the platform's public surface is an instance of `GoodVibes
 
 **When it fires:** The remote service returned HTTP 5xx, or a daemon error body surfaced category `service`.
 
-**Remediation:** Log `err.requestId` for debugging. Retry with backoff for 500/502/503/504, these are typically transient. Do not retry on 501.
+**Remediation:** Log `err.requestId` for debugging. Retry with backoff for 500/502/503/504/529, these are typically transient. Do not retry on 501.
 
-**Retryable:** Sometimes. Check `err.recoverable`. Unless the error states it, the platform sets it from the same decision its own retries use (status, Retry-After, connection code, category). HTTP 500/502/503/504 are retryable by default.
+**Retryable:** Sometimes. Check `err.recoverable`. Unless the error states it, the platform sets it from the same decision its own retries use (status, Retry-After, connection code, category). HTTP 500/502/503/504/529 are retryable by default.
 
 ---
 

@@ -248,7 +248,7 @@ export function readSelectionField<T extends string>(
   return { kind: 'only', values: [first, ...rest] };
 }
 
-export { hasAnyScope, missingScopes, scopeMatches } from './scope-helpers.js';
+export { hasAnyScope, intersectScopes, missingScopes, scopeMatches } from './scope-helpers.js';
 
 /** The set of lifecycle action strings accepted by channel lifecycle endpoints. */
 export type ChannelLifecycleAction =

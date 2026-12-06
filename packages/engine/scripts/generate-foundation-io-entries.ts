@@ -20,8 +20,8 @@
  * disagree about what an entry should look like.
  *
  * Usage:
- *   bun run scripts/generate-foundation-io-entries.ts          # rewrite in place
- *   bun run scripts/generate-foundation-io-entries.ts --check  # exit 1 on drift
+ *   bun packages/engine/scripts/generate-foundation-io-entries.ts          # rewrite in place
+ *   bun packages/engine/scripts/generate-foundation-io-entries.ts --check  # exit 1 on drift
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -53,6 +53,7 @@ function replaceNamedType(fileText: string, name: string, rendered: string): str
   const start = fileText.indexOf(head);
   if (start === -1) throw new Error(`${name} not found in foundation-client-types.ts`);
   const end = fileText.indexOf(';\n', start);
+  if (end === -1) throw new Error(`${name} declaration is unterminated in foundation-client-types.ts`);
   return `${fileText.slice(0, start)}${head}${rendered}${fileText.slice(end)}`;
 }
 
@@ -62,10 +63,13 @@ function replaceRuntimeEventEntries(fileText: string): string {
   const start = fileText.indexOf(header);
   if (start === -1) throw new Error('OperatorEventPayloadMap not found in foundation-client-types.ts');
   const end = fileText.indexOf('\n}', start);
+  if (end === -1) throw new Error('OperatorEventPayloadMap block is unterminated in foundation-client-types.ts');
   const lines = fileText.slice(start + header.length + 1, end + 1).split('\n').filter(Boolean);
   const runtimeLine = lines.find((line) => line.startsWith('  "runtime.'));
   if (!runtimeLine) throw new Error('OperatorEventPayloadMap has no runtime entry to read the payload type from');
-  const payload = runtimeLine.slice(runtimeLine.indexOf(':') + 2);
+  const colon = runtimeLine.indexOf(':');
+  if (colon === -1) throw new Error('OperatorEventPayloadMap runtime entry is malformed in foundation-client-types.ts');
+  const payload = runtimeLine.slice(colon + 2);
   const kept = lines.filter((line) => !line.startsWith('  "runtime.'));
   const runtime = [...RUNTIME_EVENT_DOMAINS].sort().map((domain) => `  "runtime.${domain}": ${payload}`);
   const body = [...kept, ...runtime].sort((a, b) => a.localeCompare(b));
@@ -106,7 +110,7 @@ export function generateFoundationIoEntries(options: { readonly check: boolean }
     console.error(
       '[generate-foundation-io-entries] FAIL: OperatorMethodInputMap/OperatorMethodOutputMap, the named ' +
         'CompanionChatMessage type or the runtime event entries in contracts/src/generated/foundation-client-types.ts ' +
-        'do not match the schemas and domain list they are rendered from, run `bun run scripts/generate-foundation-io-entries.ts`.',
+        'do not match the schemas and domain list they are rendered from, run `bun packages/engine/scripts/generate-foundation-io-entries.ts`.',
     );
     return true;
   }

@@ -316,6 +316,7 @@ export interface CallContext {
    * dispatch runs the call inside that conversation, marked exposed (`withCarriedExposure`).
    */
   readonly readOutside?: string | undefined;
+  readonly clientOrigin?: { readonly program?: string | undefined; readonly pid?: number | undefined; readonly host?: string | undefined; readonly startedAt?: number | undefined } | undefined;
 }
 
 export interface GatewayMethodInvocationContext {

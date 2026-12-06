@@ -9,6 +9,8 @@
  * shows where the runs stand). Nothing is read on a clock.
  */
 import { useEffect, useRef } from 'react';
+import { getActiveRoute, subscribeActiveRoute } from '../../lib/active-route';
+import { getClientLifetime, isRouteAndLifetimeCurrent, subscribeClientLifetime } from '../../lib/client-lifetime';
 import { client as platformClient } from '../../lib/goodvibes';
 import { useToast } from '../../lib/toast';
 import { subscribeEvents } from '../../lib/event-stream';
@@ -32,10 +34,17 @@ function alertText(answer: unknown): string | null {
   return alert?.passed === true && typeof alert.text === 'string' && alert.text.trim() !== '' ? alert.text : null;
 }
 
-export function SpendingAlertNotice(): null {
+export function SpendingAlertNotice({ enabled = true }: { readonly enabled?: boolean } = {}): null {
   const { toast } = useToast();
   const shown = useRef(new Set<string>());
   useEffect(() => {
+    const clearShown = () => { shown.current.clear(); };
+    const unsubLifetime = subscribeClientLifetime(clearShown);
+    const unsubRoute = subscribeActiveRoute(clearShown);
+    return () => { unsubLifetime(); unsubRoute(); };
+  }, []);
+  useEffect(() => {
+    if (!enabled) return;
     let stopped = false;
     const unsubscribe = subscribeEvents({
       domains: ['workspace'],
@@ -44,14 +53,17 @@ export function SpendingAlertNotice(): null {
         const crossing = crossingOf(payload);
         if (crossing === null || shown.current.has(crossing)) return;
         shown.current.add(crossing);
+        const startLifetime = getClientLifetime();
+        const startRoute = getActiveRoute();
         void platformClient.operator.invoke('capabilities.run' as never, { id: 'usage.by-source', inputs: { window: '24h', by: 'source' } } as never)
           .then((answer: unknown) => {
+            if (stopped || !isRouteAndLifetimeCurrent(startLifetime, startRoute)) return;
             const text = alertText(answer);
-            if (text !== null && !stopped) toast({ title: 'Spending alert passed', description: text, tone: 'warning', durationMs: 0 });
+            if (text !== null) toast({ title: 'Spending alert passed', description: text, tone: 'warning', durationMs: 0 });
           }, () => { /* Not read: Money, Spending, still shows where the runs stand. */ });
       },
     });
     return () => { stopped = true; unsubscribe(); };
-  }, [toast]);
+  }, [toast, enabled]);
   return null;
 }

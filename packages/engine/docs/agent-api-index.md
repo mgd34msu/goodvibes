@@ -1,6 +1,6 @@
 # Agent API index
 
-Generated from the operator contract (product 3.9.2) by `bun run agent-spec:generate`. Spec: [agent-api.openapi.json](./agent-api.openapi.json). Everything not listed here is in the full document, `contracts/artifacts/operator-openapi.json`.
+Generated from the operator contract (product 3.10.0) by `bun run agent-spec:generate`. Spec: [agent-api.openapi.json](./agent-api.openapi.json). Everything not listed here is in the full document, `contracts/artifacts/operator-openapi.json`.
 
 Auth: `Authorization: Bearer <token>` or the login session cookie. Errors are `{ error, state?, next?, hint?, code?, category?, requestId?, retryAfterMs? }`; a 403 for a missing scope also lists `requiredScopes`, `grantedScopes` and `missingScopes`.
 
@@ -25,7 +25,7 @@ Auth: `Authorization: Bearer <token>` or the login session cookie. Errors are `{
 | `sessions.hosted.list` | invoke / WebSocket only | read:transcripts |  | Every session this daemon hosts, most recently updated first. |
 | `sessions.hosted.share` | invoke / WebSocket only | write:sessions |  | Add a principal (a user name, or `pairing:<id>` for a paired device) to a hosted session's owners, so it may … |
 | `sessions.hosted.unshare` | invoke / WebSocket only | write:sessions |  | Remove a principal from a hosted session's owners: it can no longer attach, read the transcript or watch the … |
-| `sessions.hosted.workspaces` | invoke / WebSocket only | read:sessions |  | The folders sessions.hosted.create accepts as workspaceRoot: the daemon's working directory and every registe… |
+| `sessions.hosted.workspaces` | invoke / WebSocket only | read:sessions |  | The folders sessions.hosted.create accepts as workspaceRoot: every registered workspace (a path inside one is… |
 | `sessions.inputs.cancel` | `POST /api/sessions/{sessionId}/inputs/{inputId}/cancel` | write:sessions |  | Cancel a queued shared-session input before it is delivered or spawned. |
 | `sessions.inputs.deliver` | `POST /api/sessions/{sessionId}/inputs/{inputId}/deliver` | write:sessions |  | A live registered surface reports that it collected a queued input (moves it to `delivered`) or finished acti… |
 | `sessions.inputs.list` | `GET /api/sessions/{sessionId}/inputs` | read:transcripts |  | Return explicit session inputs, including queued follow-ups and delivered steering requests. |

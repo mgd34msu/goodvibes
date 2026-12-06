@@ -360,14 +360,18 @@ export function openSealedEnvelope(
   envelope: WrappedKeyEnvelope,
   context: string,
 ): string | null {
+  if (!isWrappedKeyEnvelope(envelope) || !isValidPublicKey(envelope.epk)) return null;
+  const iv = decodeKeyBytes(envelope.iv, 12);
+  const tag = decodeKeyBytes(envelope.tag, 16);
+  if (!iv || !tag) return null;
   try {
     const secret = agreementSecret(
       importPrivate('X25519', agreement),
       importPublic('X25519', envelope.epk),
       context,
     );
-    const decipher = createDecipheriv('aes-256-gcm', secret, Buffer.from(envelope.iv, 'base64url'));
-    decipher.setAuthTag(Buffer.from(envelope.tag, 'base64url'));
+    const decipher = createDecipheriv('aes-256-gcm', secret, iv, { authTagLength: 16 });
+    decipher.setAuthTag(tag);
     const opened = Buffer.concat([
       decipher.update(Buffer.from(envelope.data, 'base64url')),
       decipher.final(),

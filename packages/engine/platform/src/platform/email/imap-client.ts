@@ -98,7 +98,7 @@ import { DecisionModelsDisabledError } from '@goodvibes/engine/errors';
 
 import { assertImapReadingCurrent, ImapReadingError, imapReadingLease, type ImapReadingOptions, type ImapReadingLease } from './imap-readings.js';
 import type { Socket } from 'node:net';
-import { hasFetchResponse } from './imap-bodystructure.js';
+import { extractFetchFlags, hasFetchResponse } from './imap-bodystructure.js';
 import {
   buildDraftMessage,
   parseAppendUid,
@@ -793,7 +793,7 @@ export class ImapClient {
     const flagsOf = (lines: readonly string[]): Set<string> | undefined => {
       let present: Set<string> | undefined;
       for (const line of lines) {
-        const flags = /^\* \d+ FETCH .*?\bFLAGS \(([^)]*)\)/i.exec(line)?.[1];
+        const flags = extractFetchFlags(line);
         if (flags !== undefined) for (const flag of flags.split(/\s+/)) (present ??= new Set()).add(flag.toLowerCase());
       }
       return present;

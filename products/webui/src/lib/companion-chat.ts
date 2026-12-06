@@ -1,5 +1,5 @@
 import { asRecord, bestId, firstString, readPath } from './object';
-import { accountKey } from './account-storage';
+import { accountKey, accountStorage } from './account-storage';
 
 // Kept for the person signed in (account-storage.ts): another person's chats are never read here.
 export const STORED_COMPANION_SESSIONS_KEY = 'goodvibes.webui.companionSessions' as const;
@@ -49,15 +49,6 @@ export function extractMessageId(value: unknown): string {
 export function companionSessionFromDetail(value: unknown): unknown {
   const session = readPath(value, ['session']);
   return Object.keys(asRecord(session)).length ? session : value;
-}
-
-function browserStorage(): Storage | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
 }
 
 export function companionSessionsFromListResponse(value: unknown): unknown[] {
@@ -130,7 +121,7 @@ export function mergeCompanionSessions(
 }
 
 export function readStoredCompanionSessions(): unknown[] {
-  const storage = browserStorage();
+  const storage = accountStorage();
   if (!storage) return [];
   try {
     const parsed: unknown = JSON.parse(storage.getItem(accountKey(STORED_COMPANION_SESSIONS_KEY)) ?? '[]');
@@ -141,7 +132,7 @@ export function readStoredCompanionSessions(): unknown[] {
 }
 
 export function writeStoredCompanionSessions(sessions: unknown[]) {
-  const storage = browserStorage();
+  const storage = accountStorage();
   if (!storage) return;
   const persisted = mergeCompanionSessions([], sessions)
     .filter((session) => Boolean(extractSessionId(session)))
@@ -154,11 +145,15 @@ export function writeStoredCompanionSessions(sessions: unknown[]) {
 }
 
 export function readStoredActiveCompanionSessionId(): string {
-  return browserStorage()?.getItem(accountKey(STORED_ACTIVE_COMPANION_SESSION_KEY)) ?? '';
+  try {
+    return accountStorage()?.getItem(accountKey(STORED_ACTIVE_COMPANION_SESSION_KEY)) ?? '';
+  } catch {
+    return '';
+  }
 }
 
 export function writeStoredActiveCompanionSessionId(sessionId: string) {
-  const storage = browserStorage();
+  const storage = accountStorage();
   if (!storage) return;
   try {
     if (sessionId) storage.setItem(accountKey(STORED_ACTIVE_COMPANION_SESSION_KEY), sessionId);

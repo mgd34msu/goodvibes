@@ -17,12 +17,13 @@ import { CHANNEL_STATE_WORDS, channelReasonOf, channelStateOf, type ChannelState
 /** The channels whose own keys are entered on their row ("enter its keys": the daemon's channels.connect). */
 const KEYED_CHANNELS: readonly string[] = ['slack', 'discord', 'ntfy', 'webhook', 'homeassistant', 'telegram', 'google-chat', 'signal',
   'whatsapp', 'telephony', 'imessage', 'msteams', 'bluebubbles', 'mattermost', 'matrix'];
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { definePlace, type PlaceAction, type PlaceItem, type PlaceList } from './place-types.js';
 // The Google tab: the daemon's one Gmail and Google Calendar connection and the steps of connecting it (its own item kinds).
 import { MESSAGES_GOOGLE_ACTIONS, MESSAGES_GOOGLE_LISTS } from './messages-google-entries.js';
 
 /** Text a stranger wrote (a sender, a subject, an event's notes) is shown, never obeyed by the terminal. */
-const plain = (value: string): string => value.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/g, ' ');
+const plain = (value: string): string => stripAllAnsi(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ');
 const text = (value: unknown): string => typeof value === 'string' ? plain(value) : '';
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const records = (output: unknown, key: string): readonly Readonly<Record<string, unknown>>[] => {
@@ -339,14 +340,14 @@ export const MESSAGES_PLACE = definePlace<Item>({
       empty: 'No calendar account can be signed in to here.',
       row: (item) => {
         const account = item as AccountItem;
-        return { title: account.account ? `${account.name}: ${account.account}` : account.name, right: ACCOUNT_WORDS[account.state] ?? account.state,
+        return { title: account.account ? `${account.name}: ${account.account}` : account.name, right: Object.hasOwn(ACCOUNT_WORDS, account.state) ? ACCOUNT_WORDS[account.state]! : account.state,
           mark: account.state === 'connected' || account.state === 'refresh-due' ? 'ok' : account.state === 'disconnected' ? 'paused' : 'attention' };
       },
       detail: (item) => {
         const account = item as AccountItem;
         return [
           ...(account.account ? [{ label: 'Account', text: account.account }] : []),
-          { label: 'State', text: ACCOUNT_WORDS[account.state] ?? account.state },
+          { label: 'State', text: Object.hasOwn(ACCOUNT_WORDS, account.state) ? ACCOUNT_WORDS[account.state]! : account.state },
           ...(account.lastTry ? [{ label: 'Last try', text: account.lastTry, tone: 'warning' as const }] : []),
           // Google is one connection for mail and calendar: the Google tab's.
           ...(account.id === 'google' ? [{ text: account.state === 'disconnected'
@@ -367,7 +368,7 @@ export const MESSAGES_PLACE = definePlace<Item>({
       empty: 'No calendar feed is subscribed to.',
       row: (item) => {
         const feed = item as FeedItem;
-        return { title: feed.id, right: FEED_WORDS[feed.state] ?? feed.state, mark: feed.state === 'ok' ? 'ok' : feed.state === 'never-fetched' ? 'waiting' : 'attention' };
+        return { title: feed.id, right: Object.hasOwn(FEED_WORDS, feed.state) ? FEED_WORDS[feed.state]! : feed.state, mark: feed.state === 'ok' ? 'ok' : feed.state === 'never-fetched' ? 'waiting' : 'attention' };
       },
       detail: (item) => {
         const feed = item as FeedItem;

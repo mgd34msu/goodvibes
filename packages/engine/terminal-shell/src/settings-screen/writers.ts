@@ -199,7 +199,7 @@ export async function writeManySettings(
 export async function setFeatureEnabled(host: SettingsWriterHost, flag: ScreenFlag, on: boolean, entry?: ScreenEntry): Promise<void> {
   if (isFeatureValueEnabled(flag.feature, entry?.currentValue ?? host.valueOf(flag.feature.enablement.key)) === on) return;
   const write = featureEnablementWrite(flag.feature.id, on);
-  if (!write) { host.setMessage(`${flag.feature.name} has no off position: its own settings govern it.`); return; }
+  if (!write) { host.setMessage(`${flag.feature.name} has no off position: its own settings govern it.`); host.redraw(); return; }
   const setting = entry?.setting ?? host.settingOf(write.key);
   if (!setting) return;
   const target: WriteTarget = {
@@ -214,6 +214,7 @@ export async function setFeatureEnabled(host: SettingsWriterHost, flag: ScreenFl
   const currentMessage = host.getMessage();
   if (done && flag.feature.restartRequired && currentMessage) {
     host.setMessage(`${currentMessage} It takes effect the next time ${programName(host.viewed)} starts.`);
+    host.redraw();
   }
 }
 
@@ -224,7 +225,7 @@ export async function resetManySettings(host: SettingsWriterHost, subject: strin
     seen.add(entry.setting.key);
     return host.refusal(entry) === undefined;
   });
-  if (changed.length === 0) { host.setMessage(`Every setting in ${subject} is already its default.`); return; }
+  if (changed.length === 0) { host.setMessage(`Every setting in ${subject} is already its default.`); host.redraw(); return; }
   const asked = await host.host.confirm({
     title: `Put ${changed.length} setting${changed.length === 1 ? '' : 's'} back to the default?`,
     body: `Every setting in ${subject} that is not its default goes back to it: ${changed.slice(0, 6).map((entry) => getSettingLabel(entry)).join(', ')}${changed.length > 6 ? ', ...' : ''}. Each can be changed again afterwards.`,
@@ -232,17 +233,32 @@ export async function resetManySettings(host: SettingsWriterHost, subject: strin
   });
   if (!asked) { host.setMessage(`Not changed: the settings in ${subject} stay as they are.`); host.redraw(); return; }
   const failed: string[] = [];
+  const pending: string[] = [];
   let done = 0;
   for (const entry of changed) {
     const program = entry.owner === 'daemon' ? host.own : host.viewed;
     try {
-      await runDaemonCapability('settings.reset', { key: entry.setting.key, program }, host.context as never, host.binding);
-      done += 1;
+      const answer = await runDaemonCapability('settings.reset', { key: entry.setting.key, program }, host.context as never, host.binding);
+      if ((answer.data ?? {})['pending'] === true) {
+        pending.push(getSettingLabel(entry));
+      } else {
+        done += 1;
+      }
     } catch (error) {
       failed.push(`${getSettingLabel(entry)} (${reasonOf(error)})`);
     }
   }
-  host.setMessage(`Put ${done} setting${done === 1 ? '' : 's'} back to the default.${failed.length > 0 ? ` Not put back, and kept as they were: ${failed.slice(0, 4).join('; ')}${failed.length > 4 ? '; ...' : ''}.` : ''}`);
+  const parts: string[] = [];
+  if (done > 0 || pending.length === 0) {
+    parts.push(`Put ${done} setting${done === 1 ? '' : 's'} back to the default.`);
+  }
+  if (pending.length > 0) {
+    parts.push(`Put ${pending.length} setting${pending.length === 1 ? '' : 's'} to the owner for approval (${pending.slice(0, 4).join('; ')}${pending.length > 4 ? '; ...' : ''}); ${pending.length === 1 ? 'it changes' : 'they change'} once approved.`);
+  }
+  if (failed.length > 0) {
+    parts.push(`Not put back, and kept as they were: ${failed.slice(0, 4).join('; ')}${failed.length > 4 ? '; ...' : ''}.`);
+  }
+  host.setMessage(parts.join(' '));
   host.readValues();
   host.redraw();
 }
@@ -276,12 +292,13 @@ export async function runMcpToolRule(host: SettingsWriterHost, server: McpEntry,
 /** Enter on an active sign-in signs out of it, for every program; how to sign in again is said. */
 export async function signOutSubscription(host: SettingsWriterHost, entry: SubscriptionEntry): Promise<void> {
   if (entry.state !== 'active' && entry.state !== 'pending') {
-    host.setMessage(`${entry.provider} is not signed in: sign in in Models & Routing.`);
+    host.setMessage(`${entry.provider} is not signed in: sign in in Models and providers.`);
+    host.redraw();
     return;
   }
   const asked = await host.host.confirm({
     title: `Sign out of ${entry.provider}?`,
-    body: `${entry.provider} is signed out for every program. It cannot be put back from here: only signing in again brings it back (Models & Routing, Providers, ${entry.provider}).`,
+    body: `${entry.provider} is signed out for every program. It cannot be put back from here: only signing in again brings it back (Models and providers, Providers, ${entry.provider}).`,
     confirmLabel: 'Sign out',
   });
   if (!asked) {
@@ -291,7 +308,7 @@ export async function signOutSubscription(host: SettingsWriterHost, entry: Subsc
   }
   const outcome = await host.host.runCapability('provider.sign-out', { provider: entry.provider });
   host.setMessage(outcome.ok
-    ? [...outcome.lines, `To sign in again: Models & Routing, Providers, ${entry.provider}.`].join(' ')
+    ? [...outcome.lines, `To sign in again: Models and providers, Providers, ${entry.provider}.`].join(' ')
     : `Not signed out: ${asSentence(outcome.reason)}`);
   host.readLocalLists();
   host.redraw();

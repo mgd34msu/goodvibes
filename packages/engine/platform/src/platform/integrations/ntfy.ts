@@ -9,6 +9,7 @@ import { fetchWithTimeout } from '../utils/fetch-with-timeout.js';
 import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 import { HttpStatusError } from '@goodvibes/engine/errors';
 import { parseRetryAfterMs } from '@goodvibes/engine/transport-http/http-core';
 import type { ConfigManager } from '../config/manager.js';
@@ -276,7 +277,7 @@ export function dropUnreachableClickTarget(click: string | undefined): string | 
 /** True when the text is (or contains) a URL whose host is a wildcard bind address. */
 export function containsWildcardHostUrl(value: unknown): boolean {
   if (typeof value !== 'string' || value.length === 0) return false;
-  const matches = value.match(/[a-z][a-z0-9+.-]*:\/\/[^\s,;]+/gi) ?? [];
+  const matches = value.match(/(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*:\/\/[^\s,;]+/gi) ?? [];
   for (const candidate of matches) {
     let host: string;
     try {
@@ -364,6 +365,60 @@ export function toHeaderSafeTitle(title: string | undefined): string | undefined
   return normalized.length > 0 ? normalized : undefined;
 }
 
+const MAX_NTFY_POLL_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_NTFY_ERROR_BODY_BYTES = 64 * 1024;
+const MAX_NTFY_STREAM_LINE_BYTES = 1024 * 1024;
+
+async function readBoundedResponseText(response: Response, maxBytes: number, label: string): Promise<string> {
+  if (!response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+        await response.body?.cancel(`${label} exceeded maximum allowed size`).catch(() => undefined);
+        throw new Error(`${label} exceeded the ${maxBytes}-byte limit.`);
+      }
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`${label} exceeded the ${maxBytes}-byte limit.`);
+    }
+    return new TextDecoder().decode(bytes);
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        await reader.cancel(`${label} exceeded maximum allowed size`).catch(() => undefined);
+        throw new Error(`${label} exceeded the ${maxBytes}-byte limit.`);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
+
 export class NtfyIntegration {
   /** `baseUrl` is the server to publish to; read it with {@link ntfyBaseUrl}. */
   constructor(
@@ -396,7 +451,7 @@ export class NtfyIntegration {
   }
 
   private async send(topic: string, message: string, options: NtfyPublishOptions): Promise<void> {
-    const target = `${this.baseUrl.replace(/\/+$/, '')}/${encodeURIComponent(topic)}`;
+    const target = `${this.baseUrl.replace(/(?<!\/)\/+$/, '')}/${encodeSafePathSegment(topic, 'ntfy topic')}`;
     const headers = new Headers({
       'Content-Type': 'text/plain; charset=utf-8',
     });
@@ -432,10 +487,11 @@ export class NtfyIntegration {
       method: 'POST',
       headers,
       body: message,
+      redirect: 'manual',
       ...(options.signal ? { signal: options.signal } : {}),
     }));
     if (!response.ok) {
-      const body = await response.text().catch(() => '');
+      const body = await readBoundedResponseText(response, MAX_NTFY_ERROR_BODY_BYTES, 'NtfyIntegration.publish error response').catch(() => '');
       // A 429 carries the wait the server names, which the caller's retry honours.
       const retryAfterMs = parseRetryAfterMs(response.headers);
       throw new HttpStatusError(`NtfyIntegration.publish failed (${response.status}): ${body}`, {
@@ -446,8 +502,20 @@ export class NtfyIntegration {
   }
 
   buildSubscribeUrl(topic: string, mode: 'json' | 'sse' | 'raw' | 'ws' = 'json', options: NtfySubscribeOptions = {}): string {
-    const pathTopic = topic.split(',').map((entry) => encodeURIComponent(entry.trim())).filter(Boolean).join(',');
-    const url = new URL(`${this.baseUrl.replace(/\/+$/, '')}/${pathTopic}/${mode}`);
+    const segments = topic
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0);
+    if (segments.length === 0) {
+      throw new Error('Invalid ntfy topic: must contain at least one non-empty topic name.');
+    }
+    const pathTopic = segments
+      .map((entry) => encodeSafePathSegment(entry, 'ntfy topic'))
+      .join(',');
+    if (pathTopic === '.' || pathTopic === '..') {
+      throw new Error("Invalid ntfy topic: must not resolve to '.' or '..'.");
+    }
+    const url = new URL(`${this.baseUrl.replace(/(?<!\/)\/+$/, '')}/${pathTopic}/${mode}`);
     if (options.poll) url.searchParams.set('poll', '1');
     if (options.since) url.searchParams.set('since', options.since);
     if (options.scheduled) url.searchParams.set('scheduled', '1');
@@ -463,16 +531,17 @@ export class NtfyIntegration {
   async poll(topic: string, options: Omit<NtfySubscribeOptions, 'poll'> = {}): Promise<NtfyMessage[]> {
     const url = this.buildSubscribeUrl(topic, 'json', { ...options, poll: true });
     const headers = this.buildAuthHeaders();
-    const response = await instrumentedFetch(url, {
+    const response = await fetchWithTimeout(url, {
       method: 'GET',
       headers,
+      redirect: 'manual',
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
-    } as RequestInit);
+    }, 30_000, instrumentedFetch);
     if (!response.ok) {
-      const body = await response.text().catch(() => '');
+      const body = await readBoundedResponseText(response, MAX_NTFY_ERROR_BODY_BYTES, 'NtfyIntegration.poll error response').catch(() => '');
       throw new HttpStatusError(`NtfyIntegration.poll failed (${response.status}): ${body}`, { status: response.status });
     }
-    const raw = await response.text();
+    const raw = await readBoundedResponseText(response, MAX_NTFY_POLL_BODY_BYTES, 'NtfyIntegration.poll response');
     return raw
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -714,7 +783,11 @@ function readNtfyJsonStreamWithHttp1(
       if (status < 200 || status >= 300) {
         let body = '';
         res.on('data', (chunk: string) => {
-          if (body.length < 4096) body += chunk;
+          const remaining = 4096 - body.length;
+          if (remaining > 0) body += chunk.slice(0, remaining);
+          if (body.length >= 4096) {
+            fail(new NtfyStreamHttpError(status, body));
+          }
         });
         res.on('end', () => fail(new NtfyStreamHttpError(status, body)));
         res.on('error', fail);
@@ -797,7 +870,11 @@ function readNtfyJsonStreamWithHttp2(
     stream.on('data', (chunk: string) => {
       idle.touch();
       if (status !== 0 && (status < 200 || status >= 300)) {
-        if (errorBody.length < 4096) errorBody += chunk;
+        const remaining = 4096 - errorBody.length;
+        if (remaining > 0) errorBody += chunk.slice(0, remaining);
+        if (errorBody.length >= 4096) {
+          fail(new NtfyStreamHttpError(status, errorBody));
+        }
         return;
       }
       state.queue = state.queue
@@ -839,7 +916,14 @@ async function consumeNtfyJsonChunk(
   state.buffer += chunk;
   const lines = state.buffer.split(/\r?\n/);
   state.buffer = lines.pop() ?? '';
+  if (Buffer.byteLength(state.buffer, 'utf8') > MAX_NTFY_STREAM_LINE_BYTES) {
+    state.buffer = '';
+    throw new Error(`ntfy stream line exceeded the ${MAX_NTFY_STREAM_LINE_BYTES}-byte limit.`);
+  }
   for (const line of lines) {
+    if (Buffer.byteLength(line, 'utf8') > MAX_NTFY_STREAM_LINE_BYTES) {
+      throw new Error(`ntfy stream line exceeded the ${MAX_NTFY_STREAM_LINE_BYTES}-byte limit.`);
+    }
     const trimmed = line.trim();
     if (!trimmed) continue;
     await onMessage(JSON.parse(trimmed) as NtfyMessage);

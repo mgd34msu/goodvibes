@@ -90,6 +90,11 @@ const SCOPES: readonly FixedChoice[] = [
   { value: 'project', label: 'This project', help: 'Kept in this project\'s .goodvibes/mcp.json; it starts once this folder is trusted.' },
   { value: 'global', label: 'All your projects', help: 'Kept in ~/.config/mcp/mcp.json.' },
 ];
+// Adding a server for all projects writes `~/.config/mcp/mcp.json`, which starts across every project without folder trust.
+const ADD_SCOPES: readonly FixedChoice[] = [
+  SCOPES[0]!,
+  { ...SCOPES[1]!, risk: 'loosens-a-protection' },
+];
 
 const SERVER: InputDescription = {
   id: 'server', label: 'Server', help: 'The tool servers (MCP) you have', kind: 'choice', choices: { list: MCP_SERVERS_LIST }, required: true, typed: { position: 1 },
@@ -244,7 +249,7 @@ export const MCP_ADD: CapabilityDefinition<McpCapabilityServices> = {
     { id: 'name', label: 'Name', help: 'A short name you choose for it', kind: 'text', freeTextReason: 'a name you choose', required: true, typed: { position: 1 }, step: 1, suggest: suggestServerName },
     { id: 'trust', label: 'Trust', help: 'What happens to a call outside its limits', kind: 'choice', choices: MCP_TRUST_MODES, required: { default: '', defaultMeans: 'ask me about calls outside its limits' }, typed: { flag: '--trust' }, step: 2 },
     { id: 'role', label: 'Role', help: 'What kind of server it is', kind: 'choice', choices: MCP_ROLES, required: { default: '', defaultMeans: 'general' }, typed: { flag: '--role' }, step: 2 },
-    { ...SCOPE, step: 2 },
+    { ...SCOPE, choices: ADD_SCOPES, step: 2 },
     { id: 'path', label: 'Folders it may use', help: 'Folders, separated by commas', kind: 'path', freeTextReason: 'a folder on this machine', workFolder: true, required: { default: '', defaultMeans: 'no folder limit: the folders it is called with are not checked' }, typed: { flag: '--path', repeats: true }, step: 2 },
     { id: 'host', label: 'Sites it may reach', help: 'Host names, separated by commas', kind: 'text', freeTextReason: 'a host name such as api.github.com', required: { default: '', defaultMeans: 'no site limit: the addresses it is called with are not checked' }, typed: { flag: '--host', repeats: true }, step: 2 },
     { id: 'env', label: 'Environment', help: 'NAME=VALUE for a command, separated by commas; hidden as you type', kind: 'secret', required: { default: '', defaultMeans: 'none' }, typed: { flag: '--env', repeats: true }, step: 2, showWhen: { input: 'start', is: 'command' } },
@@ -252,8 +257,10 @@ export const MCP_ADD: CapabilityDefinition<McpCapabilityServices> = {
   ],
   sentence: '{name} will be added to the {scope} MCP config and started, until you change it.',
   done: 'Added {name}.',
-  // A model's call of `/mcp add` was a judgment at v3.5.0 (class none), and so it is now. What kept that safe is that a model's
-  // entry in a project file is not the owner's: it waits on the folder's trust question before it starts (`byOwner` below).
+  // A model's call of `/mcp add` for a project file was a judgment at v3.5.0 (class none): a model's entry in a project
+  // file is not the owner's and waits on the folder's trust question before it starts (`byOwner` below). Adding to the
+  // global config (`scope: 'global'`) runs across every project without folder trust, so that choice raises risk to
+  // `loosens-a-protection` (and is owner-only in control-plane/method-risk.ts).
   touches: 'this-machine', lasts: 'kept', risk: 'none', undoneBy: 'remove-server',
   example: { name: 'weather', command: 'npx\n-y\n@acme/weather-mcp' },
   async run(values, services, caller) {

@@ -127,7 +127,7 @@ export function buildScreenHints(view: SettingsPresentationView): KitHint[] {
   const entry = view.getSelected();
   const onList = view.getSelectedListRow() !== null;
   const reset: KitHint[] = entry && !entry.cards ? [[view.keyLabel(SETTINGS_KEYS.reset, 'ctrl+r'), 'reset']] : [];
-  const nudge: KitHint[] = entry && (entry.setting.type === 'number' || entry.setting.type === 'boolean' || (entry.setting.type === 'enum' && SETTINGS_CHOICE_ACTIONS[entry.setting.key] === undefined))
+  const nudge: KitHint[] = entry && (entry.setting.type === 'number' || entry.setting.type === 'boolean' || (entry.setting.type === 'enum' && !Object.hasOwn(SETTINGS_CHOICE_ACTIONS, entry.setting.key)))
     ? [[adjust, 'adjust']]
     : [];
   return [

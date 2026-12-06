@@ -5,6 +5,7 @@ import { ServiceRegistry } from '../../config/service-registry.js';
 import type { SecretsManager } from '../../config/secrets.js';
 import type { ChannelDeliveryStrategy } from './types.js';
 import { requireSurfaceSecret } from '../builtin/surface-secrets.js';
+import { encodeSafePathSegment } from '../../utils/path-segment.js';
 import {
   deliveryFetch,
   extractResponseId,
@@ -67,7 +68,7 @@ export function createMSTeamsDeliveryStrategy(
         : rawConversationId;
       const fitted = fitForSurface(request.body, attachments, 4_000);
       const accessToken = await resolveMSTeamsAccessToken(configManager, serviceRegistry, secretsManager, request);
-      const response = await deliveryFetch(request, `${normalizeBaseUrl(serviceUrl)}/v3/conversations/${encodeURIComponent(conversationId)}/activities`, {
+      const response = await deliveryFetch(request, `${normalizeBaseUrl(serviceUrl)}/v3/conversations/${encodeSafePathSegment(conversationId, 'Microsoft Teams conversation id')}/activities`, {
         method: 'POST',
         redirect: 'error',
         headers: {
@@ -182,8 +183,8 @@ export function createMatrixDeliveryStrategy(
       const sendId = stableSendId(request.announces ?? request.runId, roomId, fitted.text);
       const txnId = request.allowDuplicate === true ? `${sendId}.${randomUUID()}` : sendId;
       const threadId = request.binding?.threadId;
-      const response = await deliveryFetch(request, `${normalizeBaseUrl(homeserverUrl)}/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${encodeURIComponent(txnId)}`, {
-        method: 'POST',
+      const response = await deliveryFetch(request, `${normalizeBaseUrl(homeserverUrl)}/_matrix/client/v3/rooms/${encodeSafePathSegment(roomId, 'Matrix room id')}/send/m.room.message/${encodeSafePathSegment(txnId, 'Matrix transaction id')}`, {
+        method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${accessToken}`,

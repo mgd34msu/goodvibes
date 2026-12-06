@@ -380,3 +380,23 @@ export {
   createLoginCommand,
   type LoginCommandContext,
 } from './login-command.js';
+export {
+  PS_SUBCOMMANDS,
+  PS_COMMAND_OPTIONS,
+  formatProcessOrigin,
+  resolveJobIdPrefix,
+  isTerminalProcessState,
+  isOrphanedProcessNode,
+  isHungProcessNode,
+  parseDurationMs,
+  runPsCli,
+  type PsSubcommand,
+  type PsSnapshotResponse,
+  type PsArchivedListResponse,
+  type PsStopResponse,
+  type PsCleanMatchedItem,
+  type PsCleanResponse,
+  type PsDaemonInvoke,
+  type PsCliInput,
+  type ResolveJobIdResult,
+} from './ps-cli.js';

@@ -750,7 +750,10 @@ function modelOwnerFor(id: string, models: ReturnType<ProviderRegistry['listMode
 function normalizePathPrefix(prefix: string): string {
   const trimmed = prefix.trim();
   if (!trimmed || trimmed === '/') return OPENAI_COMPAT_PATH_PREFIX;
-  return trimmed.startsWith('/') ? trimmed.replace(/\/+$/u, '') : `/${trimmed.replace(/\/+$/u, '')}`;
+  let end = trimmed.length;
+  while (end > 0 && trimmed[end - 1] === '/') end -= 1;
+  const clean = end === trimmed.length ? trimmed : trimmed.slice(0, end);
+  return clean.startsWith('/') ? clean : `/${clean}`;
 }
 
 /** A base64 data URL: the media type is what precedes its first parameter, and whitespace in the payload is dropped. */

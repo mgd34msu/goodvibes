@@ -19,6 +19,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { useToast } from '../../lib/toast';
+import { getClientLifetime, isClientLifetimeCurrent } from '../../lib/client-lifetime';
 import { client as platformClient, type StepUpCredentialSummary } from '../../lib/goodvibes';
 import {
   clearRegisteredCredential,
@@ -48,11 +49,14 @@ export function StepUpSettings() {
   const [listError, setListError] = useState<string | null>(null);
 
   const refreshCredentials = useCallback(async () => {
+    const lifetime = getClientLifetime();
     try {
       const result = await platformClient.operator.stepup.listCredentials();
+      if (!isClientLifetimeCurrent(lifetime)) return;
       setDaemonCredentials(result.credentials);
       setListError(null);
     } catch (listFailure) {
+      if (!isClientLifetimeCurrent(lifetime)) return;
       setListError(`The daemon's registered passkeys could not be read. ${describeStepUpError(listFailure)}`);
     }
   }, []);
@@ -72,24 +76,30 @@ export function StepUpSettings() {
           : { tone: 'idle', text: 'The daemon has no registered passkey yet.' };
 
   const handleRemove = async (credentialId: string) => {
+    const lifetime = getClientLifetime();
     setBusy('remove');
     setError(null);
     try {
       await platformClient.operator.stepup.removeCredential(credentialId);
+      if (!isClientLifetimeCurrent(lifetime)) return;
       if (registered?.credentialId === credentialId) {
         clearRegisteredCredential();
         setRegistered(null);
       }
       toast({ title: 'Passkey removed', description: 'The daemon no longer accepts it for relay actions.', tone: 'success' });
     } catch (removeError) {
+      if (!isClientLifetimeCurrent(lifetime)) return;
       setError(describeStepUpError(removeError));
     } finally {
-      setBusy(null);
-      await refreshCredentials();
+      if (isClientLifetimeCurrent(lifetime)) {
+        setBusy(null);
+        await refreshCredentials();
+      }
     }
   };
 
   const handleRegister = async () => {
+    const lifetime = getClientLifetime();
     setBusy('register');
     setError(null);
     // The authenticator keeps the passkey whether or not the daemon records it.
@@ -100,6 +110,7 @@ export function StepUpSettings() {
         userDisplayName: 'GoodVibes operator',
         label: label.trim() || undefined,
       });
+      if (!isClientLifetimeCurrent(lifetime)) return;
       passkeyCreated = true;
       const result = await platformClient.operator.stepup.registerCredential({
         rpId: ceremony.rpId,
@@ -110,6 +121,7 @@ export function StepUpSettings() {
         userVerification: 'required',
         label: label.trim() || undefined,
       });
+      if (!isClientLifetimeCurrent(lifetime)) return;
       const record: RegisteredCredentialRecord = {
         credentialId: result.credential.credentialId,
         label: result.credential.label ?? (label.trim() || undefined),
@@ -121,17 +133,21 @@ export function StepUpSettings() {
       setLabel('');
       toast({ title: 'Passkey registered', description: 'This device can now confirm relay actions.', tone: 'success' });
     } catch (registerError) {
+      if (!isClientLifetimeCurrent(lifetime)) return;
       setError(
         passkeyCreated
           ? `${describeStepUpError(registerError)} A passkey was already created on this device, but the daemon did not record it, so it cannot confirm anything. Delete it in this device's passkey settings, then register again.`
           : describeStepUpError(registerError),
       );
     } finally {
-      setBusy(null);
+      if (isClientLifetimeCurrent(lifetime)) {
+        setBusy(null);
+      }
     }
   };
 
   const handleVerify = async () => {
+    const lifetime = getClientLifetime();
     setBusy('verify');
     setError(null);
     try {
@@ -139,18 +155,23 @@ export function StepUpSettings() {
         platformClient.operator.stepup.mintChallenge({}),
         platformClient.operator.stepup.listCredentials(),
       ]);
+      if (!isClientLifetimeCurrent(lifetime)) return;
       setDaemonCredentials(listed.credentials);
       if (listed.credentials.length === 0) throw new StepUpError('no-credential', 'The daemon has no registered passkey.');
       await runAssertion({ challenge: challenge.challenge, credentialIds: listed.credentials.map((credential) => credential.credentialId) });
+      if (!isClientLifetimeCurrent(lifetime)) return;
       toast({
         title: 'Passkey verified',
         description: 'This device signed with a passkey the daemon lists. The daemon checks the signature on every real relay action.',
         tone: 'success',
       });
     } catch (verifyError) {
+      if (!isClientLifetimeCurrent(lifetime)) return;
       setError(describeStepUpError(verifyError));
     } finally {
-      setBusy(null);
+      if (isClientLifetimeCurrent(lifetime)) {
+        setBusy(null);
+      }
     }
   };
 

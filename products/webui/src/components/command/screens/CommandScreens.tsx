@@ -21,7 +21,7 @@ const SCREEN_COMPONENTS: Readonly<Record<string, ComponentType>> = {
 };
 
 export const COMMAND_SCREENS: readonly CommandScreenEntry[] = COMMAND_SCREEN_LIST.flatMap((entry) => {
-  const Component = SCREEN_COMPONENTS[entry.id];
+  const Component = Object.hasOwn(SCREEN_COMPONENTS, entry.id) ? SCREEN_COMPONENTS[entry.id] : undefined;
   return Component ? [{ ...entry, Component }] : [];
 });
 

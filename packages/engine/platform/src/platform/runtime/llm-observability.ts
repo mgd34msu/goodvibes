@@ -56,6 +56,42 @@ function recordLlmRequestStartedMetric(opts: { provider?: string | undefined; mo
   llmRequestsStarted.add(1, labels);
 }
 
+interface ExtractedLlmTokens {
+  inputTokens?: number | undefined;
+  outputTokens?: number | undefined;
+  cacheReadTokens?: number | undefined;
+  cacheWriteTokens?: number | undefined;
+}
+
+function finiteNonNegative(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function extractDefaultLlmTokens(result: unknown): ExtractedLlmTokens | undefined {
+  if (typeof result !== 'object' || result === null || !('usage' in result)) return undefined;
+  const usage = (result as { readonly usage?: unknown }).usage;
+  if (typeof usage !== 'object' || usage === null) return undefined;
+  const record = usage as Record<string, unknown>;
+  const inputTokens = finiteNonNegative(record['inputTokens']);
+  const outputTokens = finiteNonNegative(record['outputTokens']);
+  const cacheReadTokens = finiteNonNegative(record['cacheReadTokens']);
+  const cacheWriteTokens = finiteNonNegative(record['cacheWriteTokens']);
+  if (
+    inputTokens === undefined
+    && outputTokens === undefined
+    && cacheReadTokens === undefined
+    && cacheWriteTokens === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+  };
+}
+
 export async function instrumentedLlmCall<T>(
   fn: () => Promise<T>,
   opts?: {
@@ -66,7 +102,7 @@ export async function instrumentedLlmCall<T>(
     /** Model name for metric labels (e.g. 'claude-opus-4-5'). */
     model?: string | undefined;
     /** Extract token usage from a successful result to record histogram instruments. */
-    extractTokens?: (result: T) => { inputTokens?: number; outputTokens?: number } | undefined;
+    extractTokens?: (result: T) => ExtractedLlmTokens | undefined;
     /**
      * Optional callback invoked on entry before the first attempt.
      * Callers that have bus/ctx access can wire emitLlmRequestStarted here.
@@ -116,7 +152,14 @@ export async function instrumentedLlmCall<T>(
       }
       continue;
     }
-    if (opts?.isHandover?.(result)) {
+    let handedOver = false;
+    try {
+      handedOver = opts?.isHandover?.(result) === true;
+    } catch (handoverError) {
+      endLlmSpan(span, { success: false, error: summarizeError(handoverError) });
+      throw handoverError;
+    }
+    if (handedOver) {
       endLlmSpan(span, { success: true });
       return { result, durationMs: Date.now() - startedAt, retries: attempt };
     }
@@ -124,9 +167,9 @@ export async function instrumentedLlmCall<T>(
     // The provider call has succeeded and been billed. Reading usage out of the
     // response must never turn that into a failure or a second request.
     const durationMs = Date.now() - startedAt;
-    let tokens: { inputTokens?: number; outputTokens?: number } | undefined;
+    let tokens: ExtractedLlmTokens | undefined;
     try {
-      tokens = opts?.extractTokens?.(result);
+      tokens = opts?.extractTokens ? opts.extractTokens(result) : extractDefaultLlmTokens(result);
     } catch (extractError) {
       logger.warn('LLM token extraction failed; continuing without usage', {
         provider: opts?.provider,
@@ -134,23 +177,39 @@ export async function instrumentedLlmCall<T>(
         error: summarizeError(extractError),
       });
     }
+    const inputTokens = finiteNonNegative(tokens?.inputTokens);
+    const outputTokens = finiteNonNegative(tokens?.outputTokens);
+    const cacheReadTokens = finiteNonNegative(tokens?.cacheReadTokens);
+    const cacheWriteTokens = finiteNonNegative(tokens?.cacheWriteTokens);
     if (opts?.provider !== undefined || opts?.model !== undefined) {
       const labels: Record<string, string> = {};
       if (opts.provider) labels.provider = opts.provider;
       if (opts.model) labels.model = opts.model;
       llmRequestsTotal.add(1, { ...labels, status: 'success' });
       llmRequestDurationMs.record(durationMs, labels);
-      if (tokens?.inputTokens !== undefined && tokens.inputTokens > 0) {
-        llmTokensInput.record(tokens.inputTokens, labels);
+      if (inputTokens !== undefined && inputTokens > 0) {
+        llmTokensInput.record(inputTokens, labels);
       }
-      if (tokens?.outputTokens !== undefined && tokens.outputTokens > 0) {
-        llmTokensOutput.record(tokens.outputTokens, labels);
+      if (outputTokens !== undefined && outputTokens > 0) {
+        llmTokensOutput.record(outputTokens, labels);
       }
     }
+    const hasValidTokens =
+      inputTokens !== undefined
+      || outputTokens !== undefined
+      || cacheReadTokens !== undefined
+      || cacheWriteTokens !== undefined;
     endLlmSpan(span, {
       success: true,
-      ...(tokens !== undefined
-        ? { tokens: { inputTokens: tokens.inputTokens ?? 0, outputTokens: tokens.outputTokens ?? 0 } }
+      ...(hasValidTokens
+        ? {
+            tokens: {
+              inputTokens: inputTokens ?? 0,
+              outputTokens: outputTokens ?? 0,
+              ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+              ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+            },
+          }
         : {}),
     });
     return { result, durationMs, retries: attempt };

@@ -57,6 +57,8 @@ export interface ControlPlaneWebSocketData {
   readonly remoteAddress?: string | undefined;
   /** The listener established the upgrade request as coming from the daemon's own machine (see client-address.ts). */
   readonly localOrigin?: boolean | undefined;
+  /** How the upgrade request reached the listener (loopback, tls, tailnet, plain-network). */
+  readonly transport?: RequestPrincipal['transport'];
   clientId?: string | undefined;
   authenticated: boolean;
   /** The daemon's authentication revision the socket's principal was read under; absent: re-read before each event. */

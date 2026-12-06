@@ -22,6 +22,7 @@
  * held for you (the daemon's delegated intake, `inbound.telegram.list`,
  * followed through its list notices), and what each kind of approval asks about.
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import type { PlaceAction, PlaceAnswer, PlaceDetailLine, PlaceProgramName } from './place-types.js';
 import { definePlace, type PlaceItem } from './place-types.js';
 
@@ -122,9 +123,9 @@ type Item = InboxItem | DecisionItem | ClosedItem | TelegramItem | PurchaseItem 
 const text = (value: unknown): string => typeof value === 'string' ? value : '';
 const time = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 /** Text an agent or a channel wrote is shown, never obeyed by the terminal. */
-const plain = (value: string): string => value.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+const plain = (value: string): string => stripAllAnsi(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ');
 /** The same, keeping its lines (a send's fields, a purchase notice). */
-const plainLines = (value: string): string => value.split('\n').map(plain).join('\n');
+const plainLines = (value: string): string => stripAllAnsi(value).split('\n').map(plain).join('\n');
 const record = (value: unknown): Readonly<Record<string, unknown>> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
 function rawItems(output: unknown): ReadonlyArray<Readonly<Record<string, unknown>>> {
@@ -216,7 +217,7 @@ function surfaceWords(surface: string): string {
   const named: Readonly<Record<string, string>> = {
     tui: 'the terminal app', agent: 'the Agent', web: 'the web UI', daemon: 'the daemon', local: 'this computer', telegram: 'Telegram', slack: 'Slack', discord: 'Discord',
   };
-  return named[surface] ?? plain(surface);
+  return Object.hasOwn(named, surface) ? named[surface]! : plain(surface);
 }
 
 function closedItems(output: unknown): readonly ClosedItem[] {
@@ -399,7 +400,7 @@ function when(ms: number | undefined): string {
 
 // A report is a notice, not a question: it is from someone, posted, and here for a reason; nothing waits on an answer.
 const inboxDetail = (item: InboxItem): PlaceDetailLine[] => [
-  { label: 'What it is', text: item.kind === 'report' ? 'a notice' : KIND_WORDS[item.kind] ?? item.kind },
+  { label: 'What it is', text: item.kind === 'report' ? 'a notice' : (Object.hasOwn(KIND_WORDS, item.kind) ? KIND_WORDS[item.kind]! : item.kind) },
   ...(item.askedBy ? [{ label: item.kind === 'report' ? 'From' : 'Asked by', text: item.askedBy }] : []),
   { label: item.kind === 'report' ? 'Posted' : 'Asked', text: when(item.createdAt) },
   ...(item.expiresAt !== undefined ? [{ label: 'Waits until', text: when(item.expiresAt), tone: 'warning' as const }] : []),
@@ -457,7 +458,7 @@ export const WAITING_PLACE = definePlace<Item>({
       row: (item) => {
         const inbox = item as InboxItem;
         // A notice (a report) waits on no answer: it is marked as something to read, not as a question.
-        return { title: inbox.title, ...(inbox.kind !== 'question' ? { right: inbox.kind === 'report' ? 'a notice' : KIND_WORDS[inbox.kind] ?? inbox.kind } : {}), mark: inbox.kind === 'report' ? 'ok' : 'waiting' };
+        return { title: inbox.title, ...(inbox.kind !== 'question' ? { right: inbox.kind === 'report' ? 'a notice' : (Object.hasOwn(KIND_WORDS, inbox.kind) ? KIND_WORDS[inbox.kind]! : inbox.kind) } : {}), mark: inbox.kind === 'report' ? 'ok' : 'waiting' };
       },
       detail: (item) => inboxDetail(item as InboxItem),
     },
@@ -487,7 +488,7 @@ export const WAITING_PLACE = definePlace<Item>({
       empty: 'No purchase is waiting for you.',
       row: (item) => {
         const purchase = item as PurchaseItem;
-        return { title: purchase.title, mark: PURCHASE_MARKS[purchase.state] ?? 'waiting' };
+        return { title: purchase.title, mark: Object.hasOwn(PURCHASE_MARKS, purchase.state) ? PURCHASE_MARKS[purchase.state]! : 'waiting' };
       },
       // A form, a question and an outcome name the purchase by what it buys, not by its row ("Security code needed: ...").
       name: (item) => (item as PurchaseItem).what ?? '',
@@ -581,7 +582,7 @@ export const WAITING_PLACE = definePlace<Item>({
       },
       detail: (item) => {
         const message = item as TelegramItem;
-        const chat = message.chat ? TELEGRAM_CHAT_WORDS[message.chat] : '';
+        const chat = message.chat && Object.hasOwn(TELEGRAM_CHAT_WORDS, message.chat) ? TELEGRAM_CHAT_WORDS[message.chat]! : '';
         return [
           { label: 'Where it stands', text: message.state === 'waiting' ? 'waiting for your decision' : message.state.startsWith('read') ? 'in the review queue, read' : 'in the review queue, not read yet' },
           ...(chat ? [{ label: 'Its chat', text: chat.replace(/^its chat /, ''), tone: 'muted' as const }] : []),
@@ -604,7 +605,7 @@ export const WAITING_PLACE = definePlace<Item>({
       detail: (item) => {
         const closed = item as ClosedItem;
         return [
-          { label: 'What it was', text: KIND_WORDS[closed.kind] ?? closed.kind },
+          { label: 'What it was', text: Object.hasOwn(KIND_WORDS, closed.kind) ? KIND_WORDS[closed.kind]! : closed.kind },
           ...(closed.askedBy ? [{ label: 'Asked by', text: closed.askedBy }] : []),
           { label: 'Asked', text: when(closed.createdAt) },
           ...(closed.answer ? [{ label: 'Answer', text: closed.answer }] : []),

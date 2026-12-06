@@ -1,6 +1,6 @@
 # GoodVibes Agent docs
 
-These are the package-facing docs for the GoodVibes Agent `3.3.x` release line.
+These are the product docs for GoodVibes Agent (`goodvibes-agent`).
 
 ## Current docs
 
@@ -28,7 +28,7 @@ These are the package-facing docs for the GoodVibes Agent `3.3.x` release line.
 - Version: `goodvibes-agent --version`; the suite shares one version.
 - Connected-host compatibility: public Agent routes report readiness through the `compat` and `status` CLI commands plus `host action:"status"`.
 - Connected host: owned outside Agent; Agent reports and uses it and does not manage its lifecycle, with two exceptions: the boot-time start of an installed but stopped host, and the daemon repair at start, made with nothing asked and said in one line (see [Connected host](connected-host.md)).
-- Agent Knowledge: only `/api/goodvibes-agent/knowledge/*`; no default knowledge fallback.
+- Agent Knowledge: uses the daemon's single shared knowledge store (`knowledge-wiki.sqlite`, with legacy `knowledge-agent.sqlite` carried over once) via `/api/goodvibes-agent/knowledge/*`; no default knowledge route fallback.
 - Local state: VIBE.md personality, project context files, memory, notes, personas, skills, routines, sessions, setup, and profiles live under the Agent home or current project.
 - Computer work: local read/edit/exec routes are allowed when the current project folder and permissions are sufficient; process monitor/live tail/tool inspector supervision and local file edit/write recovery are inspectable and confirmation-gated; delegation is for isolation, parallelism, remote execution, separate worktrees, or user-requested delegated review.
 
@@ -41,7 +41,7 @@ The main Agent model reaches Agent-controlled product surfaces through Agent-own
 - `settings` lists, gets, sets, and resets Agent settings, and previews or applies shared GoodVibes settings import behind redacted confirmation gates.
 - `agent_harness` is the deep inspection surface. It serves the assistant cockpit, searchable mode discovery, the command, keybinding and tool catalogs (a key is bound with capability_run id:"keys.bind"), channel and setup posture, the visible autonomy queue with live records and log tails, execution and delegation posture, service and connected-host posture, and operator/audit release artifacts.
 - `computer` and `device` cover browser/PWA readiness, browser/screenshot/desktop-control route planning, companion/mobile pairing posture, and voice/TTS provider routes, with confirmation-gated handoffs for anything that opens a visible surface.
-- `agent_knowledge` reads isolated Agent Knowledge, and `agent_knowledge_ingest` writes to it after confirmation.
+- `agent_knowledge` reads the daemon's shared knowledge store via `/api/goodvibes-agent/knowledge/*`, and `agent_knowledge_ingest` writes to it after confirmation.
 - `vibe` inspects VIBE.md personality state and, with confirmation, initializes a project or global VIBE.md or imports one as an Agent-local persona.
 - `personal_ops` serves the daily briefing, readiness status, saved review queue, request intake, lane inspection, and one confirmed read-only inbox/calendar connector read.
 - `memory`, `agent_local_registry`, and `agent_learning_consolidation` manage Agent-local memory, notes, personas, skills, bundles, and routines, including the learning curator's review queues and confirmed duplicate-consolidation phases with receipts.

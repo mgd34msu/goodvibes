@@ -117,9 +117,11 @@ jobs:
             fi
             # A bare `-` in the terminator class made `## [2.0.1-rc.1]` match a
             # 2.0.1 cut, concatenating the RC section into the release body.
-            # Kept byte-identical to release.yml's pattern.
+            # Matches the section-header contract in packages/engine/scripts/release-shared.ts
+            # (enforced by packages/engine/scripts/check-changelog.ts).
             excerpt="$(awk -v version="$version" '
-              $0 ~ "^## (\\[)?" version "(\\])?([[:space:]]|$)" { in_section = 1; next }
+              BEGIN { v = version; gsub(/\./, "\\.", v) }
+              $0 ~ "^## (\\[)?" v "(\\])?([[:space:]]|$)" { in_section = 1; next }
               in_section && /^## / { exit }
               in_section { print }
             ' "$CHANGELOG_PATH")"

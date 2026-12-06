@@ -154,7 +154,7 @@ export function visibleFleetNodes(
 }
 
 /** The fields the board reads that the generated contract type may not list yet. */
-type BoardFields = Partial<Pick<WorkBoardNode, 'serves' | 'progress' | 'schedule' | 'currentActivity' | 'completedAt' | 'parentId' | 'task'>>;
+type BoardFields = Partial<Pick<WorkBoardNode, 'serves' | 'progress' | 'schedule' | 'currentActivity' | 'completedAt' | 'parentId' | 'task' | 'origin' | 'projectRoot'>>;
 
 /** A fleet node as the board reads it. A node with no `serves` (an older daemon) counts as yours. */
 function boardNode(node: FleetProcessNode): WorkBoardNode {
@@ -175,6 +175,8 @@ function boardNode(node: FleetProcessNode): WorkBoardNode {
     capabilities: node.capabilities,
     ...(node.sessionRef ? { sessionRef: node.sessionRef } : {}),
     ...(node.needsAttention ? { needsAttention: node.needsAttention } : {}),
+    ...(extra.origin ? { origin: extra.origin } : {}),
+    ...(extra.projectRoot ? { projectRoot: extra.projectRoot } : {}),
   };
 }
 

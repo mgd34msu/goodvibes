@@ -4,8 +4,9 @@ import { isInvocationAdmitted, isYoloExecution } from '../../gate/execution-cont
 import { currentExternalOperationSource } from '../../permissions/external-operation-scope.js';
 import { assertProjectionCurrent, captureProjectionStructure, projectionFunction, projectionProperty } from '../input-projection.js';
 import { capturedExecUnsupportedOptions, runCapturedCommand, type CapturedExecAuthority } from './captured-exec.js';
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { Tool } from '../../types/tools.js';
+import { canonicalProspectivePath, landingPath } from '../../utils/path-safety.js';
 import { EXEC_TOOL_SCHEMA, execCommandText, type ExecInput, type ExecCommandInput, type ExecVerbosity } from './schema.js';
 import type { OverflowHandler } from '../shared/overflow.js';
 import type { ProcessManager } from '../shared/process-manager.js';
@@ -36,6 +37,25 @@ export { computeRetryDelay, isRetryableExecResult, type ExecRetryCategory } from
 export { isCapturedExecTool, isAnyCapturedExecTool };
 
 const decodeCmd = execCommandText;
+
+function realOrResolved(path: string): string {
+  const resolved = resolve(path);
+  try { return canonicalProspectivePath(resolved); } catch { return resolved; }
+}
+
+function isInsideRoot(root: string, candidate: string): boolean {
+  const realRoot = realOrResolved(root);
+  const resolvedCandidate = resolve(candidate);
+  const check = (target: string): boolean => {
+    const rel = relative(realRoot, target);
+    return rel === '' || (!isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) && !rel.split(sep).includes('..'));
+  };
+  try {
+    return check(canonicalProspectivePath(resolvedCandidate)) && check(landingPath(resolvedCandidate));
+  } catch {
+    return false;
+  }
+}
 
 /**
  * A foreground command leads its own process group, so a timeout or cancel
@@ -248,7 +268,8 @@ export function createExecTool(
         const verbosity: ExecVerbosity = (input.verbosity as ExecVerbosity) ?? 'standard';
         const globalTimeout = input.timeout_ms ?? DEFAULT_TIMEOUT_MS;
         const failFast = input.fail_fast === true || input.stop_on_error === true;
-        const projectRoot = resolve(workingDirectory);
+        const workspaceRoot = resolve(policy.workspaceRoot ?? options.defaultWorkingDirectory ?? process.cwd());
+        const resolvedWorkingDir = resolve(workingDirectory);
 
         // Decoded first: an entry that cannot be read must stop the call before any file operation changes the tree.
         const resolvedCmds: Array<{ cmdStr: string; cmdInput: ExecCommandInput }> = [];
@@ -268,21 +289,41 @@ export function createExecTool(
           let capturedOperations: Awaited<ReturnType<typeof executeFileOperations>> | undefined;
           const applied = await runCapturedCommand(policy.capturedInput, ':', {}, workingDirectory, globalTimeout, signal,
             'disabled', {}, { beforeSpawn: assertCurrent, beforePublish: assertCurrent, fileOps: input.file_ops.map((operation) => ({ ...operation,
-              source: resolve(projectRoot, operation.source),
-              ...(operation.destination ? { destination: resolve(projectRoot, operation.destination) } : {}),
+              source: resolve(resolvedWorkingDir, operation.source),
+              ...(operation.destination ? { destination: resolve(resolvedWorkingDir, operation.destination) } : {}),
             })), onFileOperations: (result) => { capturedOperations = result; } });
           if (applied.denied || applied.cancelled || applied.timed_out || !capturedOperations)
             return { success: false, error: applied.stderr || 'Captured file operations did not complete.' };
           fileOperations = capturedOperations;
-        } else {
-          // These operations run on the host with plain file calls, outside the
-          // boundary, so a session that requires the boundary cannot have them.
-          const fileOpsContainment = containmentForTurn(policy.containment);
-          if (input.file_ops?.length && fileOpsContainment?.posture === 'required') {
-            return { success: false, error: 'file_ops refused: they run on the host, outside the exec boundary, and this session requires containment '
-              + `(${fileOpsContainment.reason}). Nothing was changed. Run the equivalent commands (cp, mv, rm) in the boundary instead.` };
+        } else if (input.file_ops?.length) {
+          if (!isInsideRoot(workspaceRoot, resolvedWorkingDir)) {
+            return {
+              success: false,
+              error: `file_ops refused: working_dir '${workingDirectory}' is outside this session's project root '${workspaceRoot}'. Nothing was changed. Use a working_dir inside the project root.`,
+            };
           }
-          fileOperations = await executeFileOperations(input.file_ops, projectRoot, undefined, assertCurrent);
+          // These operations run on the host with plain file calls, outside the
+          // boundary, so a session that requires containment or has the exec sandbox
+          // enabled cannot have them.
+          const fileOpsContainment = containmentForTurn(policy.containment);
+          const sandboxActive = policy.sandbox?.featureEnabled === true && policy.sandbox.config.enabled === true;
+          if (fileOpsContainment?.posture === 'required' || sandboxActive) {
+            const why = fileOpsContainment?.posture === 'required'
+              ? `this session requires containment (${fileOpsContainment.reason})`
+              : 'the exec sandbox is enabled';
+            return {
+              success: false,
+              error: `file_ops refused: they run on the host, outside the exec boundary, and ${why}. Nothing was changed. Run the equivalent commands (cp, mv, rm) in the boundary instead.`,
+            };
+          }
+          const resolvedFileOps = input.file_ops.map((operation) => ({
+            ...operation,
+            source: resolve(resolvedWorkingDir, operation.source),
+            ...(operation.destination !== undefined ? { destination: resolve(resolvedWorkingDir, operation.destination) } : {}),
+          }));
+          fileOperations = await executeFileOperations(resolvedFileOps, workspaceRoot, undefined, assertCurrent);
+        } else {
+          fileOperations = { fileOpResults: [] };
         }
         const { fileOpResults, fileOpError, fileOpFailedIndex, fileOpWarnings } = fileOperations;
         signal?.throwIfAborted();

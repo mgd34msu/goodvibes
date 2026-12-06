@@ -215,13 +215,13 @@ export function handOffActs(deps: { readonly sessions?: HandOffSessions | undefi
         const matches = exact ? [exact] : all.filter((entry) => entry.sessionId.startsWith(wanted));
         if (matches.length !== 1) throw new CapabilityRefusal(`No hand-off has a session matching ${wanted}.`, 'Handed off, in the Work place, lists them.', 'NOT_FOUND');
         const facts = handOffFacts(matches[0]!, deps.sessions);
-        const said = 'answer' in facts && facts.answer ? `its latest answer: ${facts.answer}` : facts.state === 'gone' ? 'its session no longer exists on the daemon' : (STATE_WORDS[facts.state] ?? `its session is ${facts.state}`);
+        const said = 'answer' in facts && facts.answer ? `its latest answer: ${facts.answer}` : facts.state === 'gone' ? 'its session no longer exists on the daemon' : (Object.hasOwn(STATE_WORDS, facts.state) ? STATE_WORDS[facts.state]! : `its session is ${facts.state}`);
         return { text: `"${excerpt(facts.task, 120)}", handed off ${facts.createdAt.slice(0, 16).replace('T', ' ')}: ${said}.`, data: { handedOff: [facts] } };
       }
       const facts = all.map((entry) => handOffFacts(entry, deps.sessions));
       if (facts.length === 0) return { text: 'No work handed off yet.', data: { handedOff: [] } };
       return {
-        text: [`Work handed off (${facts.length}, newest first)`, ...facts.map((entry) => `  ${entry.createdAt.slice(0, 16).replace('T', ' ')}  ${excerpt(entry.task, 72)}  (${'answer' in entry && entry.answer ? 'answered' : STATE_WORDS[entry.state] ?? entry.state})`)].join('\n'),
+        text: [`Work handed off (${facts.length}, newest first)`, ...facts.map((entry) => `  ${entry.createdAt.slice(0, 16).replace('T', ' ')}  ${excerpt(entry.task, 72)}  (${'answer' in entry && entry.answer ? 'answered' : (Object.hasOwn(STATE_WORDS, entry.state) ? STATE_WORDS[entry.state]! : entry.state)})`)].join('\n'),
         data: { handedOff: facts },
       };
     },

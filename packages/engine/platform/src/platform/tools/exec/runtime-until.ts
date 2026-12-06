@@ -6,14 +6,13 @@
 import type { OverflowHandler } from '../shared/overflow.js';
 import type { ProcessManager } from '../shared/process-manager.js';
 import { createSafeRegex } from '../../utils/safe-regex.js';
-import { UNTIL_PATTERN_WINDOW_CHARS } from './captured-exec.js';
+import { MAX_CAPTURE_CHARS, UNTIL_PATTERN_WINDOW_CHARS } from './captured-exec.js';
 import { EndMarkReader, newEndMark, withEndMark } from './command-end.js';
 import type { ExecCommandInput, ExecCommandResult } from './schema.js';
 import {
-  appendCapped,
   buildTimedOutResult,
+  createCappedSink,
   truncate,
-  type CaptureSink,
 } from './runtime-helpers.js';
 import type { ForegroundProcess, ForegroundProcessControls } from './runtime-foreground.js';
 
@@ -64,8 +63,8 @@ export async function runUntil(input: RunUntilInput): Promise<ExecCommandResult>
   const onStop = () => stop();
   active.addEventListener('abort', onStop, { once: true });
   let streams: Promise<void[]> | undefined;
-  const stdoutSink: CaptureSink = { text: '', dropped: false };
-  const stderrSink: CaptureSink = { text: '', dropped: false };
+  const stdoutSink = createCappedSink(MAX_CAPTURE_CHARS, UNTIL_PATTERN_WINDOW_CHARS);
+  const stderrSink = createCappedSink(MAX_CAPTURE_CHARS, UNTIL_PATTERN_WINDOW_CHARS);
   let matched = false;
   // Set at a match without kill_after: from then on each reader forwards the
   // child's bytes, unread, to the stream the process manager drains.
@@ -123,14 +122,14 @@ export async function runUntil(input: RunUntilInput): Promise<ExecCommandResult>
           current();
           if (done) {
             const tail = mark.take(decoder.decode()) + mark.flush();
-            if (tail) appendCapped(isStderr ? stderrSink : stdoutSink, tail);
+            if (tail) (isStderr ? stderrSink : stdoutSink).append(tail);
             break;
           }
           const chunk = mark.take(decoder.decode(value, { stream: true }));
-          appendCapped(isStderr ? stderrSink : stdoutSink, chunk);
+          (isStderr ? stderrSink : stdoutSink).append(chunk);
           if (!matched) {
             // A test still running when the other stream matched and handed off settles as no match.
-            const hit = await pattern.test((stdoutSink.text.slice(-UNTIL_PATTERN_WINDOW_CHARS) + stderrSink.text.slice(-UNTIL_PATTERN_WINDOW_CHARS)).slice(-UNTIL_PATTERN_WINDOW_CHARS))
+            const hit = await pattern.test((stdoutSink.tail + stderrSink.tail).slice(-UNTIL_PATTERN_WINDOW_CHARS))
               .catch((error: unknown) => { if (relay.handoff) return false; throw error; });
             if (hit && !matched) {
               current(); matched = true; clearTimeout(untilTimer);

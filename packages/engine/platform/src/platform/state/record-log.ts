@@ -139,7 +139,7 @@ class FileRecordLog<T> implements RecordLog<T> {
     this.#options = options;
     this.#encode = options.encode ?? ((record) => JSON.stringify(record));
     this.#decode = options.decode ?? ((line) => JSON.parse(line) as T);
-    mkdirSync(dirname(path), { recursive: true });
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const mode = options.mode ?? 0o600;
     this.#fd = openSync(path, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, mode);
     try {

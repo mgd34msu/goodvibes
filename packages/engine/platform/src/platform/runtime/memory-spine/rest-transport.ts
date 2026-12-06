@@ -47,6 +47,7 @@
 import { captureMemoryOperation, assertMemoryOperationCurrent, awaitMemoryOperation, type MemoryOperationOptions } from '../../state/memory-operation.js';
 import { buildUrl, createJsonRequestInit, requestJsonRaw } from '@goodvibes/engine/transport-http';
 import { newMemoryId } from '../../state/memory-id.js';
+import { encodeSafePathSegment } from '../../utils/path-segment.js';
 import { programCallHeadersFor } from '../client/call-context.js';
 import type {
   MemoryAddOptions,
@@ -110,6 +111,8 @@ export interface MemorySpineRestTransportOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+const DEFAULT_MEMORY_REQUEST_TIMEOUT_MS = 30_000;
+
 /**
  * Build the `MemorySpineClient` wire transport: a REST adapter over the
  * adopted daemon's full `memory.records.*` route catalog (five CORE routes
@@ -126,9 +129,12 @@ export function createMemorySpineRestTransport(options: MemorySpineRestTransport
       assertMemoryOperationCurrent(operation);
       return fetchImpl(input, requestInit);
     };
+    const timeout = AbortSignal.timeout(DEFAULT_MEMORY_REQUEST_TIMEOUT_MS);
+    const signal = operation.signal === undefined ? timeout : AbortSignal.any([operation.signal, timeout]);
     return awaitMemoryOperation(() => requestJsonRaw<T>(checkedFetch, target, {
-      ...init, ...(operation.signal === undefined ? {} : { signal: operation.signal }),
-      ...(lifecycle?.assertCurrent ? { redirect: 'error' } : {}),
+      ...init,
+      signal,
+      redirect: 'error',
     }), operation);
   };
   return {
@@ -155,9 +161,10 @@ export function createMemorySpineRestTransport(options: MemorySpineRestTransport
       );
     },
     get: async (id: string, operation?: MemoryOperationOptions): Promise<MemoryRecord | null> => {
+      const encodedId = encodeSafePathSegment(id, 'memory record id');
       try {
         const response = await request<{ record: MemoryRecord }>(
-          operation, url(`/api/memory/records/${encodeURIComponent(id)}`), createJsonRequestInit(token),
+          operation, url(`/api/memory/records/${encodedId}`), createJsonRequestInit(token),
         );
         return response.record;
       } catch (error) {
@@ -165,9 +172,10 @@ export function createMemorySpineRestTransport(options: MemorySpineRestTransport
       }
     },
     updateReview: async (id: string, patch: MemoryReviewPatch, operation?: MemoryOperationOptions): Promise<MemoryRecord | null> => {
+      const encodedId = encodeSafePathSegment(id, 'memory record id');
       try {
         const response = await request<{ record: MemoryRecord }>(
-          operation, url(`/api/memory/records/${encodeURIComponent(id)}/review`), createJsonRequestInit(token, patch, 'POST'),
+          operation, url(`/api/memory/records/${encodedId}/review`), createJsonRequestInit(token, patch, 'POST'),
         );
         return response.record;
       } catch (error) {
@@ -175,8 +183,9 @@ export function createMemorySpineRestTransport(options: MemorySpineRestTransport
       }
     },
     delete: async (id: string, operation?: MemoryOperationOptions): Promise<boolean> => {
+      const encodedId = encodeSafePathSegment(id, 'memory record id');
       const response = await request<{ id: string; deleted: boolean }>(
-        operation, url(`/api/memory/records/${encodeURIComponent(id)}`), createJsonRequestInit(token, undefined, 'DELETE'),
+        operation, url(`/api/memory/records/${encodedId}`), createJsonRequestInit(token, undefined, 'DELETE'),
       );
       return response.deleted;
     },
@@ -204,9 +213,10 @@ export function createMemorySpineRestTransport(options: MemorySpineRestTransport
       }
     },
     update: async (id: string, patch: MemoryUpdatePatch, operation?: MemoryOperationOptions): Promise<MemoryRecord | null> => {
+      const encodedId = encodeSafePathSegment(id, 'memory record id');
       try {
         const response = await request<{ record: MemoryRecord }>(
-          operation, url(`/api/memory/records/${encodeURIComponent(id)}/update`), createJsonRequestInit(token, patch, 'POST', await programCallHeadersFor(baseUrl, token ?? undefined, fetchImpl)),
+          operation, url(`/api/memory/records/${encodedId}/update`), createJsonRequestInit(token, patch, 'POST', await programCallHeadersFor(baseUrl, token ?? undefined, fetchImpl)),
         );
         return response.record;
       } catch (error) {
@@ -214,9 +224,10 @@ export function createMemorySpineRestTransport(options: MemorySpineRestTransport
       }
     },
     link: async (fromId: string, toId: string, relation: string, operation?: MemoryOperationOptions): Promise<MemoryLink | null> => {
+      const encodedFromId = encodeSafePathSegment(fromId, 'memory record id');
       try {
         const response = await request<{ link: MemoryLink }>(
-          operation, url(`/api/memory/records/${encodeURIComponent(fromId)}/links`), createJsonRequestInit(token, { toId, relation }, 'POST'),
+          operation, url(`/api/memory/records/${encodedFromId}/links`), createJsonRequestInit(token, { toId, relation }, 'POST'),
         );
         return response.link;
       } catch (error) {
@@ -224,9 +235,10 @@ export function createMemorySpineRestTransport(options: MemorySpineRestTransport
       }
     },
     linksFor: async (id: string, operation?: MemoryOperationOptions): Promise<readonly MemoryLink[]> => {
+      const encodedId = encodeSafePathSegment(id, 'memory record id');
       try {
         const response = await request<{ links: readonly MemoryLink[] }>(
-          operation, url(`/api/memory/records/${encodeURIComponent(id)}/links`), createJsonRequestInit(token),
+          operation, url(`/api/memory/records/${encodedId}/links`), createJsonRequestInit(token),
         );
         return response.links;
       } catch (error) {

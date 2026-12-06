@@ -188,7 +188,7 @@ export async function missingLibrary(command: string, outcome: CommandOutcome, l
   if (result !== 'missing-library') return null;
   // Lexical candidates only. The grammar makes no diagnosis and each candidate
   // retains exact original spelling; no model-supplied filename is accepted.
-  const candidates = [...new Set([...source.matchAll(/[A-Za-z0-9_+.-]+\.(?:so(?:\.[A-Za-z0-9_+-]+)*|dylib|dll)\b/g)].map(match => match[0]))];
+  const candidates = [...new Set([...source.matchAll(/(?<![A-Za-z0-9_+.-])[A-Za-z0-9_+.-]+\.(?:so(?:\.[A-Za-z0-9_+-]+)*|dylib|dll)\b/g)].map(match => match[0]))];
   if (candidates.length === 0 || candidates.length > 32) return null;
   for (const candidate of candidates) {
     assertProvisionCurrent(lifetime);

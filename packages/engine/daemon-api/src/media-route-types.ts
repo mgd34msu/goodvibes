@@ -133,6 +133,7 @@ export interface MediaAnalysisInput {
   readonly artifact: MediaArtifact;
   readonly prompt?: string | undefined;
   readonly modelId?: string | undefined;
+  readonly signal?: AbortSignal | undefined;
   readonly metadata?: Record<string, unknown> | undefined;
 }
 
@@ -155,7 +156,7 @@ export interface MediaGenerationInput {
 export interface MediaProviderLike {
   readonly analyze?: ((input: MediaAnalysisInput) => Promise<unknown>) | undefined;
   readonly transform?: ((input: MediaTransformInput) => Promise<unknown>) | undefined;
-  readonly generate?: ((input: MediaGenerationInput) => Promise<unknown>) | undefined;
+  readonly generate?: ((input: MediaGenerationInput, lifetime?: { readonly signal?: AbortSignal | undefined }) => Promise<unknown>) | undefined;
 }
 
 /** A kind of media a generation provider makes. */

@@ -20,6 +20,9 @@
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../utils/bounded-response.js';
+
+export type ContextDiscoveryFetch = (url: string, init?: RequestInit) => Promise<Response>;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -55,16 +58,25 @@ function extractOrigin(baseURL: string): string {
  */
 async function probe(
   url: string,
-  options: { apiKey?: string | undefined; method?: string; body?: string | undefined; signal?: AbortSignal | undefined } = {},
+  options: {
+    apiKey?: string | undefined;
+    method?: string;
+    body?: string | undefined;
+    signal?: AbortSignal | undefined;
+    fetchImpl?: ContextDiscoveryFetch | undefined;
+  } = {},
 ): Promise<Response | null> {
   options.signal?.throwIfAborted();
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (options.apiKey) headers['Authorization'] = `Bearer ${options.apiKey}`;
   if (options.body) headers['Content-Type'] = 'application/json';
+  const fetcher = options.fetchImpl ?? instrumentedFetch;
 
+  let response: Response | undefined;
   try {
-    const response = await instrumentedFetch(url, {
+    response = await fetcher(url, {
       method: options.method ?? 'GET',
+      redirect: 'manual',
       signal: options.signal
         ? AbortSignal.any([options.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)])
         : AbortSignal.timeout(PROBE_TIMEOUT_MS),
@@ -73,12 +85,14 @@ async function probe(
     });
 
     if (!response.ok) {
+      await cancelResponseBody(response);
       logger.debug('[context-discovery] Non-OK probe response', { url, status: response.status });
       return null;
     }
 
     return response;
   } catch (err) {
+    await cancelResponseBody(response);
     const name = (err as Error)?.name;
     if (name === 'AbortError' || name === 'TimeoutError') {
       logger.debug('[context-discovery] Probe timed out', { url });
@@ -90,12 +104,13 @@ async function probe(
 }
 
 /**
- * Safely parse JSON from a Response. Returns null on parse error.
+ * Safely parse JSON from a Response. Returns null on parse or size-cap error.
  */
 async function parseJSON<T>(response: Response, url: string): Promise<T | null> {
   try {
-    return (await response.json()) as T;
+    return await readBoundedResponseJson<T>(response, DEFAULT_MAX_RESPONSE_BYTES, 'context-discovery');
   } catch (error) {
+    await cancelResponseBody(response);
     logger.warn('[context-discovery] Probe returned invalid JSON', {
       url,
       error: summarizeError(error),
@@ -128,9 +143,10 @@ async function probeLMStudio(
   apiKey?: string | undefined,
   signal?: AbortSignal,
   sizes?: Map<string, string>,
+  fetchImpl?: ContextDiscoveryFetch | undefined,
 ): Promise<Map<string, number> | null> {
   const url = `${origin}/api/v1/models`;
-  const response = await probe(url, { apiKey, signal });
+  const response = await probe(url, { apiKey, signal, fetchImpl });
   if (!response) return null;
 
   const json = await parseJSON<LMStudioModelsResponse>(response, url);
@@ -209,9 +225,10 @@ async function probeOllama(
   origin: string,
   apiKey?: string | undefined,
   signal?: AbortSignal,
+  fetchImpl?: ContextDiscoveryFetch | undefined,
 ): Promise<Map<string, number> | null> {
   const tagsUrl = `${origin}/api/tags`;
-  const tagsResponse = await probe(tagsUrl, { apiKey, signal });
+  const tagsResponse = await probe(tagsUrl, { apiKey, signal, fetchImpl });
   if (!tagsResponse) return null;
 
   const tagsJson = await parseJSON<OllamaTagsResponse>(tagsResponse, tagsUrl);
@@ -232,6 +249,7 @@ async function probeOllama(
         const showResponse = await probe(showUrl, {
           apiKey,
           signal,
+          fetchImpl,
           method: 'POST',
           body: JSON.stringify({ name }),
         });
@@ -307,9 +325,10 @@ async function probeOpenAICompat(
   baseURL: string,
   apiKey?: string | undefined,
   signal?: AbortSignal,
+  fetchImpl?: ContextDiscoveryFetch | undefined,
 ): Promise<Map<string, number> | null> {
   const url = baseURL.replace(/\/$/, '') + '/models';
-  const response = await probe(url, { apiKey, signal });
+  const response = await probe(url, { apiKey, signal, fetchImpl });
   if (!response) return null;
 
   const json = await parseJSON<OpenAICompatResponse>(response, url);
@@ -346,9 +365,10 @@ async function probeLlamaCpp(
   origin: string,
   apiKey?: string | undefined,
   signal?: AbortSignal,
+  fetchImpl?: ContextDiscoveryFetch | undefined,
 ): Promise<Map<string, number> | null> {
   const url = `${origin}/props`;
-  const response = await probe(url, { apiKey, signal });
+  const response = await probe(url, { apiKey, signal, fetchImpl });
   if (!response) return null;
 
   const json = await parseJSON<LlamaCppProps>(response, url);
@@ -377,9 +397,10 @@ async function probeTGI(
   origin: string,
   apiKey?: string | undefined,
   signal?: AbortSignal,
+  fetchImpl?: ContextDiscoveryFetch | undefined,
 ): Promise<Map<string, number> | null> {
   const url = `${origin}/info`;
-  const response = await probe(url, { apiKey, signal });
+  const response = await probe(url, { apiKey, signal, fetchImpl });
   if (!response) return null;
 
   const json = await parseJSON<TGIInfo>(response, url);
@@ -430,6 +451,7 @@ export async function discoverContextWindows(
   signal?: AbortSignal,
   /** Filled with each model's size where the listing read anyway reports one (LM Studio). */
   sizes?: Map<string, string>,
+  fetchImpl?: ContextDiscoveryFetch | undefined,
 ): Promise<Map<string, number>> {
   signal?.throwIfAborted();
   const origin = extractOrigin(baseURL);
@@ -453,19 +475,19 @@ export async function discoverContextWindows(
   // model IDs already present. Parallel probing would lose this precedence guarantee.
 
   // Probe 1: LM Studio (richest, has max_context_length per model)
-  merge(await probeLMStudio(origin, apiKey, signal, sizes));
+  merge(await probeLMStudio(origin, apiKey, signal, sizes, fetchImpl));
 
   // Probe 2: Ollama (per-model show with context_length / num_ctx)
-  merge(await probeOllama(origin, apiKey, signal));
+  merge(await probeOllama(origin, apiKey, signal, fetchImpl));
 
   // Probe 3: OpenAI compat (id + optional max_model_len/max_context_length)
-  merge(await probeOpenAICompat(baseURL, apiKey, signal));
+  merge(await probeOpenAICompat(baseURL, apiKey, signal, fetchImpl));
 
   // Probe 4: llama.cpp /props (server-level n_ctx)
-  merge(await probeLlamaCpp(origin, apiKey, signal));
+  merge(await probeLlamaCpp(origin, apiKey, signal, fetchImpl));
 
   // Probe 5: TGI /info (server-level max_total_tokens)
-  merge(await probeTGI(origin, apiKey, signal));
+  merge(await probeTGI(origin, apiKey, signal, fetchImpl));
 
   signal?.throwIfAborted();
   logger.debug('[context-discovery] Discovery complete', {

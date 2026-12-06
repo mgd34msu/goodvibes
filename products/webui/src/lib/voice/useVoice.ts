@@ -36,7 +36,8 @@ import {
 import { client as platformClient } from '../goodvibes';
 import { NO_EVENT_LIST_FRESHNESS, queryKeys } from '../queries';
 import { asRecord } from '../object';
-import { getClientLifetime, isClientLifetimeCurrent, subscribeClientLifetime } from '../client-lifetime';
+import { getActiveRoute, subscribeActiveRoute } from '../active-route';
+import { getClientLifetime, isRouteAndLifetimeCurrent, subscribeClientLifetime } from '../client-lifetime';
 import { coalesceForSpeech } from './request-policy';
 import { ttsEngine, canPlayAudio, type TtsPlaybackState } from './tts-player';
 import {
@@ -47,7 +48,7 @@ import {
 } from './voice-config';
 import type { WakeRuntimeSettings } from '@goodvibes/engine/platform/platform/voice/wake/runtime';
 import { detectMicSupport, type MicSupport } from './capture';
-import { micArbiter, type MicLease } from './mic-arbiter';
+import { micArbiter, type MicArbiter, type MicLease } from './mic-arbiter';
 import { resolveWebuiWakeSettings } from './wake-config';
 
 /** The container format requested from the streaming TTS route. mp3 decodes across
@@ -57,10 +58,11 @@ const DEFAULT_TTS_FORMAT = 'mp3';
 const EMPTY_CONFIG: SharedVoiceConfig = { provider: '', voice: '' };
 
 /** voice.status -> availability posture. Failure degrades to "not available" honestly. */
-export function useVoiceStatus(): { availability: VoiceAvailability; isLoading: boolean } {
+export function useVoiceStatus(enabled = true): { availability: VoiceAvailability; isLoading: boolean } {
   const query = useQuery({
     queryKey: ['voice', 'status'],
     queryFn: () => platformClient.operator.voice.status(),
+    enabled,
     staleTime: 30_000,
     ...NO_EVENT_LIST_FRESHNESS,
   });
@@ -107,8 +109,9 @@ export function useTts(source?: SpeechSource): UseTtsResult {
   const owner = useRef<AbortController | null>(null);
   useEffect(() => {
     const cancel = () => owner.current?.abort();
-    const unsubscribe = subscribeClientLifetime(cancel);
-    return () => { cancel(); unsubscribe(); };
+    const unsubscribeLifetime = subscribeClientLifetime(cancel);
+    const unsubscribeRoute = subscribeActiveRoute(cancel);
+    return () => { cancel(); unsubscribeLifetime(); unsubscribeRoute(); };
   }, [source?.sessionId, source?.messageId, source?.contentRevision, source?.content]);
   const { availability } = useVoiceStatus();
   const { config } = useSharedVoiceConfig();
@@ -143,8 +146,9 @@ export function useTts(source?: SpeechSource): UseTtsResult {
     (id: string, text: string) => {
       owner.current?.abort(); const controller = new AbortController(); owner.current = controller;
       const lifetime = getClientLifetime();
+      const startRoute = getActiveRoute();
       const ownedSynth = (segment: string, signal: AbortSignal) => {
-        if (controller.signal.aborted || !isClientLifetimeCurrent(lifetime)) return Promise.reject(new Error('Speech owner is no longer current.'));
+        if (controller.signal.aborted || !isRouteAndLifetimeCurrent(lifetime, startRoute)) return Promise.reject(new Error('Speech owner is no longer current.'));
         return synth(segment, signal);
       };
       void ttsEngine.speak({ id, synth: ownedSynth, signal: controller.signal, segments: coalesceForSpeech(text, 1800) });
@@ -174,10 +178,11 @@ export function useTts(source?: SpeechSource): UseTtsResult {
  */
 export const WAKE_STATUS_QUERY_KEY = ['voice', 'wake', 'status'] as const;
 
-export function useWakeSettings(): { settings: WakeRuntimeSettings; isLoading: boolean } {
+export function useWakeSettings(enabled = true): { settings: WakeRuntimeSettings; isLoading: boolean } {
   const query = useQuery({
     queryKey: queryKeys.config,
     queryFn: () => platformClient.operator.config.get(),
+    enabled,
     staleTime: 30_000,
     retry: false,
   });
@@ -188,6 +193,7 @@ export function useWakeSettings(): { settings: WakeRuntimeSettings; isLoading: b
   const gate = useQuery({
     queryKey: WAKE_STATUS_QUERY_KEY,
     queryFn: () => platformClient.operator.voice.wake.status(),
+    enabled,
     staleTime: 30_000,
     retry: false,
   });
@@ -255,7 +261,10 @@ export async function transcribeArtifact(
 
 /** Mic capture -> voice.stt -> transcript. The transcript is handed to `onTranscript` for
  * REVIEW-BEFORE-SEND (it fills the composer draft; it is never auto-sent). */
-export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInputResult {
+export function useVoiceInput(
+  onTranscript: (text: string) => void,
+  arbiter: MicArbiter = micArbiter,
+): UseVoiceInputResult {
   const { availability } = useVoiceStatus();
   const { settings } = useWakeSettings();
   const support = useMemo(() => detectMicSupport(), []);
@@ -268,6 +277,8 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
   const epochRef = useRef(0);
   /** True from start() until its lease and session are settled; blocks a second overlapping start. */
   const startingRef = useRef(false);
+  const onTranscriptRef = useRef(onTranscript);
+  onTranscriptRef.current = onTranscript;
 
   const ready = support === 'ok' && availability.sttAvailable;
 
@@ -295,20 +306,25 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
     if (lease) await lease();
   }, []);
 
-  const transcribe = useCallback(async (utterance: CapturedUtterance) => {
+  const transcribe = useCallback(async (utterance: CapturedUtterance, epoch: number) => {
+    const startLifetime = getClientLifetime();
+    const startRoute = getActiveRoute();
+    if (epoch !== epochRef.current) return;
     setPhase('transcribing');
     try {
       const text = await transcribeUtterance(utterance, availability.defaultSttProviderId);
-      onTranscript(text);
+      if (epoch !== epochRef.current || !isRouteAndLifetimeCurrent(startLifetime, startRoute)) return;
+      onTranscriptRef.current(text);
       setPhase('idle');
     } catch (e) {
+      if (epoch !== epochRef.current || !isRouteAndLifetimeCurrent(startLifetime, startRoute)) return;
       setError({
         reason: 'stt-failed',
         message: e instanceof Error ? e.message : 'Could not transcribe the recording.',
       });
       setPhase('error');
     }
-  }, [availability.defaultSttProviderId, onTranscript]);
+  }, [availability.defaultSttProviderId]);
 
   const start = useCallback(async () => {
     // A second press while one is acquiring or recording would queue behind (and
@@ -322,7 +338,7 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
       setPhase('requesting');
       // Take the device before opening anything: this stands the wake listener down
       // and waits for it to release, so the press never races it for the microphone.
-      const lease = await micArbiter.acquireExclusive();
+      const lease = await arbiter.acquireExclusive();
       // cancel() or an unmount may have landed while the acquire was pending; they
       // saw no lease to release, so this start must hand it back itself and must
       // not open the microphone.
@@ -330,13 +346,15 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
         await lease();
         return;
       }
-      leaseRef.current = lease;
+      // Keep `lease` owned locally until `session.start()` settles: releasing it
+      // while `openCapture()` holds `#openStreams === 1` would resume wake
+      // detection against an open stream and permanently refuse it.
       const releaseOwn = async (): Promise<void> => {
         if (leaseRef.current === lease) leaseRef.current = null;
         await lease();
       };
       const session: PushToTalkSession = new PushToTalkSession({
-        openCapture: micArbiter.openCapture,
+        openCapture: arbiter.openCapture,
         capture: {
           device: captureOptions.device,
           backend: captureOptions.backend,
@@ -348,8 +366,12 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
         // The ceiling firing is capture ending itself, not a failure: the audio is
         // real and goes to transcription exactly as a released button's would.
         onAutoStop: (utterance) => {
+          if (!wanted()) return;
           sessionRef.current = null;
-          void releaseOwn().then(() => transcribe(utterance));
+          void releaseOwn().then(() => {
+            if (!wanted()) return;
+            return transcribe(utterance, epoch);
+          });
         },
         // The capture died while recording (device unplugged, permission revoked):
         // the dictation ends with its error and the device goes back to wake.
@@ -357,7 +379,7 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
         // device that did not release cleanly during a stop or cancel leaves the
         // session out of the error phase, so neither is taken here.
         onError: (error) => {
-          if (sessionRef.current !== session || session.phase !== 'error') return;
+          if (!wanted() || sessionRef.current !== session || session.phase !== 'error') return;
           sessionRef.current = null;
           void releaseOwn();
           setError({ reason: error.reason, message: error.message });
@@ -367,15 +389,21 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
       try {
         await session.start();
         if (!wanted()) {
-          // Cancelled while the device was opening; cancel() already released the lease.
-          await session.cancel();
-          await releaseOwn();
+          // Cancelled or unmounted while the device was opening: close the capture
+          // stream FIRST (returning `#openStreams` to 0), THEN release the lease so
+          // wake detection resumes against a free device.
+          try {
+            await session.cancel();
+          } finally {
+            await lease();
+          }
           return;
         }
+        leaseRef.current = lease;
         sessionRef.current = session;
         setPhase('recording');
       } catch (e) {
-        await releaseOwn();
+        await lease();
         if (!wanted()) return;
         sessionRef.current = null;
         const reason = e instanceof AudioCaptureError ? e.reason : 'unsupported';
@@ -384,14 +412,15 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
         setPhase('error');
       }
     } finally {
-      // A newer start (after a cancel) owns the flag now.
-      if (wanted()) startingRef.current = false;
+      // Only this start() owns startingRef; keep it set until cancel/cleanup finishes.
+      startingRef.current = false;
     }
-  }, [captureOptions, transcribe]);
+  }, [arbiter, captureOptions, transcribe]);
 
   const stopAndTranscribe = useCallback(async () => {
     const session = sessionRef.current;
     if (!session) return;
+    const epoch = epochRef.current;
     sessionRef.current = null;
     let utterance: CapturedUtterance | null = null;
     let failed = false;
@@ -399,15 +428,18 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
       utterance = await session.stop();
     } catch (e) {
       failed = true;
-      setError({
-        reason: e instanceof AudioCaptureError ? e.reason : 'unsupported',
-        message: e instanceof Error ? e.message : 'Recording failed.',
-      });
-      setPhase('error');
+      if (epoch === epochRef.current) {
+        setError({
+          reason: e instanceof AudioCaptureError ? e.reason : 'unsupported',
+          message: e instanceof Error ? e.message : 'Recording failed.',
+        });
+        setPhase('error');
+      }
     } finally {
       await releaseLease();
     }
-    if (utterance) await transcribe(utterance);
+    if (epoch !== epochRef.current) return;
+    if (utterance) await transcribe(utterance, epoch);
     // A released button with nothing recorded is a no-op, not an error, but a stop
     // that FAILED keeps its error phase rather than being reset to idle underneath it.
     else if (!failed) setPhase('idle');
@@ -415,16 +447,33 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
 
   const cancel = useCallback(() => {
     epochRef.current += 1;
-    startingRef.current = false;
+    // Do NOT clear startingRef or touch an in-flight start's local lease: if
+    // start() is still opening capture, it observes !wanted(), cancels the
+    // session first, releases its lease, and clears startingRef in finally.
     const session = sessionRef.current;
     sessionRef.current = null;
+    const lease = leaseRef.current;
+    leaseRef.current = null;
     void (async () => {
-      if (session) await session.cancel();
-      await releaseLease();
+      try {
+        if (session) await session.cancel();
+      } finally {
+        if (lease) await lease();
+      }
     })();
     setPhase('idle');
     setError(null);
-  }, [releaseLease]);
+  }, []);
+
+  // Cancel any active dictation recording or transcription on sign-out, account switch, or route flip.
+  useEffect(() => {
+    const unsubscribeLifetime = subscribeClientLifetime(cancel);
+    const unsubscribeRoute = subscribeActiveRoute(cancel);
+    return () => {
+      unsubscribeLifetime();
+      unsubscribeRoute();
+    };
+  }, [cancel]);
 
   // A component unmounting mid-recording must not leave the microphone open, nor
   // the wake listener stood down forever waiting for a lease nobody will release.
@@ -432,11 +481,14 @@ export function useVoiceInput(onTranscript: (text: string) => void): UseVoiceInp
     epochRef.current += 1;
     const session = sessionRef.current;
     sessionRef.current = null;
+    const lease = leaseRef.current;
+    leaseRef.current = null;
     void (async () => {
-      if (session) await session.cancel();
-      const lease = leaseRef.current;
-      leaseRef.current = null;
-      if (lease) await lease();
+      try {
+        if (session) await session.cancel();
+      } finally {
+        if (lease) await lease();
+      }
     })();
   }, []);
 

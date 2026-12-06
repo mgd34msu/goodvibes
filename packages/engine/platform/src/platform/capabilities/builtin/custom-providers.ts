@@ -9,6 +9,9 @@
 import { join } from 'node:path';
 import { existsSync, mkdirSync, readdirSync } from 'node:fs';
 import { unlink, writeFile } from 'node:fs/promises';
+import { isIP } from 'node:net';
+import { isCloudMetadataAddress, pinnedFetch, systemResolver, type ResolvedAddress } from '../../runtime/network/destination.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../../utils/bounded-response.js';
 import { fetchModelContextWindows } from '../../discovery/scanner.js';
 import type { CustomProviderConfig } from '../../providers/custom-loader.js';
 import { findCredentialScopeDeclaration } from '../../config/credential-scope-registry.js';
@@ -80,6 +83,10 @@ export async function addCustomProvider(
   } catch {
     throw new CapabilityRefusal(`"${address}" is not an address to add: use an http:// or https:// address without a user name or password in it.`);
   }
+  const host = endpoint.hostname.replace(/^\[|\]$/g, '');
+  if (isCloudMetadataAddress(host)) {
+    throw new CapabilityRefusal(`"${address}" targets a cloud metadata address, which is not allowed.`);
+  }
   const baseURL = address.replace(/\/+$/, '');
   const file = join(directory, `${name}.json`);
   if (existsSync(file)) throw new CapabilityRefusal(`A provider named ${name} already exists; nothing was added.`, `Remove ${name} first, in Models and providers.`);
@@ -94,26 +101,51 @@ export async function addCustomProvider(
   const notes: string[] = [];
   let ids: string[] = [];
   let unreadable = false;
+  let answers: readonly ResolvedAddress[] | undefined;
   const abort = new AbortController();
   // The server's answer is awaited for five seconds at most (as before the move); one that does not answer still gets its file.
   const timer = setTimeout(() => abort.abort(), 5000);
   try {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (apiKey) headers['Authorization'] = `Bearer ${apiKey}`;
+    const ipFamily = isIP(host);
+    if (ipFamily !== 0) {
+      answers = [{ address: host, family: ipFamily }];
+    } else {
+      try {
+        const resolved = await systemResolver(host);
+        if (resolved.length > 0) answers = resolved;
+      } catch {
+        // Unreachable / offline host: fall through to note below.
+      }
+    }
+    if (answers) {
+      for (const answer of answers) {
+        if (isCloudMetadataAddress(answer.address)) {
+          throw new CapabilityRefusal(`"${address}" resolves to cloud metadata address ${answer.address}, which is not allowed.`);
+        }
+      }
+    }
     let response: Response | undefined;
-    try {
-      response = await fetch(`${baseURL}/models`, { signal: abort.signal, headers });
-    } catch {
+    if (answers) {
+      try {
+        response = await pinnedFetch(`${baseURL}/models`, { signal: abort.signal, headers, redirect: 'manual' }, answers);
+      } catch {
+        notes.push(`${baseURL}/models did not answer: ${name} is added with a starter model entry; edit its file once the server is up.`);
+      }
+    } else {
       notes.push(`${baseURL}/models did not answer: ${name} is added with a starter model entry; edit its file once the server is up.`);
     }
     if (response && !response.ok) {
+      await cancelResponseBody(response);
       const keyHint = response.status === 401 || response.status === 403 ? (apiKey ? ' It did not accept the key.' : ' It needs a key.') : '';
       throw new CapabilityRefusal(`${baseURL}/models answered HTTP ${response.status}, so ${name} was not added.${keyHint}`, `Fix the server${keyHint ? ' or the key' : ''}, then add it again.`);
     }
     if (response) {
       try {
-        ids = discoveredModelIds(await response.json());
+        ids = discoveredModelIds(await readBoundedResponseJson(response, DEFAULT_MAX_RESPONSE_BYTES, name));
       } catch {
+        await cancelResponseBody(response);
         unreadable = true;
       }
       if (!ids.length) unreadable = true;
@@ -125,10 +157,28 @@ export async function addCustomProvider(
   let windows: Record<string, number> = {};
   if (ids.length) {
     if (endpoint.protocol === 'http:') {
-      try {
-        windows = await fetchModelContextWindows(endpoint.hostname, Number.parseInt(endpoint.port, 10) || 80, 'unknown', ids);
-      } catch {
-        /* Missing metadata stays unknown. */
+      if (answers && answers.length > 0) {
+        const pinnedAnswers = answers;
+        const expectedOrigin = endpoint.origin;
+        const pinnedContextFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+          const parsed = new URL(url);
+          if (parsed.origin !== expectedOrigin) {
+            throw new Error(`Context discovery request escaped ${expectedOrigin}`);
+          }
+          return pinnedFetch(url, { ...(init ?? {}), redirect: 'manual' }, pinnedAnswers);
+        };
+        try {
+          windows = await fetchModelContextWindows(
+            endpoint.hostname,
+            Number.parseInt(endpoint.port, 10) || 80,
+            'unknown',
+            ids,
+            undefined,
+            pinnedContextFetch,
+          );
+        } catch {
+          /* Missing metadata stays unknown. */
+        }
       }
     } else {
       notes.push('Context windows are read only from http:// addresses; the ones the server does not report stay unknown.');

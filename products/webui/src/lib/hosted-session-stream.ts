@@ -59,7 +59,7 @@ export interface HostedActiveToolCall {
   readonly callId: string;
   readonly turnId: string;
   readonly tool: string;
-  readonly state: 'executing' | 'succeeded' | 'failed';
+  readonly state: 'executing' | 'succeeded' | 'failed' | 'cancelled';
   readonly error?: string;
 }
 
@@ -138,6 +138,10 @@ export function hostedToolCallFromFrame(frame: HostedStreamFrame): HostedActiveT
     case 'TOOL_FAILED': {
       const error = frame.payload.error;
       return { callId, turnId, tool, state: 'failed', error: typeof error === 'string' ? error : undefined };
+    }
+    case 'TOOL_CANCELLED': {
+      const reason = frame.payload.reason;
+      return { callId, turnId, tool, state: 'cancelled', error: typeof reason === 'string' ? reason : undefined };
     }
     default:
       return null;

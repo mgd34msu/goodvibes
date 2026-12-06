@@ -117,7 +117,7 @@ async function readControls(services: SessionCapabilityServices, keys: PlaceKeyT
   const usable = CONTROLS.filter((entry) => usableHere(entry, services, program));
   return Promise.all(usable.map(async ({ definition, command }): Promise<ControlItem> => {
     const id = definition.capability.id;
-    const programKey = PROGRAM_KEYS[id];
+    const programKey = Object.hasOwn(PROGRAM_KEYS, id) ? PROGRAM_KEYS[id] : undefined;
     const bound = programKey ? keys.getComboLabel(programKey) : '';
     return {
       // The row's id is not a word of the control's answers (the place names an item by its title wherever its id

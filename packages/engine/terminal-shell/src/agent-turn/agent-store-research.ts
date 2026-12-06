@@ -51,7 +51,7 @@ export const RESEARCH_ACTS: Readonly<Record<string, StoreAct>> = {
       ? 'No research runs and no sources in the research queue for this project.'
       : [
           `Research runs (${runs.length})`,
-          ...runs.map((run) => `  ${run.title}: ${STATUS_WORDS[run.status] ?? run.status}, ${run.sourceIds.length} source${run.sourceIds.length === 1 ? '' : 's'}`),
+          ...runs.map((run) => `  ${run.title}: ${Object.hasOwn(STATUS_WORDS, run.status) ? STATUS_WORDS[run.status]! : run.status}, ${run.sourceIds.length} source${run.sourceIds.length === 1 ? '' : 's'}`),
           `Research queue (${sources.length} source${sources.length === 1 ? '' : 's'})`,
           ...sources.slice(0, 20).map((source) => `  ${source.title} (${source.credibility})`),
         ].join('\n');

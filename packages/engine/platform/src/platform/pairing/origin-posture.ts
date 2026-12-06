@@ -131,7 +131,7 @@ export const LAN_PLAIN_HTTP_NOTICE =
 export const TAILNET_PLAIN_HTTP_NOTICE =
   'Connection is encrypted by Tailscale. Everything works except browser-gated features, which need https: serve this machine over Tailscale https to get them.';
 
-const NEEDS_HTTPS_REASON = 'needs https: set up a secure address in Settings, General, Secure address (a domain you own, a certificate you made, Tailscale, or GoodVibes\' own certificate)';
+const NEEDS_HTTPS_REASON = 'needs https: set up a secure address in Settings, Network & Devices, Secure address (a domain you own, a certificate you made, Tailscale, or GoodVibes\' own certificate)';
 
 /**
  * The line for https on a private address: the daemon's own LAN certificate

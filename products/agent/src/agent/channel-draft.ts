@@ -391,6 +391,10 @@ function keepOrSet(input: string | undefined, existing: string | undefined): str
   return input === undefined ? existing : input.trim() || undefined;
 }
 
+function channelDraftWebhookSecretKey(id: string): string {
+  return `GOODVIBES_CHANNEL_DRAFT_WEBHOOK_${id.replace(/[^a-zA-Z0-9]+/g, '_').toUpperCase()}`;
+}
+
 /**
  * Where a draft's webhook URL lives after a save. A URL is a bearer secret, so
  * a new one goes to the secret store and the draft file holds only the key; a
@@ -421,7 +425,7 @@ async function resolveDraftWebhook(
   if (!secrets) {
     throw new Error('A webhook URL is a bearer secret and is not written to the draft file, and this shell has no secret store to hold it, so the draft was not saved. Save the draft with a channel or route target instead.');
   }
-  const secretKey = existing?.webhookSecretKey ?? `GOODVIBES_CHANNEL_DRAFT_WEBHOOK_${id.replace(/[^a-zA-Z0-9]+/g, '_').toUpperCase()}`;
+  const secretKey = existing?.webhookSecretKey ?? channelDraftWebhookSecretKey(id);
   await secrets.set(secretKey, value);
   return { secretKey };
 }

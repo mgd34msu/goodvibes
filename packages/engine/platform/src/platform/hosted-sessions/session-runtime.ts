@@ -49,6 +49,11 @@ import type { QuestionInbox } from '../tools/query/index.js';
 import { resolveSurfaceDirectory } from '../runtime/surface-root.js';
 import { getProcessUntrustedContentLedger, withUntrustedContentScope } from '../security/untrusted-content.js';
 import { currentTurn } from '../security/turn-boundary.js';
+import {
+  withOtherPartyInput,
+  withOwnerInput,
+  type TurnInputParty,
+} from '../security/turn-input-party.js';
 import { TURN_EXEC_CONTAINMENT } from '../tools/exec/containment.js';
 import type { HostedHarnessManager, HostedHarnessSelectionId } from '../harnesses/index.js';
 import { HostedSessionHarnessBridge } from './harness-turn-bridge.js';
@@ -610,6 +615,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
     requestApproval: services.requestApproval,
     userRuleStore: services.userPermissionRuleStore,
     getPermissionMode: () => services.permissionManager.modeInForce(permissionMode, permissionModeChosen),
+    sandboxEnabled: () => services.configManager.get('sandbox.enabled'),
     ...(options.hostedHarnesses !== undefined ? { hostedHarnesses: options.hostedHarnesses } : {}),
     ...(options.harness !== undefined ? { initialHarness: options.harness } : {}),
   });
@@ -752,18 +758,32 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       }
       try {
         if (harnessBridge.getHarness() !== 'native') {
+          const turnParty: TurnInputParty = ownerTyped
+            ? { party: 'owner' }
+            : { party: 'other', who: 'input an outside caller sent' };
           await withUntrustedContentScope(contentScope, async () => {
             if (submitOptions?.operatorInput === true && !harnessBridge.isRunning()) ledger.startTurn();
-            await withExecutionModeOwner(modeOwner, () => harnessBridge.runTurn(finalText, correlationId));
+            const runHarnessTurn = (): Promise<void> =>
+              harnessBridge.runTurn(finalText, correlationId, { party: turnParty, modeOwner });
+            await withExecutionModeOwner(modeOwner, () => (
+              ownerTyped
+                ? withOwnerInput(runHarnessTurn)
+                : withOtherPartyInput('input an outside caller sent', runHarnessTurn)
+            ));
           });
           return;
         }
         await withUntrustedContentScope(contentScope, async () => {
           if (submitOptions?.operatorInput === true && !orchestrator.isTurnInFlight && !orchestrator.isThinking) ledger.startTurn();
-          await withExecutionModeOwner(modeOwner, () => orchestrator.handleUserInput(finalText, undefined, {
+          const runNativeTurn = (): Promise<void> => orchestrator.handleUserInput(finalText, undefined, {
             awaitQueuedTurn: true,
             ...hostedInputOptions(ownerTyped, correlationId, submitOptions),
-          }));
+          });
+          await withExecutionModeOwner(modeOwner, () => (
+            ownerTyped
+              ? withOwnerInput(runNativeTurn)
+              : withOtherPartyInput('input an outside caller sent', runNativeTurn)
+          ));
         });
       } finally { busyEnded(); }
     },
@@ -792,22 +812,28 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
           throw error;
         }
       }
+      const ownerTyped = submitOptions?.operatorInput === true && submitOptions.ownerTyped === true;
       if (harnessBridge.isRunning()) {
-        return harnessBridge.steer(finalText);
+        const steerParty: TurnInputParty = ownerTyped
+          ? { party: 'owner' }
+          : { party: 'other', who: 'input an outside caller sent' };
+        return harnessBridge.steer(finalText, steerParty);
       }
       if (!orchestrator.isTurnInFlight) return false;
       // Into the turn running now; if that turn makes no further request it runs as the next turn, with the
       // options a submitted message would have had.
-      const ownerTyped = submitOptions?.operatorInput === true && submitOptions.ownerTyped === true;
       const inputOpts = hostedInputOptions(ownerTyped, correlationId, submitOptions);
-      return orchestrator.steerRunningTurn(finalText, inputOpts);
+      const runNativeSteer = (): boolean => orchestrator.steerRunningTurn(finalText, inputOpts);
+      return ownerTyped
+        ? withOwnerInput(runNativeSteer)
+        : withOtherPartyInput('input an outside caller sent', runNativeSteer);
     },
     submitNative: async (permit, inputId, correlationId, content): Promise<void> => {
       if (disposed) throw new HostedSessionUnavailableError(sessionId, 'its loop was shut down before this message was delivered');
       const source = readNativeConversationTurnPermit(permit);
       const before = readNativeConversationTurnStatus(permit);
       // `retryable` is a turn that failed before any effect; it may run again.
-      if (orchestrator.isTurnInFlight || orchestrator.isThinking
+      if (orchestrator.isTurnInFlight || orchestrator.isThinking || harnessBridge.isRunning()
         || (before !== 'unclaimed' && before !== 'retryable')) throw new Error(`Native turn cannot be queued or replayed: it is ${before}`);
       const inputHook = await firePreInputHook(sessionHookDispatcher, sessionId, {
         text: source.text,
@@ -819,7 +845,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         throw new HostedSessionUnavailableError(sessionId, 'its loop was shut down before this message was delivered');
       }
       const afterHookStatus = readNativeConversationTurnStatus(permit);
-      if (orchestrator.isTurnInFlight || orchestrator.isThinking
+      if (orchestrator.isTurnInFlight || orchestrator.isThinking || harnessBridge.isRunning()
         || (afterHookStatus !== 'unclaimed' && afterHookStatus !== 'retryable')) {
         busyEnded();
         throw new Error(`Native turn cannot be queued or replayed: it is ${afterHookStatus}`);

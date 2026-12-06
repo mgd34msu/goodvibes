@@ -79,7 +79,7 @@ export function useUrlState(): UseUrlStateReturn {
       return;
     }
     if (!params.has('view')) {
-      const url = `${window.location.pathname}?view=${urlState.view}`;
+      const url = `${window.location.pathname}?${encodeUrlState(urlState)}${window.location.hash}`;
       window.history.replaceState(urlState, '', url);
       // Only sync local state if it would actually change (it won't here since
       // urlState was decoded from the same URL, but guard for clarity).
@@ -148,7 +148,7 @@ export function useUrlState(): UseUrlStateReturn {
 
   const setFilters = useCallback(
     (updates: Record<string, string | undefined>, options?: { replace?: boolean }): void => {
-      const next: Record<string, string> = { ...latest.current.filters };
+      const next: Record<string, string> = Object.assign(Object.create(null), latest.current.filters);
       for (const [key, value] of Object.entries(updates)) {
         if (value === undefined) {
           delete next[key];
@@ -171,7 +171,8 @@ export function useUrlState(): UseUrlStateReturn {
 
   const resetFilters = useCallback(
     (filters: Record<string, string>, options?: { replace?: boolean }): void => {
-      const nextState: AppUrlState = { ...latest.current, filters };
+      const nextFilters: Record<string, string> = Object.assign(Object.create(null), filters);
+      const nextState: AppUrlState = { ...latest.current, filters: nextFilters };
       if (options?.replace) {
         replaceState(nextState);
       } else {
@@ -186,7 +187,13 @@ export function useUrlState(): UseUrlStateReturn {
 
   const setUrlState = useCallback(
     (partial: Partial<AppUrlState>, options?: { replace?: boolean }): void => {
-      const nextState: AppUrlState = { ...latest.current, ...partial };
+      const nextState: AppUrlState = {
+        ...latest.current,
+        ...partial,
+        ...(partial.filters
+          ? { filters: Object.assign(Object.create(null), partial.filters) as Record<string, string> }
+          : {}),
+      };
       if (options?.replace) {
         replaceState(nextState);
       } else {

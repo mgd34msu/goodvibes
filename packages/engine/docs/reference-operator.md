@@ -4,7 +4,7 @@ Generated from the synced GoodVibes operator contract artifact.
 
 ## Summary
 
-- Methods: `688`
+- Methods: `689`
 - Events: `37`
 - Auth modes: `shared-bearer`, `session-login`
 - HTTP status path: `/status`
@@ -8119,7 +8119,7 @@ Raise a permission ask INTO the shared broker from a surface that is not in the 
 
 #### `inbox.answer`
 
-Answer one open inbox item with one of its `options`, or with `text` when it has none (text may also accompany an option). An approval answered approve or deny is decided through the approval broker exactly as approvals.approve/deny would, and needs `expectedRevision`, the approval item's `revision`: a stale one returns `applied: false` with refusal APPROVAL_CHANGED and the item as it is now. The first answer wins, and an answer after the item's deadline changes nothing: a later one, or an answer to a withdrawn or expired item, returns `applied: false` with a `refusal` naming who answered and from where (still 200, so a raced answer does not fail). For a question an agent or session asked, `delivery` says whether the answer reached it now, waits for its session to be opened again, or cannot reach it and why; the answer is kept either way. A decision item's choice is carried out first by the app whose gate decided (undo restores the files the call changed, never/always/ask save a standing rule for calls like it); the recorded answer's text says what was done, and a choice that could not be done, or a decision another app made, returns `applied: false` with the reason and leaves it open. The choice is claimed before it is carried out: while it is being carried out, a second choice and a withdrawal return DECISION_IN_PROGRESS, and the deadline does not close it. Who answered is taken from the authenticated caller. Answering is the owner's own act: an agent is refused, and a purchase window is answered only with the authority payments.purchase.approve takes (an app on the daemon's own machine or a paired device, admin, with write:payments), else 403. An approval that puts a change to the owner (metadata `ownerAct`) is not answered with a token minted for automation: 403 OWNER_ONLY.
+Answer one open inbox item with one of its `options`, or with `text` when it has none (text may also accompany an option). An approval answered approve or deny is decided through the approval broker exactly as approvals.approve/deny would, and needs `expectedRevision`, the approval item's `revision`: a stale one returns `applied: false` with refusal APPROVAL_CHANGED and the item as it is now. The first answer wins, and an answer after the item's deadline changes nothing: a later one, or an answer to a withdrawn or expired item, returns `applied: false` with a `refusal` naming who answered and from where (still 200, so a raced answer does not fail). For a question an agent or session asked, `delivery` says whether the answer reached it now, waits for its session to be opened again, or cannot reach it and why; the answer is kept either way. A decision item's choice is carried out first by the app whose gate decided (never/always/ask save a standing rule for calls like it, keep closes it without changing rules); the recorded answer's text says what was done, and a choice that could not be done, or a decision another app made, returns `applied: false` with the reason and leaves it open. The choice is claimed before it is carried out: while it is being carried out, a second choice and a withdrawal return DECISION_IN_PROGRESS, and the deadline does not close it. Who answered is taken from the authenticated caller. Answering is the owner's own act: an agent is refused, and a purchase window is answered only with the authority payments.purchase.approve takes (an app on the daemon's own machine or a paired device, admin, with write:payments), else 403. An approval that puts a change to the owner (metadata `ownerAct`) is not answered with a token minted for automation: 403 OWNER_ONLY.
 
 - Title: `Answer Owner Inbox Item`
 - Source: `builtin`
@@ -9801,7 +9801,7 @@ The asking session reports what became of the answer to a question it posted: `d
 
 #### `inbox.list`
 
-Everything waiting on the owner in one list, newest first: permission asks (kind approval), questions agents left, channel claims, purchase windows and queued actions. Calls Jev decided for the owner at the permission gate are kind decision: open while the owner can still act on one (undo, never, always, ask, keep), and listed only when `kinds` names decision or the status is closed or all. `status` is open (default), closed or all; pass `itemId` to read one item wherever it ranks. One page holds `limit` items (default 100, at most 500); while `hasMore` is true, pass `nextCursor` back as `cursor` for the older page, so every item is reachable (a cursor the list did not return is 400 INVALID_CURSOR). An answered question carries `delivery`: delivered to the agent or session that asked, waiting for that session to be opened again, or undeliverable with the reason. `revision` moves on every change, so a surface can tell whether its copy is current by comparing one number. An approval item carries the approval's own `revision` and its `reading` for the caller (approvals.list describes it), and its `options` are what this caller may answer: an agent reading the inbox is offered none. Every item carries its `presentation`: the question in a sentence, what it will do (`consequence`, tone `cannot-undo` only for what cannot be undone), its `choices` with their keys, whether an answer can be remembered, why the owner is asked and the rest as `details`, worded once by the daemon so every surface shows the same words; an approval item's `title` is its presentation's. A delivered answer was put on a model request the provider accepted; one put on a request by a process that then died is handed to its asker again.
+Everything waiting on the owner in one list, newest first: permission asks (kind approval), questions agents left, channel claims, purchase windows and queued actions. Calls Jev decided for the owner at the permission gate are kind decision: open while the owner can still act on one (never, always, ask, keep), and listed only when `kinds` names decision or the status is closed or all. `status` is open (default), closed or all; pass `itemId` to read one item wherever it ranks. One page holds `limit` items (default 100, at most 500); while `hasMore` is true, pass `nextCursor` back as `cursor` for the older page, so every item is reachable (a cursor the list did not return is 400 INVALID_CURSOR). An answered question carries `delivery`: delivered to the agent or session that asked, waiting for that session to be opened again, or undeliverable with the reason. `revision` moves on every change, so a surface can tell whether its copy is current by comparing one number. An approval item carries the approval's own `revision` and its `reading` for the caller (approvals.list describes it), and its `options` are what this caller may answer: an agent reading the inbox is offered none. Every item carries its `presentation`: the question in a sentence, what it will do (`consequence`, tone `cannot-undo` only for what cannot be undone), its `choices` with their keys, whether an answer can be remembered, why the owner is asked and the rest as `details`, worded once by the daemon so every surface shows the same words; an approval item's `title` is its presentation's. A delivered answer was put on a model request the provider accepted; one put on a request by a process that then died is handed to its asker again.
 
 - Title: `List Owner Inbox`
 - Source: `builtin`
@@ -47944,7 +47944,7 @@ Stop a contract and every unit agent it runs; its status line records how many f
 
 #### `contracts.dispatch`
 
-Start a contract for `ask` (the person's words verbatim) in a hosted session created for it, in `workspaceRoot` (absolute, inside the daemon's working directory or a registered workspace, the folders sessions.hosted.workspaces lists) or the daemon's working directory. The contract's questions arrive as that session's replies, and the session ends when the contract passes, fails or is cancelled. Returns at once with the contract and its owner agent id; read it with `contracts.get`, stop it with `contracts.cancel`, answer it with `contracts.reply`. `idempotencyKey` returns the first dispatch's contract to a retry by the same caller, also after a daemon restart, and the session made for it still ends when it settles. 400 with INVALID_ARGUMENT when `ask` is empty or `workspaceRoot` is relative or outside those folders; 409 with NOT_HOSTING when this daemon hosts no sessions (use `contracts.start`).
+Start a contract for `ask` (the person's words verbatim) in a hosted session created for it, in `workspaceRoot` (absolute, inside a registered workspace — the folders sessions.hosted.workspaces lists). The contract's questions arrive as that session's replies, and the session ends when the contract passes, fails or is cancelled. Returns at once with the contract and its owner agent id; read it with `contracts.get`, stop it with `contracts.cancel`, answer it with `contracts.reply`. `idempotencyKey` returns the first dispatch's contract to a retry by the same caller, also after a daemon restart, and the session made for it still ends when it settles. 400 with INVALID_ARGUMENT when `ask` is empty or `workspaceRoot` is relative or outside those folders; 409 with NOT_HOSTING when this daemon hosts no sessions (use `contracts.start`).
 
 - Title: `Dispatch Contract Work`
 - Source: `builtin`
@@ -51083,6 +51083,45 @@ Start a contract for `ask` (the person's words verbatim) in a hosted session cre
             "external",
             "proposal"
           ]
+        },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
         },
         "ownerPrincipalId": {
           "type": "string"
@@ -59436,6 +59475,45 @@ One contract with its whole tree, running or ended. The captured input's per-fil
         "proposal"
       ]
     },
+    "clientOrigin": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "program": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "number"
+        },
+        "startedAt": {
+          "type": "number"
+        },
+        "processIdentity": {
+          "type": "string"
+        },
+        "device": {
+          "type": "string"
+        },
+        "principal": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "projectRoot": {
+          "type": "string"
+        },
+        "detached": {
+          "type": "boolean"
+        },
+        "alive": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
     "ownerPrincipalId": {
       "type": "string"
     },
@@ -67776,6 +67854,45 @@ Every contract this daemon holds, newest first, each with its whole tree: the as
               "external",
               "proposal"
             ]
+          },
+          "clientOrigin": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "program": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "number"
+              },
+              "startedAt": {
+                "type": "number"
+              },
+              "processIdentity": {
+                "type": "string"
+              },
+              "device": {
+                "type": "string"
+              },
+              "principal": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              },
+              "projectRoot": {
+                "type": "string"
+              },
+              "detached": {
+                "type": "boolean"
+              },
+              "alive": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
           },
           "ownerPrincipalId": {
             "type": "string"
@@ -76340,6 +76457,45 @@ Start a contract for `ask`, the person's words verbatim, which every stated acce
             "external",
             "proposal"
           ]
+        },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
         },
         "ownerPrincipalId": {
           "type": "string"
@@ -89363,6 +89519,48 @@ Return the session-archived process nodes (same node shape as fleet.snapshot; st
               "steerDrillInOnly"
             ],
             "additionalProperties": false
+          },
+          "origin": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "program": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "number"
+              },
+              "startedAt": {
+                "type": "number"
+              },
+              "processIdentity": {
+                "type": "string"
+              },
+              "device": {
+                "type": "string"
+              },
+              "principal": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              },
+              "projectRoot": {
+                "type": "string"
+              },
+              "detached": {
+                "type": "boolean"
+              },
+              "alive": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "projectRoot": {
+            "type": "string"
           }
         },
         "required": [
@@ -89393,7 +89591,7 @@ Archive every root subtree whose nodes are all terminal (done/failed/killed/inte
 
 - Title: `Archive All Finished Fleet Subtrees`
 - Source: `builtin`
-- Access: `authenticated`
+- Access: `admin`
 - Transport: `ws`
 - HTTP: none
 - Scopes: `write:fleet`
@@ -89434,7 +89632,7 @@ Run the optional judge model over a best-of-N group's candidates (a paid model c
 
 - Title: `Propose a Best-of-N Winner (Model Judgment)`
 - Source: `builtin`
-- Access: `authenticated`
+- Access: `admin`
 - Transport: `ws`
 - HTTP: none
 - Scopes: `write:fleet`
@@ -89851,7 +90049,7 @@ Accept one attempt as the winner of its best-of-N group. Without `confirm: true`
 
 - Title: `Pick a Best-of-N Winner`
 - Source: `builtin`
-- Access: `authenticated`
+- Access: `admin`
 - Transport: `ws`
 - HTTP: none
 - Scopes: `write:fleet`
@@ -90299,6 +90497,250 @@ Accept one attempt as the winner of its best-of-N group. Without `confirm: true`
 }
 ```
 
+#### `fleet.clean`
+
+Inspect (`dryRun: true`) or stop orphaned jobs whose originating same-host client process exited and/or hung/stalled jobs. Never auto-cleans schedules, triggers, watchers, hook actions, observed external sessions, code-index rows, intentionally detached or survive-policy jobs (unless `includeDetached: true`), or jobs waiting on human approval or attention. Stops top-most matched ancestors with `cascade: true`.
+
+- Title: `Clean Orphaned or Hung Fleet Jobs`
+- Source: `builtin`
+- Access: `authenticated`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `write:fleet`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "dryRun": {
+      "type": "boolean"
+    },
+    "orphaned": {
+      "type": "boolean"
+    },
+    "hung": {
+      "type": "boolean"
+    },
+    "stalledForMs": {
+      "type": "number"
+    },
+    "projectRoot": {
+      "type": "string"
+    },
+    "includeDetached": {
+      "type": "boolean"
+    },
+    "kinds": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "agent",
+          "contract",
+          "contract-group",
+          "contract-unit",
+          "workflow",
+          "trigger",
+          "hook-action",
+          "schedule",
+          "watcher",
+          "background-process",
+          "acp-agent",
+          "observed-external",
+          "code-index"
+        ]
+      }
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "dryRun": {
+      "type": "boolean"
+    },
+    "daemonHost": {
+      "type": "string"
+    },
+    "daemon": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "number"
+        },
+        "version": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "host",
+        "pid",
+        "version",
+        "startedAt"
+      ],
+      "additionalProperties": false
+    },
+    "inspected": {
+      "type": "number"
+    },
+    "matched": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "agent",
+              "contract",
+              "contract-group",
+              "contract-unit",
+              "workflow",
+              "trigger",
+              "hook-action",
+              "schedule",
+              "watcher",
+              "background-process",
+              "acp-agent",
+              "observed-external",
+              "code-index"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "thinking",
+              "executing-tool",
+              "awaiting-approval",
+              "streaming",
+              "stalled",
+              "retrying",
+              "done",
+              "failed",
+              "killed",
+              "interrupted",
+              "idle",
+              "queued",
+              "paused"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "orphaned",
+              "hung"
+            ]
+          },
+          "detail": {
+            "type": "string"
+          },
+          "projectRoot": {
+            "type": "string"
+          },
+          "origin": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "program": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "number"
+              },
+              "startedAt": {
+                "type": "number"
+              },
+              "processIdentity": {
+                "type": "string"
+              },
+              "device": {
+                "type": "string"
+              },
+              "principal": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              },
+              "projectRoot": {
+                "type": "string"
+              },
+              "detached": {
+                "type": "boolean"
+              },
+              "alive": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "stopped": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "label",
+          "state",
+          "reason",
+          "detail",
+          "stopped"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "stopped": {
+      "type": "number"
+    },
+    "affected": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "skipped": {
+      "type": "number"
+    }
+  },
+  "required": [
+    "dryRun",
+    "daemonHost",
+    "inspected",
+    "matched",
+    "stopped",
+    "affected",
+    "skipped"
+  ],
+  "additionalProperties": false
+}
+```
+
 #### `fleet.conflicts.list`
 
 Return every work item whose integration merge CONFLICTED and is waiting on a human: the kept worktree path, item branch, the STRUCTURED conflicting-file list, and the resolution session id once one was spawned. Optionally filtered to one workstream. Read-only.
@@ -90387,7 +90829,7 @@ The conflict row's one action: spawn a resolution session INSIDE the kept worktr
 
 - Title: `Spawn a Conflict-Resolution Session`
 - Source: `builtin`
-- Access: `authenticated`
+- Access: `admin`
 - Transport: `ws`
 - HTTP: none
 - Scopes: `write:fleet`
@@ -90450,7 +90892,7 @@ Attempt the integration merge of a conflicted item again, for a conflict resolve
 
 - Title: `Retry a Conflicted Merge`
 - Source: `builtin`
-- Access: `authenticated`
+- Access: `admin`
 - Transport: `ws`
 - HTTP: none
 - Scopes: `write:fleet`
@@ -91267,6 +91709,48 @@ Paginated, filtered (kinds/states) query over the live process registry. Cursor 
               "steerDrillInOnly"
             ],
             "additionalProperties": false
+          },
+          "origin": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "program": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "number"
+              },
+              "startedAt": {
+                "type": "number"
+              },
+              "processIdentity": {
+                "type": "string"
+              },
+              "device": {
+                "type": "string"
+              },
+              "principal": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              },
+              "projectRoot": {
+                "type": "string"
+              },
+              "detached": {
+                "type": "boolean"
+              },
+              "alive": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "projectRoot": {
+            "type": "string"
           }
         },
         "required": [
@@ -91290,6 +91774,30 @@ Paginated, filtered (kinds/states) query over the live process registry. Cursor 
     },
     "capturedAt": {
       "type": "number"
+    },
+    "daemon": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "number"
+        },
+        "version": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "host",
+        "pid",
+        "version",
+        "startedAt"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [
@@ -91979,6 +92487,48 @@ Return a point-in-time capture of every live/completed runtime process (agents, 
               "steerDrillInOnly"
             ],
             "additionalProperties": false
+          },
+          "origin": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "program": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "number"
+              },
+              "startedAt": {
+                "type": "number"
+              },
+              "processIdentity": {
+                "type": "string"
+              },
+              "device": {
+                "type": "string"
+              },
+              "principal": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              },
+              "projectRoot": {
+                "type": "string"
+              },
+              "detached": {
+                "type": "boolean"
+              },
+              "alive": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "projectRoot": {
+            "type": "string"
           }
         },
         "required": [
@@ -91999,6 +92549,30 @@ Return a point-in-time capture of every live/completed runtime process (agents, 
     },
     "totalCount": {
       "type": "number"
+    },
+    "daemon": {
+      "type": "object",
+      "properties": {
+        "host": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "number"
+        },
+        "version": {
+          "type": "string"
+        },
+        "startedAt": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "host",
+        "pid",
+        "version",
+        "startedAt"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [
@@ -139008,7 +139582,7 @@ Apply the surface's per-offer decisions in ONE pass: an accepted notifications o
 
 #### `pairing.handoff.create`
 
-The owner's pairing flow. Mint a per-device token AND assemble the set-up OFFER SET this daemon can satisfy (notifications, carrying the VAPID public key; relay; passkey step-up), so a freshly-paired surface can complete them in one pass. Returns the offer set, the `#pair=<token>` deep-link fragment (the exact URL-fragment shape the web app consumes, token in `pair=`, offers in `offers=`), a full deep link when a web origin is configured, and that origin's honest TLS/capability POSTURE: the one plain-http-on-LAN notice line (stated here, never a nag) plus per-capability availability labels so surfaces render "needs https: set up a secure address in Settings, General, Secure address (...)" instead of dead buttons. The token secret is returned exactly once. When a paired device asks, the new token records that device (mintedBy) and is revoked with it; a device whose own pairing is gone is refused with 403 PAIRING_TOKEN_NOT_FOUND. Each offer is independently declinable at completion. A pairing minted narrower than full authority cannot complete a hand-off (pairing.handoff.complete needs what stepup.credentials.register needs), so it is offered nothing to complete and gets its token alone. The device it pairs holds full authority and is recorded with origin owner-pairing when you ask from any of your credentials (a sign-in under any name, a paired device, the operator token, a typed command, the Agent's credential) without a narrow scope list; a narrowed caller's pairing keeps its list and is recorded as automation. Both are your devices. `fromSharedToken: true` is how a client signed in with the shared operator token (the owner's own browser) moves onto its own token: it pairs itself here, exempt from device.nodes.maxPaired as pairing.tokens.migrate is, and the token it gets is a full device; only a caller on the shared token may send it (400 INVALID_ARGUMENT otherwise). No code is made that a phone could not open: when the daemon's web address is reachable only from its own machine (a loopback address, or controlPlane.enabled off without web.publicBaseUrl naming it), the call is refused with 409 PAIRING_CODE_UNREACHABLE, saying why and the command to run in a terminal on the daemon's machine (goodvibes-daemon webui enable --lan); pairing.posture.get gives the same decision with numbered steps before anything is minted. `serveToNetwork: true` is the owner's yes to "Phones on your network cannot reach GoodVibes yet. Serve it to your network?", which a pairing surface asks in place of that refusal: the daemon writes what goodvibes-daemon webui enable --lan writes, waits for its own listener to report it is bound again (TRANSPORT_CONNECTED; no sleep, no poll), and then mints for the address phones can open, in the same call; refused 409 PAIRING_CODE_UNREACHABLE only when it still cannot be reached. `fromSharedToken: true`, and `forThisMachine: true` (a code for a browser on the daemon's own machine), are not refused for that.
+The owner's pairing flow. Mint a per-device token AND assemble the set-up OFFER SET this daemon can satisfy (notifications, carrying the VAPID public key; relay; passkey step-up), so a freshly-paired surface can complete them in one pass. Returns the offer set, the `#pair=<token>` deep-link fragment (the exact URL-fragment shape the web app consumes, token in `pair=`, offers in `offers=`), a full deep link when a web origin is configured, and that origin's honest TLS/capability POSTURE: the one plain-http-on-LAN notice line (stated here, never a nag) plus per-capability availability labels so surfaces render "needs https: set up a secure address in Settings, Network & Devices, Secure address (...)" instead of dead buttons. The token secret is returned exactly once. When a paired device asks, the new token records that device (mintedBy) and is revoked with it; a device whose own pairing is gone is refused with 403 PAIRING_TOKEN_NOT_FOUND. Each offer is independently declinable at completion. A pairing minted narrower than full authority cannot complete a hand-off (pairing.handoff.complete needs what stepup.credentials.register needs), so it is offered nothing to complete and gets its token alone. The device it pairs holds full authority and is recorded with origin owner-pairing when you ask from any of your credentials (a sign-in under any name, a paired device, the operator token, a typed command, the Agent's credential) without a narrow scope list; a narrowed caller's pairing keeps its list and is recorded as automation. Both are your devices. `fromSharedToken: true` is how a client signed in with the shared operator token (the owner's own browser) moves onto its own token: it pairs itself here, exempt from device.nodes.maxPaired as pairing.tokens.migrate is, and the token it gets is a full device; only a caller on the shared token may send it (400 INVALID_ARGUMENT otherwise). No code is made that a phone could not open: when the daemon's web address is reachable only from its own machine (a loopback address, or controlPlane.enabled off without web.publicBaseUrl naming it), the call is refused with 409 PAIRING_CODE_UNREACHABLE, saying why and the command to run in a terminal on the daemon's machine (goodvibes-daemon webui enable --lan); pairing.posture.get gives the same decision with numbered steps before anything is minted. `serveToNetwork: true` is the owner's yes to "Phones on your network cannot reach GoodVibes yet. Serve it to your network?", which a pairing surface asks in place of that refusal: the daemon writes what goodvibes-daemon webui enable --lan writes, waits for its own listener to report it is bound again (TRANSPORT_CONNECTED; no sleep, no poll), and then mints for the address phones can open, in the same call; refused 409 PAIRING_CODE_UNREACHABLE only when it still cannot be reached. `fromSharedToken: true`, and `forThisMachine: true` (a code for a browser on the daemon's own machine), are not refused for that.
 
 - Title: `Create Pairing Hand-off`
 - Source: `builtin`
@@ -139276,7 +139850,7 @@ The one credential this daemon gives `goodvibes-daemon mcp serve`, asked for wit
 
 #### `pairing.posture.get`
 
-The honest TLS/capability posture of a web origin, pass your surface's current origin (or omit it to read the configured web origin). Plain http on a private-network origin (LAN IP, .local, localhost) is a supported posture reported with its ONE notice line; browser-gated capabilities (service worker/PWA install, push, microphone) are each labeled available or "needs https: set up a secure address in Settings, General, Secure address (...)" so surfaces render labels instead of dead buttons. Localhost keeps all three. https on a private address that is not a tailnet name is the daemon's own LAN certificate (controlPlane.lanHttps): its capabilities are available and its notice says each phone installs the certificate once from the link for phones (the page /lan-https on the https address, which offers it only when it matches the fingerprint in the link). With no origin supplied the answer is about the address a pairing code carries and adds `reach`: whether a phone can open it (otherDevices), decided by the daemon from its settings with no request on the network, and when not, the reason, the fix (a command to run in a terminal on the daemon's machine) and the numbered steps (state done|next|then, text, detail, command). Every pairing surface asks this before minting. With controlPlane.lanHttps on (the Secure address), the address a pairing code carries is the https one the listener serves: at the certificate's own name for Let's Encrypt, a certificate you made or a group's (secureAddress.get), with no install notice; at the same host for GoodVibes' own certificate, with its install notice. Plain http keeps working as before.
+The honest TLS/capability posture of a web origin, pass your surface's current origin (or omit it to read the configured web origin). Plain http on a private-network origin (LAN IP, .local, localhost) is a supported posture reported with its ONE notice line; browser-gated capabilities (service worker/PWA install, push, microphone) are each labeled available or "needs https: set up a secure address in Settings, Network & Devices, Secure address (...)" so surfaces render labels instead of dead buttons. Localhost keeps all three. https on a private address that is not a tailnet name is the daemon's own LAN certificate (controlPlane.lanHttps): its capabilities are available and its notice says each phone installs the certificate once from the link for phones (the page /lan-https on the https address, which offers it only when it matches the fingerprint in the link). With no origin supplied the answer is about the address a pairing code carries and adds `reach`: whether a phone can open it (otherDevices), decided by the daemon from its settings with no request on the network, and when not, the reason, the fix (a command to run in a terminal on the daemon's machine) and the numbered steps (state done|next|then, text, detail, command). Every pairing surface asks this before minting. With controlPlane.lanHttps on (the Secure address), the address a pairing code carries is the https one the listener serves: at the certificate's own name for Let's Encrypt, a certificate you made or a group's (secureAddress.get), with no install notice; at the same host for GoodVibes' own certificate, with its install notice. Plain http keeps working as before.
 
 - Title: `Get Origin TLS/Capability Posture`
 - Source: `builtin`
@@ -162666,6 +163240,45 @@ Join a hosted session and receive its transcript so far, so a client that was ne
         "originSurface": {
           "type": "string"
         },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "owners": {
           "type": "array",
           "items": {
@@ -162792,7 +163405,7 @@ Join a hosted session and receive its transcript so far, so a client that was ne
 
 #### `sessions.hosted.create`
 
-Compose a full conversation loop INSIDE the daemon for a workspace: the same orchestrator, tool registry and permission gate a terminal runs, hosted here so the conversation does not depend on the client that started it staying open. `workspaceRoot` must be absolute, a relative path would resolve against the daemon's own directory, which is never what the caller meant, and must be the daemon's working directory or a registered workspace (or inside one); anything else is refused with the allowed folders named (sessions.hosted.workspaces lists them). `modelId` is resolved against this daemon's live model registry when given, so an unknown, ambiguous or unselectable id is refused here, 400 MODEL_NOT_FOUND, MODEL_AMBIGUOUS or MODEL_NOT_SELECTABLE, rather than at the first turn; omitted, the session follows the daemon's current selection. `detachPolicy` overrides the `hostedSessions.detachPolicy` setting for this session alone. `originSurface` names the app the session is for (`agent`, `tui`, `webui`); its client-owned settings are that app's, and with `agent` the session answers as the GoodVibes Agent: the Agent's prompt and its tools that need no terminal, the others refused and named. Its operator tools act on this daemon with full operator authority, so `agent` is refused (HOSTED_SURFACE_FORBIDDEN) for a caller that does not hold admin. `initialPrompt` is submitted as the first user message and the call does NOT wait for that turn, watch the `turn` and `tools` event domains filtered on the returned session id. Refused (429 HOSTED_SESSION_LIMIT_REACHED) with the live count and the setting named when `hostedSessions.maxSessions` is already reached. ws-only invoke verb; no REST binding.
+Compose a full conversation loop INSIDE the daemon for a workspace: the same orchestrator, tool registry and permission gate a terminal runs, hosted here so the conversation does not depend on the client that started it staying open. `workspaceRoot` must be absolute, a relative path would resolve against the daemon's own directory, which is never what the caller meant, and must be a registered workspace (or inside one); anything else is refused with the allowed folders named (sessions.hosted.workspaces lists them). `modelId` is resolved against this daemon's live model registry when given, so an unknown, ambiguous or unselectable id is refused here, 400 MODEL_NOT_FOUND, MODEL_AMBIGUOUS or MODEL_NOT_SELECTABLE, rather than at the first turn; omitted, the session follows the daemon's current selection. `detachPolicy` overrides the `hostedSessions.detachPolicy` setting for this session alone. `originSurface` names the app the session is for (`agent`, `tui`, `webui`); its client-owned settings are that app's, and with `agent` the session answers as the GoodVibes Agent: the Agent's prompt and its tools that need no terminal, the others refused and named. Its operator tools act on this daemon with full operator authority, so `agent` is refused (HOSTED_SURFACE_FORBIDDEN) for a caller that does not hold admin. `initialPrompt` is submitted as the first user message and the call does NOT wait for that turn, watch the `turn` and `tools` event domains filtered on the returned session id. Refused (429 HOSTED_SESSION_LIMIT_REACHED) with the live count and the setting named when `hostedSessions.maxSessions` is already reached. ws-only invoke verb; no REST binding.
 
 - Title: `Create a Daemon-Hosted Session`
 - Source: `builtin`
@@ -162932,6 +163545,45 @@ Compose a full conversation loop INSIDE the daemon for a workspace: the same orc
         },
         "originSurface": {
           "type": "string"
+        },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
         },
         "owners": {
           "type": "array",
@@ -163120,6 +163772,45 @@ Leave a hosted session. When other clients are still attached, nothing else happ
         "originSurface": {
           "type": "string"
         },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "owners": {
           "type": "array",
           "items": {
@@ -163302,6 +163993,45 @@ Return a hosted session's record and its transcript, live or ended, without atta
         },
         "originSurface": {
           "type": "string"
+        },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
         },
         "owners": {
           "type": "array",
@@ -163545,6 +164275,45 @@ End a hosted session regardless of who is attached or what its detach policy say
         "originSurface": {
           "type": "string"
         },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "owners": {
           "type": "array",
           "items": {
@@ -163726,6 +164495,45 @@ Every session this daemon hosts, most recently updated first. Terminated session
           },
           "originSurface": {
             "type": "string"
+          },
+          "clientOrigin": {
+            "type": "object",
+            "properties": {
+              "host": {
+                "type": "string"
+              },
+              "program": {
+                "type": "string"
+              },
+              "pid": {
+                "type": "number"
+              },
+              "startedAt": {
+                "type": "number"
+              },
+              "processIdentity": {
+                "type": "string"
+              },
+              "device": {
+                "type": "string"
+              },
+              "principal": {
+                "type": "string"
+              },
+              "sessionId": {
+                "type": "string"
+              },
+              "projectRoot": {
+                "type": "string"
+              },
+              "detached": {
+                "type": "boolean"
+              },
+              "alive": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
           },
           "owners": {
             "type": "array",
@@ -163914,6 +164722,45 @@ Add a principal (a user name, or `pairing:<id>` for a paired device) to a hosted
         },
         "originSurface": {
           "type": "string"
+        },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
         },
         "owners": {
           "type": "array",
@@ -164113,6 +164960,45 @@ Remove a principal from a hosted session's owners: it can no longer attach, read
         "originSurface": {
           "type": "string"
         },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
         "owners": {
           "type": "array",
           "items": {
@@ -164188,7 +165074,7 @@ Remove a principal from a hosted session's owners: it can no longer attach, read
 
 #### `sessions.hosted.workspaces`
 
-The folders sessions.hosted.create accepts as workspaceRoot: the daemon's working directory and every registered workspace (a path inside one is accepted too). The same list contract work dispatched into a hosted session is held to. ws-only invoke verb; no REST binding.
+The folders sessions.hosted.create accepts as workspaceRoot: every registered workspace (a path inside one is accepted too). The same list contract work dispatched into a hosted session is held to. ws-only invoke verb; no REST binding.
 
 - Title: `Folders a Hosted Session May Use`
 - Source: `builtin`
@@ -199880,6 +200766,45 @@ Every lifecycle transition of a session whose loop runs INSIDE the daemon: creat
         },
         "originSurface": {
           "type": "string"
+        },
+        "clientOrigin": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "program": {
+              "type": "string"
+            },
+            "pid": {
+              "type": "number"
+            },
+            "startedAt": {
+              "type": "number"
+            },
+            "processIdentity": {
+              "type": "string"
+            },
+            "device": {
+              "type": "string"
+            },
+            "principal": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            },
+            "projectRoot": {
+              "type": "string"
+            },
+            "detached": {
+              "type": "boolean"
+            },
+            "alive": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
         },
         "owners": {
           "type": "array",

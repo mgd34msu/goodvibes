@@ -82,9 +82,9 @@ export function formatRuntimeEndpointBinding(binding: RuntimeEndpointBinding): s
 }
 
 export function hostModeForHostname(hostname: string): RuntimeHostMode {
-  const normalized = hostname.toLowerCase();
-  if (normalized === '0.0.0.0' || normalized === '::') return 'network';
-  if (normalized === '127.0.0.1' || normalized === 'localhost' || normalized === '::1') return 'local';
+  const normalized = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (normalized === '0.0.0.0' || normalized === '::' || normalized === '0:0:0:0:0:0:0:0') return 'network';
+  if (isLoopbackHost(normalized)) return 'local';
   return 'custom';
 }
 

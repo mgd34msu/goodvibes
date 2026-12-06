@@ -30,7 +30,7 @@ import { fileURLToPath } from 'node:url';
 
 import { isolatedTestEnvironment } from '../toolchain/src/test-runner/test-isolation.ts';
 import { RUN_TMP_PREFIX, STALE_RUN_MS, sweepStaleTmpDirs, TEMP_ROOT_OWNER_FILE, tempRootOwnerAlive, TEST_TMP_ROOT_ENV } from '../toolchain/src/test-runner/temp.ts';
-import { scanBunfig, scanTestFiles, type ScanFinding } from './test-scan.ts';
+import { helperTestFiles, scanBunfig, scanPlaywrightConfig, scanTestFiles, type ScanFinding } from './test-scan.ts';
 
 const ENGINE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = resolve(ENGINE_ROOT, '../..');
@@ -152,16 +152,21 @@ export function selectTestFiles(all: readonly TestFile[], selection: Selection):
 }
 
 /**
- * The admission scan of the selected files and the bunfig.toml of each package
- * they run in.
+ * The admission scan of the selected files, shared helpers for their packages,
+ * and the bunfig.toml / playwright.config.ts of each package they run in.
  */
 export function admissionFindings(files: readonly TestFile[]): ScanFinding[] {
   const names = new Map(files.map((file) => [file.path, file.name]));
   const label = (path: string): string => names.get(path) ?? relative(REPO_ROOT, path).split(sep).join('/');
-  const bunfigs = [...new Set(files.map((file) => join(file.cwd, 'bunfig.toml')))].filter((path) => existsSync(path));
+  const cwds = [...new Set(files.map((file) => file.cwd))];
+  const bunfigs = cwds.map((cwd) => join(cwd, 'bunfig.toml')).filter((path) => existsSync(path));
+  const playwrightConfigs = cwds.map((cwd) => join(cwd, 'playwright.config.ts')).filter((path) => existsSync(path));
+  const helperPaths = helperTestFiles().filter((path) => cwds.some((cwd) => path.startsWith(`${cwd}${sep}`)));
+  const scanPaths = [...new Set([...files.map((file) => file.path), ...helperPaths])];
   return [
     ...bunfigs.flatMap((path) => scanBunfig(label(path), readFileSync(path, 'utf8'))),
-    ...scanTestFiles(files.map((file) => file.path), label),
+    ...playwrightConfigs.flatMap((path) => scanPlaywrightConfig(label(path), readFileSync(path, 'utf8'))),
+    ...scanTestFiles(scanPaths, label),
   ].sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
 }
 
@@ -227,18 +232,42 @@ async function withRunRoot<T>(cwds: readonly string[], body: (root: string, sign
   writeFileSync(join(root, TEMP_ROOT_OWNER_FILE), String(process.pid));
   let signalled: keyof typeof SIGNAL_NUMBERS | undefined;
   const children = new Set<ReturnType<typeof Bun.spawn>>();
+  let killEscalation: ReturnType<typeof setTimeout> | undefined;
+  const killChildren = (signal: NodeJS.Signals): void => {
+    for (const child of children) {
+      try {
+        if (process.platform !== 'win32') process.kill(-child.pid, signal);
+        else child.kill(signal);
+      } catch {
+        try { child.kill(signal); } catch { /* group already gone */ }
+      }
+    }
+  };
   const relays = (Object.keys(SIGNAL_NUMBERS) as (keyof typeof SIGNAL_NUMBERS)[]).map((name) => {
     const relay = (): void => {
-      // A second signal kills outright.
-      for (const child of children) { try { process.kill(-child.pid, signalled ? 'SIGKILL' : name); } catch { /* group already gone */ } }
+      // A second signal kills outright; otherwise escalate to SIGKILL after 3s so wedged workers cannot outlive the runner.
+      const escalateNow = signalled !== undefined;
       signalled ??= name;
+      killChildren(escalateNow ? 'SIGKILL' : name);
+      if (!escalateNow && killEscalation === undefined) {
+        killEscalation = setTimeout(() => {
+          killChildren('SIGKILL');
+        }, 3_000);
+        killEscalation.unref?.();
+      }
     };
     process.on(name, relay);
     return () => process.off(name, relay);
   });
+  const onExit = (): void => {
+    killChildren('SIGKILL');
+  };
+  process.on('exit', onExit);
   try {
     return await body(root, () => signalled, children);
   } finally {
+    if (killEscalation !== undefined) clearTimeout(killEscalation);
+    process.off('exit', onExit);
     for (const remove of relays) remove();
     // Every child's process group was killed when it exited and every stray was
     // killed by pid, so nothing is left to write here: one removal is enough.
@@ -295,7 +324,10 @@ async function runFile(file: TestFile, index: number, root: string, options: Run
   try {
     code = await child.exited;
   } finally {
-    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* nothing left in the group */ }
+    try {
+      if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+      else child.kill('SIGKILL');
+    } catch { /* nothing left in the group */ }
     children.delete(child);
   }
   const seconds = (performance.now() - started) / 1000;
@@ -329,7 +361,7 @@ export async function runTests(options: RunOptions): Promise<number> {
   const findings = admissionFindings(files);
   if (findings.length > 0) {
     const refused = new Set(findings.map((finding) => finding.file));
-    console.log('Refused: no sleeps or timer waits, snapshots, module mocks, skipped tests, or bunfig.toml retries:');
+    console.log('Refused: no sleeps or timer waits, snapshots, module mocks, skipped/focused tests, or retry config:');
     for (const finding of findings) console.log(`  ${finding.file}:${finding.line}  ${finding.rule}`);
     console.log(`\nFiles: 0 run, 0 passed, 0 failed, ${refused.size} refused; nothing ran. ${((performance.now() - started) / 1000).toFixed(1)}s`);
     return 1;
@@ -376,7 +408,7 @@ export async function runTests(options: RunOptions): Promise<number> {
  * hide.
  */
 export async function runInOneProcess(cwd: string, files: readonly TestFile[], preload: string, env: Readonly<Record<string, string | undefined>> = process.env): Promise<number> {
-  return withRunRoot([cwd], async (root, _signalled, children) => {
+  return withRunRoot([cwd], async (root, signalled, children) => {
     const own = join(root, `${basename(root)}-one`);
     mkdirSync(own);
     const child = Bun.spawn([process.execPath, '--no-env-file', 'test', '--preload', NETWORK_PRELOAD, '--preload', preload, BUN_NO_TIMEOUT,
@@ -387,12 +419,19 @@ export async function runInOneProcess(cwd: string, files: readonly TestFile[], p
       env: childEnvironment(env, own, root, cwd, {}),
     });
     children.add(child);
+    let code: number;
     try {
-      return await child.exited;
+      code = await child.exited;
     } finally {
-      try { process.kill(-child.pid, 'SIGKILL'); } catch { /* nothing left in the group */ }
+      try {
+        if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch { /* nothing left in the group */ }
       children.delete(child);
     }
+    const stop = signalled();
+    if (stop !== undefined) return 128 + SIGNAL_NUMBERS[stop];
+    return code;
   });
 }
 

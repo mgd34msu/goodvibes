@@ -41,11 +41,10 @@ if (args[0] === '--internal-launchd-handover') {
   // reads them at its start (never the install folder's files, which every program of the account writes).
   try {
     const { recordInstalledProgramHashes } = await import('@goodvibes/engine/platform/platform/daemon/program-hashes');
-    const { resolveGoodVibesDaemonHome } = await import('@goodvibes/engine/platform/platform/config/goodvibes-home');
+    const { resolveGoodVibesDaemonHome, resolveGoodVibesHome } = await import('@goodvibes/engine/platform/platform/config/goodvibes-home');
     const { dirname } = await import('node:path');
     const { realpathSync } = await import('node:fs');
-    const { homedir } = await import('node:os');
-    const recorded = recordInstalledProgramHashes(dirname(realpathSync(process.execPath)), resolveGoodVibesDaemonHome(homedir()));
+    const recorded = recordInstalledProgramHashes(dirname(realpathSync(process.execPath)), resolveGoodVibesDaemonHome(resolveGoodVibesHome()));
     writeSync(1, `recorded ${recorded.programs.size} programs and ${recorded.libraries.size} libraries\n`);
     process.exitCode = 0;
   } catch (error) {

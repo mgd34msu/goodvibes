@@ -5,8 +5,8 @@ Usage: resolve_previous_release.py <release tag> <git revision to search from> <
 
 Prints `tag=` and `source=` to $GITHUB_OUTPUT when there is one. A tag is not a release: a tag
 whose release workflow failed published nothing, so the next release cannot upgrade from it. A
-candidate counts only when GitHub has a release for its tag that is not a draft and has assets;
-a higher tag passed over for lacking one is named in a plain line. No earlier published stable
+candidate counts only when GitHub has a release for its tag that is not a draft, not a prerelease,
+and has assets; a higher tag passed over for lacking one is named in a plain line. No earlier published stable
 release is a first release: a warning says the upgrade and rollback proof is skipped. A tag
 listing or a release listing that fails is an error, never a silent skip and never a fall back
 to bare tags.
@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 STABLE = re.compile(r'v\d+\.\d+\.\d+')
-PUBLISHED = '.[] | select(.draft | not) | select((.assets | length) > 0) | .tag_name'
+PUBLISHED = '.[] | select(.draft | not) | select(.prerelease | not) | select((.assets | length) > 0) | .tag_name'
 
 
 def git(*args):
@@ -37,7 +37,7 @@ def version(tag):
 
 
 def published_tags(repository, gh):
-    """Tags of the releases of `repository` that are published: not a draft, with assets."""
+    """Tags of the releases of `repository` that are published: not a draft, not a prerelease, with assets."""
     listed = gh('api', '--paginate', f'repos/{repository}/releases', '--jq', PUBLISHED)
     if listed.returncode != 0:
         raise SystemExit(f'The published releases of {repository} could not be listed from GitHub: {listed.stderr.strip()}')
@@ -66,7 +66,7 @@ def resolve(release_tag, base, repository, git=git, gh=gh):
         if tag in published:
             previous = tag
             break
-        print(f'{tag} is passed over: GitHub has no published release for it (none, a draft, or one without assets).')
+        print(f'{tag} is passed over: GitHub has no published release for it (none, a draft, prerelease, or assetless).')
     if previous is None:
         return None
     source = git('rev-parse', f'{previous}^{{commit}}')

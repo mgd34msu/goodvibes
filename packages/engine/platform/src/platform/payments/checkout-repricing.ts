@@ -213,18 +213,32 @@ const TOTAL_LINE = /\b(?:total|amount due|to pay|you pay|pay now)\b/u;
 const NOT_TOTAL_LINE = /\b(?:subtotal|sub|before|pre|excl|excluding|items?|savings?|save|saved)\b/u;
 const QUANTITY_ON_LINE = /(?:^|[^\p{L}\p{N}])(?:x|×|qty|quantity)\s*:?\s*(\d{1,4})(?![\d.,])|(?:^|[^\p{L}\p{N}.,])(\d{1,4})\s*(?:x|×)(?![\p{L}\p{N}])/u;
 
+const LABEL_EDGE_CHAR = /[\s:–—\-,]/u;
+
+function trimLabelEdges(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && LABEL_EDGE_CHAR.test(value[start]!)) start += 1;
+  while (end > start && LABEL_EDGE_CHAR.test(value[end - 1]!)) end -= 1;
+  return value.slice(start, end);
+}
+
 /** The words of a line or label with its printed prices taken out, lower case, single-spaced. */
 function wordKey(text: string, currency: string): string {
   const exponent = minorUnitExponent(currency);
-  const price = new RegExp(`(?:${currency}|\\p{Sc})\\s*\\d[\\d.,]*|\\d[\\d.,]*\\s*(?:${currency}|\\p{Sc})${exponent === 0 ? '' : `|\\d+[.,]\\d{${String(exponent)}}(?!\\d)`}`, 'giu');
+  const escapedCurrency = currency.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const currencyToken = escapedCurrency.length > 0 ? `(?:${escapedCurrency}|\\p{Sc})` : '\\p{Sc}';
+  const price = new RegExp(`${currencyToken}\\s*\\d[\\d.,]*|(?<![\\d.,])\\d[\\d.,]*\\s*${currencyToken}${exponent === 0 ? '' : `|(?<![\\d.,])\\d+[.,]\\d{${String(exponent)}}(?!\\d)`}`, 'giu');
   return text.normalize('NFKC').replace(price, ' ').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 }
 
 /** A label with its printed price taken out, as the page would still print it. */
 function labelWithoutPrice(label: string, currency: string): string {
   const exponent = minorUnitExponent(currency);
-  const price = new RegExp(`(?:${currency}|\\p{Sc})\\s*\\d[\\d.,]*|\\d[\\d.,]*\\s*(?:${currency}|\\p{Sc})${exponent === 0 ? '' : `|\\d+[.,]\\d{${String(exponent)}}(?!\\d)`}`, 'giu');
-  return label.replace(price, ' ').replace(/\s+/gu, ' ').replace(/^[\s:–—\-,]+|[\s:–—\-,]+$/gu, '').trim();
+  const escapedCurrency = currency.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const currencyToken = escapedCurrency.length > 0 ? `(?:${escapedCurrency}|\\p{Sc})` : '\\p{Sc}';
+  const price = new RegExp(`${currencyToken}\\s*\\d[\\d.,]*|(?<![\\d.,])\\d[\\d.,]*\\s*${currencyToken}${exponent === 0 ? '' : `|(?<![\\d.,])\\d+[.,]\\d{${String(exponent)}}(?!\\d)`}`, 'giu');
+  return trimLabelEdges(label.replace(price, ' ').replace(/\s+/gu, ' ')).trim();
 }
 
 function formatAmount(minorUnits: number, currency: string, mark: DecimalMark | undefined): string {

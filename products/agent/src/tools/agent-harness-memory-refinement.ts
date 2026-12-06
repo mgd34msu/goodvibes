@@ -160,18 +160,18 @@ function compactTask(task: KnowledgeRefinementTaskRecord, includeParameters: boo
 }
 
 function taskCounts(tasks: readonly KnowledgeRefinementTaskRecord[]): Record<string, number> {
-  const counts: Record<string, number> = {
-    total: tasks.length,
+  const counts = new Map<string, number>([
+    ['total', tasks.length],
     // The platform's own definition, so this count agrees with Home Graph status.
-    active: tasks.filter((task) => ACTIVE_REFINEMENT_STATES.has(task.state)).length,
-    attention: tasks.filter((task) => ATTENTION_STATES.has(task.state)).length,
-    closed: 0,
-    suppressed: 0,
-    cancelled: 0,
-  };
+    ['active', tasks.filter((task) => ACTIVE_REFINEMENT_STATES.has(task.state)).length],
+    ['attention', tasks.filter((task) => ATTENTION_STATES.has(task.state)).length],
+    ['closed', 0],
+    ['suppressed', 0],
+    ['cancelled', 0],
+  ]);
   // One pass owns every per-state count, so a state is never counted twice.
-  for (const task of tasks) counts[task.state] = (counts[task.state] ?? 0) + 1;
-  return counts;
+  for (const task of tasks) counts.set(task.state, (counts.get(task.state) ?? 0) + 1);
+  return Object.fromEntries(counts);
 }
 
 function semanticJob(service: KnowledgeRefinementService): ReturnType<NonNullable<KnowledgeRefinementService['listJobs']>>[number] | null {

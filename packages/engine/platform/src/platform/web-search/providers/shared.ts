@@ -160,6 +160,12 @@ export function hasConfiguredCredential(
   return Boolean(serviceName && serviceRegistry.get(serviceName));
 }
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 export function resolveBaseUrl(
   serviceRegistry: Pick<ServiceRegistry, 'get'>,
   env: EnvMap,
@@ -170,13 +176,13 @@ export function resolveBaseUrl(
   for (const key of envKeys ?? []) {
     const value = env[key]!;
     if (typeof value === 'string' && value.trim().length > 0) {
-      return value.trim().replace(/\/+$/, '');
+      return stripTrailingSlashes(value.trim());
     }
   }
   const configuredService = serviceName ? serviceRegistry.get(serviceName) : null;
   const serviceUrl = configuredService?.baseUrl?.trim();
-  if (serviceUrl) return serviceUrl.replace(/\/+$/, '');
-  return defaultBaseUrl ? defaultBaseUrl.replace(/\/+$/, '') : null;
+  if (serviceUrl) return stripTrailingSlashes(serviceUrl);
+  return defaultBaseUrl ? stripTrailingSlashes(defaultBaseUrl) : null;
 }
 
 export function buildDescriptor(

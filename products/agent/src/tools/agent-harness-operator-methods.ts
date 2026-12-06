@@ -250,10 +250,11 @@ function lookupFromArgs(args: AgentHarnessOperatorMethodArgs): { readonly source
 
 export function operatorMethodCatalogStatus(): Record<string, unknown> {
   const methods = allOperatorMethods();
-  const categories = methods.reduce<Record<string, number>>((acc, method) => {
-    acc[method.category] = (acc[method.category] ?? 0) + 1;
-    return acc;
-  }, {});
+  const categoryCounts = new Map<string, number>();
+  for (const method of methods) {
+    categoryCounts.set(method.category, (categoryCounts.get(method.category) ?? 0) + 1);
+  }
+  const categories: Record<string, number> = Object.fromEntries(categoryCounts);
   const unavailableMethods = methods.filter((method) => !method.available).length;
   return {
     modes: ['operator_methods', 'operator_method'],

@@ -14,6 +14,8 @@ let installed: Installation | undefined;
  * the one new readings use.
  */
 const alongside: Installation[] = [];
+/** Ports whose owning runtime has shut down; never reinstalled or returned as current. */
+const retired = new WeakSet<JudgmentPort>();
 
 export class JudgmentPortMissingError extends Error {
   constructor(site: string) {
@@ -54,6 +56,49 @@ export function installJudgmentRuntimeScope(read: (() => JudgmentPort | undefine
   runtimeScope = read;
 }
 
+function latestLiveAlongside(): Installation | undefined {
+  for (let index = alongside.length - 1; index >= 0; index -= 1) {
+    const entry = alongside[index]!;
+    if (retired.has(entry.port)) {
+      alongside.splice(index, 1);
+      entry.controller.abort();
+      continue;
+    }
+    // A port installed by hand once displaced that runtime and ended its readers; it starts a fresh lifetime.
+    if (entry.controller.signal.aborted) {
+      const fresh = installationFor(entry.port);
+      alongside[index] = fresh;
+      return fresh;
+    }
+    return entry;
+  }
+  return undefined;
+}
+
+function removeAlongside(port: JudgmentPort): Installation[] {
+  const removed: Installation[] = [];
+  for (let index = alongside.length - 1; index >= 0; index -= 1) {
+    if (alongside[index]!.port === port) {
+      removed.push(alongside.splice(index, 1)[0]!);
+    }
+  }
+  return removed;
+}
+
+/**
+ * Marks `port` retired so no later `installJudgmentPort(port)` (such as a late
+ * `finally { installJudgmentPort(prev) }` restore) can resurrect a shut-down
+ * runtime's port. If `port` is currently installed or listed alongside other
+ * runtimes, it is detached immediately and any remaining live alongside runtime
+ * takes over.
+ */
+export function retireJudgmentPort(port: JudgmentPort): void {
+  retired.add(port);
+  const retiring = removeAlongside(port);
+  if (installed?.port === port) publish(latestLiveAlongside(), false);
+  for (const entry of retiring) entry.controller.abort();
+}
+
 /**
  * The installation the current call belongs to: its own runtime's while that
  * runtime is installed; the current one for a call naming no runtime, or one a
@@ -61,11 +106,13 @@ export function installJudgmentRuntimeScope(read: (() => JudgmentPort | undefine
  * retired its port is refused.
  */
 function currentInstallation(site: string): Installation | undefined {
+  const activeInstalled = installed !== undefined && retired.has(installed.port) ? undefined : installed;
   const scoped = runtimeScope?.();
-  if (scoped === undefined || scoped === installed?.port) return installed;
-  const own = alongside.find((entry) => entry.port === scoped);
+  if (scoped !== undefined && retired.has(scoped)) throw new JudgmentRuntimeRetiredError(site);
+  if (scoped === undefined || scoped === activeInstalled?.port) return activeInstalled;
+  const own = alongside.find((entry) => entry.port === scoped && !retired.has(entry.port));
   if (own === undefined) throw new JudgmentRuntimeRetiredError(site);
-  return own.controller.signal.aborted ? installed : own;
+  return own.controller.signal.aborted ? activeInstalled : own;
 }
 
 /**
@@ -88,14 +135,30 @@ function publish(next: Installation | undefined, joining: boolean): void {
  */
 export function installJudgmentPort(port: JudgmentPort | undefined, options: { readonly alongside?: boolean | undefined } = {}): JudgmentPort | undefined {
   const previous = installed;
+  if (port !== undefined && retired.has(port)) {
+    publish(latestLiveAlongside(), false);
+    return previous?.port;
+  }
   if (previous?.port === port) {
-    if (options.alongside && previous !== undefined && !alongside.includes(previous)) alongside.push(previous);
+    if (options.alongside && previous !== undefined) {
+      const replaced: Installation[] = [];
+      for (let index = alongside.length - 1; index >= 0; index -= 1) {
+        const entry = alongside[index]!;
+        if (entry.port === port && entry !== previous) {
+          replaced.push(alongside.splice(index, 1)[0]!);
+        }
+      }
+      if (!alongside.includes(previous)) alongside.push(previous);
+      for (const entry of replaced) entry.controller.abort();
+    }
     return port;
   }
   const next = port === undefined ? undefined : installationFor(port);
   const joining = next !== undefined && options.alongside === true;
+  const replaced = joining ? removeAlongside(next.port) : [];
   if (joining) alongside.push(next);
   publish(next, joining);
+  for (const entry of replaced) entry.controller.abort();
   return previous?.port;
 }
 
@@ -105,24 +168,14 @@ export function installJudgmentPort(port: JudgmentPort | undefined, options: { r
  * still running, and only to `previous` when it was the last.
  */
 export function restoreJudgmentPort(owner: JudgmentPort, previous: JudgmentPort | undefined): void {
-  const index = alongside.findIndex(entry => entry.port === owner);
-  if (index < 0) {
-    if (installed?.port === owner) installJudgmentPort(previous);
-    return;
-  }
-  const [retiring] = alongside.splice(index, 1);
+  retired.add(owner);
+  const retiring = removeAlongside(owner);
   if (installed?.port === owner) {
-    let next = alongside.at(-1);
-    // A port installed by hand once displaced that runtime and ended its readers; it starts a fresh lifetime.
-    if (next !== undefined && next.controller.signal.aborted) {
-      const fresh = installationFor(next.port);
-      alongside[alongside.length - 1] = fresh;
-      next = fresh;
-    }
+    const next = latestLiveAlongside();
     if (next !== undefined) publish(next, false);
     else installJudgmentPort(previous);
   }
-  retiring?.controller.abort();
+  for (const entry of retiring) entry.controller.abort();
 }
 
 /** The installed port (the calling runtime's own, when it runs alongside another); throws when none is installed. */

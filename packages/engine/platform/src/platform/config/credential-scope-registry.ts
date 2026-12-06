@@ -40,7 +40,7 @@
  *    people most need to set, and the caller's scope argument is nearly always
  *    a default it never thought about rather than an intent.
  *
- * 3. `scripts/check-credential-scope.ts` walks every `secrets.set(...)` call
+ * 3. `packages/engine/scripts/check-credential-scope.ts` walks every `secrets.set(...)` call
  *    site in the platform and fails the build on a credential key that is not
  *    declared here. Adding a credential without classifying it does not compile
  *    past the gate, which is the part that stops this recurring.
@@ -108,7 +108,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   // declared platform credential" and it never moved from any surface. The
   // migration would have reported success having moved a different key.
   //
-  // The set is kept honest by scripts/check-credential-scope.ts, which reads
+  // The set is kept honest by packages/engine/scripts/check-credential-scope.ts, which reads
   // the names out of the channel account surface and fails the build on any
   // that is not declared here.
   { key: 'SLACK_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'The daemon runs the Slack surface: it holds the socket and posts the reply.' },
@@ -215,6 +215,12 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
     match: 'prefix',
     scope: 'daemon-needed',
     why: 'A notification webhook URL carries its key or topic, so notifications.webhookUrls holds only references to these; the daemon sends its own notices (memory pressure) to the same list and every client reads this tier. The suffix is a random id per URL (integrations/notification-webhooks.ts).',
+  },
+  {
+    key: 'GOODVIBES_CHANNEL_DRAFT_WEBHOOK_',
+    match: 'prefix',
+    scope: 'daemon-needed',
+    why: 'A channel draft webhook URL is a bearer secret stored separately from the draft file; drafts are synced through the daemon and can be finished or sent from another surface. The suffix is the upper-snake draft id (products/agent/src/agent/channel-draft.ts).',
   },
 
   // ── Payments ─────────────────────────────────────────────────────────────

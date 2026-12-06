@@ -36,11 +36,11 @@ The keys shown are the ones that apply to the selected item now:
 
 A step that fails ends failed at once, with what failed in words (the connection to its model failed and could not be made again, the provider refused, ...); Work runs nothing again by itself. In every permission mode the work stops at that step and waits for one of these keys (run it again, go on without it, or drop it), and a restart of the daemon keeps it waiting there; no decision model answers it in your place. A step not run again (your answer, or its third failure) ends the work failed, its line naming the step and what failed. A result that could not be put in the project (a conflict with your own edits, a hook that refuses) waits for you the same way, in every mode: put it in again or not, and not put in, the work ends failed with its result on its own branch. Only a stop someone made reads "stopped": yours. A restart never fails or stops a piece of work: what was running ends with the daemon, and the work waits as cut off until you go on. A change of a step that is held back is said on the work ("Held back"), with what to do. A question the work itself asks, in every permission mode (its result to accept when no decision model checked it, a conflict it could not combine), is also in Waiting for you; nothing is decided for you.
 
-Every key can be changed in the Keys place. Opening the place never starts anything, and no key approves anything for you.
+Every key can be changed in the System place's Keys tab. Opening the place never starts anything, and no key approves anything for you.
 
-## Show me the plan before it runs
+## Preview plan first
 
-Settings, "Show me the plan before it runs" (`planner.showPlanFirst`), off by default. Off: a piece of work you start has its plan written and run, and you can open the plan at any time. On: starting it writes the plan first (a planning agent splits what you asked for and what done means into steps), and the work waits in the Work place as "its plan waits for you": change a step, take one out, move one, or have the plan written again; then approve it (that starts the work with exactly those steps) or throw it away.
+Settings, "Preview plan first" (`planner.showPlanFirst`), off by default. Off: a piece of work you start has its plan written and run, and you can open the plan at any time. On: starting it writes the plan first (a planning agent splits what you asked for and what done means into steps), and the work waits in the Work place as "its plan waits for you": change a step, take one out, move one, or have the plan written again; then approve it (that starts the work with exactly those steps) or throw it away.
 
 ## A plan from plan mode
 
@@ -56,7 +56,7 @@ The goal and the criteria are kept exactly as written: spaces, line breaks, orde
 
 ## When an answer is lost
 
-Work you ask for is saved on this machine before it is sent (`native-work-submission.json`, in the program's own state folder; it holds no token), so work whose answer was lost waits in the Work place's Unanswered list: check it (`v`), send it again (`t`; the daemon keeps it once), or drop it (`X`) so a corrected one can be sent. A message you typed that has no answer waits there the same way: check it, try it again, go on with it, or drop it. The model and a script reach these as `work.submission`, `work.submission-retry`, `work.submission-discard`, `work.intake`, `work.intake-retry`, `work.intake-resume` and `work.intake-cancel`.
+Work you ask for is saved on this machine before it is sent (`native-work-submission.json`, in the program's own state folder; it holds no token), so work whose answer was lost waits in the Work place's Unanswered list: check it (`v`), send it again (`t`; the daemon keeps it once), or drop it (`X`) so a corrected one can be sent. A message you typed that has no answer waits there the same way: check it, try it again, go on with it, or drop it. Inside the terminal program holding the local submission and intake state, the model reaches these through `capability_run` as `work.submission`, `work.submission-retry`, `work.submission-discard`, `work.intake`, `work.intake-retry`, `work.intake-resume` and `work.intake-cancel` (they run only in that program, so `goodvibes do` refuses them); scripts inspect or recover captured intake with `goodvibes run --intake-status`, `--intake-retry`, `--intake-resume`, or `--intake-cancel`.
 
 ## The checklist
 

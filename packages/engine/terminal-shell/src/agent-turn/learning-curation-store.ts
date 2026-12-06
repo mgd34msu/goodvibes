@@ -174,13 +174,14 @@ export class LearningCurationStore {
   get lastPassAt(): number | null { return this.#document.lastPassAt; }
 
   #get(section: Section, key: string, hash: string): unknown {
-    const verdict: Verdict<unknown> | undefined = this.#document[section][key];
+    const entries = this.#document[section];
+    const verdict: Verdict<unknown> | undefined = Object.hasOwn(entries, key) ? entries[key] : undefined;
     return verdict && verdict.hash === hash ? verdict.value : undefined;
   }
 
   #set(section: Section, key: string, hash: string, value: unknown): void {
     const entries: Record<string, Verdict<unknown>> = this.#document[section];
-    const previous = entries[key];
+    const previous = Object.hasOwn(entries, key) ? entries[key] : undefined;
     if (previous && previous.hash === hash && JSON.stringify(previous.value) === JSON.stringify(value)) return;
     const verdict = { hash, value };
     entries[key] = verdict;

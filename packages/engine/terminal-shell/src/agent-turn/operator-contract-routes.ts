@@ -224,13 +224,13 @@ function encodePathValue(value: unknown, name: string): string {
 export function substituteOperatorPath(pathTemplate: string, payload: JsonRecord): string {
   let path = pathTemplate.replace(/\{([^}]+)\}/g, (_match, rawName: string) => {
     const name = rawName.trim();
-    if (!(name in payload)) throw new Error(`operator method path parameter '${name}' is required.`);
+    if (!Object.hasOwn(payload, name)) throw new Error(`operator method path parameter '${name}' is required.`);
     const encoded = encodePathValue(payload[name], name);
     delete payload[name];
     return encoded;
   });
   path = path.replace(/:([A-Za-z][A-Za-z0-9_]*)/g, (match, name: string) => {
-    if (!(name in payload)) return match;
+    if (!Object.hasOwn(payload, name)) return match;
     const encoded = encodePathValue(payload[name], name);
     delete payload[name];
     return encoded;

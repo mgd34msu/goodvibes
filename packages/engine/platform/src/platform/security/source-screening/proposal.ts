@@ -2,7 +2,10 @@ import { types as nodeTypes } from 'node:util';
 import { JudgmentInputError, snapshotJudgmentEvidence } from '../../gate/judgment-input.js';
 import { captureSourceSpans } from '../source-spans.js';
 import { containsIssuerCredential } from '../../utils/redaction.js';
+import { cancelResponseBody, readBoundedResponseJson } from '../../utils/bounded-response.js';
 import { SOURCE_SCREENING_LIMITS as LIMITS } from './types.js';
+
+const MAX_SCREENING_PROPOSAL_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 export interface ScreeningSpan { readonly part: number; readonly start: number; readonly end: number; }
 export interface ScreeningSource { readonly revision: string; readonly parts: readonly string[]; }
@@ -76,7 +79,7 @@ export async function proposeScreeningSpans(source: ScreeningSource, options: {
 }): Promise<readonly ScreeningSpan[]> {
   options.assertCurrent(); options.signal.throwIfAborted();
   const response = await options.fetch(`${options.endpoint}/v1/chat/completions`, {
-    method: 'POST', signal: options.signal, headers: { 'Content-Type': 'application/json' },
+    method: 'POST', redirect: 'manual', signal: options.signal, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: options.model, stream: false, temperature: 0,
       messages: [{ role: 'system', content: [
         'Propose every exact span that must be withheld from a display preview: credentials/secrets and personal identifying data, including contact details, personal account/card numbers and personal network addresses.',
@@ -87,10 +90,23 @@ export async function proposeScreeningSpans(source: ScreeningSource, options: {
         'A separate Jev verifier will check each selection and the entire unselected original before any output is released.',
       ].join('\n') }, { role: 'user', content: JSON.stringify(source) }] }),
   });
-  options.assertCurrent(); options.signal.throwIfAborted();
-  if (!response.ok) throw new Error('Source proposal unavailable');
+  try {
+    options.assertCurrent(); options.signal.throwIfAborted();
+  } catch (err) {
+    await cancelResponseBody(response);
+    throw err;
+  }
+  if (!response.ok) {
+    await cancelResponseBody(response);
+    throw new Error('Source proposal unavailable');
+  }
   let data: unknown;
-  try { data = await response.json(); } catch { return fail(); }
+  try {
+    data = await readBoundedResponseJson(response, MAX_SCREENING_PROPOSAL_RESPONSE_BYTES, 'source screening proposal');
+  } catch {
+    await cancelResponseBody(response);
+    return fail();
+  }
   // JSON decoding produces ordinary data. Only the closed proposal survives;
   // generated prose/metadata is never forwarded or recorded.
   const captured = data as Record<string, unknown>;

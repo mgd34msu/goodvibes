@@ -170,7 +170,7 @@ export function createHostedSessionsClient(
 export function describeDetachEffect(record: HostedSessionRecord): string {
   // In words, never a setting key: the setting is named by its label in Settings.
   const source = record.detachPolicy === null
-    ? 'as Settings says ("What happens to a daemon session when its last window closes")'
+    ? 'as Settings says ("Detach behavior")'
     : 'as this session was started to do';
   return record.effectiveDetachPolicy === 'survive'
     ? `when this terminal leaves, it keeps running in the daemon and can be joined again, ${source}`

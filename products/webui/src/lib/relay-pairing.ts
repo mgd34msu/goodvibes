@@ -90,10 +90,34 @@ export { encodeRelayPairingString };
  * relay route then asks for the relay code and a sign-in again.
  */
 let heldPairing: RelayPairingPayload | null = null;
+const pairingChangeListeners = new Set<() => void>();
+
+/** Canonical identity key for a relay pairing payload, or null when unpaired. */
+export function relayPairingKey(pairing: RelayPairingPayload | null): string | null {
+  if (pairing === null) return null;
+  return `${pairing.relayUrl}|${pairing.rid}|${pairing.daemonPublicKey}|${pairing.code}`;
+}
 
 /** The relay pairing this page holds, or null. */
 export function getStoredRelayPairing(): RelayPairingPayload | null {
   return heldPairing;
+}
+
+/** Canonical identity key for the currently held relay pairing, or null when unpaired. */
+export function getStoredRelayPairingKey(): string | null {
+  return relayPairingKey(heldPairing);
+}
+
+/** Subscribe to relay pairing transitions (store, replace, or clear). */
+export function subscribeRelayPairingChange(listener: () => void): () => void {
+  pairingChangeListeners.add(listener);
+  return () => { pairingChangeListeners.delete(listener); };
+}
+
+function notifyRelayPairingChanged(): void {
+  for (const listener of [...pairingChangeListeners]) {
+    try { listener(); } catch { /* One listener must not prevent others from retiring stale state. */ }
+  }
 }
 
 /** What an operator needs to see before a scanned relay pairing is stored. */
@@ -137,12 +161,15 @@ export function storeRelayPairing(payload: RelayPairingPayload): void {
   if (held !== null && held.relayUrl === payload.relayUrl && held.rid === payload.rid
     && held.daemonPublicKey === payload.daemonPublicKey && held.code === payload.code) return;
   heldPairing = payload;
-  noteRelayPairingChanged();
+  // Retire pairing-scoped state (unended sign-outs, in-flight sign-ins, sign-out problem banner) before lifetime remounts fire.
+  notifyRelayPairingChanged();
+  noteRelayPairingChanged({ clearBearer: true });
 }
 
 /** Forget the relay pairing: this page no longer has a relay route to any daemon. */
 export function clearStoredRelayPairing(): void {
   if (heldPairing === null) return;
   heldPairing = null;
-  noteRelayPairingChanged();
+  notifyRelayPairingChanged();
+  noteRelayPairingChanged({ clearBearer: true });
 }

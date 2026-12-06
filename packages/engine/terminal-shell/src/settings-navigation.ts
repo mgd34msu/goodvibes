@@ -59,14 +59,14 @@ export function selectedSettingsCategoryEntry<Entry>(
 }
 
 // ---------------------------------------------------------------------------
-// Topics: the seven the web UI shows, each listing its sections' settings
+// Topics: the twelve the web UI shows, each listing its sections' settings
 // ---------------------------------------------------------------------------
 
 /** Where a setting is filed: a topic and a section. */
 export interface SettingPlace {
   readonly topic: SettingTopicId;
   readonly sectionId: string;
-  /** The section's name; `/settings <section>` lands on its first row. */
+  /** The section's name; `/settings open <section>` lands on its first row. */
   readonly section: string;
 }
 
@@ -106,7 +106,7 @@ export interface SettingsTopicView<Entry, Category extends string> {
 }
 
 /**
- * Build the seven topics' rows once from a program's groups (category to
+ * Build the twelve topics' rows once from a program's groups (category to
  * entries, in the program's order) and the lists it opens. Rows within a
  * section follow the section's own namespace order, then the program's order.
  */
@@ -309,7 +309,7 @@ export function secureAddressRows(answer: unknown): SecureAddressRow[] {
   ] });
   const tailscale = a.tailscale ?? {};
   rows.push({ label: choices.get('tailscale')?.title ?? 'Tailscale', state: tailscale.address ? 'served' : 'not served', detail: [
-    ...(tailscale.address ? [`Served at ${tailscale.address}.`] : ['Served from the web app: Settings, General, Secure address (or Network, Tailscale), once Tailscale is installed and signed in here.']),
+    ...(tailscale.address ? [`Served at ${tailscale.address}.`] : ['Served from the web app: Settings, Network & Devices, Secure address (or Network, Tailscale), once Tailscale is installed and signed in here.']),
     ...explain('tailscale'),
   ] });
   const local = a.localAuthority ?? {};
@@ -319,7 +319,7 @@ export function secureAddressRows(answer: unknown): SecureAddressRow[] {
   ] });
   rows.push({ label: 'How to change it here', state: '', detail: [
     'Pick "Certificate the https address uses" in this section and fill in its fields (the name, or the two file paths); "Serve the web UI over https on your network" switches it on or off; the Cloudflare API token row stores the token. The daemon checks them and starts at once.',
-    'The web app shows the same screen with a form for each way: Settings, General, Secure address.',
+    'The web app shows the same screen with a form for each way: Settings, Network & Devices, Secure address.',
   ] });
   return rows;
 }

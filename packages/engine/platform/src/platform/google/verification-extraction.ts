@@ -60,7 +60,13 @@ export interface VerificationExtraction {
 }
 
 const URL_PATTERN = /https?:\/\/[^\s<>"'`\])]+/gi;
-const TRAILING_PUNCTUATION = /[.,;:!?)\]}>'"]+$/;
+const TRAILING_PUNCTUATION_CHARS = new Set(['.', ',', ';', ':', '!', '?', ')', ']', '}', '>', "'", '"']);
+
+function stripTrailingPunctuation(raw: string): string {
+  let end = raw.length;
+  while (end > 0 && TRAILING_PUNCTUATION_CHARS.has(raw[end - 1]!)) end -= 1;
+  return end === raw.length ? raw : raw.slice(0, end);
+}
 const CODE_NEAR_LABEL = /\b(?:code|pin|otp|passcode)\b[^A-Za-z0-9]{0,24}([A-Z0-9]{4,10})\b/i;
 const STANDALONE_DIGIT_CODE = /(?:^|[^A-Za-z0-9$£€])(\d{6,8})(?:[^A-Za-z0-9]|$)/;
 /** The bare-digit fallback only applies to a message that is about verifying at all. */
@@ -98,7 +104,7 @@ function collectLinks(body: string): readonly CandidateLink[] {
   const links: CandidateLink[] = [];
   const seen = new Set<string>();
   for (const raw of body.match(URL_PATTERN) ?? []) {
-    const cleaned = raw.replace(TRAILING_PUNCTUATION, '');
+    const cleaned = stripTrailingPunctuation(raw);
     if (!cleaned || seen.has(cleaned)) continue;
     seen.add(cleaned);
     let parsed: URL;

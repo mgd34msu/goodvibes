@@ -2,7 +2,7 @@
 
 Public GoodVibes HTTP transport package for JSON requests, auth headers, retry/backoff, SSE streams, and contract route invocation.
 
-Most applications should install `@goodvibes/engine` and import `@goodvibes/engine/platform/transport-http`. These modules are subpath exports of the engine package.
+Most workspace applications depend on `"@goodvibes/engine": "workspace:*"` from a release-tag checkout (npm publishing is opt-in via `PUBLISH_NPM=true`) and import `@goodvibes/engine/platform/transport-http`. These modules are subpath exports of the engine package.
 
 Key exports:
 - Contract routes: `invokeContractRoute`, `openContractRouteStream`, `requireContractRoute`.

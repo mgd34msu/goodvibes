@@ -134,8 +134,8 @@ export function startDaemonProgram(program: DaemonProgram, env: NodeJS.ProcessEn
   const logPath = join(daemonHome, 'started-daemon.log');
   let log: number | undefined;
   try {
-    mkdirSync(daemonHome, { recursive: true });
-    log = openSync(logPath, 'a');
+    mkdirSync(daemonHome, { recursive: true, mode: 0o700 });
+    log = openSync(logPath, 'a', 0o600);
     let code: number | null = null;
     let failed: string | undefined;
     // GOODVIBES_WORKING_DIR is a program's own folder: the daemon has no working folder and refuses to start with it.

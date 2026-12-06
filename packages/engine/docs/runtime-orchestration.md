@@ -231,7 +231,7 @@ as well.
 | `agent-tool` | The `agent` tool's `spawn` or `batch-spawn` without `outsideContract`; the tasks become proposed units and the result carries `contractStarted: true` and the contract id |
 | `proposal` | A launched plan proposal or workstream draft, through `runner.startFromPlan`; the drafted units are kept and the planner writes their criteria. A goal the planning agent could not split (it failed, was cancelled or is unavailable), or any goal while `planner.decomposition` is `heuristic`, drafts as one work item whose rationale and `fallbackReason` say why |
 | `cli` | The command line, `goodvibes-contract run` (`runContractCli` in `contract/cli.ts`); it follows the contract, asks the owner's questions at a terminal, and hosts the session a session-mode contract's turns run in |
-| `hosted` | `contracts.start` naming a live hosted session, and `contracts.dispatch`, served by the hosted external work adapter (`createHostedContractWorkAdapter`, composed by a daemon that hosts sessions and reached in process as `HostedSessionManager.contractWork()`); the contract runs on the session's workspace floor. A dispatch that names no session gets a new one in the daemon's working directory (or a `metadata.workspaceRoot` inside it or inside a registered workspace, the folders `sessions.hosted.workspaces` lists); that session ends, and the dispatch's `metadata.idempotencyKey` is forgotten, when the contract passes, fails or is cancelled. A turn in a hosted session is read by the same turn intake and starts with origin `turn` |
+| `hosted` | `contracts.start` naming a live hosted session, and `contracts.dispatch`, served by the hosted external work adapter (`createHostedContractWorkAdapter`, composed by a daemon that hosts sessions and reached in process as `HostedSessionManager.contractWork()`); the contract runs on the session's workspace floor. A dispatch that names no session requires `metadata.workspaceRoot` naming a registered workspace or a directory inside one (the folders `sessions.hosted.workspaces` lists) and creates a new hosted session there; that session ends, and the dispatch's `metadata.idempotencyKey` is forgotten, when the contract passes, fails or is cancelled. A turn in a hosted session is read by the same turn intake and starts with origin `turn` |
 | `external` | `contracts.start` without a hosted session (under the `operator` session unless one is named), the operator external work adapter (`createOperatorContractWorkAdapter`), and an embedded session's spawn-mode submit |
 
 The daemon's operator methods `contracts.list`, `contracts.get`,
@@ -243,7 +243,7 @@ started (`contracts.start` or `contracts.dispatch`) records that principal
 (`ownerPrincipalId`) and belongs to it for its whole life, also after the
 caller detaches from the session or the session ends. A contract a hosted
 session's own turn started belongs to the session's identified owners: the
-principals that created it or attached to it, kept with the session across
+principals that created it or were shared on it (`sessions.hosted.share`), kept with the session across
 detaches and restarts. Another caller's contract reads as `CONTRACT_NOT_FOUND`
 (404) and is left out of lists, and starting one in a session other
 principals own is refused with `SESSION_NOT_OWNED` (403). `contracts.remove` deletes an ended contract's
@@ -858,3 +858,18 @@ event: the first of completed, failed or cancelled. Remote runtime support cover
 assignment, contracts, artifacts, review, and artifact import. The companion
 surface can use daemon-hosted remote sessions without mutating shared TUI
 provider/model state.
+
+## Client origin provenance, fleet steering, and fleet cleanup
+
+Every GoodVibes client (`goodvibes`, `goodvibes-agent`, `goodvibes-daemon`, `webui`, and CLI helpers) stamps sanitized provenance headers on daemon HTTP requests:
+
+- `x-goodvibes-client-program`: originating program (`goodvibes`, `goodvibes-agent`, `goodvibes-daemon`, `webui`, `cli`).
+- `x-goodvibes-client-pid`: client OS process ID (Node/Bun clients; omitted in browser WebUI).
+- `x-goodvibes-client-host`: client hostname.
+- `x-goodvibes-client-started-at`: client process start timestamp (epoch ms, captured at module load).
+
+`fleet.snapshot` returns `daemon` (`{ host, pid, version, startedAt }`) alongside each `ProcessNode`'s optional `origin` (`ProcessOrigin`) and `projectRoot`. For same-host clients, the daemon evaluates process liveness (`origin.alive`), distinguishing exited clients (`[dead]`) from intentionally detached work (`origin.detached === true`, `[detached]`).
+
+The `fleet.steer` operator method (`write:fleet`) delivers bounded steering text (up to 20,000 characters) directly to a live daemon-managed planner or worker agent node and reports `{ woke }` when an idle worker was woken (`fleet.observed.steer` steers observed outside coding-agent sessions with owner confirmation).
+
+The `fleet.clean` operator method (`write:fleet`, exposed to operators via `ps clean`) inspects live jobs for orphaned same-host work (`origin.alive === false` and not detached) and hung/stalled work (excluding `awaiting-approval` and `needsAttention`), protecting standing daemon kinds (`schedule`, `trigger`, `hook-action`, `watcher`, `observed-external`, `code-index`) and detached/`survive`-policy sessions unless `includeDetached` (`--include-detached`) is set. It supports `dryRun`, `orphaned`, `hung`, `stalledForMs`, `projectRoot`, `includeDetached`, and `kinds`. The shared pure CLI engine (`@goodvibes/engine/terminal-shell`, `runPsCli`) drives `ps`, `ps inspect`, `ps stop`, `ps clean`, and `ps wait` identically across `goodvibes-daemon`, `goodvibes`, and `goodvibes-agent`.

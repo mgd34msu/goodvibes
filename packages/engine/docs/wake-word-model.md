@@ -340,7 +340,7 @@ dynamically importing its own WASM glue by path, so the host embeds the two
 `AudioFrameSlicer`, and the tab reads the model **from the daemon** rather than
 from the release tag. The published assets answer without an
 `access-control-allow-origin` header, so a cross-origin fetch of them from the
-web UI's origin is refused before the bytes arrive. `voice.wake.model` serves the
+web UI's origin is refused before the bytes arrive. `voice.wake.model.get` serves the
 artifact in bounded chunks, each restating the pinned sha256, and the tab
 verifies the file it reassembled before creating a session. A truncated transfer
 then fails at the consumer instead of loading as a model that silently never
@@ -400,7 +400,8 @@ times more slowly than SpeexDSP is tuned for.
 canceller, no automatic gain control (which would move the loudness the
 classifier was trained against), and no voice-activity gate. Those stages are
 disabled explicitly in the build rather than left at upstream defaults.
-`voice.wake.vadThreshold` still has no model behind it and still refuses.
+The speech gate behind `voice.wake.vadThreshold` is a separate model riding the
+wake-word front end; see [The speech gate is ours too, and it rides the same front end](#the-speech-gate-is-ours-too-and-it-rides-the-same-front-end) below.
 
 **Attribution is mandatory here too.** SpeexDSP is BSD 3-clause, which requires
 its copyright notice, condition list and disclaimer to be reproduced with binary
@@ -489,7 +490,7 @@ rather than run through a converter, then verified against Keras.
 **Both hosts, one artifact, with one host-side line each.** The gate is a
 session the host loads and hands to the engine, exactly as it does the classifier
 and the embedding, and the browser tab reads its bytes from the daemon
-(`voice.wake.model` with `component: "vad"`) because the release asset answers
+(`voice.wake.model.get` with `component: "vad"`) because the release asset answers
 with no CORS header. A surface that has not loaded it refuses any threshold above
 0 rather than running unscreened frames through a stage the user configured.
 `WakeSurfaceCapabilities.vadAvailable` is that declaration.

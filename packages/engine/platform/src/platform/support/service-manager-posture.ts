@@ -11,6 +11,7 @@ import { connect } from 'node:net';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { JudgmentReadingOptions } from '@goodvibes/engine/errors';
+import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
 import type { ConfigManager } from '../config/manager.js';
 import { resolveDaemonEnabled } from '../config/index.js';
 import { resolveGoodVibesDaemonHome } from '../config/goodvibes-home.js';
@@ -216,6 +217,7 @@ function runStatusCommand(command: string, args: readonly string[], options: Cli
     stdio: 'pipe',
     encoding: 'utf-8',
     timeout: 1500,
+    env: inheritedEnvWithoutCredentials(),
   });
 }
 

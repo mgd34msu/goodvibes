@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readJsonFileOrQuarantine, writeJsonFileAtomic } from '../../utils/atomic-json-store.js';
 import { dirname, join, resolve, sep } from 'node:path';
 import { VERSION } from '../../version.js';
@@ -222,8 +222,15 @@ function receiptPath(
   options: EcosystemCatalogPathOptions,
   scope: 'project' | 'user',
 ): string {
+  if (!isSafeEcosystemEntryId(entryId)) {
+    throw new Error(unsafeIdMessage(kind, String(entryId)));
+  }
   const base = installedReceiptsRoot(options, scope);
-  return join(base, `${kind}-${entryId}.json`);
+  const target = join(base, `${kind}-${entryId}.json`);
+  if (!isInside(base, target)) {
+    throw new Error(unsafeIdMessage(kind, entryId));
+  }
+  return target;
 }
 
 function backupRoot(
@@ -244,7 +251,15 @@ function backupMetaPath(
   options: EcosystemCatalogPathOptions,
   scope: 'project' | 'user',
 ): string {
-  return join(backupRoot(options, scope), `${backupPrefix(kind, entryId)}-${createdAt}.json`);
+  if (!isSafeEcosystemEntryId(entryId)) {
+    throw new Error(unsafeIdMessage(kind, String(entryId)));
+  }
+  const base = backupRoot(options, scope);
+  const target = join(base, `${backupPrefix(kind, entryId)}-${createdAt}.json`);
+  if (!isInside(base, target)) {
+    throw new Error(unsafeIdMessage(kind, entryId));
+  }
+  return target;
 }
 
 function backupArchivePath(
@@ -254,7 +269,55 @@ function backupArchivePath(
   options: EcosystemCatalogPathOptions,
   scope: 'project' | 'user',
 ): string {
-  return join(backupRoot(options, scope), `${backupPrefix(kind, entryId)}-${createdAt}`);
+  if (!isSafeEcosystemEntryId(entryId)) {
+    throw new Error(unsafeIdMessage(kind, String(entryId)));
+  }
+  const base = backupRoot(options, scope);
+  const target = join(base, `${backupPrefix(kind, entryId)}-${createdAt}`);
+  if (!isInside(base, target)) {
+    throw new Error(unsafeIdMessage(kind, entryId));
+  }
+  return target;
+}
+
+function isValidScope(value: unknown): value is 'project' | 'user' {
+  return value === 'project' || value === 'user';
+}
+
+function isValidReceiptShape(raw: unknown): raw is EcosystemInstallReceipt {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const parsed = raw as Partial<EcosystemInstallReceipt>;
+  if (parsed.version !== 1) return false;
+  if (!ENTRY_KINDS.includes(parsed.kind as EcosystemEntryKind)) return false;
+  if (!isValidScope(parsed.scope)) return false;
+  if (typeof parsed.targetPath !== 'string' || parsed.targetPath.length === 0) return false;
+  if (parsed.entry === null || typeof parsed.entry !== 'object' || Array.isArray(parsed.entry)) return false;
+  if (!isSafeEcosystemEntryId((parsed.entry as { readonly id?: unknown }).id)) return false;
+  return true;
+}
+
+/**
+ * True when `targetPath` is strictly inside `root` both lexically and after
+ * resolving symlinks (and is not itself a symlink). Used before backing up,
+ * removing, or restoring an installed entry from a receipt or backup on disk.
+ */
+function isSafeContainedPath(root: string, targetPath: string): boolean {
+  if (typeof targetPath !== 'string' || targetPath.length === 0) return false;
+  if (!isInside(root, targetPath)) return false;
+  try {
+    if (lstatSync(targetPath).isSymbolicLink()) return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') return false;
+  }
+  if (existsSync(targetPath)) {
+    if (!existsSync(root)) return false;
+    try {
+      if (!isInside(realpathSync(root), realpathSync(targetPath))) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function loadReceipt(path: string): EcosystemInstallReceipt | null {
@@ -263,9 +326,10 @@ function loadReceipt(path: string): EcosystemInstallReceipt | null {
       label: 'runtime/ecosystem-install-receipt',
       recovery: 'This entry reads as not installed: its installed files are untouched on disk, but reinstalling it is what re-establishes a receipt (and with it, rollback).',
       validate: (raw) => {
-        const parsed = raw as EcosystemInstallReceipt | null;
-        if (parsed?.version !== 1) throw new Error('install receipt is not a version 1 receipt');
-        return parsed;
+        if (!isValidReceiptShape(raw)) {
+          throw new Error('install receipt is not a valid version 1 receipt');
+        }
+        return raw;
       },
     });
   } catch {
@@ -279,9 +343,22 @@ function loadBackup(path: string): EcosystemInstallBackup | null {
       label: 'runtime/ecosystem-install-backup',
       recovery: 'This backup is not offered for rollback; the archived copy of the files it described is still on disk beside it and can be restored by hand.',
       validate: (raw) => {
-        const parsed = raw as EcosystemInstallBackup | null;
-        if (parsed?.version !== 1) throw new Error('install backup is not a version 1 backup');
-        return parsed;
+        if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+          throw new Error('install backup is not a version 1 backup');
+        }
+        const parsed = raw as Partial<EcosystemInstallBackup>;
+        if (
+          parsed.version !== 1
+          || !ENTRY_KINDS.includes(parsed.kind as EcosystemEntryKind)
+          || !isValidScope(parsed.scope)
+          || typeof parsed.id !== 'string'
+          || typeof parsed.targetPath !== 'string'
+          || typeof parsed.archivedTargetPath !== 'string'
+          || !isValidReceiptShape(parsed.receipt)
+        ) {
+          throw new Error('install backup is not a valid version 1 backup');
+        }
+        return parsed as EcosystemInstallBackup;
       },
     });
   } catch {
@@ -296,9 +373,37 @@ function createBackupFromReceipt(
   receipt: EcosystemInstallReceipt,
   reason: EcosystemInstallBackup['reason'],
   options: EcosystemCatalogPathOptions,
-): EcosystemInstallBackup {
+  expected: {
+    readonly kind: EcosystemEntryKind;
+    readonly entryId: string;
+    readonly scope: 'project' | 'user';
+  },
+): EcosystemInstallBackup | null {
+  if (
+    !isSafeEcosystemEntryId(expected.entryId)
+    || receipt.kind !== expected.kind
+    || receipt.scope !== expected.scope
+    || receipt.entry?.id !== expected.entryId
+  ) {
+    logger.warn('ecosystem catalog: skipped backup because previous receipt does not match expected entry metadata', {
+      expectedKind: expected.kind,
+      expectedEntryId: expected.entryId,
+      expectedScope: expected.scope,
+    });
+    return null;
+  }
+  const root = installedRoot(expected.kind, options, expected.scope);
+  if (!isSafeContainedPath(root, receipt.targetPath)) {
+    logger.warn('ecosystem catalog: skipped backup because previous receipt targetPath is outside the install root', {
+      expectedKind: expected.kind,
+      expectedEntryId: expected.entryId,
+      expectedScope: expected.scope,
+      targetPath: receipt.targetPath,
+    });
+    return null;
+  }
   const createdAt = Date.now();
-  const archivedTargetPath = backupArchivePath(receipt.kind, receipt.entry.id, createdAt, options, receipt.scope);
+  const archivedTargetPath = backupArchivePath(expected.kind, expected.entryId, createdAt, options, expected.scope);
   mkdirSync(dirname(archivedTargetPath), { recursive: true });
   rmSync(archivedTargetPath, { recursive: true, force: true });
   if (existsSync(receipt.targetPath)) {
@@ -308,17 +413,17 @@ function createBackupFromReceipt(
   }
   const backup: EcosystemInstallBackup = {
     version: 1,
-    id: `${receipt.kind}:${receipt.entry.id}:${createdAt}`,
-    kind: receipt.kind,
+    id: `${expected.kind}:${expected.entryId}:${createdAt}`,
+    kind: expected.kind,
     createdAt,
-    scope: receipt.scope,
+    scope: expected.scope,
     archivedTargetPath,
     targetPath: receipt.targetPath,
     receipt,
     reason,
   };
-  writeJsonFileAtomic(backupMetaPath(receipt.kind, receipt.entry.id, createdAt, options, receipt.scope), backup);
-  pruneBackups(receipt.kind, receipt.entry.id, options, receipt.scope);
+  writeJsonFileAtomic(backupMetaPath(expected.kind, expected.entryId, createdAt, options, expected.scope), backup);
+  pruneBackups(expected.kind, expected.entryId, options, expected.scope);
   return backup;
 }
 
@@ -334,6 +439,7 @@ function pruneBackups(
   options: EcosystemCatalogPathOptions,
   scope: 'project' | 'user',
 ): void {
+  if (!isSafeEcosystemEntryId(entryId)) return;
   const dir = backupRoot(options, scope);
   const prefix = `${backupPrefix(kind, entryId)}-`;
   let stamps: number[];
@@ -723,7 +829,9 @@ export function installEcosystemCatalogEntry(
   try {
     // Taken only after the entry and its source were found, so a refused install leaves the kept rollback points alone.
     const previousReceipt = loadReceipt(receiptPath(kind, entry.id, options, scope));
-    if (previousReceipt) createBackupFromReceipt(previousReceipt, options.backupReason ?? 'replace', options);
+    if (previousReceipt) {
+      createBackupFromReceipt(previousReceipt, options.backupReason ?? 'replace', options, { kind, entryId: entry.id, scope });
+    }
   } catch (error) {
     return { ok: false, error: `Backing up ${kind} ${entryId} before installing failed: ${errorText(error)}. Nothing was changed.` };
   }
@@ -822,7 +930,9 @@ export function installVerifiedBundle(
   try {
     // The backup is taken only once the new copy is ready, so a failed unpack leaves the kept rollback points alone.
     const previousReceipt = loadReceipt(receiptPath(kind, id, options, scope));
-    if (previousReceipt) createBackupFromReceipt(previousReceipt, 'replace', options);
+    if (previousReceipt) {
+      createBackupFromReceipt(previousReceipt, 'replace', options, { kind, entryId: id, scope });
+    }
   } catch (error) {
     rmSync(unpacked, { recursive: true, force: true });
     return { ok: false, error: `Backing up ${kind} ${id} before installing failed: ${errorText(error)}. Nothing was changed.` };
@@ -856,6 +966,7 @@ export function inspectInstalledEcosystemEntry(
   options: EcosystemCatalogPathOptions & { scope?: 'project' | 'user' },
 ): { ok: true; receipt: EcosystemInstallReceipt } | { ok: false; error: string } {
   const scope = options.scope ?? 'project';
+  if (!isSafeEcosystemEntryId(entryId)) return { ok: false, error: unsafeIdMessage(kind, String(entryId)) };
   const receipt = loadReceipt(receiptPath(kind, entryId, options, scope));
   if (!receipt) {
     return { ok: false, error: `No installed ${kind} receipt found for ${entryId} in ${scope} scope.` };
@@ -873,11 +984,11 @@ export function uninstallEcosystemCatalogEntry(
   const receipt = loadReceipt(receiptPath(kind, entryId, options, scope));
   if (!receipt) return { ok: false, error: `No installed ${kind} receipt found for ${entryId} in ${scope} scope.` };
   const root = installedRoot(kind, options, scope);
-  if (typeof receipt.targetPath !== 'string' || !isInside(root, receipt.targetPath)) {
+  if (!isSafeContainedPath(root, receipt.targetPath)) {
     return { ok: false, error: `The ${kind} receipt for ${entryId} points outside ${root}; nothing was removed. Delete the receipt by hand if it is stale.` };
   }
   try {
-    createBackupFromReceipt(receipt, 'uninstall', options);
+    createBackupFromReceipt(receipt, 'uninstall', options, { kind, entryId, scope });
     rmSync(receipt.targetPath, { recursive: true, force: true });
     rmSync(receiptPath(kind, entryId, options, scope), { force: true });
   } catch (error) {
@@ -908,6 +1019,7 @@ export function listEcosystemInstallBackups(
   entryId: string,
   options: EcosystemCatalogPathOptions & { scope?: 'project' | 'user' },
 ): EcosystemInstallBackup[] {
+  if (!isSafeEcosystemEntryId(entryId)) return [];
   const scope = options.scope ?? 'project';
   const dir = backupRoot(options, scope);
   if (!existsSync(dir)) return [];
@@ -915,7 +1027,13 @@ export function listEcosystemInstallBackups(
   return readdirSync(dir)
     .filter((name) => name.startsWith(prefix) && name.endsWith('.json'))
     .map((name) => loadBackup(join(dir, name)))
-    .filter((backup): backup is EcosystemInstallBackup => backup !== null && backup.kind === kind && backup.receipt.entry.id === entryId)
+    .filter((backup): backup is EcosystemInstallBackup =>
+      backup !== null
+      && backup.kind === kind
+      && backup.scope === scope
+      && backup.receipt.kind === kind
+      && backup.receipt.scope === scope
+      && backup.receipt.entry.id === entryId)
     .sort((a, b) => b.createdAt - a.createdAt);
 }
 
@@ -934,8 +1052,8 @@ export function rollbackInstalledEcosystemEntry(
     return { ok: false, error: `No rollback backup found for ${kind} ${entryId} in ${scope} scope.` };
   }
   const root = installedRoot(kind, options, scope);
-  if (typeof backup.targetPath !== 'string' || !isInside(root, backup.targetPath)
-    || typeof backup.archivedTargetPath !== 'string' || !isInside(backupRoot(options, scope), backup.archivedTargetPath)) {
+  if (!isSafeContainedPath(root, backup.targetPath)
+    || !isSafeContainedPath(backupRoot(options, scope), backup.archivedTargetPath)) {
     return { ok: false, error: `The ${kind} backup for ${entryId} points outside ${root}; nothing was restored.` };
   }
   const restored = replaceDirectory(backup.archivedTargetPath, backup.targetPath, receiptPath(kind, entryId, options, scope),

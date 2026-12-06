@@ -13,6 +13,7 @@ import { formatRefusal, isOperationKey, OPERATION_KEY_RULE, RefusalError } from 
 import { GatewayVerbError } from './gateway-verb-error.js';
 import { readInvocationParams, requireString } from './invocation-params.js';
 import { ContractOperatorError, projectContractOperatorView, type ContractOperatorService } from '../../contract/operator-service.js';
+import { resolveClientOriginFromInvocation } from '../origin-liveness.js';
 import { attachHandler } from './attach-handler.js';
 
 /** The reason a cancel over the operator surface records when the caller gives none. */
@@ -123,6 +124,7 @@ export function createContractsStartHandler(service: ContractOperatorService): G
     if (idempotencyKey !== undefined && !isOperationKey(idempotencyKey)) {
       throw new GatewayVerbError(`idempotencyKey must be ${OPERATION_KEY_RULE}`, 'INVALID_ARGUMENT', 400, 'idempotencyKey');
     }
+    const clientOrigin = resolveClientOriginFromInvocation(invocation, workspaceRoot === undefined ? undefined : { projectRoot: workspaceRoot });
     try {
       return await service.start({
         ask,
@@ -131,6 +133,7 @@ export function createContractsStartHandler(service: ContractOperatorService): G
         ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
         ...(isolation === undefined ? {} : { isolation }),
         ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        clientOrigin,
       });
     } catch (error) {
       return toGatewayVerbError(error);
@@ -148,12 +151,14 @@ export function createContractsDispatchHandler(service: ContractOperatorService)
     if (idempotencyKey !== undefined && !isOperationKey(idempotencyKey)) {
       throw new GatewayVerbError(`idempotencyKey must be ${OPERATION_KEY_RULE}`, 'INVALID_ARGUMENT', 400, 'idempotencyKey');
     }
+    const clientOrigin = resolveClientOriginFromInvocation(invocation, workspaceRoot === undefined ? undefined : { projectRoot: workspaceRoot });
     try {
       return await service.dispatch({
         ask,
         ...(invocation.context.principalId ? { principalId: invocation.context.principalId } : {}),
         ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
         ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+        clientOrigin,
       });
     } catch (error) {
       return toGatewayVerbError(error);

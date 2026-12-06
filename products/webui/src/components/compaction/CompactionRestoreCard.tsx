@@ -7,7 +7,7 @@
  * `platformClient.operator.sessions.compaction.restore(...)` (which invokes
  * `session.compactions.restore` on the daemon). If the session is owned by a
  * terminal process rather than the daemon, the daemon's honest refusal is shown
- * alongside the exact `/session compaction-restore <ref>` command.
+ * alongside how to restore from This conversation → Controls or the command palette.
  */
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { History, RotateCcw } from 'lucide-react';
@@ -138,7 +138,7 @@ export function CompactionRestoreCard({
             {restore.isPending ? 'Restoring…' : 'Restore pre-compaction context'}
           </Button>
           <span className="compaction-restore-card__hint">
-            Or run <code>/session compaction-restore {effectiveSnapshot}</code>
+            Or open This conversation → Controls or the command palette (<code>Ctrl+P</code> → Restore conversation before a compaction) in a terminal app
           </span>
         </div>
       )}
@@ -152,7 +152,7 @@ export function CompactionRestoreCard({
       {restore.isError && (
         <p className="compaction-restore-card__status compaction-restore-card__status--error" role="alert">
           {formatError(restore.error)}{' '}
-          If this session runs in a terminal app, run <code>/session compaction-restore {effectiveSnapshot}</code> there.
+          If this session runs in a terminal app, open This conversation → Controls or press <code>Ctrl+P</code> → Restore conversation before a compaction there (snapshot <code>{effectiveSnapshot}</code>).
         </p>
       )}
 

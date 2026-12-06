@@ -46,15 +46,15 @@ The text response shown in the TUI is unaffected; only the audio synthesis input
 
 ### Always-speak mode
 
-Always-speak mode is controlled by the `ui.voiceEnabled` config key (boolean, default `false`). It is visible in both the `ui` and `tts` settings categories. The setting is labeled **Always Speak** in the UI.
+Always-speak mode is controlled by the `ui.voiceEnabled` config key (boolean, default `false`). It is labeled **Voice control** under **Settings → Look & Feel**.
 
 ```text
-/settings open tts
+/settings open ui.voiceEnabled
 ```
 
-The **Always Speak** row appears at the top of the TTS settings tab. Toggle it there or with `a` on the "Speak answers aloud" row (System, This session). Both are the same switch writing the same `ui.voiceEnabled` key.
+Toggle it there or with `a` on **System → This session → "Speak answers aloud"**. Both are the same switch writing the same `ui.voiceEnabled` key.
 
-`/settings open tts` opens the settings screen at the Voice topic, on the first spoken-reply setting. From there users can toggle always-speak mode, choose the streaming TTS provider, choose a voice from that provider, open the fullscreen provider/model workspace for the TTS response model override, clear text fields, or reset selected settings.
+`/settings open tts` opens **Settings → Voice & Audio** on the first spoken-reply setting (`tts.*`). From there users can choose the streaming TTS provider, choose a voice from that provider, open the fullscreen provider/model workspace for the TTS response model override, clear text fields, or reset selected settings.
 
 The modal and direct commands write the platform TTS config keys:
 

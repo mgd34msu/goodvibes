@@ -7,6 +7,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { buildProviderUserContent } from '../companion/companion-chat-attachments.js';
+import { withInvocationClientOrigin } from '../control-plane/origin-liveness.js';
 import type { TurnEvent } from '../runtime/events/index.js';
 import {
   canonicalNativeConversationContinuation,
@@ -68,7 +69,7 @@ export async function deliverSession(
   const runtime = live.runtime;
   if (!runtime) throw new HostedSessionUnavailableError(sessionId, 'its loop could not be composed');
   try {
-    await runtime.submit(text, correlationId, delivery);
+    await withInvocationClientOrigin(live.record.clientOrigin, () => runtime.submit(text, correlationId, delivery));
   } finally {
     live.record = {
       ...live.record,
@@ -122,8 +123,17 @@ export async function deliverNativeTurn(
   const content = source.attachments
     ? await buildProviderUserContent(source.text, source.attachments, state.options.artifacts ?? null)
     : undefined;
-  await live.runtime.submitNative(permit, input.id, input.correlationId,
-    content === undefined ? undefined : typeof content === 'string' ? [{ type: 'text', text: content }] : content);
+  const runtime = live.runtime;
+  const correlationId = input.correlationId;
+  await withInvocationClientOrigin(
+    live.record.clientOrigin,
+    () => runtime.submitNative(
+      permit,
+      input.id,
+      correlationId,
+      content === undefined ? undefined : typeof content === 'string' ? [{ type: 'text', text: content }] : content,
+    ),
+  );
   live.record = { ...live.record, messageCount: live.runtime.conversation.getMessageCount(), updatedAt: state.now() };
   // Unlike ordinary best-effort persistence, this failure prevents a completion receipt.
   // A completed turn was already saved durably when it ended; wait for that

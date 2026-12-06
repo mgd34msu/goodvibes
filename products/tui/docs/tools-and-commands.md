@@ -68,7 +68,7 @@ The `repl` tool evaluates one snippet and returns its printed value and output. 
 - `sql`: run on a fresh in-memory SQLite database; the rows of the last statement that returns rows are printed as JSON (or, when it returns none, the changes and last inserted row id). A binding is passed to each statement that names it as `$name`, `:name` or `@name`
 - `graphql`: the document is parsed and printed in normal form with its operations and fragments; with a `schema` binding (the schema as SDL text) it is also validated and every error is listed. Nothing is executed, so this runtime does not use the sandbox
 
-Each JavaScript, TypeScript, Python or SQL evaluation is one command through the same path as `exec`, so the command sandbox, its containment and the credential scrub apply to it unchanged. It is offered only where that path is contained: the per-command sandbox is on (`sandbox.enabled` and the `exec-sandbox` feature) and the host has bubblewrap. Elsewhere the tool is not in the model's tool list.
+Each JavaScript, TypeScript, Python or SQL evaluation is one command through the same path as `exec`, so the command sandbox, its containment and the credential scrub apply to it unchanged. It is offered only where that path is contained: the per-command sandbox is on (`sandbox.enabled` and the `exec-sandbox` feature) and the host has a supported sandbox backend (bubblewrap (`bwrap`) on Linux or Seatbelt (`sandbox-exec`) on macOS). Elsewhere the tool is not in the model's tool list.
 
 - Each evaluation is stateless: no variables carry over between calls; `bindings` passes JSON values in as globals
 - `timeout_ms` bounds an evaluation (default 120000; 0 waits for it to finish or be cancelled)
@@ -216,7 +216,7 @@ Workflow state machines, hook actions, and scheduled commands. See [Automation a
 - Named workflow definitions: `contract` (starts a contract whose units are checked against acceptance criteria), `fix_loop`, `test_then_fix`, `review_only`
 - State machine with validated transitions: prevents invalid state changes
 - Hook actions (`mode: "hook-actions"`): run a command when a hook event fires, with an optional condition over `event.*` and `payload.*`; schedules (`mode: "schedule"`) run a command on an interval and can be paused and resumed. Both are judged once when added, by the same permission questions an `exec` command gets (a refusal says why), run in the project root with credential variables withheld and inside the exec sandbox when it is on, list their last run, exit code and error, and last until the app exits; schedules made in Automation survive restarts
-- Scheduled jobs run by the automation manager: 5-field cron expressions read in an IANA timezone (a leap-day `0 0 29 2 *` is accepted; a day no named month has, such as `0 0 31 2 *`, is refused), fixed intervals and one-shot times, missed-run recording, per-job run history, and enable/disable control; persists to `.goodvibes/tui/automation-jobs.json`
+- Scheduled jobs run by the automation manager: 5-field cron expressions read in an IANA timezone (a leap-day `0 0 29 2 *` is accepted; a day no named month has, such as `0 0 31 2 *`, is refused), fixed intervals and one-shot times, missed-run recording, per-job run history, and enable/disable control; persists to `~/.goodvibes/tui/automation-jobs.json` (daemon-owned in the home tree)
 - Full lifecycle: start, transition, cancel, list active instances
 
 ### task / work_plan / teams
@@ -305,7 +305,7 @@ Session work is the Sessions place (the menu, `Ctrl+G` then `m`); there is no `/
 | Hand-offs | The cross-session task graph, with cycle detection: `g` the whole graph, `n` add a task, `o` hand a task to another session, `a` accept one, `w` take it back, `x` cancel it |
 | Hosted, Joined here | Hosted sessions: `h` start one, `Enter` join, `x` end; in one joined here `t` send a message now, `l` leave |
 
-Saving this session under a name (refused when a different saved conversation already uses it, unless you choose to replace it) and saving it as a Markdown or text file are controls of This conversation. Each is a capability (`session.*`, `hosted.*`) a model or a script runs too.
+Saving this session under a name (refused when a different saved conversation already uses it, unless you choose to replace it) and saving it as a Markdown or text file are controls of This conversation. Each is a capability (`session.*`, `hosted.*`) the model finds and runs inside the terminal program; every `session.*` capability and the joined-session `hosted.*` ones (`hosted.status`, `hosted.attach`, `hosted.send`, `hosted.leave`, `hosted.stop-tool`, `hosted.send-later`) run only in the program holding the conversation (so `goodvibes do` refuses them), while `hosted.new`, `hosted.list` and `hosted.end` run in the daemon and are reachable by scripts via `goodvibes do`.
 
 `/model` opens its list of actions: see your model and the others you can use (`list`), switch (`use <model>`), read the list of models again from every provider (`refresh`, which says for each provider how many models it found or why its list could not be read), and add or remove backup models (`backup`, `drop-backup`). Clicking the model in the status bar opens the fullscreen provider/model picker. It opens on `Main chat`; the other jobs (`Side work`, `Tool work`, `Spoken replies`, `Decision model`, `Search index`) sit behind `Other jobs (optional) ▸` and `Tab` reaches them. A model tab lists only models the catalog says read and write text, with models it does not describe last and marked `not in the catalog`, each row shows its price tier when known, and the list filters large model catalogs by search, price tier, capability, availability, benchmark sort, and grouping, with each filter key and its setting on the row under the search field.
 
@@ -313,13 +313,13 @@ The Work place (`/work`) holds your work: asking for it in your own words sends 
 
 "Paste the clipboard into the prompt" (in This conversation, or `Ctrl+V`) explicitly reads the system clipboard and inserts supported text or image data into the prompt. Use this when terminal paste does not deliver image clipboard contents to the TUI; it uses the clipboard helper path instead of relying on the terminal paste stream.
 
-`/mcp` opens its list of actions (See your servers, Add a server, Choose what a server may do…, Check a server that isn't working…); `/mcp open` opens the full-screen MCP screen. `/mcp add <name> -- <command> [args...] [--scope project|global]` writes a project server to `.goodvibes/mcp.json` or a global server to `~/.config/mcp/mcp.json`, then reloads the live MCP runtime without restarting. `/mcp remove <server> [--scope project|global]`, `/mcp reload`, `/mcp files` and `/mcp tools [<server>]` do the same from the command line; a line with a blank missing opens the guided step for it. See [MCP integration](#mcp-integration) below for the config file shape and connection model.
+Bare `/mcp` opens **Tools and extensions** on its **Servers** tab, where every MCP server action is available directly. Typed subcommands also run from the command line: `/mcp servers`, `/mcp add <name> -- <command> [args...] [--scope project|global]` (writes a project server to `.goodvibes/mcp.json` or a global server to `~/.config/mcp/mcp.json`, then reloads the live MCP runtime without restarting), `/mcp remove <server> [--scope project|global]`, `/mcp reload`, `/mcp files`, and `/mcp tools [<server>]` (plus trust, role, quarantine, block, review, and repair actions); a line with a blank missing opens the guided step for it. See [MCP integration](#mcp-integration) below for the config file shape and connection model.
 
 ## Keyboard shortcuts
 
 Most shortcuts are customizable via `~/.goodvibes/tui/keybindings.json`. Use `/help keys` to view current bindings.
 
-Every key the program acts on is in that table, `Tab`, `Enter`, `Esc` and the arrows included (`next-field`, `choose`, `back`, `move-up` and the others): a key bound to one of them is that key on every screen, and one of those keys bound to another action does that action instead. Change one in the System place's Keys tab (`Ctrl+G` `m`, then System: `Enter` on a key, then press the new one; `d` puts back its default, `Shift+D` every default) or in the file. `F2` (Your agents, `open-agents`), `PageUp` / `PageDown` (`scroll-page-up`, `scroll-page-down`), and the question card's arrows, `Enter` and `Esc` are in the table too, and each place's letters are a group of it (`place.automation.pause`, listed in the Keys place under the place's name). These keys are fixed: `Shift+Enter` (new line), `?` (the list of every command and key, on an empty prompt), `@` (file picker), the mouse, and the letter keys inside an older view, search or picker (`n` / `N`, `Ctrl+X` to stop, and the selection-modal keys below), which move into the table as those views become places.
+Every key the program acts on is in that table, `Tab`, `Enter`, `Esc` and the arrows included (`next-field`, `choose`, `back`, `move-up` and the others): a key bound to one of them is that key on every screen, and one of those keys bound to another action does that action instead. Change one in the System place's Keys tab (`Ctrl+G` `m`, then System: `Enter` on a key, then press the new one; `d` puts back its default, `Shift+D` every default) or in the file. `F2` (Your agents, `open-agents`), `PageUp` / `PageDown` (`scroll-page-up`, `scroll-page-down`), and the question card's arrows, `Enter` and `Esc` are in the table too, and each place's letters are a group of it (`place.automation.pause`, listed in the System place's Keys tab under the place's name). These keys are fixed: `Shift+Enter` (new line), `?` (the list of every command and key, on an empty prompt), `@` (file picker), the mouse, and the letter keys inside an older view, search or picker (`n` / `N`, `Ctrl+X` to stop, and the selection-modal keys below), which move into the table as those views become places.
 
 The leader (`Ctrl+G`, the rebindable `leader`) starts a two-key shortcut over every screen: after it, a strip at the bottom of the screen lists every key that can follow and what it does, and the next key completes the shortcut or cancels it (on a settings screen, the key after it is that screen's action letter when it has one, and the strip lists those letters first). There is no time limit. `Ctrl+G` `m` opens the menu of every place; `Ctrl+G` `g` groups the model list another way.
 
@@ -613,7 +613,7 @@ Beyond individual hook definitions, GoodVibes treats hook points, workflow runs,
 - Workflow state machines (`fix_loop`, `test_then_fix`, `review_only`) drive validated transitions for multi-step review/fix cycles. See [Tool reference: workflow](#workflow) above
 - Cron-like scheduled agent tasks support timezone-aware schedules, missed-run tracking, run history, and manual trigger support, managed in Automation (the menu)
 
-A piece of work's plan and the project's checklist are related but separate. See [Project planning](#project-planning) below and [Project planning](project-planning.md).
+A piece of work's plan and the project's checklist are related but separate. See [Plans and the checklist](#plans-and-the-checklist) below and [Plans and the checklist](project-planning.md).
 
 ## MCP integration
 
@@ -643,7 +643,7 @@ GoodVibes also reads MCP servers already configured for other tools, read-only: 
 
 A server with a `url` instead of a `command` is a remote HTTP server. Give it a `headers` object (for example `"headers": { "Authorization": "Bearer ..." }`) to send credentials on every request; the headers are never shown by the read routes, and an edit that does not resend them keeps them. Fields GoodVibes does not model are kept when it rewrites the file. A server name may not contain `:` or `/`; such an entry is skipped with a warning rather than blocking other edits. `trustMode: "allow-all"` is honoured only from the global config: in a project file it is ignored (with a warning) and the default trust mode applies, so a checked-out repository cannot grant its own servers unrestricted trust. The project files (`.mcp/mcp.json` and `.goodvibes/mcp.json` in the workspace) start no server until you trust the workspace (an undecided workspace counts as not trusted), and until then a server they name does not take the place of one of yours with the same name; the app says so once at start, and "Trust this folder" in Permissions and safety, This folder, starts them. Your own files (`~/.config/mcp/mcp.json`, `~/.mcp/mcp.json`, Claude Desktop's) are not affected.
 
-One tool of a server can be ruled on its own. `/mcp block <server> <tool>` refuses every call to it for this session only, whatever the server's trust level and limits allow. `/mcp block <server> <tool> --keep` keeps the block with the server's entry as `"deniedTools": ["<tool>"]` until you change it, after a restart too. `/mcp exempt <server> <tool>` keeps `"allowedTools": ["<tool>"]`: calls to that tool pass the server's `allowedPaths` and `allowedHosts`, while a blocked server, held-back tools or a block of the same tool still refuse it. An exemption loosens what a server may do, so it is yours alone: it is refused when the model runs it (`/mcp unexempt` puts it back), the daemon refuses it for the Agent's model, and it is kept only in your global config (an `allowedTools` list in a project file is ignored with a warning, like `allow-all`). `/mcp unblock <server> <tool>` removes this session's block and the kept one, and says which it removed; it loosens, so it is refused when the model runs it (`/mcp block` puts it back). `/mcp unexempt <server> <tool>` removes only a kept exemption. On a server's row in Settings -> MCP, typing `block`, `unblock`, `exempt` or `unexempt` (a tool is optional) opens that `/mcp` action for the server, the `/mcp` screen's form edits the blocked tools, and the web app lists each server's tools with their rules under Settings > Permissions > MCP tool rules. A rule written while a server runs applies at once, without restarting it: a call not yet sent to a newly blocked tool ends. `/mcp servers` lists each rule with where it came from (this session or the config).
+One tool of a server can be ruled on its own. `/mcp block <server> <tool>` refuses every call to it for this session only, whatever the server's trust level and limits allow. `/mcp block <server> <tool> --keep` keeps the block with the server's entry as `"deniedTools": ["<tool>"]` until you change it, after a restart too. `/mcp exempt <server> <tool>` keeps `"allowedTools": ["<tool>"]`: calls to that tool pass the server's `allowedPaths` and `allowedHosts`, while a blocked server, held-back tools or a block of the same tool still refuse it. An exemption loosens what a server may do, so it is yours alone: it is refused when the model runs it (`/mcp unexempt` puts it back), the daemon refuses it for the Agent's model, and it is kept only in your global config (an `allowedTools` list in a project file is ignored with a warning, like `allow-all`). `/mcp unblock <server> <tool>` removes this session's block and the kept one, and says which it removed; it loosens, so it is refused when the model runs it (`/mcp block` puts it back). `/mcp unexempt <server> <tool>` removes only a kept exemption. On a server's row in Settings → Tools & Agents → Tool servers (MCP), pressing `Enter` opens a picker listing the four trust modes and four tool-rule actions (`Block a tool`, `Unblock a tool`, `Let a tool go beyond its limits`, `Make a tool follow its limits again`), the `/mcp` screen's form edits the blocked tools, and the web app links to each server's tools and rules in Tools and extensions from Settings → Safety & Sandbox → Advanced (Tool servers (MCP)). A rule written while a server runs applies at once, without restarting it: a call not yet sent to a newly blocked tool ends. `/mcp servers` lists each rule with where it came from (this session or the config).
 
 MCP tools are named `mcp:<server-name>:<tool-name>`; the assistant lists them with the `mcp` tool (`mode: "tools"`) and runs one with `mode: "call"`, passing that name as `qualifiedName` and the tool's arguments as `input`. A call waits up to 120 seconds for the server's answer; then it is cancelled, the server is told, and the result says whether the server still answers a health check (the tool is slow and may still finish its work) or not (reload it). Set `toolTimeoutMs` on a server's entry to give its tools a different deadline, or `0` for none. The call goes through the server's trust mode, quarantine state and permissions, and its answer is treated as untrusted content. Tool schemas load progressively: names and descriptions at startup, full parameter schemas on first use. A server whose connect fails, or a stdio server that exits unexpectedly, is reconnected automatically while `runtime.mcpLifecycle` is on (the default): attempts wait 1 s, 2 s, 4 s, 8 s and 16 s (never more than 30 s), each one a full connect through the same checks as the first, and the count resets once the server is connected again or you run `/mcp reload`. After five failed attempts the server stays disconnected. A stdio server that starts but never answers the handshake is given up on after 30 seconds (its process is stopped), so one silent server cannot hold up the others; configured servers connect a few at a time rather than one after another. A server whose output stream closes while its process keeps running is stopped and reconnected the same way as a crash. `/mcp servers`, the MCP workspace and the `mcp` tool report each server's phase (`starting`, `negotiating`, `ready`, `restart-wait` while a reconnect is scheduled, `gave-up`, `closed`), its last error, and the reconnect attempt, limit and time to the next attempt, or why reconnecting stopped. A tool call to a server that is not connected says which of these it is in and what to do next: call again after the next attempt, or fix the server and run `/mcp reload`. With `runtime.mcpLifecycle` off, a server that drops stays disconnected until `/mcp reload`.
 
@@ -655,6 +655,8 @@ When a server asks for input in the middle of a tool call (an MCP form request),
 
 Beyond the connection mechanics, the current MCP product loops also cover:
 
+- **Remote HTTP OAuth 2.1 discovery and sign-in:** remote Streamable HTTP / legacy HTTP+SSE servers support automatic RFC 9728 / RFC 8414 OAuth discovery, PKCE, RFC 8707 `resource` indicators, pre-registered / CIMD (`clientMetadataUrl`) / RFC 7591 dynamic client registration, automatic token refresh (stored in the daemon secret store under `GOODVIBES_MCP_OAUTH_*`), and HTTP `403 insufficient_scope` step-up handling. In the MCP Servers view (`Tools and extensions` → Servers, or `/mcp`), press `Ctrl+O` (**Sign in (OAuth)**) for an auth-required server, or call `mcp.servers.oauth.discovery.get` / `mcp.servers.oauth.authenticate` (`POST /api/mcp/servers/{serverName}/oauth/authenticate`) on the daemon.
+- **Tool schema pinning and drift approval:** GoodVibes pins canonical SHA-256 digests of every server's tool schemas to catch rug-pull edits and newly added tools. When drift is detected, the server's tools are held back until you approve them via **Approve updated tools** (`a`) in the Servers tab, `/mcp accept-tools <server>`, or the daemon methods `mcp.tools.drifted.list` and `mcp.servers.tools.repin` (`POST /api/mcp/servers/{serverName}/repin-tools`).
 - trust posture and quarantine review for newly added or unverified servers
 - auth-review and reconnect flows for servers whose credentials or connections have degraded
 - sandbox-backed execution when isolation is configured for a server
@@ -664,7 +666,7 @@ See the `/mcp` command usage above in Slash-command families for the command-lin
 
 ## Plugin system and ecosystem
 
-Extend goodvibes-tui with custom plugins, and optionally distribute or install plugins, skills, hook-packs, and policy-packs through a curated ecosystem catalog.
+Extend `goodvibes` with custom plugins, and optionally distribute or install plugins, skills, hook-packs, and policy-packs through a curated ecosystem catalog.
 
 ### Plugin folder layout
 
@@ -744,7 +746,7 @@ Many commands also have matching modals and control rooms. High-signal examples:
 - approvals, policy, security, and diagnostics
 - tasks, orchestration, worktrees, and agents
 - contract state and verification results
-- project planning readiness, decisions, project language, task graph, verification gates, and agent handoff metadata
+- work plans in the Work place (with optional preview and approval before execution), read-only Plan mode, and read-only retired planning history in Work's History tab
 - persistent work-plan task tracking for ongoing local implementation work
 
 ## Evaluation, replay, diagnostics, and incidents
@@ -753,7 +755,7 @@ GoodVibes includes a post-execution and operator-repair stack:
 
 - Evaluations (Work place) runs a task suite (default `.goodvibes/eval/tasks`: one directory per task with a `task.json` instruction and a `verify.sh`) through headless `goodvibes run`, lets each task's script decide pass or fail, compares runs with a baseline, and gates on a failed or regressed task
 - Recorded runs (Work place) loads and steps deterministic replay runs
-- "This session's failures" on the same tab shows, saves and keeps this session's failure reports
+- "This session's failures" (System place, Health tab) shows, saves and keeps this session's failure reports
 - Health and diagnostics surfaces expose repair actions, transport issues, task failure state, and replay hooks
 - telemetry exporters can write to local ledgers, console sinks, or OTLP bridges
 - retention and pruning policy keeps checkpoint/snapshot growth bounded
@@ -762,19 +764,20 @@ GoodVibes includes a post-execution and operator-repair stack:
 
 Adjacent reliability subsystems: notifications; performance budgets and render-health monitoring; retention and pruning; idempotency protection; and the machine-readable recovery playbooks used by the diagnostics surface.
 
-## Project planning
+## Plans and the checklist
 
-Project planning is TUI-owned. When a normal chat turn clearly asks for an implementation plan, dependency graph, verification strategy, or agent handoff, the TUI opens the Planning modal, stores state in the platform `ProjectPlanningService`, evaluates readiness, and asks one focused planning question before execution.
+GoodVibes separates work plans, Plan mode, and the project checklist:
 
-Planning artifacts are stored in a project knowledge space named `project:<projectId>`, where the project id is derived from the workspace path. The platform supplies passive daemon routes and operator methods, but daemon/non-TUI surfaces do not enter planning loops.
+- **Work plans** belong to a piece of work in the **Work** place (`/work`): steps written by a planning agent from what you asked for and what done means, with dependencies between them. With "Preview plan first" enabled, the plan waits for your review before execution so you can edit, reorder, remove, or regenerate steps before approving it.
+- **Plan mode** (toggled from **Permissions and safety → This conversation → Plan mode**, or exited with `Shift+Tab`) is a read-only conversation mode where the model inspects the codebase and responds with a plan without making changes.
+- **The checklist** is kept in the shared `~/.goodvibes/work-plans.sqlite` database across the terminal app, Agent, daemon, and web UI. Both the model (`work_plan` tool) and the Work place's **Checklist** list edit it item by item.
+- **Retired planning history**: the conversational planning interview and Planning modal from earlier versions are retired; saved records brought into the daemon's work appear read-only in the Work place's **History** tab and never run by themselves.
 
-See [Project planning](project-planning.md) for the modal layout, `/work` behavior, and route/method list.
-
-The checklist, in the Work place, is the separate persistent list of things to do. Use it when the work already has concrete tasks and you want durable status tracking.
+See [Plans and the checklist](project-planning.md) for the full workflow and checklist keybindings.
 
 ## Context maintenance
 
-GoodVibes automatically compacts the conversation context when token usage reaches the configured threshold. The default threshold is 80% (`behavior.autoCompactThreshold`). You can adjust this in Settings → Behavior; the valid range is 10–100.
+GoodVibes automatically compacts the conversation context when token usage reaches the configured threshold. The default threshold is 80% (`behavior.autoCompactThreshold`). You can adjust this in Settings → Look & Feel; the valid range is 10–100.
 
 When auto-compaction fires, a before/after notice appears in the transcript. The current context fill level is shown in the shell footer when usage exceeds 50%.
 
@@ -845,7 +848,7 @@ Only one of `--continue`, `--resume`, and `--fork` may be used in a single invoc
 
 When a session is resumed, the TUI prints `Resumed session: <id>` with message count and model to the transcript. When a session is forked, it prints `Session forked:` with the new id, fork name, source title, and message count.
 
-A session that crashed before saving is offered back through the startup recovery modal instead of any of these flags. See [the startup recovery modal](getting-started.md#the-startup-recovery-modal).
+A session that crashed before saving is offered back through the startup recovery offer instead of any of these flags. See [the startup recovery offer](getting-started.md#the-startup-recovery-offer).
 
 See [CLI flags reference](cli-flags.md) for full syntax, inline-value forms, and examples.
 

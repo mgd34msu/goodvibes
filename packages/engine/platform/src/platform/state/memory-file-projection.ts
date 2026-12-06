@@ -35,6 +35,7 @@ import { createHash } from 'node:crypto';
 import { heldForChild, readHeldFile, writeHeldFile } from '../capabilities/held-paths.js';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
+import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
 import type { MemoryClass, MemoryRecord, MemoryScope, MemoryTemporalStatus } from './memory-store.js';
 import { memoryRecordTemporalStatus } from './memory-store.js';
 
@@ -96,7 +97,7 @@ export function createMemoryProjectionGit(): MemoryProjectionGit {
   const run = (dir: string, args: (at: string) => readonly string[]): { ok: boolean; status: number | null; stdout: string; stderr: string } => {
     const child = heldForChild(dir);
     const result = spawnSync('git', [...args(child.path)], {
-      encoding: 'utf-8', timeout: 30_000,
+      encoding: 'utf-8', timeout: 30_000, env: inheritedEnvWithoutCredentials(),
       ...(child.inherit !== undefined ? { stdio: ['pipe', 'pipe', 'pipe', child.inherit] } : {}),
     });
     return {
@@ -279,13 +280,21 @@ function toIso(ms: number | undefined): string | undefined {
   return ms === undefined ? undefined : new Date(ms).toISOString();
 }
 
+const SUMMARY_LINE_BREAK_CHAR = /[\r\n\x85\p{Zl}\p{Zp}]/u;
+const SUMMARY_LINE_BREAK_RUN = /[\r\n\x85\p{Zl}\p{Zp}]+/u;
+
 /**
  * A summary on one line: every run of whitespace holding a line break becomes
  * one space. A projected file holds the summary on one `# ` line, and an
  * injected knowledge block holds it in one bullet, so neither can be split.
  */
 export function normalizeSummary(summary: string): string {
-  return summary.replace(/\s*[\r\n\x85\p{Zl}\p{Zp}]\s*/gu, ' ').trim();
+  if (!SUMMARY_LINE_BREAK_CHAR.test(summary)) return summary.trim();
+  return summary
+    .split(SUMMARY_LINE_BREAK_RUN)
+    .map((segment) => segment.trim())
+    .filter((segment) => segment.length > 0)
+    .join(' ');
 }
 
 /** Tags are written comma-separated; a tag the comma format cannot carry exactly switches the line to a JSON array. */
@@ -359,7 +368,7 @@ export function projectMemoryToFiles(
   const now = options.now ?? Date.now();
   const place = options.place ?? asItIs;
   const at = (name: string, use: 'read' | 'write'): string => place(join(dir, name), use);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const standing = selectStandingRecords(records, options);
   const previous: ProjectionManifest = readManifest(dir, place) ?? { files: {}, fields: {} };
   const next: Record<string, string> = {};
@@ -405,7 +414,7 @@ export function projectMemoryToFiles(
         continue;
       }
     }
-    writeHeldFile(at(recordFileName(record.id), 'write'), markdown);
+    writeHeldFile(at(recordFileName(record.id), 'write'), markdown, 0o600);
     next[record.id] = contentHash(markdown);
     nextFields[record.id] = fieldBasesOf(record);
     written.push(join(dir, recordFileName(record.id)));
@@ -433,7 +442,7 @@ export function projectMemoryToFiles(
       orphaned.push(id);
     }
   }
-  writeHeldFile(at(MANIFEST_NAME, 'write'), `${JSON.stringify({ version: 2, files: next, fields: nextFields }, null, 2)}\n`);
+  writeHeldFile(at(MANIFEST_NAME, 'write'), `${JSON.stringify({ version: 2, files: next, fields: nextFields }, null, 2)}\n`, 0o600);
   let committed = false;
   if (options.git) {
     // Ownership gate: the projection only ever commits to a repository whose

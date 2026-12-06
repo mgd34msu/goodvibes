@@ -280,18 +280,23 @@ export class OwnerApprovalStore {
     readonly content?: Readonly<Record<string, string | undefined>> | undefined;
   }): OwnerApproval | null {
     this.sweep();
-    let wanted: string | null = null, compared = false;
-    const index = this.approvals.findIndex((approval) => {
-      if (approval.action !== input.action) return false;
-      if (approval.contentFingerprint === null) return true;
-      // Ordinary sends with no matching pending grant need no commitment.
-      // Several bound candidates compare this same input at most once.
-      if (!compared) { wanted = fingerprintOutwardContent(input.content); compared = true; }
-      // A grant bound to a payload is spent only by that payload. A caller that
-      // names no content must not be able to spend it, or "forgetting" the
-      // content would widen the approval to the action id alone.
-      return wanted !== null && approval.contentFingerprint === wanted;
-    });
+    let index = -1;
+    if (
+      input.content !== undefined
+      && this.approvals.some((approval) => approval.action === input.action && approval.contentFingerprint !== null)
+    ) {
+      const wanted = fingerprintOutwardContent(input.content);
+      if (wanted !== null) {
+        index = this.approvals.findIndex(
+          (approval) => approval.action === input.action && approval.contentFingerprint === wanted,
+        );
+      }
+    }
+    if (index < 0) {
+      index = this.approvals.findIndex(
+        (approval) => approval.action === input.action && approval.contentFingerprint === null,
+      );
+    }
     if (index < 0) return null;
     const [approval] = this.approvals.splice(index, 1);
     return approval ?? null;

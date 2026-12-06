@@ -17,10 +17,60 @@ import type { HookDefinition, HookResult, HookEvent } from '../types.js';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { hookTimeoutSeconds, type HookExecutionOptions } from '../execution.js';
-import { OwnedProcessGroupUnsupportedError, runProcess } from '../../utils/process-runner.js';
+import { OwnedProcessGroupUnsupportedError, ProcessOutputLimitError, runProcess } from '../../utils/process-runner.js';
 import { spawnContained } from '../../runtime/sandbox/contained-spawn.js';
 
 const VALID_HOOK_DECISIONS: ReadonlySet<string> = new Set(['allow', 'deny', 'ask']);
+const MAX_COMMAND_HOOK_STREAM_BYTES = 8 * 1024 * 1024;
+
+interface BoundedHookStream {
+  readonly result: Promise<string>;
+  cancel(): void;
+}
+
+function captureBoundedHookStream(
+  stream: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+  onLimitExceeded: () => void,
+): BoundedHookStream {
+  if (!stream) return { result: Promise.resolve(''), cancel() {} };
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let bytes = 0;
+  let cancelled = false;
+  const result = (async () => {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          bytes += value.byteLength;
+          if (bytes > maxBytes) {
+            onLimitExceeded();
+            void reader.cancel().catch(() => {});
+            throw new ProcessOutputLimitError(maxBytes);
+          }
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      text += decoder.decode();
+      return text;
+    } catch (error) {
+      if (cancelled) return text;
+      throw error;
+    } finally {
+      reader.releaseLock();
+    }
+  })();
+  return {
+    result,
+    cancel() {
+      cancelled = true;
+      void reader.cancel().catch(() => {});
+    },
+  };
+}
 
 /**
  * Parse a hook runner's text output (stdout, HTTP body, or prompt response) as HookResult JSON.
@@ -135,6 +185,29 @@ export async function run(
     stdinSink.write(encoder.encode(eventJson));
     stdinSink.end();
 
+    // Start draining stdout/stderr concurrently with the exit wait, bounded to
+    // the same 8 MiB per-stream cap enforced by `runProcess`. If we only read
+    // after exit, a hook that writes more than the OS pipe buffer (~64KB)
+    // blocks on write, the child never exits and `await retainHookWork(proc.exited)` deadlocks
+    // until the timeout kills it, discarding the hook's intended output.
+    let limitExceeded = false;
+    const onLimitExceeded = (): void => {
+      limitExceeded = true;
+      killHookProcess(proc, command, 'output limit exceeded', groupLeader);
+    };
+    const stdoutCapture = captureBoundedHookStream(
+      proc.stdout as ReadableStream<Uint8Array> | null,
+      MAX_COMMAND_HOOK_STREAM_BYTES,
+      onLimitExceeded,
+    );
+    const stderrCapture = captureBoundedHookStream(
+      proc.stderr as ReadableStream<Uint8Array> | null,
+      MAX_COMMAND_HOOK_STREAM_BYTES,
+      onLimitExceeded,
+    );
+    const stdoutPromise = retainHookWork(stdoutCapture.result);
+    const stderrPromise = retainHookWork(stderrCapture.result);
+
     // The deadline covers the output drain as well as the shell's exit: a
     // grandchild holding a pipe past the shell's own exit is still the hook
     // running.
@@ -142,26 +215,22 @@ export async function run(
     const timer = timeoutMs > 0 ? setTimeout(() => {
       timedOut = true;
       killHookProcess(proc, command, 'timeout', groupLeader);
+      stdoutCapture.cancel();
+      stderrCapture.cancel();
     }, timeoutMs) : undefined;
     timer?.unref?.();
-
-    // Start draining stdout/stderr concurrently with the exit wait. If we only
-    // read after exit, a hook that writes more than the OS pipe buffer (~64KB)
-    // blocks on write, the child never exits and `await retainHookWork(proc.exited)` deadlocks
-    // until the timeout kills it, discarding the hook's intended output.
-    const stdoutPromise = retainHookWork(new Response(proc.stdout as ReadableStream<Uint8Array>).text());
-    const stderrPromise = retainHookWork(new Response(proc.stderr as ReadableStream<Uint8Array>).text());
 
     let exitCode: number;
     let stdout: string;
     let stderr: string;
     try {
-      exitCode = await retainHookWork(proc.exited);
-      [stdout, stderr] = await Promise.all([stdoutPromise, stderrPromise]);
+      [exitCode, stdout, stderr] = await Promise.all([retainHookWork(proc.exited), stdoutPromise, stderrPromise]);
       clearTimeout(timer);
     } catch (err) {
       clearTimeout(timer);
-      killHookProcess(proc, command, 'spawn error', groupLeader);
+      stdoutCapture.cancel();
+      stderrCapture.cancel();
+      killHookProcess(proc, command, limitExceeded ? 'output limit exceeded' : 'spawn error', groupLeader);
       // We're abandoning the drains on this path; settle them with a no-op
       // catch so a stream rejection can't surface as an unhandled rejection.
       void stdoutPromise.catch(() => {});

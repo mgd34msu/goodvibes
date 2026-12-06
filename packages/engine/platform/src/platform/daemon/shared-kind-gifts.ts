@@ -11,6 +11,7 @@
  * call waits. Given, the kind is kept (in `<daemon home>/caller-shared.json`) and the call goes on. A turn on someone else's
  * input that names no caller is refused.
  */
+import { scopeMatches } from '@goodvibes/engine/daemon-api/route-helpers';
 import { CallerSharedStore, SHARED_KIND_WORDS, knowledgeCallOfProject, setSharedKindGiftReader, sharedKindAsker, sharedKindOfCall, sharedKindOfMethod, sharedKindRefusalWords, type SharedKind, type SharedKindCaller } from '../control-plane/shared-kinds.js';
 import { reacherOf } from '../control-plane/caller-reach.js';
 import { resolveGoodVibesDaemonHome } from '../config/goodvibes-home.js';
@@ -80,7 +81,9 @@ export interface ExistingCredential {
  */
 export function sharedKindsOfScopes(scopes: readonly string[] | 'all', kindScopes: ReadonlyMap<SharedKind, ReadonlySet<string>>): SharedKind[] {
   if (scopes === 'all' || scopes.includes('*')) return [...kindScopes.keys()];
-  return [...kindScopes].filter(([, needed]) => scopes.some((scope) => needed.has(scope))).map(([kind]) => kind);
+  return [...kindScopes]
+    .filter(([, needed]) => [...needed].some((required) => scopes.some((granted) => scopeMatches(granted, required))))
+    .map(([kind]) => kind);
 }
 
 /** The scopes each shared kind's methods need, from the method catalog's descriptors (shared-kinds.ts `sharedKindOfMethod`). */

@@ -31,6 +31,14 @@ export { dispatchDaemonApiRoutes } from './api-router.js';
 export type { DaemonApiRouteExtension } from './api-router.js';
 export { dispatchGatewayRestRoutes } from './gateway-rest-routes.js';
 export {
+  CALL_CLIENT_HOST_HEADER,
+  CALL_CLIENT_PID_HEADER,
+  CALL_CLIENT_PROGRAM_HEADER,
+  CALL_CLIENT_STARTED_AT_HEADER,
+  readClientOriginHeaders,
+} from './client-origin-headers.js';
+export type { RawClientOriginHeaders } from './client-origin-headers.js';
+export {
   AUTHENTICATED_PRINCIPAL_KINDS,
   NO_OWNER_USER,
   actorFromChannelSender,

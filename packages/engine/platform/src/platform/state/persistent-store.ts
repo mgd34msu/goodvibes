@@ -150,6 +150,7 @@ export class PersistentStore<T extends Record<string, unknown>> {
       if (known?.signature === signature) return known.path;
       const destination = `${this.filePath}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}-${randomUUID().slice(0, 8)}`;
       await fs.copyFile(this.filePath, destination, constants.COPYFILE_EXCL);
+      if (process.platform !== 'win32') await fs.chmod(destination, 0o600);
       quarantinedSignatures.set(this.filePath, { signature, path: destination });
       const prefix = `${basename(this.filePath)}.corrupt-`;
       const copies = (await fs.readdir(this.dir)).filter((name) => name.startsWith(prefix)).sort();

@@ -191,11 +191,11 @@ export function openSettingsChoice(
     const key = action === 'decision-policy' ? 'judgment.policy' : 'permissions.mode';
     const setting = CONFIG_SCHEMA.find(entry => entry.key === key);
     const values = setting?.enumValues ?? [];
-    open(action === 'decision-policy' ? 'When the decision model is missing or fails' : 'When GoodVibes asks',
+    open(setting?.label ?? (action === 'decision-policy' ? 'Jev fallback policy' : 'Approval mode'),
       // The schema's word for each stored value; the default carries "(default)", which is never stored. A mode's row says what it does.
       values.map(value => ({ id: value, label: key === 'permissions.mode' ? gatePresetLabel(value)
-        : `${setting?.enumLabels?.[value] ?? value}${value === setting?.default ? ' (default)' : ''}`,
-      detail: key === 'permissions.mode' ? presetForMode(value).short : POLICY_DETAILS[value] ?? '', primaryAction: 'select' })),
+        : `${(setting?.enumLabels && Object.hasOwn(setting.enumLabels, value) ? setting.enumLabels[value] : undefined) ?? value}${value === setting?.default ? ' (default)' : ''}`,
+      detail: key === 'permissions.mode' ? presetForMode(value).short : (Object.hasOwn(POLICY_DETAILS, value) ? POLICY_DETAILS[value]! : ''), primaryAction: 'select' })),
       { preSelectId: String(config.get(key)), allowSearch: true },
       result => { if (!result) return;
         if (key === 'permissions.mode' && setExecutionMode) { if (current()) { setExecutionMode(result.item.id); changed(); } }

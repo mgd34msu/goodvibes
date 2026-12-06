@@ -1,3 +1,4 @@
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { nativeHostedTurnLookupSchema } from '@goodvibes/engine/platform/platform/hosted-sessions/native-turn-client';
 import { nativeHostedTurnLines, type NativeHostedTurnClient, type NativeHostedTurnLookup } from './native-hosted-turn.js';
 import type { OperatorNativeWorkExecutionClient } from '@goodvibes/engine/platform/platform/workflow/work-ledger/native-execution-client';
@@ -786,7 +787,7 @@ function describeResult(result: NativeConversationIntakeResult, turnReady: boole
         case 'turn': return turnReady ? 'Your message is answered here, in the conversation.' : dispatched ? 'This message may already have been answered, so it is not sent again. Look at the conversation before sending a new message.' : 'The daemon took your message as part of the conversation, but it was not answered yet. Try it again in Work, under Unanswered.';
         case 'blocked': return `Your message was not taken: ${result.reason}. Nothing changed; send a new message.`;
         case 'refused': return result.reason === 'decision-model'
-            ? 'Your message was refused because the decision model could not answer, and "When the decision model is missing or fails" (judgment.policy) is set to Decision Model Only. Nothing was run. Set a working decision model, or set that setting to Hybrid, then send it again.'
+            ? 'Your message was refused because the decision model could not answer, and "Jev fallback policy" (judgment.policy) is set to Decision Model Only. Nothing was run. Set a working decision model, or set that setting to Hybrid, then send it again.'
             : `Your message was refused: ${result.reason}. It cannot become work.`;
         case 'cancelled': return 'Your message was dropped. Nothing was run.';
         case 'work': return 'Your message became a piece of work: it is in Work.';
@@ -800,5 +801,5 @@ export function nativeConversationIntakeLines(state: NativeConversationIntakeSta
         lines.push(...nativeHostedTurnLines(state.hostedTurn));
     if (state.execution)
         lines.push(...nativeWorkExecutionLines(state.execution));
-    return lines.map(line => line.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' '));
+    return lines.map(line => stripAllAnsi(line).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' '));
 }

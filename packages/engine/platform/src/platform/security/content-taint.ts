@@ -122,18 +122,115 @@ function truncate(value: string, limit = 120): string {
   return value.length <= limit ? value : `${value.slice(0, limit)}…`;
 }
 
-/** Normalized recipient address, for exact containment. */
+/** Normalized single recipient address, for exact containment. */
 function normalizeAddress(value: string): string {
   const trimmed = value.trim();
   const angled = /<([^<>]+)>\s*$/.exec(trimmed);
   return (angled?.[1] ?? trimmed).replace(/^<|>$/g, '').trim().toLowerCase();
 }
 
+const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const ADDRESS_HINT_RE = /@|<[^<>]+>/;
+
+/**
+ * Split a recipient list on `,` (and `;` for non-URL address strings) while
+ * respecting balanced `"..."` quotes and `<...>` angle brackets. Unclosed
+ * quotes or angle brackets fall back to unconditional splitting so an attacker
+ * cannot hide additional recipients behind a dangling quote or `<`.
+ */
+function splitRecipientTokens(raw: string): string[] {
+  const trimmed = raw.trim();
+  const splitSemicolon = !URL_SCHEME_RE.test(trimmed) && trimmed.includes('@');
+  const tokens: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let escaped = false;
+  let angleDepth = 0;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (inQuotes) {
+      current += ch;
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+      current += ch;
+      continue;
+    }
+    if (ch === '<') {
+      angleDepth++;
+      current += ch;
+      continue;
+    }
+    if (ch === '>' && angleDepth > 0) {
+      angleDepth--;
+      current += ch;
+      continue;
+    }
+    if (angleDepth === 0 && (ch === ',' || (splitSemicolon && ch === ';'))) {
+      tokens.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (inQuotes || angleDepth > 0) {
+    return splitSemicolon ? raw.split(/[,;]/) : raw.split(',');
+  }
+  tokens.push(current);
+  return tokens;
+}
+
+/**
+ * Extract normalized address(es) from one recipient token. If multiple `<...>`
+ * angle-bracketed addresses appear in the same token, return all of them so
+ * none can be hidden behind a trailing allowed address.
+ */
+function extractEntryAddresses(entry: string): string[] {
+  const trimmed = entry.trim();
+  if (trimmed.length === 0) return [];
+  const angledMatches = [...trimmed.matchAll(/<([^<>]+)>/g)];
+  if (angledMatches.length > 1) {
+    return angledMatches
+      .map((match) => (match[1] ?? '').trim().toLowerCase())
+      .filter((addr) => addr.length > 0);
+  }
+  const normalized = normalizeAddress(trimmed);
+  return normalized.length > 0 ? [normalized] : [];
+}
+
+/**
+ * Parse an `exactMatchFields` value into individual normalized addresses when
+ * it carries a recipient list (or when evaluating a reply allowlist), while
+ * preserving single opaque non-address values that happen to contain commas
+ * (e.g. merchant names or URLs).
+ */
+function extractExactMatchAddresses(raw: string, forceSplit: boolean): readonly string[] {
+  const tokens = splitRecipientTokens(raw)
+    .map((token) => token.trim())
+    .filter((token) => token.length > 0);
+  if (tokens.length <= 1) {
+    return extractEntryAddresses(raw);
+  }
+  if (!forceSplit && !tokens.some((token) => ADDRESS_HINT_RE.test(token))) {
+    return extractEntryAddresses(raw);
+  }
+  return tokens.flatMap(extractEntryAddresses);
+}
+
 /**
  * The exact-containment half on its own: every `exactMatchFields` field whose
- * normalized value appears verbatim in a source, skipping replies to an
- * envelope sender. Code, because identical characters being present is not a
- * question of meaning.
+ * normalized value (or any individual recipient in a multi-recipient list)
+ * appears verbatim in a source, skipping replies to an envelope sender. Code,
+ * because identical characters being present is not a question of meaning.
  *
  * Safe over a wide window (every retained source) where the derivation
  * reading is not: a value found verbatim in something a stranger wrote is not
@@ -146,15 +243,23 @@ export function findExactContainment(
 ): readonly TaintFinding[] {
   const findings: TaintFinding[] = [];
   if (sources.length === 0) return findings;
-  const allowedReplies = new Set((options.replyToEnvelopeSenders ?? []).map(normalizeAddress));
+  const allowedReplies = new Set(
+    (options.replyToEnvelopeSenders ?? [])
+      .map(normalizeAddress)
+      .filter((address) => address.length > 0),
+  );
+  const hasReplyAllowlist = allowedReplies.size > 0;
   for (const field of options.exactMatchFields ?? []) {
     const raw = fields[field];
     if (raw === undefined || raw.trim().length === 0) continue;
-    const address = normalizeAddress(raw);
-    if (address.length === 0 || allowedReplies.has(address)) continue;
-    const hit = sources.find((source) => normalizeSpan(source.text).includes(address));
-    if (hit === undefined) continue;
-    findings.push({ field, surface: hit.surface, origin: hit.origin, excerpt: truncate(address), kind: 'exact-value' });
+    const addresses = extractExactMatchAddresses(raw, hasReplyAllowlist);
+    for (const address of addresses) {
+      if (address.length === 0 || allowedReplies.has(address)) continue;
+      const hit = sources.find((source) => normalizeSpan(source.text).includes(address));
+      if (hit === undefined) continue;
+      findings.push({ field, surface: hit.surface, origin: hit.origin, excerpt: truncate(address), kind: 'exact-value' });
+      break;
+    }
   }
   return findings;
 }
@@ -241,14 +346,23 @@ export async function findContentTaint(
   const ownedSources = uniqueSources.map(entry => entry.owned);
   const exact = findExactContainment(ownedFields, ownedSources, options);
   const settled = new Set(exact.map((finding) => finding.field));
-  const allowedReplies = new Set((options.replyToEnvelopeSenders ?? []).map(normalizeAddress));
+  const allowedReplies = new Set(
+    (options.replyToEnvelopeSenders ?? [])
+      .map(normalizeAddress)
+      .filter((address) => address.length > 0),
+  );
   const exactFields = new Set(options.exactMatchFields ?? []);
   const replyFields = new Set(options.stripQuotedFields ?? []);
+  const isAllowedReplyField = (text: string): boolean => {
+    if (allowedReplies.size === 0) return false;
+    const addresses = extractExactMatchAddresses(text, true);
+    return addresses.length > 0 && addresses.every((address) => allowedReplies.has(address));
+  };
 
   const activeSources = uniqueSources.filter(entry => entry.owned.text.trim().length > 0);
   const pending = Object.entries(ownedFields).flatMap(([field, text]) =>
     text === undefined || text.trim().length === 0 || settled.has(field)
-      || (exactFields.has(field) && allowedReplies.has(normalizeAddress(text))) ? [] : [{ field, text }]);
+      || (exactFields.has(field) && isAllowedReplyField(text)) ? [] : [{ field, text }]);
   const findings: TaintFinding[] = [...exact];
   if (pending.length === 0 || activeSources.length === 0) return findings;
 

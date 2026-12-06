@@ -184,7 +184,9 @@ export function HarnessPicker({
     }
   };
 
-  const compactLabel = COMPACT_LABELS[activeHarness] ?? activeOption?.title ?? 'Native';
+  const compactLabel = (Object.hasOwn(COMPACT_LABELS, activeHarness) ? COMPACT_LABELS[activeHarness] : undefined)
+    ?? activeOption?.title
+    ?? 'Native';
 
   return (
     <>

@@ -12,9 +12,9 @@
  * does not have, is not announced at all, the desktop then says why it is
  * unavailable instead of offering a control that would fail.
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { GOODVIBES_BASE_URL } from '../../lib/goodvibes';
-import { getActiveRoute } from '../../lib/relay-connection';
+import { getActiveRoute, routedFetch, subscribeActiveRoute } from '../../lib/relay-connection';
 import {
   PhoneNodeClient,
   browserPhoneNodeStorage,
@@ -47,6 +47,7 @@ const PHONE_NODE_ACTIONS: Readonly<Record<PhoneNodeActionKind, { label: string; 
 
 export function PhoneNodeView() {
   const label = useMemo(() => defaultLabel(), []);
+  const route = useSyncExternalStore(subscribeActiveRoute, getActiveRoute, getActiveRoute);
   const clientRef = useRef<PhoneNodeClient | null>(null);
   const [state, setState] = useState<PhoneNodeState | null>(null);
 
@@ -55,6 +56,7 @@ export function PhoneNodeView() {
       baseUrl: GOODVIBES_BASE_URL,
       label,
       storage: browserPhoneNodeStorage(),
+      fetchImpl: routedFetch,
       // Over the relay the node's token is held for this page only; directly, the daemon keeps it in an HttpOnly cookie.
       holdTokenInMemory: () => getActiveRoute() === 'relay',
       onState: (next) => setState(next),
@@ -67,7 +69,7 @@ export function PhoneNodeView() {
       client.stop();
       clientRef.current = null;
     };
-  }, [label]);
+  }, [label, route]);
 
   useEffect(() => {
     if (state?.status === 'connected') clientRef.current?.start();
@@ -116,7 +118,7 @@ export function PhoneNodeView() {
             Web Push, WebAuthn passkeys, the camera, microphone, screen, location, or clipboard.
             Everything else still works over plain HTTP on your LAN. Run{' '}
             <code>goodvibes-daemon webui enable --lan --https</code> (or <code>--https-tailscale</code>)
-            on the host, or open Settings → Network → Secure address / Tailscale to unlock the rest.
+            on the host, or open Settings → Network & Devices → Secure address / Tailscale to unlock the rest.
           </div>
         ) : null}
 

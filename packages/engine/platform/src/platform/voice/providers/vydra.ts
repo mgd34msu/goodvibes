@@ -1,9 +1,15 @@
+import { DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../../utils/bounded-response.js';
 import type { VoiceDescriptor, VoiceProvider } from '../types.js';
+import { encodeSafeMultiSegmentPath } from '../../utils/path-segment.js';
+import { checkDestination, DestinationRefusedError, egress, type CheckedDestination } from '../../runtime/network/destination.js';
 import {
   buildStatus,
+  MAX_VOICE_AUDIO_BYTES,
   normalizeBaseUrl,
+  readBoundedResponseBytes,
   readFirstEnv,
   signalInit,
+  VOICE_REQUEST_TIMEOUT_MS,
   voiceFetch,
   voiceHttpError,
 } from './shared.js';
@@ -43,7 +49,7 @@ export function createVydraProvider(): VoiceProvider {
       if (!apiKey) throw new Error('Vydra API key missing');
       const baseUrl = normalizeBaseUrl(readFirstEnv(baseUrlEnvVars), 'https://www.vydra.ai/api/v1');
       const model = request.modelId?.trim() || 'elevenlabs/tts';
-      const response = await voiceFetch(`${baseUrl}/models/${model}`, {
+      const response = await voiceFetch(`${baseUrl}/models/${encodeSafeMultiSegmentPath(model, 'Vydra model id')}`, {
         ...signalInit(request.signal),
         method: 'POST',
         headers: {
@@ -56,7 +62,7 @@ export function createVydraProvider(): VoiceProvider {
         }),
       });
       if (!response.ok) throw await voiceHttpError('Vydra', 'synthesis', response);
-      const payload = await response.json() as Record<string, unknown>;
+      const payload = await readBoundedResponseJson<Record<string, unknown>>(response, DEFAULT_MAX_RESPONSE_BYTES, 'Vydra synthesis');
       const urls = [
         typeof payload['audio_url'] === 'string' ? payload['audio_url'] : null,
         ...(Array.isArray(payload['output'])
@@ -68,17 +74,34 @@ export function createVydraProvider(): VoiceProvider {
               .filter((entry): entry is string => Boolean(entry))
           : []),
       ].filter((value): value is string => Boolean(value && value.trim()));
-      const audioUrl = urls[0]!;
+      const audioUrl = urls[0]?.trim();
       if (!audioUrl) throw new Error('Vydra speech synthesis response missing audio URL');
-      const audioResponse = await voiceFetch(audioUrl, signalInit(request.signal));
+      let destination: CheckedDestination;
+      try {
+        destination = await checkDestination(audioUrl, 'voice-audio', request.signal ? { signal: request.signal } : {});
+      } catch (error) {
+        if (error instanceof DestinationRefusedError) {
+          throw new Error(`Vydra audio URL was not fetched: ${error.message.replace(/^Request blocked: /, '')}. ${error.next}`);
+        }
+        throw error;
+      }
+      const timeout = AbortSignal.timeout(VOICE_REQUEST_TIMEOUT_MS);
+      const audioResponse = await egress(destination, {
+        signal: request.signal ? AbortSignal.any([request.signal, timeout]) : timeout,
+      });
+      if (audioResponse.status >= 300 && audioResponse.status < 400) {
+        await audioResponse.body?.cancel().catch(() => undefined);
+        throw new Error(`Vydra audio URL answered with a redirect (HTTP ${audioResponse.status}), which is not followed.`);
+      }
       if (!audioResponse.ok) throw await voiceHttpError('Vydra', 'audio download', audioResponse);
       const mimeType = audioResponse.headers.get('content-type')?.trim() || 'audio/mpeg';
+      const audioBytes = await readBoundedResponseBytes(audioResponse, MAX_VOICE_AUDIO_BYTES, 'Vydra synthesis audio');
       return {
         providerId: 'vydra',
         audio: {
           mimeType,
           format: mimeType.includes('wav') ? 'wav' : 'mp3',
-          dataBase64: Buffer.from(await audioResponse.arrayBuffer()).toString('base64'),
+          dataBase64: Buffer.from(audioBytes).toString('base64'),
           metadata: { sourceUrl: audioUrl, baseUrl },
         },
         metadata: { sourceUrl: audioUrl, baseUrl },

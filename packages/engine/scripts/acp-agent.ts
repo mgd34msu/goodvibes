@@ -9,7 +9,7 @@
  * onto the platform permission callback.
  *
  * Usage (editor agent-server command):
- *   bun scripts/acp-agent.ts
+ *   bun packages/engine/scripts/acp-agent.ts
  *
  * Environment:
  *   GOODVIBES_HOME, home directory for the embedded daemon (default: $HOME).

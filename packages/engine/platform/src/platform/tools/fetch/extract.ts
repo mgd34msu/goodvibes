@@ -364,7 +364,7 @@ export async function applyExtractDetailed(
     case 'markdown':
       return { content: isHtml ? htmlToMarkdown(body) : body };
     case 'readable':
-      return { content: isHtml ? await readReadable(body) : body };
+      return { content: isHtml ? await readReadable(body, options.signal) : body };
     case 'code_blocks':
       return { content: isHtml ? extractCodeBlocks(body) : body };
     case 'links':
@@ -381,7 +381,7 @@ export async function applyExtractDetailed(
     case 'pdf':
       return extractPdf(effectiveContentType, options);
     case 'summary':
-      return { content: await readSummary(body, isHtml) };
+      return { content: await readSummary(body, isHtml, options.signal) };
     default:
       return { content: body };
   }

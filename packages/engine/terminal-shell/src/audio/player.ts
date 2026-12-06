@@ -312,8 +312,21 @@ export function findExecutable(name: string, env: NodeJS.ProcessEnv, platform: s
   return null;
 }
 
+// Matches tools/exec/credential-env.ts so audio players never inherit operator tokens or provider keys.
+const PLAYER_CREDENTIAL_ENV_NAME = /(?:^|_)(?:TOKEN|SECRET|KEY|API_KEY|ACCESS_KEY(?:_ID)?|PRIVATE_KEY|PASSWORD|PASSWD|PASS|PASSPHRASE|CREDENTIALS|AUTH|AUTH_TOKEN|SK|PAT|DSN|COOKIE)$|_PWD$|^(?:PGPASSWORD|PGPASSFILE|NETRC|SSH_AUTH_SOCK|DATABASE_URL|OPENAI_KEY|REDIS_URL|MONGODB_URI|MONGO_URL|AMQP_URL|BROKER_URL)$/i;
+const PLAYER_URL_WITH_PASSWORD = /^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i;
+
+function scrubbedPlayerEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const kept: Record<string, string> = {};
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined || PLAYER_CREDENTIAL_ENV_NAME.test(name) || PLAYER_URL_WITH_PASSWORD.test(value)) continue;
+    kept[name] = value;
+  }
+  return kept;
+}
+
 function defaultSpawnProcess(command: string, args: readonly string[]): SpawnProcess {
-  return spawn(command, [...args], { stdio: ['pipe', 'ignore', 'pipe'] });
+  return spawn(command, [...args], { stdio: ['pipe', 'ignore', 'pipe'], env: scrubbedPlayerEnv() });
 }
 
 function writeStdin(proc: SpawnProcess, data: Uint8Array): Promise<void> {

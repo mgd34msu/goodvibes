@@ -1,3 +1,4 @@
+import { scopeMatches } from '@goodvibes/engine/daemon-api/route-helpers';
 import type { OperatorMethodOutput } from '@goodvibes/engine/platform/contracts';
 
 type CurrentAuth = OperatorMethodOutput<'control.auth.current'>;
@@ -21,7 +22,7 @@ export function isHostPairingBootstrapPrincipal(auth: CurrentAuth): boolean {
     const credential = currentAuthCredential(auth);
     return auth.authenticated === true && auth.admin === true && (credential === 'shared-token' || credential === 'local')
         && Array.isArray(auth.scopes)
-        && auth.scopes.some(scope => scope === '*' || scope === 'write:control-plane');
+        && auth.scopes.some(scope => scopeMatches(scope, 'write:control-plane'));
 }
 
 /** One bounded, strictly decoded migration response. Oversized streams are cancelled, never retained. */
@@ -76,7 +77,7 @@ export function isPairedOperatorPrincipal(auth: CurrentAuth, scopes: readonly st
         && typeof auth.principalId === 'string' && auth.principalId.length > 0 && auth.principalId.length <= 200
         && (expectedPrincipalId === undefined || auth.principalId === expectedPrincipalId)
         && Array.isArray(auth.scopes)
-        && scopes.every(scope => auth.scopes.includes('*') || auth.scopes.includes(scope));
+        && scopes.every(scope => auth.scopes.some(granted => scopeMatches(granted, scope)));
 }
 
 /** A paired device holding the native work scopes: what a completed pairing verifies. */
@@ -97,7 +98,7 @@ export function isOwnerOperatorPrincipal(auth: CurrentAuth, scopes: readonly str
         && typeof auth.principalId === 'string' && auth.principalId.length > 0 && auth.principalId.length <= 200
         && (expectedPrincipalId === undefined || auth.principalId === expectedPrincipalId)
         && Array.isArray(auth.scopes)
-        && scopes.every(scope => auth.scopes.includes('*') || auth.scopes.includes(scope));
+        && scopes.every(scope => auth.scopes.some(granted => scopeMatches(granted, scope)));
 }
 
 /** The live authority native intake and submission require: the owner's own machine or a paired device. */

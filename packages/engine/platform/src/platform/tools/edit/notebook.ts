@@ -1,17 +1,31 @@
 import { captureFileEffectRevision } from '../shared/file-effect-revision.js';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { writeFileAtomic } from '../../utils/atomic-json-store.js';
 import { isNotebookFile } from '../../utils/notebook.js';
 import { unifiedDiff, FileStateCache } from '../../state/file-cache.js';
 import { announceWrites, recordPublishedEdit, verboseContent, type EditPublishEnv } from './publish.js';
 import { logger } from '../../utils/logger.js';
 import { resolveWritablePath } from '../../utils/path-safety.js';
 import type { EditInput, JupyterNotebook, NotebookCell, NotebookOperation, NotebookOperationsInput, EditResult } from './types.js';
-import { assertCapturedToolMutationCurrent, assertCapturedToolReadAccess } from '../shared/captured-input-tools.js';
+import {
+  assertCapturedToolMutationCurrent,
+  assertCapturedToolReadAccess,
+  assertCapturedToolWriteRevision,
+  captureCapturedToolWriteRevision,
+  hasCapturedToolInvocation,
+} from '../shared/captured-input-tools.js';
 import { summarizeError } from '../../utils/error-display.js';
 
+const VALID_CELL_TYPES: ReadonlySet<string> = new Set(['code', 'markdown', 'raw']);
+
+function isValidNotebookSource(source: unknown): source is string | string[] {
+  return typeof source === 'string'
+    || (Array.isArray(source) && source.every((line) => typeof line === 'string'));
+}
+
 export function normalizeSource(source: string | string[]): string[] {
-  if (Array.isArray(source)) return source;
+  if (Array.isArray(source)) return [...source];
   const lines = source.split('\n');
   return lines.map((line, i) => (i < lines.length - 1 ? line + '\n' : line));
 }
@@ -114,6 +128,12 @@ export function applyNotebookOperations(
       if (op.source === undefined) {
         return { success: false, applied, summary: summaryLines.join('\n'), error: 'replace: source is required' };
       }
+      if (!isValidNotebookSource(op.source)) {
+        return { success: false, applied, summary: summaryLines.join('\n'), error: 'replace: source must be a string or an array of strings' };
+      }
+      if (op.cell_type !== undefined && (typeof op.cell_type !== 'string' || !VALID_CELL_TYPES.has(op.cell_type))) {
+        return { success: false, applied, summary: summaryLines.join('\n'), error: `replace: invalid cell_type ${JSON.stringify(op.cell_type)} (must be 'code', 'markdown', or 'raw')` };
+      }
 
       const cell = notebook.cells[idx]!;
       cell.source = normalizeSource(op.source);
@@ -139,8 +159,14 @@ export function applyNotebookOperations(
       if (op.source === undefined) {
         return { success: false, applied, summary: summaryLines.join('\n'), error: 'insert: source is required' };
       }
+      if (!isValidNotebookSource(op.source)) {
+        return { success: false, applied, summary: summaryLines.join('\n'), error: 'insert: source must be a string or an array of strings' };
+      }
       if (op.cell_type === undefined) {
         return { success: false, applied, summary: summaryLines.join('\n'), error: 'insert: cell_type is required' };
+      }
+      if (typeof op.cell_type !== 'string' || !VALID_CELL_TYPES.has(op.cell_type)) {
+        return { success: false, applied, summary: summaryLines.join('\n'), error: `insert: invalid cell_type ${JSON.stringify(op.cell_type)} (must be 'code', 'markdown', or 'raw')` };
       }
 
       const newCell: NotebookCell = {
@@ -270,7 +296,9 @@ export async function executeNotebookEdit(
 
   const notebook = notebookRead.notebook;
   const rawContent = notebookRead.rawContent;
-  const revision = env.authenticated && !dryRun ? captureFileEffectRevision(resolvedPath, Buffer.from(rawContent)) : undefined;
+  const rawBuffer = Buffer.from(rawContent);
+  const revision = env.authenticated && !dryRun ? captureFileEffectRevision(resolvedPath, rawBuffer) : undefined;
+  const capturedRevision = hasCapturedToolInvocation() && !dryRun ? captureCapturedToolWriteRevision(resolvedPath, rawBuffer) : undefined;
   const opsResult = applyNotebookOperations(notebook, nbOps.operations);
   if (!opsResult.success) {
     return Promise.resolve({ success: false, error: opsResult.error ?? '' });
@@ -284,9 +312,17 @@ export async function executeNotebookEdit(
   await assertCapturedToolReadAccess(resolvedPath);
   assertCapturedToolMutationCurrent(resolvedPath);
   try {
-    env.assertCurrent?.();
-    revision?.();
-    writeFileSync(resolvedPath, newContent, 'utf-8');
+    let mode = 0o644;
+    try { mode = statSync(resolvedPath).mode & 0o777; } catch { /* fall back to default mode */ }
+    writeFileAtomic(resolvedPath, newContent, {
+      mode,
+      cleanupStaleTemps: false,
+      assertCurrent: () => {
+        env.assertCurrent?.();
+        revision?.();
+        if (capturedRevision) assertCapturedToolWriteRevision(resolvedPath, capturedRevision);
+      },
+    });
   } catch (err) {
     return Promise.resolve({ success: false, error: `Write failed for '${resolvedPath}': ${summarizeError(err)}` });
   }

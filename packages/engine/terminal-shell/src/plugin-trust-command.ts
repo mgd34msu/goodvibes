@@ -7,6 +7,13 @@ import { commandRefusal, type CommandConfirmation } from './command-confirmation
 import { defineList, type ListRow } from './command-actions/lists.js';
 import { programSideOf, runDaemonCapability, type DaemonCapabilityBinding } from './command-actions/capability-actions.js';
 import type { CommandActionContext } from './command-actions/types.js';
+import { stripAllAnsi } from './ansi-sanitize.js';
+
+const UNTRUSTED_CLI_CTRL_AND_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+
+function sanitizePluginText(raw: string): string {
+  return stripAllAnsi(raw).replace(UNTRUSTED_CLI_CTRL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
+}
 
 /**
  * Plugins. Every act on them is a capability (platform
@@ -49,28 +56,29 @@ export function pluginTrustConfirmation(manager: PluginTrustControls | undefined
       })
     : undefined;
   const noticeSuffix = disclosure && disclosure.warnings.length > 0
-    ? ` ${disclosure.warnings.join(' ')}`
+    ? ` ${disclosure.warnings.map(sanitizePluginText).join(' ')}`
     : '';
+  const safeName = sanitizePluginText(name);
   if (targetTier === 'trusted') {
     const verification = manager?.verify(name);
     if (!verification || (!verification.ok && verification.reason?.includes('not found'))) return undefined;
     if (!verification.valid) {
       return {
-        title: `Mark plugin ${name} trusted although its signature does not verify?`,
-        detail: `The manifest signature check failed: ${verification.reason ?? 'unknown reason'}. Trusted plugins run in-process outside the QuickJS-WASM sandbox.${noticeSuffix} The override and that reason are kept in the plugin's trust note. Setting it to untrusted takes it back.`,
+        title: `Mark plugin ${safeName} trusted although its signature does not verify?`,
+        detail: `The manifest signature check failed: ${verification.reason ? sanitizePluginText(verification.reason) : 'unknown reason'}. Trusted plugins run in-process outside the QuickJS-WASM sandbox.${noticeSuffix} The override and that reason are kept in the plugin's trust note. Setting it to untrusted takes it back.`,
         confirmLabel: 'Trust',
       };
     }
     return {
-      title: `Grant trusted access to plugin ${name}?`,
+      title: `Grant trusted access to plugin ${safeName}?`,
       detail: `Trusted plugins run in-process outside the QuickJS-WASM sandbox with full access to everything their manifest declares.${noticeSuffix} Setting it to untrusted takes it back.`,
       confirmLabel: 'Trust',
     };
   }
   if (targetTier === 'limited' && disclosure?.hasHooks) {
     return {
-      title: `Allow plugin ${name} to register lifecycle hooks?`,
-      detail: `${disclosure.warnings.join(' ')} Setting it to untrusted takes it back.`,
+      title: `Allow plugin ${safeName} to register lifecycle hooks?`,
+      detail: `${disclosure.warnings.map(sanitizePluginText).join(' ')} Setting it to untrusted takes it back.`,
       confirmLabel: 'Allow',
     };
   }
@@ -92,12 +100,12 @@ async function restartLine(
     const status = manager.list().find((plugin) => plugin.name === name);
     if (!start || !status?.enabled || status.active || status.quarantined) return `It applies when the plugin next starts. ${elsewhere}`;
     const started = await start(name);
-    return started.ok ? `It was started at the new tier. ${elsewhere}` : `It did not start: ${started.error ?? 'unknown reason'}`;
+    return started.ok ? `It was started at the new tier. ${elsewhere}` : `It did not start: ${started.error ? sanitizePluginText(started.error) : 'unknown reason'}`;
   }
   const restarted = await restarting;
   return restarted.ok
     ? `The running plugin was started again at the new tier. ${elsewhere}`
-    : `The running plugin was not restarted: ${restarted.error ?? 'unknown reason'}`;
+    : `The running plugin was not restarted: ${restarted.error ? sanitizePluginText(restarted.error) : 'unknown reason'}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -108,6 +116,7 @@ async function restartLine(
 export async function trustPlugin(manager: PluginTrustControls, name: string, tier: PluginTrustTierName, userNote: string | undefined, start?: PluginStart): Promise<string> {
   let note = userNote || undefined;
   const effect = PLUGIN_TIER_EFFECT[tier];
+  const safeName = sanitizePluginText(name);
   const disclosureSuffix = (): string => {
     if (tier === 'untrusted') return '';
     const caps = manager.capabilities(name);
@@ -117,46 +126,49 @@ export async function trustPlugin(manager: PluginTrustControls, name: string, ti
       ...(caps.hasLegacyHooksField ? { hooks: [true] } : {}),
     });
     if (disclosure.warnings.length === 0) return '';
-    return `\nSecurity & hook notices:\n${disclosure.warnings.map((w) => `  - ${w}`).join('\n')}`;
+    return `\nSecurity & hook notices:\n${disclosure.warnings.map((w) => `  - ${sanitizePluginText(w)}`).join('\n')}`;
   };
   if (tier === 'trusted') {
     const signed = manager.trustSigned(name);
-    if (signed.ok) return `Plugin '${name}' elevated to 'trusted' via signed manifest${signed.fingerprint ? ` (fingerprint: ${signed.fingerprint})` : ''}: ${effect}\n${await restartLine(manager, name, signed.restarting, start)}${disclosureSuffix()}`;
-    if (signed.signatureRejected !== true) throw commandRefusal(signed.error ?? `the trust tier of '${name}' was not saved`, 'Nothing changed; fix the reason and run the line again.');
-    note = `owner override after failed signature check (${signed.error ?? 'unknown reason'})${userNote ? `; ${userNote}` : ''}`;
+    if (signed.ok) return `Plugin '${safeName}' elevated to 'trusted' via signed manifest${signed.fingerprint ? ` (fingerprint: ${sanitizePluginText(signed.fingerprint)})` : ''}: ${effect}\n${await restartLine(manager, name, signed.restarting, start)}${disclosureSuffix()}`;
+    if (signed.signatureRejected !== true) throw commandRefusal(signed.error ? sanitizePluginText(signed.error) : `the trust tier of '${safeName}' was not saved`, 'Nothing changed; fix the reason and run the line again.');
+    note = `owner override after failed signature check (${signed.error ? sanitizePluginText(signed.error) : 'unknown reason'})${userNote ? `; ${sanitizePluginText(userNote)}` : ''}`;
   }
   const result = manager.trust(name, tier, note);
-  if (!result.ok) throw commandRefusal(result.error ?? `the trust tier of '${name}' was not saved`, 'Nothing changed; fix the reason and run the line again.');
-  return `Plugin '${name}' trust tier set to '${tier}'${note && tier === 'trusted' ? ' (signature not verified; recorded in the trust note)' : ''}: ${effect}\n${await restartLine(manager, name, result.restarting, start)}${disclosureSuffix()}`;
+  if (!result.ok) throw commandRefusal(result.error ? sanitizePluginText(result.error) : `the trust tier of '${safeName}' was not saved`, 'Nothing changed; fix the reason and run the line again.');
+  return `Plugin '${safeName}' trust tier set to '${tier}'${note && tier === 'trusted' ? ' (signature not verified; recorded in the trust note)' : ''}: ${effect}\n${await restartLine(manager, name, result.restarting, start)}${disclosureSuffix()}`;
 }
 
 export function savePluginPublisherKey(manager: PluginTrustControls, name: string, keyPath: string, command = 'plugin'): string {
+  const safeName = sanitizePluginText(name);
   let pem: string;
   try { pem = readFileSync(resolve(keyPath), 'utf-8'); } catch (error) {
-    throw commandRefusal(`could not read ${keyPath}: ${error instanceof Error ? error.message : String(error)}`, "Give the path of the publisher's Ed25519 public key file.");
+    throw commandRefusal(`could not read ${sanitizePluginText(keyPath)}: ${sanitizePluginText(error instanceof Error ? error.message : String(error))}`, "Give the path of the publisher's Ed25519 public key file.");
   }
   const saved = manager.setPublisherKey(name, pem);
-  if (!saved.ok) throw commandRefusal(saved.error ?? `the publisher key for '${name}' was not saved`);
+  if (!saved.ok) throw commandRefusal(saved.error ? sanitizePluginText(saved.error) : `the publisher key for '${safeName}' was not saved`);
   const check = manager.verify(name);
-  return `Publisher key saved for '${name}'. ${check.valid
-    ? `Its manifest signature verifies with it; goodvibes ${command} trust ${name} trusted now records the signed grant.`
-    : `Its manifest signature does not verify with it (${check.reason ?? 'unknown reason'}); the tier is unchanged.`}`;
+  return `Publisher key saved for '${safeName}'. ${check.valid
+    ? `Its manifest signature verifies with it; goodvibes ${command} trust ${safeName} trusted now records the signed grant.`
+    : `Its manifest signature does not verify with it (${check.reason ? sanitizePluginText(check.reason) : 'unknown reason'}); the tier is unchanged.`}`;
 }
 
 export function verifyPlugin(manager: PluginTrustControls, name: string): string {
+  const safeName = sanitizePluginText(name);
   const result = manager.verify(name);
-  if (!result.ok && result.reason?.includes('not found')) throw commandRefusal(result.reason ?? `Plugin '${name}' not found.`);
+  if (!result.ok && result.reason?.includes('not found')) throw commandRefusal(result.reason ? sanitizePluginText(result.reason) : `Plugin '${safeName}' not found.`);
   return result.valid
-    ? `Plugin '${name}' manifest signature is VALID.${result.fingerprint ? `\nFingerprint: ${result.fingerprint}` : ''}`
-    : `Plugin '${name}' manifest signature is INVALID.\nReason: ${result.reason ?? 'Unknown'}`;
+    ? `Plugin '${safeName}' manifest signature is VALID.${result.fingerprint ? `\nFingerprint: ${sanitizePluginText(result.fingerprint)}` : ''}`
+    : `Plugin '${safeName}' manifest signature is INVALID.\nReason: ${result.reason ? sanitizePluginText(result.reason) : 'Unknown'}`;
 }
 
 export function pluginCapabilitiesText(manager: PluginTrustControls, name: string, command = 'plugin'): string {
+  const safeName = sanitizePluginText(name);
   const info = manager.capabilities(name);
-  if (!info) throw commandRefusal(`Plugin '${name}' not found.`);
-  const lines: string[] = [`Plugin: ${name}`, `Trust tier: ${info.tier} (${PLUGIN_TIER_EFFECT[info.tier]})`];
+  if (!info) throw commandRefusal(`Plugin '${safeName}' not found.`);
+  const lines: string[] = [`Plugin: ${safeName}`, `Trust tier: ${info.tier} (${PLUGIN_TIER_EFFECT[info.tier]})`];
   if (info.unappliedTier !== undefined) {
-    const sentence = describeUnappliedTier(name, info.unappliedTier, `goodvibes ${command}`);
+    const sentence = describeUnappliedTier(safeName, info.unappliedTier, `goodvibes ${command}`);
     lines.push(`${sentence.charAt(0).toUpperCase()}${sentence.slice(1)}.`);
   }
   lines.push('', `Declared capabilities (${info.requested.length}):`);
@@ -166,10 +178,11 @@ export function pluginCapabilitiesText(manager: PluginTrustControls, name: strin
       : '  (none: it may register commands, gateway methods, channels and delivery strategies only)');
   } else {
     for (const cap of info.requested) {
+      const safeCap = sanitizePluginText(cap);
       const tag = info.blocked.includes(cap)
         ? (info.highRisk.includes(cap) ? '[withheld: needs trusted]' : '[withheld: needs limited]')
         : info.highRisk.includes(cap) ? '[granted, high-risk]' : '[granted]';
-      lines.push(`  ${cap.padEnd(32)} ${tag}`);
+      lines.push(`  ${safeCap.padEnd(32)} ${tag}`);
     }
   }
   const disclosure = inspectPluginCapabilityDisclosure({
@@ -179,14 +192,14 @@ export function pluginCapabilitiesText(manager: PluginTrustControls, name: strin
   if (disclosure.warnings.length > 0) {
     lines.push('', 'Security & hook notices:');
     for (const warning of disclosure.warnings) {
-      lines.push(`  - ${warning}`);
+      lines.push(`  - ${sanitizePluginText(warning)}`);
     }
   }
   const withheldHighRisk = info.blocked.filter((cap) => info.highRisk.includes(cap));
   if (withheldHighRisk.length > 0) {
-    lines.push('', `It declares ${withheldHighRisk.join(', ')}, which needs the trusted tier, so it does not start.`, `goodvibes ${command} trust ${name} trusted allows it; or remove the capability from its manifest.`);
+    lines.push('', `It declares ${withheldHighRisk.map(sanitizePluginText).join(', ')}, which needs the trusted tier, so it does not start.`, `goodvibes ${command} trust ${safeName} trusted allows it; or remove the capability from its manifest.`);
   } else if (info.blocked.length > 0) {
-    lines.push('', `Its registrations of ${info.blocked.join(', ')} are refused at this tier; goodvibes ${command} trust ${name} limited allows them.`);
+    lines.push('', `Its registrations of ${info.blocked.map(sanitizePluginText).join(', ')} are refused at this tier; goodvibes ${command} trust ${safeName} limited allows them.`);
   }
   return lines.join('\n');
 }
@@ -194,27 +207,29 @@ export function pluginCapabilitiesText(manager: PluginTrustControls, name: strin
 export async function reloadPlugins(manager: PluginLifecycleControls): Promise<string> {
   const summary = await manager.reload();
   const lines = [`Done. ${summary.reloaded} plugin(s) reloaded${summary.failed > 0 ? `, ${summary.failed} failed` : ''}.`];
-  for (const { name: failed, reason } of summary.loadFailed ?? []) lines.push(`  ${failed}: did not start, ${reason}`);
-  for (const busy of summary.notDrained) lines.push(`  ${busy}: not reloaded, calls into it were still running; it keeps its current version.`);
-  for (const held of summary.quarantined ?? []) lines.push(`  ${held}: not loaded, it is quarantined.`);
-  for (const stuck of summary.cleanupFailed ?? []) lines.push(`  ${stuck}: stopping its earlier copy reported an error; restart to clear anything that copy left behind.`);
+  for (const { name: failed, reason } of summary.loadFailed ?? []) lines.push(`  ${sanitizePluginText(failed)}: did not start, ${sanitizePluginText(reason)}`);
+  for (const busy of summary.notDrained) lines.push(`  ${sanitizePluginText(busy)}: not reloaded, calls into it were still running; it keeps its current version.`);
+  for (const held of summary.quarantined ?? []) lines.push(`  ${sanitizePluginText(held)}: not loaded, it is quarantined.`);
+  for (const stuck of summary.cleanupFailed ?? []) lines.push(`  ${sanitizePluginText(stuck)}: stopping its earlier copy reported an error; restart to clear anything that copy left behind.`);
   return lines.join('\n');
 }
 
 export async function quarantinePlugin(manager: PluginLifecycleControls, name: string, reason: string): Promise<string> {
+  const safeName = sanitizePluginText(name);
+  const safeReason = sanitizePluginText(reason);
   const result = manager.quarantine(name, reason);
-  if (!result.ok) throw commandRefusal(result.error ?? `Plugin '${name}' was not quarantined.`, undefined, 'NOT_DONE');
+  if (!result.ok) throw commandRefusal(result.error ? sanitizePluginText(result.error) : `Plugin '${safeName}' was not quarantined.`, undefined, 'NOT_DONE');
   try {
     await result.unloading;
   } catch (error) {
     throw new RefusalError(refusal({
       code: 'PLUGIN_STOP_FAILED',
-      state: `Plugin '${name}' is quarantined and will not load again`,
-      reason: `Stopping the running instance reported an error: ${error instanceof Error ? error.message : String(error)}`,
+      state: `Plugin '${safeName}' is quarantined and will not load again`,
+      reason: `Stopping the running instance reported an error: ${sanitizePluginText(error instanceof Error ? error.message : String(error))}`,
       next: ['Restart to clear anything the running instance left behind'],
     }));
   }
-  return `Plugin '${name}' quarantined and stopped.\nReason: ${reason}\nIt will not load until its quarantine is lifted, which starts it again.`;
+  return `Plugin '${safeName}' quarantined and stopped.\nReason: ${safeReason}\nIt will not load until its quarantine is lifted, which starts it again.`;
 }
 
 /**

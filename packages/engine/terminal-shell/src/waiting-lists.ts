@@ -15,7 +15,7 @@ import { processHeldForOwner } from '@goodvibes/engine/platform/platform/permiss
 import { defineList, type ListRow } from './command-actions/lists.js';
 import type { CommandActionContext } from './command-actions/types.js';
 import type { DaemonCapabilityBinding } from './command-actions/capability-actions.js';
-import { stripDangerousAnsi } from './ansi-sanitize.js';
+import { stripAllAnsi } from './ansi-sanitize.js';
 
 let binding: DaemonCapabilityBinding<never> | undefined;
 
@@ -25,7 +25,7 @@ export function registerWaitingLists<Ctx>(next: DaemonCapabilityBinding<Ctx>): v
 }
 
 function text(value: unknown): string {
-  return typeof value === 'string' ? stripDangerousAnsi(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ') : '';
+  return typeof value === 'string' ? stripAllAnsi(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ') : '';
 }
 
 function record(value: unknown): Readonly<Record<string, unknown>> {

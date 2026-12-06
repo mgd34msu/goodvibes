@@ -31,6 +31,7 @@ import { createOperatorApiClient, type OperatorApiClient } from '@goodvibes/engi
 import { programCallHeadersFor } from '@goodvibes/engine/platform/platform/runtime/client';
 import type { OperatorMethodId, OperatorMethodInput, OperatorMethodOutput } from '@goodvibes/engine/platform/contracts';
 import { resolveConnectedHostDialEnabled } from '@goodvibes/engine/platform/platform/config';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { resolveConnectedHostAddress, type ConnectedHostAddressKey } from './connected-host-dial.js';
 import {
   connectedHostOperatorTokenPath,
@@ -458,7 +459,7 @@ function connectionRefused(error: unknown): boolean {
 function hostMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
   // eslint-disable-next-line no-control-regex
-  const text = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const text = stripAllAnsi(raw).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').replace(/\s+/g, ' ').trim();
   return text.length > 300 ? `${text.slice(0, 300)}...` : text || 'no message';
 }
 

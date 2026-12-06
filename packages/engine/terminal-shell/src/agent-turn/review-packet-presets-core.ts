@@ -370,7 +370,7 @@ const LEGACY_FILENAME_PREFIX: Readonly<Record<string, string>> = {
 export function hasPurpose(artifact: ArtifactDescriptor, purpose: string): boolean {
   const recorded = artifactPurpose(artifact);
   if (recorded) return recorded === purpose;
-  const legacyPrefix = LEGACY_FILENAME_PREFIX[purpose];
+  const legacyPrefix = Object.hasOwn(LEGACY_FILENAME_PREFIX, purpose) ? LEGACY_FILENAME_PREFIX[purpose] : undefined;
   return legacyPrefix !== undefined && (artifact.filename ?? '').startsWith(legacyPrefix);
 }
 

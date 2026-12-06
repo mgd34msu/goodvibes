@@ -199,7 +199,8 @@ function sendEndpointOf(raw: string): { readonly url: URL; readonly endpoint: Se
  */
 function endpointRecipients(url: URL, endpoint: SendEndpoint, body: Fields | undefined): SendRecipients {
   if (endpoint.recipients === 'url') return [url.href];
-  const fields: Fields = new Map(body ?? []);
+  if (body === undefined) return undefined;
+  const fields: Fields = new Map(body);
   for (const [key, value] of url.searchParams) addField(fields, key, value);
   if (endpoint.recipients === 'raw-message') {
     const raw = fields.get('raw')?.find((value): value is string => typeof value === 'string');
@@ -255,26 +256,49 @@ const SENDMAIL_PROGRAMS: ReadonlySet<string> = new Set(['sendmail', 'msmtp', 'ss
 const MUTT_PROGRAMS: ReadonlySet<string> = new Set(['mutt', 'neomutt']);
 const HTTP_PROGRAMS: ReadonlySet<string> = new Set(['curl', 'wget', 'http', 'https', 'xh', 'xhs']);
 
-/** The non-option words of a program, given the options that take a value; `--` ends the options. */
-function operands(args: readonly string[], valued: ReadonlySet<string>): { readonly words: string[]; readonly values: Map<string, string[]> } {
+/** The non-option words and parsed option tokens of a program, given the options that take a value; `--` ends the options. */
+function operands(
+  args: readonly string[],
+  valued: ReadonlySet<string>,
+): { readonly words: string[]; readonly values: Map<string, string[]>; readonly flags: string[] } {
   const words: string[] = [];
   const values = new Map<string, string[]>();
+  const flags: string[] = [];
   for (let index = 0; index < args.length; index++) {
     const word = args[index]!;
     if (word === '--') { words.push(...args.slice(index + 1)); break; }
     if (!word.startsWith('-') || word === '-') { words.push(word); continue; }
-    const eq = word.indexOf('=');
-    const flag = eq > 0 && word.startsWith('--') ? word.slice(0, eq) : word;
-    if (!valued.has(flag)) {
-      // A short flag carrying its value (`-cbob@x.org`) where the letter takes one.
-      const short = !word.startsWith('--') && word.length > 2 ? `-${word[1]}` : undefined;
-      if (short !== undefined && valued.has(short)) values.set(short, [...(values.get(short) ?? []), word.slice(2)]);
+    if (word.startsWith('--')) {
+      const eq = word.indexOf('=');
+      const flag = eq > 0 ? word.slice(0, eq) : word;
+      flags.push(flag);
+      if (valued.has(flag)) {
+        const value = eq > 0 ? word.slice(eq + 1) : args[++index];
+        if (value !== undefined) values.set(flag, [...(values.get(flag) ?? []), value]);
+      }
       continue;
     }
-    const value = eq > 0 && word.startsWith('--') ? word.slice(eq + 1) : args[++index];
-    if (value !== undefined) values.set(flag, [...(values.get(flag) ?? []), value]);
+    if (valued.has(word)) {
+      flags.push(word);
+      const value = args[++index];
+      if (value !== undefined) values.set(word, [...(values.get(word) ?? []), value]);
+      continue;
+    }
+    // Scan bundled short flags left-to-right; stop at the first valued short flag so its
+    // attached value (or the next argv token) is never misread as more flags or positional words.
+    let consumedValued = false;
+    for (let at = 1; at < word.length; at++) {
+      const short = `-${word[at]}`;
+      flags.push(short);
+      if (!valued.has(short)) continue;
+      const value = at + 1 < word.length ? word.slice(at + 1) : args[++index];
+      if (value !== undefined) values.set(short, [...(values.get(short) ?? []), value]);
+      consumedValued = true;
+      break;
+    }
+    if (!consumedValued) flags.push(word);
   }
-  return { words, values };
+  return { words, values, flags };
 }
 
 const split = (values: readonly string[]): string[] => values.flatMap((value) => value.split(',')).map((value) => value.trim()).filter((value) => value.length > 0);
@@ -282,37 +306,83 @@ const split = (values: readonly string[]): string[] => values.flatMap((value) =>
 /** What one mail program run sends to; `[]` when the run only reads mail; undefined when its recipients cannot be read. */
 function mailRecipients(name: string, args: readonly string[]): SendRecipients | null {
   if (MAIL_PROGRAMS.has(name)) {
-    // Reading a mailbox (`-f`, `-u`, `-e`, `-H`) or no recipient at all sends nothing.
-    if (args.some((word) => word === '-f' || word === '-u' || word === '-e' || word === '-H' || word.startsWith('--file'))) return null;
+    const { words, values, flags } = operands(args, new Set(['-s', '-c', '-b', '-r', '-a', '-A', '-S', '-q', '-T', '-j', '-f', '-u', '--subject', '--cc', '--bcc', '--attach', '--append', '--return-address', '--content-type', '--file']));
+    // Reading a mailbox (`-f`, `-u`, `-e`, `-H`, `--file`) or no recipient at all sends nothing.
+    if (flags.some((flag) => flag === '-f' || flag === '-u' || flag === '-e' || flag === '-H' || flag === '--file')) return null;
     // `-t` adds the recipients the message's own headers on standard input name: they cannot be read here.
-    if (args.includes('-t')) return undefined;
-    const { words, values } = operands(args, new Set(['-s', '-c', '-b', '-r', '-a', '-A', '-S', '-q', '-T', '-j', '--subject', '--cc', '--bcc', '--attach', '--append', '--return-address', '--content-type']));
+    if (flags.some((flag) => flag === '-t' || (!flag.startsWith('--') && /^-[A-Za-z]*t[A-Za-z]*$/.test(flag)))) return undefined;
     const found = [...split(words), ...split(values.get('-c') ?? []), ...split(values.get('-b') ?? []), ...split(values.get('--cc') ?? []), ...split(values.get('--bcc') ?? [])];
     return found.length > 0 ? found : null;
   }
   if (SENDMAIL_PROGRAMS.has(name)) {
+    const { words, flags } = operands(args, new Set(['-f', '-F', '-o', '-C', '-a', '-B', '-N', '-R', '-V', '-X', '-L', '-h', '--from', '--account', '--file', '--host', '--port']));
     // `-bs` and `-bS` run an SMTP session on standard input: a send whose recipients cannot be read here.
-    if (args.some((word) => word === '-bs' || word === '-bS')) return undefined;
+    if (flags.some((flag) => flag === '-bs' || flag === '-bS')) return undefined;
+    // `-bp`, `-bt`, `-q` and the like (as actual options, not flag values or operands after `--`) are queue/test modes, not sends.
+    const isNonSendMode = flags.some((flag) => (/^-b[a-z]$/.test(flag) && flag !== '-bm') || flag === '-q' || /^-q\w/.test(flag));
+    if (isNonSendMode) return null;
     // `-t` takes the recipients from the message on standard input: they cannot be read here.
-    if (args.some((word) => word === '-t' || word === '--read-recipients' || (/^-[A-Za-z]*t[A-Za-z]*$/.test(word) && !word.startsWith('--')))) {
-      // `-bp`, `-bt` and the like are queue and test modes, not sends.
-      if (args.some((word) => /^-b[a-z]$/.test(word) && word !== '-bm')) return null;
+    if (flags.some((flag) => flag === '-t' || flag === '--read-recipients' || (/^-[A-Za-z]*t[A-Za-z]*$/.test(flag) && !flag.startsWith('--')))) {
       return undefined;
     }
-    if (args.some((word) => /^-b[a-z]$/.test(word) && word !== '-bm') || args.some((word) => word === '-q' || /^-q\w/.test(word))) return null;
-    const { words } = operands(args, new Set(['-f', '-F', '-o', '-C', '-a', '-B', '-N', '-R', '-V', '-X', '-L', '-h', '--from', '--account', '--file', '--host', '--port']));
     const found = split(words);
     return found.length > 0 ? found : undefined;
   }
   if (MUTT_PROGRAMS.has(name)) {
-    if (args.some((word) => word === '-f' || word === '-y' || word === '-Z' || word === '-z' || word === '-Q' || word === '-v' || word === '-D')) return null;
+    const muttValued = new Set(['-s', '-c', '-b', '-F', '-e', '-i', '-m', '-H', '-f', '-Q']);
+    const words: string[] = [];
+    const values = new Map<string, string[]>();
+    const flags: string[] = [];
+    let inAttach = false;
+    for (let index = 0; index < args.length; index++) {
+      const word = args[index]!;
+      if (word === '--') {
+        inAttach = false;
+        words.push(...args.slice(index + 1));
+        break;
+      }
+      if (inAttach) {
+        continue;
+      }
+      if (!word.startsWith('-') || word === '-') {
+        words.push(word);
+        continue;
+      }
+      if (word.startsWith('--')) {
+        const eq = word.indexOf('=');
+        const flag = eq > 0 ? word.slice(0, eq) : word;
+        flags.push(flag);
+        if (muttValued.has(flag)) {
+          const value = eq > 0 ? word.slice(eq + 1) : args[++index];
+          if (value !== undefined) values.set(flag, [...(values.get(flag) ?? []), value]);
+        }
+        continue;
+      }
+      // Scan bundled short flags left-to-right so `-nH draft`, `-ns subj`, `-nc cc`, `-na file -- ...`
+      // record every flag up to and including the first valued flag (including `-H`).
+      for (let at = 1; at < word.length; at++) {
+        const short = `-${word[at]}`;
+        flags.push(short);
+        if (short === '-a') {
+          if (at + 1 < word.length) {
+            if (args.indexOf('--', index + 1) >= 0) inAttach = true;
+          } else if (args.indexOf('--', index + 1) >= 0) {
+            inAttach = true;
+          } else {
+            index++;
+          }
+          break;
+        }
+        if (muttValued.has(short)) {
+          const value = at + 1 < word.length ? word.slice(at + 1) : args[++index];
+          if (value !== undefined) values.set(short, [...(values.get(short) ?? []), value]);
+          break;
+        }
+      }
+    }
+    if (flags.some((flag) => flag === '-f' || flag === '-y' || flag === '-Z' || flag === '-z' || flag === '-Q' || flag === '-v' || flag === '-D')) return null;
     // `-H` sends a draft file whose recipients cannot be read here.
-    if (args.includes('-H')) return undefined;
-    // After `-a`, files run up to `--`; recipients follow it.
-    const end = args.indexOf('--');
-    const attach = args.indexOf('-a');
-    const head = attach >= 0 && end > attach ? [...args.slice(0, attach), ...args.slice(end)] : args;
-    const { words, values } = operands(head, new Set(['-s', '-c', '-b', '-a', '-F', '-e', '-i', '-m', '-n']));
+    if (flags.includes('-H')) return undefined;
     const found = [...split(words), ...split(values.get('-c') ?? []), ...split(values.get('-b') ?? [])];
     return found.length > 0 ? found : null;
   }
@@ -331,7 +401,7 @@ function mailRecipients(name: string, args: readonly string[]): SendRecipients |
 
 /** curl options whose value is a request body (or part of one). */
 const CURL_BODY = new Set(['-d', '--data', '--data-raw', '--data-binary', '--data-ascii', '--json']);
-const CURL_FORM = new Set(['-F', '--form', '--form-string', '--data-urlencode']);
+const CURL_FORM = new Set(['-F', '--form', '--form-string', '--data-urlencode', '--url-query']);
 /** curl options that take a value, as single letters and long names. */
 const CURL_VALUED = new Set([
   ...CURL_BODY, ...CURL_FORM, '-X', '--request', '-T', '--upload-file', '-H', '--header', '-u', '--user', '-o', '--output', '-A', '--user-agent',
@@ -341,37 +411,77 @@ const CURL_VALUED = new Set([
   '--connect-to', '--dns-servers', '-C', '--continue-at', '-P', '--ftp-port', '-Q', '--quote', '-t', '--telnet-option', '--trace', '--trace-ascii',
 ]);
 
-/** What one curl run sends to a messaging service. */
-function curlRecipients(args: readonly string[]): SendRecipients {
+/** What one curl transfer (between `--next` / `-:` boundaries) sends to a messaging service. */
+function curlTransferRecipients(args: readonly string[]): SendRecipients {
   const urls: string[] = [];
   const fields: Fields = new Map();
   let readable = true;
+  let hasConfig = false;
   let head = false;
   let method: string | undefined;
   const take = (flag: string, value: string) => {
+    if (flag.startsWith('--expand-')) {
+      readable = false;
+      if (flag === '--expand-config' || flag === '--expand-url' || flag === '--expand-request') {
+        hasConfig = true;
+        if (flag === '--expand-url') urls.push(value);
+      }
+      return;
+    }
     if (flag === '-X' || flag === '--request') method = value.toUpperCase();
     else if (flag === '--url') urls.push(value);
+    else if (flag === '-K' || flag === '--config') { readable = false; hasConfig = true; }
     else if (CURL_BODY.has(flag)) { if (value.startsWith('@') || !addBody(fields, value)) readable = false; }
     else if (CURL_FORM.has(flag)) {
-      const at = value.indexOf('=');
-      if (at > 0) {
-        const content = value.slice(at + 1);
-        if (flag !== '--form-string' && (content.startsWith('@') || content.startsWith('<'))) readable = false;
-        else addField(fields, value.slice(0, at), content);
-      } else if (flag === '--data-urlencode' && !value.startsWith('@')) {
-        if (!addForm(fields, value)) readable = false;
-      } else readable = false;
+      if (flag === '--data-urlencode' || flag === '--url-query') {
+        if (flag === '--url-query' && value.startsWith('+')) {
+          readable = false;
+          return;
+        }
+        const atSign = value.indexOf('@');
+        const eqAt = value.indexOf('=');
+        if (atSign >= 0 && (eqAt < 0 || atSign < eqAt)) {
+          readable = false;
+        } else if (eqAt > 0) {
+          addField(fields, value.slice(0, eqAt), value.slice(eqAt + 1));
+        } else if (flag === '--data-urlencode') {
+          if (!addForm(fields, value)) readable = false;
+        } else {
+          readable = false;
+        }
+      } else {
+        const at = value.indexOf('=');
+        if (at > 0) {
+          const content = value.slice(at + 1);
+          if (flag !== '--form-string' && (content.startsWith('@') || content.startsWith('<'))) readable = false;
+          else addField(fields, value.slice(0, at), content);
+        } else readable = false;
+      }
     } else if (flag === '-T' || flag === '--upload-file') readable = false;
   };
+  let afterDoubleDash = false;
   for (let index = 0; index < args.length; index++) {
     const word = args[index]!;
+    if (afterDoubleDash) {
+      urls.push(word);
+      continue;
+    }
+    if (word === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
     if (word === '-I' || word === '--head') { head = true; continue; }
+    if (word === '--no-head') { head = false; continue; }
     if (word.startsWith('--')) {
       const eq = word.indexOf('=');
       const flag = eq > 0 ? word.slice(0, eq) : word;
-      if (CURL_VALUED.has(flag)) {
+      if (CURL_VALUED.has(flag) || flag.startsWith('--expand-')) {
         const value = eq > 0 ? word.slice(eq + 1) : args[++index];
         if (value !== undefined) take(flag, value);
+        else if (flag.startsWith('--expand-')) {
+          readable = false;
+          if (flag === '--expand-config' || flag === '--expand-url' || flag === '--expand-request') hasConfig = true;
+        }
       }
       continue;
     }
@@ -389,60 +499,197 @@ function curlRecipients(args: readonly string[]): SendRecipients {
     }
     urls.push(word);
   }
-  if (head || method === 'HEAD' || method === 'OPTIONS') return [];
+  if (!hasConfig && ((head && method === undefined) || method === 'HEAD' || method === 'OPTIONS')) return [];
   const parts: SendRecipients[] = [];
   for (const raw of urls) {
     const target = sendEndpointOf(raw);
-    if (target) parts.push(endpointRecipients(target.url, target.endpoint, readable ? fields : undefined));
+    if (target) parts.push(hasConfig ? undefined : endpointRecipients(target.url, target.endpoint, readable ? fields : undefined));
   }
   return joined(parts);
 }
+
+/** What one curl run sends to a messaging service, splitting independent transfers on `--next` / `-:`. */
+function curlRecipients(args: readonly string[]): SendRecipients {
+  const transfers: string[][] = [];
+  let current: string[] = [];
+  let afterDoubleDash = false;
+  for (let index = 0; index < args.length; index++) {
+    const word = args[index]!;
+    if (afterDoubleDash) {
+      current.push(word);
+      continue;
+    }
+    if (word === '--') {
+      afterDoubleDash = true;
+      current.push(word);
+      continue;
+    }
+    if (word === '--next' || word === '-:') {
+      transfers.push(current);
+      current = [];
+      continue;
+    }
+    if (word.startsWith('--')) {
+      current.push(word);
+      const eq = word.indexOf('=');
+      const flag = eq > 0 ? word.slice(0, eq) : word;
+      if (eq < 0 && (CURL_VALUED.has(flag) || flag.startsWith('--expand-')) && index + 1 < args.length) {
+        current.push(args[++index]!);
+      }
+      continue;
+    }
+    if (word.startsWith('-') && word.length > 1) {
+      let segmentStart = 1;
+      for (let at = 1; at < word.length; at++) {
+        if (word[at] === ':') {
+          if (at > segmentStart) {
+            current.push(`-${word.slice(segmentStart, at)}`);
+          }
+          transfers.push(current);
+          current = [];
+          segmentStart = at + 1;
+          continue;
+        }
+        const flag = `-${word[at]}`;
+        if (!CURL_VALUED.has(flag)) continue;
+        current.push(`-${word.slice(segmentStart)}`);
+        if (at + 1 === word.length && index + 1 < args.length) {
+          current.push(args[++index]!);
+        }
+        segmentStart = word.length;
+        break;
+      }
+      if (segmentStart < word.length) {
+        current.push(`-${word.slice(segmentStart)}`);
+      }
+      continue;
+    }
+    current.push(word);
+  }
+  transfers.push(current);
+  return joined(transfers.map(curlTransferRecipients));
+}
+
+/** wget options that take the next argv token as their value when written without `=`. */
+const WGET_VALUED: ReadonlySet<string> = new Set([
+  '-o', '--output-file', '-a', '--append-output', '-i', '--input-file', '-B', '--base',
+  '-t', '--tries', '-O', '--output-document', '-P', '--directory-prefix', '-T', '--timeout',
+  '--dns-timeout', '--connect-timeout', '--read-timeout', '-w', '--wait', '--waitretry',
+  '-Q', '--quota', '--limit-rate', '--bind-address', '--user', '--password', '--http-user',
+  '--http-password', '--proxy-user', '--proxy-password', '--header', '--method', '--max-redirect',
+  '-U', '--user-agent', '--referer', '--load-cookies', '--save-cookies', '--ca-certificate',
+  '--ca-directory', '--certificate', '--private-key', '-l', '--level', '-A', '--accept',
+  '-R', '--reject', '-D', '--domains', '--exclude-domains', '-I', '--include-directories',
+  '-X', '--exclude-directories', '-e', '--execute', '--config',
+]);
 
 /** What one wget run sends to a messaging service. */
 function wgetRecipients(args: readonly string[]): SendRecipients {
-  if (args.includes('--spider')) return [];
   const fields: Fields = new Map();
   let readable = true;
+  let hasConfig = false;
+  let spider = false;
+  let method: string | undefined;
   const parts: SendRecipients[] = [];
   const urls: string[] = [];
+  let afterDoubleDash = false;
   for (let index = 0; index < args.length; index++) {
     const word = args[index]!;
+    if (afterDoubleDash) {
+      urls.push(word);
+      continue;
+    }
+    if (word === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
     const eq = word.indexOf('=');
     const flag = word.startsWith('--') && eq > 0 ? word.slice(0, eq) : word;
     const value = word.startsWith('--') && eq > 0 ? word.slice(eq + 1) : undefined;
+    if (flag === '--spider') { spider = true; continue; }
+    if (flag === '--no-spider') { spider = false; continue; }
+    if (flag === '--method') { method = (value ?? args[++index])?.toUpperCase(); continue; }
     if (flag === '--post-data' || flag === '--body-data') { const body = value ?? args[++index]; if (body === undefined || !addBody(fields, body)) readable = false; continue; }
     if (flag === '--post-file' || flag === '--body-file') { readable = false; if (value === undefined) index++; continue; }
-    if (word.startsWith('-')) continue;
+    if (flag === '--config' || flag === '-i' || flag === '--input-file' || flag === '-e' || flag === '--execute') {
+      readable = false;
+      hasConfig = true;
+      if (value === undefined) index++;
+      continue;
+    }
+    if (word.startsWith('--')) {
+      if (value === undefined && WGET_VALUED.has(flag)) index++;
+      continue;
+    }
+    if (word.startsWith('-') && word.length > 1) {
+      for (let at = 1; at < word.length; at++) {
+        const short = `-${word[at]}`;
+        if (short === '-i' || short === '-e') {
+          readable = false;
+          hasConfig = true;
+        }
+        if (!WGET_VALUED.has(short)) continue;
+        if (at + 1 === word.length) index++;
+        break;
+      }
+      continue;
+    }
     urls.push(word);
   }
+  if (!hasConfig && (spider || method === 'HEAD' || method === 'OPTIONS')) return [];
   for (const raw of urls) {
     const target = sendEndpointOf(raw);
-    if (target) parts.push(endpointRecipients(target.url, target.endpoint, readable ? fields : undefined));
+    if (target) parts.push(hasConfig ? undefined : endpointRecipients(target.url, target.endpoint, readable ? fields : undefined));
   }
   return joined(parts);
 }
 
+/** HTTPie / xh options that take a value argument. */
+const HTTPIE_VALUED: ReadonlySet<string> = new Set([
+  '-a', '--auth', '-A', '--auth-type', '--bearer', '-p', '--print', '-P', '--history-print',
+  '-s', '--style', '-o', '--output', '--session', '--session-read-only', '--proxy',
+  '--verify', '--ssl', '--ciphers', '--cert', '--cert-key', '--cert-key-pass',
+  '--timeout', '--connect-timeout', '--max-time', '--max-redirects', '--max-headers',
+  '--default-scheme', '--raw', '--format-options', '--pretty', '--response-charset',
+  '--response-mime', '--encoding', '--boundary', '--resolve', '--interface',
+  '--unix-socket', '--http-version',
+]);
+
 /** What one HTTPie (`http`, `https`, `xh`) run sends to a messaging service: its URL and its `key=value`, `key:=json` and `key==query` items. */
 function httpieRecipients(args: readonly string[]): SendRecipients {
-  const words = args.filter((word) => !word.startsWith('-'));
-  // The URL is the first word naming a send endpoint (an option's value, such as `-a user:pass`, names none); the items follow it.
+  const { words, values } = operands(args, HTTPIE_VALUED);
+  // The URL is the first positional word naming a send endpoint; option values (`-a HEAD`, `--bearer HEAD`, etc.) are already excluded.
   const at = words.findIndex((word) => sendEndpointOf(word) !== undefined);
   if (at < 0) return [];
-  if (at > 0 && /^(?:HEAD|OPTIONS)$/i.test(words[at - 1]!)) return [];
+  if (at === 1 && /^(?:HEAD|OPTIONS)$/i.test(words[0]!)) return [];
   const target = sendEndpointOf(words[at]!)!;
   const fields: Fields = new Map();
   let readable = true;
-  const raw = args.find((word) => word.startsWith('--raw='));
-  if (raw !== undefined && !addBody(fields, raw.slice('--raw='.length))) readable = false;
+  if ((values.get('--session')?.length ?? 0) > 0 || (values.get('--session-read-only')?.length ?? 0) > 0) {
+    readable = false;
+  }
+  for (const rawBody of values.get('--raw') ?? []) {
+    if (!addBody(fields, rawBody)) readable = false;
+  }
   for (const item of words.slice(at + 1)) {
+    if (item.startsWith('@') || /^[^:=@]+(?::=@|=@|@)/.test(item)) { readable = false; continue; }
     const json = /^([^:=@]+):=(.*)$/s.exec(item);
-    if (json) { try { addField(fields, json[1]!, JSON.parse(json[2]!)); } catch { addField(fields, json[1]!, json[2]); } continue; }
+    if (json) {
+      if (json[1]!.includes('[') || json[1]!.includes(']')) { readable = false; continue; }
+      try { addField(fields, json[1]!, JSON.parse(json[2]!)); } catch { readable = false; }
+      continue;
+    }
     const query = /^([^:=@]+)==(.*)$/s.exec(item);
-    if (query) { addField(fields, query[1]!, query[2]); continue; }
-    const file = /^([^:=@]+)=?@/.exec(item);
-    if (file) { readable = false; continue; }
+    if (query) {
+      if (query[1]!.includes('[') || query[1]!.includes(']')) { readable = false; continue; }
+      addField(fields, query[1]!, query[2]);
+      continue;
+    }
     const field = /^([^:=@]+)=(.*)$/s.exec(item);
-    if (field) addField(fields, field[1]!, field[2]);
+    if (field) {
+      if (field[1]!.includes('[') || field[1]!.includes(']')) { readable = false; continue; }
+      addField(fields, field[1]!, field[2]);
+    }
   }
   return endpointRecipients(target.url, target.endpoint, readable ? fields : undefined);
 }

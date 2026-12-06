@@ -8,7 +8,7 @@ import { buildStandardProviderAuthRoutes, summarizeProviderAuth } from './runtim
 import { listingHttpError, runLiveModelRefresh, type LiveModelDiscoveryResult, type ProviderModelRefreshOptions } from './live-model-discovery.js';
 import { computeStablePromptCacheKey } from './prompt-cache-warming.js';
 import { toProviderError } from '../utils/error-display.js';
-import { instrumentedLlmCall } from '../runtime/llm-observability.js';
+import { DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../utils/bounded-response.js';
 import { resolveProviderDefaultModel } from './provider-default-model.js';
 
 
@@ -133,7 +133,7 @@ interface CopilotModelsResponse {
 async function fetchCopilotModels(options: GitHubCopilotProviderOptions, sessions: CopilotSessions, owner: CopilotCredentialOwner): Promise<Map<string, CopilotModelFacts>> {
   const fetchFn = options.fetchFn ?? fetch;
   const session = await sessions.resolve(owner);
-  const url = `${session.baseUrl.replace(/\/+$/, '')}/models`;
+  const url = `${session.baseUrl.replace(/(?<!\/)\/+$/, '')}/models`;
   const signal = AbortSignal.any([owner.signal, AbortSignal.timeout(COPILOT_IO_TIMEOUT_MS)]);
   sessions.assertCurrent(owner);
   const res = await fetchFn(url, {
@@ -149,7 +149,7 @@ async function fetchCopilotModels(options: GitHubCopilotProviderOptions, session
     if (!res.ok) {
       throw listingHttpError(`GitHub Copilot /models (${url}) returned ${res.status} ${res.statusText}`, res.status);
     }
-    const body = await res.json() as CopilotModelsResponse;
+    const body = await readBoundedResponseJson<CopilotModelsResponse>(res, DEFAULT_MAX_RESPONSE_BYTES, 'GitHub Copilot /models');
     sessions.assertCurrent(owner); signal.throwIfAborted();
     const models = new Map<string, CopilotModelFacts>();
     for (const entry of body.data ?? []) {
@@ -276,7 +276,7 @@ export class GitHubCopilotProvider implements LLMProvider {
       current();
       // Copilot serves Anthropic Messages at /v1/messages and the OpenAI-compatible
       // chat at /chat/completions; /v1/chat/completions answers 404 (checked live 2026-11-17).
-      const apiBase = session.baseUrl.replace(/\/+$/, '');
+      const apiBase = session.baseUrl.replace(/(?<!\/)\/+$/, '');
       const defaultHeaders = buildCopilotDynamicHeaders(params.messages);
       if (anthropicTransport) {
         const provider = new AnthropicCompatProvider({
@@ -316,10 +316,7 @@ export class GitHubCopilotProvider implements LLMProvider {
         aliases: ['copilot'],
         streamProtocol: 'openai-sse',
       });
-      const result = (await instrumentedLlmCall(
-        () => provider.chat(request),
-        { provider: this.name, model },
-      )).result;
+      const result = await provider.chat(request);
       current(); return result;
     } catch (error) {
       if (error instanceof ProviderAttemptDeniedError) throw error;

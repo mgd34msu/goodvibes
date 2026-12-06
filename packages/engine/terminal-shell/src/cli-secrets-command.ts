@@ -8,6 +8,7 @@ import {
 } from '@goodvibes/engine/platform/platform/config';
 import { cliCommandDone, cliCommandRefusal, formatJsonOrText, yesNo, type CliCommandOutput } from './cli-output.js';
 import { askSecretOnStdin } from './cli-hidden-input.js';
+import { optionArgsOf } from './cli-parser-engine.js';
 const SECRET_WRITE_FLAGS: ReadonlySet<string> = new Set(['--user', '--project', '--secure', '--plaintext', '--stdin']);
 const SECRET_DELETE_FLAGS: ReadonlySet<string> = new Set(['--user', '--project', '--secure', '--plaintext']);
 
@@ -24,7 +25,11 @@ export type CliSecretsResult = CliCommandOutput;
 const ok = cliCommandDone;
 
 interface CliSecretRuntime {
-  readonly cli: { readonly commandArgs: readonly string[]; readonly flags: { readonly outputFormat?: string | undefined } };
+  readonly cli: {
+    readonly commandArgs: readonly string[];
+    readonly literalArgs?: readonly string[] | undefined;
+    readonly flags: { readonly outputFormat?: string | undefined };
+  };
 }
 export function createCliSecretsCommand<Runtime extends CliSecretRuntime>(policy: {
   readonly createSecrets: (runtime: Runtime) => Pick<SecretsManager, 'get' | 'set' | 'deleteWithReceipt' | 'inspect' | 'listDetailed'> & Partial<Pick<SecretsManager, 'getSecretProviderHostConfig'>>;
@@ -55,8 +60,18 @@ export function createCliSecretsCommand<Runtime extends CliSecretRuntime>(policy
     const refused = (kind: string, text: string): CliSecretsResult => cliCommandRefusal(runtime.cli, kind, text);
     const usageError = (text: string): CliSecretsResult => cliCommandRefusal(runtime.cli, 'usage', text);
     const secrets = policy.createSecrets(runtime);
-    const [sub = 'list', ...rest] = runtime.cli.commandArgs;
+    const optionArgs = optionArgsOf(runtime.cli);
+    const literalArgs = runtime.cli.literalArgs ?? [];
+    const subIndex = optionArgs.findIndex((arg) => !arg.startsWith('--'));
+    if (subIndex < 0 && (optionArgs.length > 0 || literalArgs.length > 0)) return usageError(usage(runtime));
+    const sub = subIndex >= 0 ? optionArgs[subIndex]! : 'list';
+    const optionRest = subIndex >= 0
+      ? [...optionArgs.slice(0, subIndex), ...optionArgs.slice(subIndex + 1)]
+      : [];
     if (sub === 'providers') {
+      if (optionRest.length > 0 || literalArgs.length > 0) {
+        return usageError(`Usage: ${policy.binary(runtime)} secrets providers`);
+      }
       const value = { providers: BUILTIN_SECRET_PROVIDER_SOURCES };
       return ok(formatJsonOrText(runtime.cli)(
         value,
@@ -69,7 +84,12 @@ export function createCliSecretsCommand<Runtime extends CliSecretRuntime>(policy
       ));
     }
     if (sub === 'test') {
-      const ref = rest.join(' ').trim();
+      const testFlags = optionRest.filter((arg) => arg.startsWith('--'));
+      const testPositionals = [...optionRest.filter((arg) => !arg.startsWith('--')), ...literalArgs];
+      if (testFlags.length > 0 || testPositionals.length !== 1) {
+        return usageError(`Usage: ${policy.binary(runtime)} secrets test goodvibes://secrets/<source>/...`);
+      }
+      const ref = testPositionals[0]!.trim();
       if (!isValidSecretReference(ref)) {
         return usageError(`Usage: ${policy.binary(runtime)} secrets test goodvibes://secrets/<source>/...`);
       }
@@ -84,7 +104,7 @@ export function createCliSecretsCommand<Runtime extends CliSecretRuntime>(policy
       )), exitCode: value.resolved ? 0 : 1 };
     }
     if (sub === 'set' || sub === 'link') {
-      const flags = new Set(rest.filter((arg) => arg.startsWith('--')));
+      const flags = new Set(optionRest.filter((arg) => arg.startsWith('--')));
       const binary = policy.binary(runtime);
       const setUsage = sub === 'set'
         ? `Usage: ${binary} secrets set <KEY> [--user|--project] [--secure|--plaintext]: the value is asked for without being shown, or read from standard input when piped (${binary} secrets set <KEY> <value> also works, and leaves the value in your shell history)`
@@ -94,7 +114,13 @@ export function createCliSecretsCommand<Runtime extends CliSecretRuntime>(policy
       if (unknownFlags.length > 0) {
         return refused('unknown_option', `Not stored: unknown option ${unknownFlags.join(', ')}. A value that starts with -- or contains spaces must be quoted as one argument, or ${offCommandLine}. ${setUsage}`);
       }
-      const positionals = rest.filter((arg) => !arg.startsWith('--'));
+      if (flags.has('--secure') && flags.has('--plaintext')) {
+        return usageError(`Not stored: --secure and --plaintext cannot be used together. ${setUsage}`);
+      }
+      if (flags.has('--user') && flags.has('--project')) {
+        return usageError(`Not stored: --user and --project cannot be used together. ${setUsage}`);
+      }
+      const positionals = [...optionRest.filter((arg) => !arg.startsWith('--')), ...literalArgs];
       const [key, ...valueParts] = positionals;
       if (!key) return usageError(setUsage);
       // The value is exactly one argument: joining several would store a different secret than the one typed.
@@ -110,26 +136,41 @@ export function createCliSecretsCommand<Runtime extends CliSecretRuntime>(policy
       }
       const requestedScope = flags.has('--user') ? 'user' : 'project';
       const scope = policy.writeScope(key, requestedScope);
-      await secrets.set(key, value, {
-        scope,
-        medium: flags.has('--plaintext') ? 'plaintext' : 'secure',
-      });
-      return ok(policy.inline
-        ? `[secrets] ${sub === 'link' ? 'Linked' : 'Stored'}: ${key}`
-        : [
-            `Secret ${sub === 'link' ? 'linked' : 'stored'}`,
-            '  key ' + key,
-            '  scope ' + scope,
-            ...policy.relocation(key, requestedScope),
-          ].join('\n'));
+      const medium = flags.has('--plaintext') ? 'plaintext' : 'secure';
+      await secrets.set(key, value, { scope, medium });
+      const relocation = policy.relocation(key, requestedScope);
+      return ok(formatJsonOrText(runtime.cli)(
+        {
+          ok: true,
+          action: sub,
+          key,
+          scope,
+          medium,
+          ...(relocation.length > 0 ? { relocation } : {}),
+        },
+        policy.inline
+          ? `[secrets] ${sub === 'link' ? 'Linked' : 'Stored'}: ${key}`
+          : [
+              `Secret ${sub === 'link' ? 'linked' : 'stored'}`,
+              '  key ' + key,
+              '  scope ' + scope,
+              ...relocation,
+            ].join('\n'),
+      ));
     }
     if (sub === 'delete') {
       const deleteUsage = `Usage: ${policy.binary(runtime)} secrets delete <KEY> [--user|--project] [--secure|--plaintext]`;
-      const flags = new Set(rest.filter((arg) => arg.startsWith('--')));
+      const flags = new Set(optionRest.filter((arg) => arg.startsWith('--')));
       // A mistyped scope flag would otherwise widen the delete to every scope and medium.
       const unknownFlags = [...flags].filter((flag) => !SECRET_DELETE_FLAGS.has(flag));
       if (unknownFlags.length > 0) return refused('unknown_option', `Nothing deleted: unknown option ${unknownFlags.join(', ')}. ${deleteUsage}`);
-      const positionals = rest.filter((arg) => !arg.startsWith('--'));
+      if (flags.has('--secure') && flags.has('--plaintext')) {
+        return usageError(`Nothing deleted: --secure and --plaintext cannot be used together. ${deleteUsage}`);
+      }
+      if (flags.has('--user') && flags.has('--project')) {
+        return usageError(`Nothing deleted: --user and --project cannot be used together. ${deleteUsage}`);
+      }
+      const positionals = [...optionRest.filter((arg) => !arg.startsWith('--')), ...literalArgs];
       const [key] = positionals;
       if (!key) return usageError(deleteUsage);
       if (positionals.length > 1) return refused('too_many_keys', `Nothing deleted: ${positionals.length} keys were given; delete one key at a time. ${deleteUsage}`);
@@ -139,13 +180,19 @@ export function createCliSecretsCommand<Runtime extends CliSecretRuntime>(policy
       });
       if (removed.length === 0) return refused('secret_not_stored', `No stored secret named ${key}${flags.size > 0 ? ` in the ${[...flags].map((flag) => flag.slice(2)).join(' ')} store` : ''}. Nothing was deleted; \`${policy.binary(runtime)} secrets list\` shows the stored keys.`);
       const stores = removed.map((entry) => `${entry.scope}/${entry.medium}`);
-      return ok(policy.inline
-        ? `[secrets] Deleted: ${key} (removed from ${stores.join(', ')})`
-        : ['Secret deleted', '  key ' + key, '  removed from ' + stores.join(', ')].join('\n'));
+      return ok(formatJsonOrText(runtime.cli)(
+        { ok: true, action: 'delete', key, deleted: true, removedFrom: stores },
+        policy.inline
+          ? `[secrets] Deleted: ${key} (removed from ${stores.join(', ')})`
+          : ['Secret deleted', '  key ' + key, '  removed from ' + stores.join(', ')].join('\n'),
+      ));
     }
     // Only `list` lists: an unknown verb used to print the listing with exit 0,
     // which told a caller that guessed `get` or `show` it had succeeded.
     if (sub !== 'list') return usageError(usage(runtime));
+    if (optionRest.length > 0 || literalArgs.length > 0) {
+      return usageError(`Usage: ${policy.binary(runtime)} secrets list`);
+    }
     const [records, review] = await Promise.all([secrets.listDetailed(), secrets.inspect()]);
     const stored = records.filter((record) => record.source !== 'env');
     const value = { policy: review.policy, records: stored, warnings: review.warnings };

@@ -73,7 +73,16 @@ export async function findElement(
   } catch (error) { preserveGoogleDecisionFailure(error, options); throw new GoogleReadingError(); }
 }
 
-const foldLabel = (text: string): string => text.normalize('NFC').toLocaleLowerCase().replace(/\s+/gu, ' ').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+const FOLD_LABEL_WORD_CHAR = /[\p{L}\p{N}]/u;
+
+const foldLabel = (text: string): string => {
+  const collapsed = text.normalize('NFC').toLocaleLowerCase().replace(/\s+/gu, ' ');
+  let start = 0;
+  let end = collapsed.length;
+  while (start < end && !FOLD_LABEL_WORD_CHAR.test(collapsed[start]!)) start += 1;
+  while (end > start && !FOLD_LABEL_WORD_CHAR.test(collapsed[end - 1]!)) end -= 1;
+  return collapsed.slice(start, end);
+};
 
 /**
  * The code reading of a control, with no decision model in use: the one
@@ -313,21 +322,21 @@ export async function readTextAfterSettle<T>(
 }
 
 /** Best-effort DOM tag guessed from an accessible role. */
-const ROLE_TAG_HINTS: Readonly<Record<string, string>> = {
-  button: 'button',
-  link: 'a',
-  textbox: 'input',
-  searchbox: 'input',
-  combobox: 'select',
-  checkbox: 'input',
-  radio: 'input',
-  switch: 'input',
-  option: 'option',
-  heading: 'h2',
-  label: 'label',
-  tab: 'div',
-  menuitem: 'div',
-};
+const ROLE_TAG_HINTS: ReadonlyMap<string, string> = new Map([
+  ['button', 'button'],
+  ['link', 'a'],
+  ['textbox', 'input'],
+  ['searchbox', 'input'],
+  ['combobox', 'select'],
+  ['checkbox', 'input'],
+  ['radio', 'input'],
+  ['switch', 'input'],
+  ['option', 'option'],
+  ['heading', 'h2'],
+  ['label', 'label'],
+  ['tab', 'div'],
+  ['menuitem', 'div'],
+]);
 
 /**
  * The shared role-to-tag guess.
@@ -338,5 +347,5 @@ const ROLE_TAG_HINTS: Readonly<Record<string, string>> = {
  * Returns `'div'` for any role with no better guess.
  */
 export function deriveTagFromRole(role: string): string {
-  return ROLE_TAG_HINTS[role.toLowerCase()] ?? 'div';
+  return ROLE_TAG_HINTS.get(role.toLowerCase()) ?? 'div';
 }

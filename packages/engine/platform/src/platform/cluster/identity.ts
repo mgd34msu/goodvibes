@@ -71,7 +71,7 @@ export function resolveNodeIdentity(options: ResolveNodeIdOptions): ResolvedNode
 
   const nodeId = randomUUID();
   try {
-    mkdirSync(dirname(filePath), { recursive: true });
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
     writeFileSync(filePath, `${nodeId}\n`, { encoding: 'utf8', mode: 0o600 });
   } catch (error) {
     options.logger?.warn('cluster: could not persist the node id; using an in-memory id for this run', {

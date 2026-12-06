@@ -40,6 +40,7 @@ import {
 import { ContractOperatorError, type ContractOperatorService } from '../contract/operator-service.js';
 import { dispatchStartFingerprint } from '../contract/runner.js';
 import { readIdempotentStartRecord } from '../contract/store.js';
+import { currentInvocationClientOrigin } from '../control-plane/origin-liveness.js';
 import type { ContractView } from '../contract/types.js';
 import { logger } from '../utils/logger.js';
 import { HostedSessionArgumentError } from './errors.js';
@@ -197,8 +198,13 @@ export function createHostedContractWorkAdapter(deps: HostedContractWorkAdapterD
           const earlier = recordedDispatch(workspaceRoot, principalId, key, request.task);
           if (earlier !== null) return handleOf(earlier, request);
         }
+        const clientOrigin = currentInvocationClientOrigin();
         try {
-          sessionId = (await deps.hostedSessions.create({ workspaceRoot, ...(principalId === undefined ? {} : { principalId }) })).id;
+          sessionId = (await deps.hostedSessions.create({
+            workspaceRoot,
+            ...(principalId === undefined ? {} : { principalId }),
+            ...(clientOrigin !== undefined ? { clientOrigin } : {}),
+          })).id;
         } catch (error) {
           // The manager owns where work may run; its refusal is the caller's argument error here.
           if (error instanceof HostedSessionArgumentError) throw new ContractOperatorError(error.message, 'INVALID_ARGUMENT', 400, 'workspaceRoot');

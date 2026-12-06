@@ -311,7 +311,7 @@ export class DaemonListenerController {
     transition: object,
     tlsState: ResolvedInboundTlsContext,
     incarnation: number,
-    replacing?: { readonly server: ReturnType<typeof Bun.serve>; readonly lifetime: object | null },
+    replacing?: { readonly server: ReturnType<typeof Bun.serve>; readonly lifetime: object | null; readonly retire?: boolean | undefined },
   ): Promise<boolean> {
     const { configManager, serveFactory } = this.deps.runtime;
     if (this.listenerTransition !== transition || this.deps.isTornDown()
@@ -408,7 +408,10 @@ export class DaemonListenerController {
       this.server = server;
       this.restartCycle.setDown(false);
       this.acceptedTransportBinding = { host: this.boundHost, port: this.boundPort };
-      if (replacing) await this.closeControlPlaneListener(replacing.server);
+      if (replacing) {
+        if (replacing.retire) this.retireListener(replacing.server);
+        else await this.closeControlPlaneListener(replacing.server);
+      }
       // Each bind (and so each start) makes the LAN https listener's certificate again for the addresses this machine has now.
       await this.lanHttps.sync(listenerHost, (port, tls) => serveWith({ port, hostname: listenerHost, tls, onRequest: () => this.lanHttps.noteRequest() }));
       return true;
@@ -452,7 +455,19 @@ export class DaemonListenerController {
       keys: ['controlPlane.hostMode', 'controlPlane.host', 'controlPlane.port', 'controlPlane.tls.mode', 'controlPlane.tls.certFile', 'controlPlane.tls.keyFile'],
       // A change is answered before the listener moves: the write that caused it, and every request in flight with it,
       // get their answer on the connection they came on (afterAnswers); only then is the listener rebound.
-      onRestart: () => this.afterAnswers(() => this.restartCycle.request()),
+      // Exception: widening to every interface with the same TLS config retires the old listener gracefully (`stop(false)`),
+      // keeping in-flight requests alive while binding immediately so callers awaiting TRANSPORT_CONNECTED inside the request
+      // (pairing.serve.network, pairing.handoff.create serveToNetwork, secureAddress.serve/set) never deadlock behind afterAnswers.
+      onRestart: (key) => {
+        const configuredHost = this.configuredControlPlaneBinding().host;
+        const immediateWidening = this.wideningToEveryInterface(configuredHost)
+          && (!isWildcardHost(this.host) || key === 'controlPlane.hostMode');
+        if (immediateWidening) {
+          this.restartCycle.request();
+          return;
+        }
+        this.afterAnswers(() => this.restartCycle.request());
+      },
       getIsRunning: () => this.restartCycle.active,
       // A write of the value a binding key already holds changes no binding: no rebind while one is bound.
       isBound: () => this.server !== null,
@@ -527,14 +542,29 @@ export class DaemonListenerController {
     return lanHttpsOriginOf(new URL(req.url).origin, state.port);
   }
 
-  /** True when the serving listener is on this machine's own address and the new setting serves every interface with the same TLS mode. */
-  private wideningToEveryInterface(configuredHost: string): boolean {
-    if (this.server === null || !isLoopbackHost(this.host) || !isWildcardHost(configuredHost)) return false;
+  /** True when the configured inbound TLS context matches the serving listener's TLS mode and files. */
+  private sameInboundTls(): boolean {
+    if (this.tlsStateValue === null) return false;
     try {
-      return (this.tlsStateValue?.mode ?? null) === resolveInboundTlsContext(this.deps.runtime.configManager, 'controlPlane').mode;
+      const next = resolveInboundTlsContext(this.deps.runtime.configManager, 'controlPlane');
+      return this.tlsStateValue.mode === next.mode
+        && this.tlsStateValue.certFile === next.certFile
+        && this.tlsStateValue.keyFile === next.keyFile;
     } catch {
       return false;
     }
+  }
+
+  /** True when the serving listener is within a new wildcard binding and keeps the same TLS config. */
+  private wideningToEveryInterface(configuredHost: string): boolean {
+    if (this.server === null || !isWildcardHost(configuredHost)) return false;
+    if (!listenerWithinConfiguredHost(this.host, configuredHost)) return false;
+    return this.sameInboundTls();
+  }
+
+  private retireListener(server: ReturnType<typeof Bun.serve>): void {
+    this.retiredListeners.add(server);
+    void Promise.resolve(server.stop(false)).finally(() => this.retiredListeners.delete(server));
   }
 
   /**
@@ -549,8 +579,7 @@ export class DaemonListenerController {
     this.settingsLifetimeValue = null;
     this.server = null;
     this.tlsStateValue = null;
-    this.retiredListeners.add(server);
-    void Promise.resolve(server.stop(false)).finally(() => this.retiredListeners.delete(server));
+    this.retireListener(server);
   }
 
   private async closeControlPlaneListener(server: ReturnType<typeof Bun.serve>): Promise<void> {
@@ -598,6 +627,7 @@ export class DaemonListenerController {
       const swapFrom = this.server;
       let incarnation = configManager.getConfigurationIncarnation();
       let binding = this.configuredControlPlaneBinding();
+      const widening = this.wideningToEveryInterface(binding.host);
       // The served port, not the configured one: a listener bound to port 0 serves on an assigned port, and naming that port is the same address.
       const swap = swapFrom !== null && binding.port !== this.boundPort
         && listenerWithinConfiguredHost(this.host, binding.host);
@@ -610,7 +640,7 @@ export class DaemonListenerController {
           this.host = binding.host;
           this.port = binding.port;
           this.tlsStateValue = resolveInboundTlsContext(configManager, 'controlPlane');
-          if (!await this.bindControlPlaneListener(transition, this.tlsStateValue, incarnation, { server: swapFrom, lifetime: previous.lifetime })) {
+          if (!await this.bindControlPlaneListener(transition, this.tlsStateValue, incarnation, { server: swapFrom, lifetime: previous.lifetime, retire: widening })) {
             if (this.server === swapFrom) { this.host = previous.host; this.port = previous.port; this.tlsStateValue = previous.tlsState; }
             continue;
           }
@@ -619,19 +649,23 @@ export class DaemonListenerController {
           if (!current()) return;
           // A change that arrived while this candidate failed supersedes it.
           if (this.restartCycle.dirty) continue;
+          const reason = summarizeError(error);
           logger.error('DaemonServer: the new control-plane binding could not be bound; still serving on the previous address', {
-            wanted: `${binding.host}:${binding.port}`, serving: `${this.host}:${this.boundPort}`, error: summarizeError(error),
+            wanted: `${binding.host}:${binding.port}`, serving: `${this.host}:${this.boundPort}`, error: reason,
           });
+          this.publishServerState(this.deps.isEnabled());
+          if (this.server !== null) this.deps.getTransportEventsHelper().emitTransportConnected();
+          else this.deps.getTransportEventsHelper().emitTransportTerminalFailure(`control-plane listener could not bind ${binding.host}:${binding.port}: ${reason}`);
           return;
         }
       } else {
-        // Widening from this machine to every interface, with the same TLS mode,
-        // lets the old listener finish what it is answering: every connection it
-        // holds came from this machine, which the new binding still serves. So a
-        // request that asked for this (pairing.serve.network, a pairing with
-        // serveToNetwork) gets its answer once the new listener is bound, instead
-        // of being cut by the rebind it caused. Any narrowing closes every connection at once.
-        if (this.wideningToEveryInterface(binding.host)) this.retireControlPlaneListener();
+        // Widening to every interface, with the same TLS config, lets the old
+        // listener finish what it is answering: every connection it holds is
+        // still within the new wildcard binding. So a request that asked for
+        // this (pairing.serve.network, a pairing with serveToNetwork) gets its
+        // answer once the new listener is bound, instead of being cut by the
+        // rebind it caused. Any narrowing closes every connection at once.
+        if (widening) this.retireControlPlaneListener();
         else await this.detachControlPlaneListener();
         if (!current()) return;
         incarnation = configManager.getConfigurationIncarnation();

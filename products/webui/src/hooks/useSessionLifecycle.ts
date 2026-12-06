@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { getClientLifetime, isClientLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from '../lib/client-lifetime';
+import { getActiveRoute, subscribeActiveRoute } from '../lib/active-route';
+import { getClientLifetime, isRouteAndLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from '../lib/client-lifetime';
 import { hasSignInSync, client as platformClient } from '../lib/goodvibes';
 import { formatError, isDefiniteRefusal, serializeError } from '../lib/errors';
 import { asRecord } from '../lib/object';
@@ -50,12 +51,14 @@ const inFlight = new Map<string, Flight>();
 /** The list is authoritative only when every record can be identified. A bad
  * response must never become an empty list and falsely prove deletion. */
 export async function readSessionList(lifetime: ClientLifetime, signal: AbortSignal) {
+  const startRoute = getActiveRoute();
   const abort = new AbortController();
   const cancel = () => abort.abort();
-  const unsubscribe = subscribeClientLifetime(cancel);
+  const unsubscribeLifetime = subscribeClientLifetime(cancel);
+  const unsubscribeRoute = subscribeActiveRoute(cancel);
   signal.addEventListener('abort', cancel, { once: true });
   const check = () => {
-    if (signal.aborted || !isClientLifetimeCurrent(lifetime)) cancel();
+    if (signal.aborted || !isRouteAndLifetimeCurrent(lifetime, startRoute)) cancel();
     abort.signal.throwIfAborted();
   };
   try {
@@ -70,14 +73,15 @@ export async function readSessionList(lifetime: ClientLifetime, signal: AbortSig
       throw new Error('The daemon returned an unreadable session list.');
     }
     return result;
-  } finally { unsubscribe(); signal.removeEventListener('abort', cancel); }
+  } finally { unsubscribeLifetime(); unsubscribeRoute(); signal.removeEventListener('abort', cancel); }
 }
 
 export function useSessionLifecycle(id: string, onClose: () => void) {
   const client = useQueryClient();
-  // A pane belongs to the account it opened under; WorkView remounts on identity change.
+  // A pane belongs to the account and route it opened under; WorkView remounts on identity/route change.
   const [lifetime] = useState(getClientLifetime);
-  const flightKey = `${lifetime.revision}:${id}`;
+  const [route] = useState(getActiveRoute);
+  const flightKey = `${lifetime.revision}:${route}:${id}`;
   // Read at render, so a flight that settles before the effect below runs is still joined.
   const flightAtRender = inFlight.get(flightKey);
   const [phase, setPhase] = useState<Phase>(() => flightAtRender ? 'pending' : 'idle');
@@ -90,7 +94,7 @@ export function useSessionLifecycle(id: string, onClose: () => void) {
   useEffect(() => {
     onCloseRef.current = onClose;
   });
-  const current = () => isClientLifetimeCurrent(lifetime) && hasSignInSync();
+  const current = () => isRouteAndLifetimeCurrent(lifetime, route) && hasSignInSync();
 
   const show = (next: Phase, text?: string) => {
     if (!mounted.current || !current()) return;
@@ -106,28 +110,46 @@ export function useSessionLifecycle(id: string, onClose: () => void) {
 
   useEffect(() => {
     mounted.current = true;
-    // A new account must not adopt this one's answer; leaving the pane lets a sent action finish.
-    const unsubscribe = subscribeClientLifetime(() => abortRef.current?.abort());
+    // A new account or route must not adopt this one's answer; leaving the pane lets a sent action finish.
+    const abortInFlight = () => abortRef.current?.abort();
+    const unsubscribeLifetime = subscribeClientLifetime(abortInFlight);
+    const unsubscribeRoute = subscribeActiveRoute(abortInFlight);
     // A pane opened while an action on this session is in flight (sent from an
     // earlier pane) starts as pending and applies that action's answer when it comes.
     const flight = flightAtRender ?? inFlight.get(flightKey);
     if (flight) void flight.outcome.then(settle);
-    return () => { mounted.current = false; unsubscribe(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- the flight is keyed by lifetime.revision and id
-  }, [lifetime, id]);
+    return () => { mounted.current = false; unsubscribeLifetime(); unsubscribeRoute(); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- the flight is keyed by lifetime.revision, route, and id
+  }, [lifetime, route, id]);
 
   async function request(chosen: SessionAction, abort: AbortController): Promise<Outcome> {
     const timer = setTimeout(() => abort.abort(), RESPONSE_DEADLINE_MS);
+    const assertSameConnection = () => {
+      if (!isRouteAndLifetimeCurrent(lifetime, route)) {
+        abort.abort();
+        throw new DOMException('Connection changed while running session action', 'AbortError');
+      }
+    };
     try {
+      assertSameConnection();
       if (chosen === 'close' || chosen === 'reopen') {
         await platformClient.operator.sessions[chosen](id, abort.signal);
+        assertSameConnection();
         return { phase: 'idle', gone: false };
       }
-      // An active session is closed first; a session that is already gone counts as deleted.
+      // An active session is closed first; a session that is already gone on the SAME connection counts as deleted.
       try { await platformClient.operator.sessions.close(id, abort.signal); }
-      catch (error) { if (!isTargetMissing(error)) throw error; }
+      catch (error) {
+        assertSameConnection();
+        if (!isTargetMissing(error)) throw error;
+      }
+      assertSameConnection();
       try { await platformClient.operator.sessions.delete(id, abort.signal); }
-      catch (error) { if (!isTargetMissing(error)) throw error; }
+      catch (error) {
+        assertSameConnection();
+        if (!isTargetMissing(error)) throw error;
+      }
+      assertSameConnection();
       return { phase: 'idle', gone: true };
     } catch (error) {
       if (!abort.signal.aborted && isDefiniteRefusal(error)) {

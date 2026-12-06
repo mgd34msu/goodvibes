@@ -328,7 +328,7 @@ export function wireShellUiOpeners(options: WireShellUiOpenersOptions): WiredShe
   };
 
   commandContext.openModal = (name: string) => {
-    const openNative = nativeModalOpeners[name];
+    const openNative = Object.hasOwn(nativeModalOpeners, name) ? nativeModalOpeners[name] : undefined;
     if (openNative) {
       openNative();
       return;

@@ -74,6 +74,8 @@ export interface SessionViewRouteState {
     readonly commandMode: boolean;
     readonly saveUndoState: () => void;
     readonly requestRender: () => void;
+    /** Restore a failed async steer/owner-reply draft onto the live composer (not a detached snapshot). */
+    readonly restoreDraft?: ((text: string) => void) | undefined;
     readonly expandPastes?: ((text: string) => string) | undefined;
     /** The keybinding action a key token is bound to (next-session / previous-session). */
     readonly lookup?: ((token: InputToken & {
@@ -114,6 +116,10 @@ export function handleSessionViewToken(state: SessionViewRouteState, token: Inpu
             if (!text)
                 return true; // an empty Enter in an agent view sends nothing (and never opens main's block actions)
             const restoreDraft = (): void => {
+                if (state.restoreDraft) {
+                    state.restoreDraft(text);
+                    return;
+                }
                 // Only into an empty composer: newer typing is not overwritten.
                 if (state.prompt !== '')
                     return;

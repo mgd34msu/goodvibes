@@ -81,9 +81,9 @@ function extractActivityEntries(raw: unknown): readonly DelegatedWorkActivityEnt
 
 /** Where a piece of work stands, as the Work place says it (work-place.ts STATE_WORDS). */
 const STATE_WORDS: Readonly<Record<string, string>> = {
-  'not-started': 'in Work, not started', 'plan-waiting': 'its plan waits for you in Work (Ctrl+G then w)', starting: 'starting on the daemon',
-  interrupted: 'cut off when the daemon stopped; go on with it in Work (Ctrl+G then w)', running: 'running on the daemon',
-  'needs-you': 'needs you in Work (Ctrl+G then w)', 'step-failed': 'a step failed: run it again, go on without it or stop it in Work (Ctrl+G then w)',
+  'not-started': 'in Work, not started', 'plan-waiting': 'its plan waits for you in Work (Ctrl+G then m → Work and agents)', starting: 'starting on the daemon',
+  interrupted: 'cut off when the daemon stopped; go on with it in Work (Ctrl+G then m → Work and agents)', running: 'running on the daemon',
+  'needs-you': 'needs you in Work (Ctrl+G then m → Work and agents)', 'step-failed': 'a step failed: run it again, go on without it or stop it in Work (Ctrl+G then m → Work and agents)',
 };
 
 /** Short single-line title for progress displays (never dumps a multi-line delegated brief). */
@@ -99,7 +99,7 @@ function stepProgressSummary(state: string, runView: Answer): string {
     const planningPhase = text(runView['planningPhase']);
     return state === 'running' || state === 'starting'
       ? (planningPhase || 'planning steps on the daemon')
-      : (STATE_WORDS[state] ?? state);
+      : (Object.hasOwn(STATE_WORDS, state) ? STATE_WORDS[state]! : state);
   }
   const done = steps.filter((step) => {
     const status = text(step['status']);
@@ -112,7 +112,7 @@ function stepProgressSummary(state: string, runView: Answer): string {
   });
   const count = `${done}/${steps.length} steps done`;
   if (state !== 'running' && state !== 'starting') {
-    return `${STATE_WORDS[state] ?? state} (${count})`;
+    return `${Object.hasOwn(STATE_WORDS, state) ? STATE_WORDS[state]! : state} (${count})`;
   }
   const namesOf = (entries: readonly Answer[]): string => entries
     .slice(0, 2)
@@ -285,9 +285,9 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
       }
       return { ok: false, error: `auth_required: ${connection.unavailable?.reason ?? 'no daemon credential was found'}; nothing was sent.` };
     }
-    connection.assertCurrent();
     let response: Response;
     try {
+      connection.assertCurrent();
       // The program's call context (the registration that daemon issued it, and the conversation it holds): the daemon
       // believes a delegation from a conversation only from this program's own registration, for a session it registered.
       const callHeaders = await programCallHeadersFor(connection.baseUrl, connection.token, connection.fetch ?? fetch, options.program);
@@ -325,19 +325,15 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
       if (!ran.ok) throw new Error(ran.error);
       const workId = text(ran.data['work']);
       if (!workId) throw new Error(ran.text || 'The daemon did not say which piece of work it made.');
-      const title = shortTitleOf(text(ran.data['title']) || owner.task);
-      const planWaiting = ran.data['planWaiting'] === true;
-      const initialLine = planWaiting
-        ? `"${title}": its plan waits for you in Work (Ctrl+G then w)`
-        : `"${title}": handed to the daemon; planning steps`;
-      const initialRun: DelegatedWorkRunView = {
-        workId,
-        state: planWaiting ? 'plan-waiting' : 'starting',
-        status: planWaiting ? 'awaiting-owner' : 'queued',
-        statusLine: initialLine,
-        steps: [],
-      };
-      report({ kind: 'progress', line: initialLine, waiting: planWaiting, run: initialRun });
+      // The program closed while `work.delegate` was in flight: the work runs on on the daemon,
+      // and we return an already-settled handle without opening subscriptions or timers.
+      if (closing) {
+        return {
+          workId,
+          settled: Promise.resolve(),
+          cancel: () => false,
+        };
+      }
 
       let ended = false;
       let settle!: () => void;
@@ -371,6 +367,50 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
       // The program closing ends the following only: the work runs on and its result waits in Work.
       const end = (): void => finish();
       following.add(end);
+
+      // The conversation's own cancel of the record stops the work; the program closing does not.
+      const onAbort = (): void => {
+        if (closing || ended) return;
+        void stopWork('the conversation stopped it');
+      };
+      let stopping = false;
+      const stopWork = async (reason: string): Promise<void> => {
+        if (stopping || ended) return;
+        stopping = true;
+        try {
+          const stopped = await ask('work.cancel', { work: workId });
+          if (!stopped.ok) logger.warn('[work delegation] the work was not stopped', { workId, error: stopped.error });
+        } catch (error) {
+          logger.warn('[work delegation] the work was not stopped', { workId, error: summarizeError(error) });
+        } finally {
+          finish({ kind: 'stopped', reason });
+        }
+      };
+
+      // The conversation aborted while `work.delegate` was in flight: cancel immediately without
+      // opening SSE subscriptions or starting watchdog timers.
+      if (signal.aborted) {
+        void stopWork('the conversation stopped it');
+        return {
+          workId,
+          settled,
+          cancel: () => false,
+        };
+      }
+
+      const title = shortTitleOf(text(ran.data['title']) || owner.task);
+      const planWaiting = ran.data['planWaiting'] === true;
+      const initialLine = planWaiting
+        ? `"${title}": its plan waits for you in Work (Ctrl+G then m → Work and agents)`
+        : `"${title}": handed to the daemon; planning steps`;
+      const initialRun: DelegatedWorkRunView = {
+        workId,
+        state: planWaiting ? 'plan-waiting' : 'starting',
+        status: planWaiting ? 'awaiting-owner' : 'queued',
+        statusLine: initialLine,
+        steps: [],
+      };
+      report({ kind: 'progress', line: initialLine, waiting: planWaiting, run: initialRun });
 
       let lastLine = initialLine;
       let lastRunFingerprint = delegatedRunFingerprint(initialRun);
@@ -449,16 +489,6 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
         fleetDebounceTimer.unref?.();
       };
 
-      // The conversation's own cancel of the record stops the work; the program closing does not.
-      const onAbort = (): void => {
-        if (closing || ended) return;
-        void stopWork('the conversation stopped it');
-      };
-      const stopWork = async (reason: string): Promise<void> => {
-        const stopped = await ask('work.cancel', { work: workId });
-        if (!stopped.ok) logger.warn('[work delegation] the work was not stopped', { workId, error: stopped.error });
-        finish({ kind: 'stopped', reason });
-      };
       signal.addEventListener('abort', onAbort, { once: true });
 
       const connection = captureOperatorConnection(options.shellPaths, options.configManager, () => {});
@@ -491,7 +521,7 @@ export function createDaemonWorkDelegation(options: DaemonWorkDelegationOptions)
         workId,
         settled,
         cancel(reason) {
-          if (ended) return false;
+          if (ended || stopping) return false;
           void stopWork(reason);
           return true;
         },

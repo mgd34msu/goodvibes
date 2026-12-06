@@ -267,7 +267,7 @@ function collectFromSource(
     return snapshot === undefined ? [] : collectFromSource(snapshot, `${path}.${method}()`, kind, wrapperKeys, methods, visited, failures);
   });
   const fromWrappers = wrapperKeys.flatMap((key) => {
-    if (!(key in record)) return [];
+    if (!Object.hasOwn(record, key)) return [];
     return collectFromSource(record[key], `${path}.${key}`, kind, wrapperKeys, methods, visited, failures);
   });
   if (fromSnapshots.length > 0 || fromMethods.length > 0 || fromWrappers.length > 0) {
@@ -503,9 +503,9 @@ function dedupeById<T extends { readonly id: string; readonly runnerId: string }
 }
 
 function sourceCounts(entries: readonly CollectedRecord[]): Readonly<Record<string, number>> {
-  const counts: Record<string, number> = {};
-  for (const entry of entries) counts[entry.path] = (counts[entry.path] ?? 0) + 1;
-  return counts;
+  const counts = new Map<string, number>();
+  for (const entry of entries) counts.set(entry.path, (counts.get(entry.path) ?? 0) + 1);
+  return Object.fromEntries(counts);
 }
 
 /**

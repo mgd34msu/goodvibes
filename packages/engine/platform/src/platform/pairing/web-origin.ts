@@ -150,8 +150,8 @@ export function lanHttpsOriginOf(origin: string, port: number): string | undefin
   let url: URL;
   try { url = new URL(origin); } catch { return undefined; }
   if (url.protocol !== 'http:') return undefined;
-  const host = url.hostname.replace(/^\[|\]$/g, '');
-  if (host === 'localhost' || host === '::1' || host.startsWith('127.')) return undefined;
+  const host = url.hostname;
+  if (isLoopbackHost(host)) return undefined;
   return `https://${url.hostname}:${port}`;
 }
 

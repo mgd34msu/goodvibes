@@ -185,12 +185,12 @@ function countMarkdownBullets(source: string): number {
 }
 
 function countBy(items: readonly Record<string, unknown>[], key: string): Record<string, number> {
-  const counts: Record<string, number> = {};
+  const counts = new Map<string, number>();
   for (const item of items) {
     const value = readString(item[key]) || '<missing>';
-    counts[value] = (counts[value] ?? 0) + 1;
+    counts.set(value, (counts.get(value) ?? 0) + 1);
   }
-  return Object.fromEntries(Object.entries(counts).sort(([a], [b]) => a.localeCompare(b)));
+  return Object.fromEntries([...counts.entries()].sort(([a], [b]) => a.localeCompare(b)));
 }
 
 function summarizeJsonArtifact(artifactId: ReleaseEvidenceArtifactId, parsed: unknown): Record<string, unknown> {

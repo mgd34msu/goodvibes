@@ -11,6 +11,7 @@ import {
   serializableJsonResponse,
   type JsonRecord,
 } from './route-helpers.js';
+import { readClientOriginHeaders, type RawClientOriginHeaders } from './client-origin-headers.js';
 
 interface GatewayMethodDescriptorLike {
   readonly id: string;
@@ -287,6 +288,8 @@ export interface CallContextHeaders {
    * it only tightens: the daemon decides the call as for its own turn after such a read; absent, nothing is cleared.
    */
   readonly readOutside?: string | undefined;
+  /** Sanitized client-origin provenance hints parsed from `x-goodvibes-client-*` headers. */
+  readonly clientOrigin?: RawClientOriginHeaders | undefined;
 }
 
 /** The header a program's call says its conversation read text from outside with (see CallContextHeaders.readOutside). */
@@ -379,9 +382,11 @@ export function readCallContext(req: Request): CallContextHeaders | undefined {
   const daemonHosted = daemonHostedRequests.has(req);
   const rawRead = req.headers.get(CALL_READ_OUTSIDE_HEADER)?.trim();
   const readOutside = rawRead && rawRead.length <= 8192 && !rawRead.includes('\0') ? rawRead : undefined;
-  if (!absolute && !sessionId && !registration && !daemonHosted && !readOutside) return undefined;
+  const clientOrigin = readClientOriginHeaders(req);
+  if (!absolute && !sessionId && !registration && !daemonHosted && !readOutside && !clientOrigin) return undefined;
   return { ...(absolute ? { project: absolute } : {}), ...(sessionId ? { sessionId } : {}), ...(registration ? { registration } : {}),
-    ...(process ? { process } : {}), ...(daemonHosted ? { daemonHosted: true as const } : {}), ...(readOutside ? { readOutside } : {}) };
+    ...(process ? { process } : {}), ...(daemonHosted ? { daemonHosted: true as const } : {}), ...(readOutside ? { readOutside } : {}),
+    ...(clientOrigin ? { clientOrigin } : {}) };
 }
 
 function readExplicitUserRequest(req: Request): boolean | undefined {
@@ -435,18 +440,42 @@ export function noticeWaiting(notice: WaitingNotice): void {
 /** The call's answer as lines: a waiting line for each card raised while it runs, then its status and body. */
 function waitingLinesResponse(invoke: () => Promise<Response>): Response {
   const encoder = new TextEncoder();
+  let open = true;
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      let open = true;
-      const line = (value: unknown): void => { if (open) controller.enqueue(encoder.encode(`${JSON.stringify(value)}\n`)); };
+      const finish = (): void => {
+        if (!open) return;
+        open = false;
+        try {
+          controller.close();
+        } catch {
+          // Consumer already cancelled or closed the stream.
+        }
+      };
+      const line = (value: unknown): void => {
+        if (!open) return;
+        try {
+          controller.enqueue(encoder.encode(`${JSON.stringify(value)}\n`));
+        } catch {
+          open = false;
+        }
+      };
       void waitingListener.run((notice) => line({ waiting: notice }), invoke).then(async (response) => {
+        if (!open) {
+          await response.body?.cancel().catch(() => undefined);
+          return;
+        }
         const text = await response.text();
         let body: unknown = text;
         try { body = JSON.parse(text) as unknown; } catch { /* the answer as sent */ }
         line({ status: response.status, body });
-      }, (error: unknown) => {
+      }).catch((error: unknown) => {
+        if (!open) return;
         line({ status: 500, body: { error: error instanceof Error ? error.message : String(error), code: EngineErrorCodes.INTERNAL_ERROR } });
-      }).finally(() => { open = false; controller.close(); });
+      }).finally(finish);
+    },
+    cancel() {
+      open = false;
     },
   });
   return new Response(stream, { status: 200, headers: { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' } });
@@ -464,6 +493,9 @@ function gatewayCallResponse(methodId: string, response: { readonly status: numb
     ...(replayed ? { 'Idempotent-Replayed': 'true' } : {}),
     ...(retryAfterMs !== undefined ? { 'Retry-After': String(Math.max(1, Math.ceil(retryAfterMs / 1000))) } : {}),
   };
+  if (response.status === 204 || response.status === 205 || response.status === 304) {
+    return new Response(null, { status: response.status, headers });
+  }
   return Response.json(response.body, { status: response.status, headers });
 }
 

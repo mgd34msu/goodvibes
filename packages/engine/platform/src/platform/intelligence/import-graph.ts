@@ -53,16 +53,84 @@ function addImportGraphWarning(diagnostics: ImportGraphDiagnostics, warning: str
 }
 
 // ---------------------------------------------------------------------------
-// Import extraction (whole file, no nested quantifiers)
+// Import extraction (single-pass O(N) scanning, no quadratic backtracking)
 // ---------------------------------------------------------------------------
 
-// A wrapped import list (`import {\n a,\n b,\n} from './x'`) spans lines, so
-// these run over the whole text. The clause between the keyword and `from`
-// cannot contain a quote or semicolon, which bounds each match.
-const IMPORT_RE = /\b(?:import|export)\s+[^;'"`]*?\bfrom\s*['"]([^'"]+)['"]/g;
 const SIDE_EFFECT_IMPORT_RE = /^[ \t]*import\s+['"]([^'"]+)['"]/gm;
 const DYNAMIC_IMPORT_RE = /\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
 const REQUIRE_RE = /\brequire\(\s*['"]([^'"]+)['"]\s*\)/g;
+
+function isIdentChar(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36;
+}
+
+function isWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11;
+}
+
+/**
+ * Single-pass O(N) extractor for `import ... from '...'` and `export ... from '...'`
+ * statements (including multi-line wrapped specifier lists). Every character in
+ * `content` is visited at most once, preventing O(N^2) backtracking on repeated
+ * `import ` / `export ` tokens with no terminating `from '...'`.
+ */
+function scanFromImports(content: string, specs: Set<string>): void {
+  const len = content.length;
+  let i = 0;
+  let inClause = false;
+  let prevWord = '';
+
+  while (i < len) {
+    const code = content.charCodeAt(i);
+    if (isIdentChar(code)) {
+      const start = i;
+      i += 1;
+      while (i < len && isIdentChar(content.charCodeAt(i))) i += 1;
+      const word = content.slice(start, i);
+      if (word === 'import' || word === 'export') {
+        // `export { x as import } from './y'` keeps scanning the active clause.
+        if (!(inClause && prevWord === 'as')) {
+          inClause = i < len && isWhitespaceCode(content.charCodeAt(i));
+        }
+        prevWord = word;
+        continue;
+      }
+      if (inClause && word === 'from') {
+        let j = i;
+        while (j < len && isWhitespaceCode(content.charCodeAt(j))) j += 1;
+        const quote = j < len ? content.charCodeAt(j) : -1;
+        if (quote === 39 || quote === 34) { // ' or "
+          const specStart = j + 1;
+          let specEnd = specStart;
+          while (specEnd < len && content.charCodeAt(specEnd) !== 39 && content.charCodeAt(specEnd) !== 34) {
+            specEnd += 1;
+          }
+          if (specEnd < len && specEnd > specStart) {
+            const spec = content.slice(specStart, specEnd);
+            if (spec.startsWith('.')) specs.add(spec);
+            inClause = false;
+            prevWord = '';
+            i = specEnd + 1;
+            continue;
+          }
+          inClause = false;
+          prevWord = '';
+          i = specEnd;
+          continue;
+        }
+      }
+      prevWord = word;
+      continue;
+    }
+    if (inClause && (code === 59 || code === 39 || code === 34 || code === 96)) { // ; ' " `
+      inClause = false;
+      prevWord = '';
+    } else if (!isWhitespaceCode(code)) {
+      prevWord = '';
+    }
+    i += 1;
+  }
+}
 
 /**
  * Extract all module specifiers (import/export/require) from a file's text.
@@ -70,7 +138,8 @@ const REQUIRE_RE = /\brequire\(\s*['"]([^'"]+)['"]\s*\)/g;
  */
 function extractRelativeSpecifiers(content: string): string[] {
   const specs = new Set<string>();
-  for (const pattern of [IMPORT_RE, SIDE_EFFECT_IMPORT_RE, DYNAMIC_IMPORT_RE, REQUIRE_RE]) {
+  scanFromImports(content, specs);
+  for (const pattern of [SIDE_EFFECT_IMPORT_RE, DYNAMIC_IMPORT_RE, REQUIRE_RE]) {
     for (const match of content.matchAll(pattern)) {
       const spec = match[1];
       if (spec?.startsWith('.')) specs.add(spec);

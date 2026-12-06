@@ -72,7 +72,7 @@ Each term below is used with exactly this meaning everywhere in this file.
 | permission mode | Who settles what ordinary rules do not: `ask-me` (the owner is asked about dangerous actions), `jev-decides` (the decision model decides judgment calls; the default), `just-vibes` (work without interrupting; anything that needs the owner is held to the end), `yolo` (every action runs without safety denials; containment, secret storage and payment limits still apply). Setting `permissions.mode`. |
 | plan mode | The read-only planning posture (`permissions.mode` value `plan`): the model plans and changes nothing. |
 | decision model | The second, small model the gate and other parts ask for routine judgment calls. Jev is the hosted decision model; a local one can be configured (settings `judgment.*`). |
-| When the decision model is missing or fails | How GoodVibes uses the decision model (setting `judgment.policy`): `Hybrid` (the default; use it, and continue with fallbacks when none is set or it fails: a call it would decide is decided as Ask me decides it, held in `just-vibes`), `Decision Model Only` (a call a failing model cannot decide is refused with the reason). With no decision model set, `jev-decides` behaves as `ask-me` and `just-vibes` holds what needs a decision, whatever this setting. |
+| Jev fallback policy | How GoodVibes uses the decision model (setting `judgment.policy`): `Hybrid` (the default; use it, and continue with fallbacks when none is set or it fails: a call it would decide is decided as Ask me decides it, held in `just-vibes`), `Decision Model Only` (a call a failing model cannot decide is refused with the reason), or `No Decision Model` (no decision model is asked, reported with `reason: 'selected'`, and every decision takes its fallback). With no decision model set, `jev-decides` behaves as `ask-me` and `just-vibes` holds what needs a decision, whatever this setting. |
 | setting | A named value that changes behaviour, written as a dotted key such as `display.stream`. The list is under "Settings" in the reference. |
 | project | The directory an app works in (its working directory). Per-project state is kept in `<project>/.goodvibes/`. |
 | channel | A chat surface the daemon answers on: Slack, Discord, Telegram, email, and others. |
@@ -121,10 +121,10 @@ The home tree is `~/.goodvibes/`. `GOODVIBES_HOME=<dir>` moves it to `<dir>/.goo
 | --- | --- | --- |
 | `tui/settings.json` | The terminal app's own settings. | Yes. JSON; see "Settings: layers, scopes and how to change them". |
 | `agent/settings.json` | Agent's own settings. | Yes. |
-| `shared/settings.json` | The five text-to-speech keys `tts.provider`, `tts.voice`, `tts.speed`, `tts.llmProvider` and `tts.llmModel`, shared by all three programs. Nothing else is read from this file. | Yes. |
+| `shared/settings.json` | The six shared keys `provider.decisionRouter`, `tts.provider`, `tts.voice`, `tts.speed`, `tts.llmProvider` and `tts.llmModel`, shared by all three programs. Nothing else is read from this file. | Yes. |
 | `shared/subscriptions.json` | Provider subscription sign-ins (such as a ChatGPT subscription signed in from Models and providers) and their tokens, one file read and written by all three programs, so a sign-in made in one is used by the others. Written with permissions `0600`. | No. Sign in and out on the Providers tab of Models and providers, or with `goodvibes subscription`. |
-| `daemon/settings.json` | The daemon's settings: every key the daemon acts on (channels, control plane, schedules, payments, the decision model, and more). | Yes, or use `goodvibes-daemon config set`, which checks the value before writing it. |
-| `daemon-host/settings.json` | The daemon's own value of every key that each program keeps separately (for example `service.*`, `update.*`, `permissions.mode` for the daemon's own sessions). The daemon reads it; `goodvibes-daemon config set` writes it. | Yes. |
+| `daemon/settings.json` | The daemon's settings: every key the daemon acts on (channels, control plane, `service.*`, `permissions.mode`, `provider.model`, `provider.reasoningEffort`, schedules, payments, the decision model, and more). | Yes, or use `goodvibes-daemon config set`, which checks the value before writing it. |
+| `daemon-host/settings.json` | The daemon's own value of client-scoped keys that each program keeps separately (for example `telemetry.otelMode`, `display.*`, `update.intervalMinutes`). The daemon reads it; `goodvibes-daemon config set` writes it. | Yes. |
 | `daemon/operator-tokens.json` | The daemon's operator tokens. | No. Manage tokens with the commands in the daemon part. |
 | `daemon/secrets.enc` | Credentials the daemon uses (channel tokens, provider keys it needs, card material references), encrypted. | No. Use `goodvibes secrets` or the apps' secret commands. |
 | `tui/secrets.enc`, `agent/secrets.enc` | Each app's own encrypted credentials. | No. |
@@ -156,7 +156,7 @@ Each project an app works in gets `<project>/.goodvibes/`. It contains a `.gitig
 
 | Path (under `<project>/.goodvibes/`) | What it holds | Edit by hand |
 | --- | --- | --- |
-| `tui/settings.json`, `agent/settings.json` | Project settings: values for this project only. A repository can carry them, so only presentation, behaviour, contract and some permission keys are honoured, and a permission key only when it is stricter (see the reference entry of each setting). | Yes. |
+| `settings.json` | Project settings (`<project>/.goodvibes/settings.json`): one file every program and the daemon read for this project (legacy per-program `tui/settings.json`, `agent/settings.json`, and `daemon-host/settings.json` files are carried into it once and left untouched). A repository can carry it, so only presentation, behaviour, contract and some permission keys are honoured, and a permission key only when it is stricter (see the reference entry of each setting). | Yes. |
 | `tui/sessions/`, `agent/sessions/` | Saved sessions of this project. | No. Use `goodvibes sessions`. |
 | `tui/recovery/` | Journals used to recover an interrupted session. | No. |
 | `tui/state/` | Session state the tools keep. | No. |
@@ -205,10 +205,10 @@ Each setting key is stored in one of three ways, decided by the key. The "Stored
 | Stored in | Terminal app reads | Agent reads | Daemon reads | Written by |
 | --- | --- | --- | --- | --- |
 | the daemon file (keys the daemon acts on) | `~/.goodvibes/daemon/settings.json` | the same file | the same file | `goodvibes-daemon config set`; a change made in an app is sent to the running daemon, which writes it, or written by the app itself when no daemon is running |
-| the shared file (only `tts.provider`, `tts.voice`, `tts.speed`, `tts.llmProvider`, `tts.llmModel`) | `~/.goodvibes/shared/settings.json` | the same file | the same file | any program that changes one of these keys |
-| each program's own file (every other key) | `~/.goodvibes/tui/settings.json` | `~/.goodvibes/agent/settings.json` | `~/.goodvibes/daemon-host/settings.json` | the terminal app's `/settings` and `/settings set`; Agent's `/settings`; `goodvibes-daemon config set` |
+| the shared file (only `provider.decisionRouter`, `tts.provider`, `tts.voice`, `tts.speed`, `tts.llmProvider`, `tts.llmModel`) | `~/.goodvibes/shared/settings.json` | the same file | the same file | any program that changes one of these keys |
+| each program's own file (every other key) | `~/.goodvibes/tui/settings.json` | `~/.goodvibes/agent/settings.json` | `~/.goodvibes/daemon-host/settings.json` | `/settings` and `/settings set` in both the terminal app and Agent; `goodvibes-daemon config set` |
 
-Keys stored in each program's own file have one value per program. `provider.model` set with `/model` in the terminal app does not change Agent's model, and `service.enabled` set with `goodvibes-daemon config set` changes the daemon's own value, not the one `goodvibes doctor` reads in the terminal app. To change such a key for a program, change it in that program or in its file. `GOODVIBES_DAEMON_HOME` moves the daemon file to `<GOODVIBES_DAEMON_HOME>/settings.json`.
+Keys stored in each program's own file have one value per program. For example, `display.theme` or `display.showThinking` set in the terminal app does not change Agent's display settings, and `update.intervalMinutes` or `telemetry.otelMode` set with `goodvibes-daemon config set` changes the daemon's own value in `~/.goodvibes/daemon-host/settings.json`, not the terminal app's or Agent's. To change such a key for a program, change it in that program or in its file. `GOODVIBES_DAEMON_HOME` moves the daemon file to `<GOODVIBES_DAEMON_HOME>/settings.json`.
 
 ### How a value is resolved
 
@@ -216,8 +216,8 @@ When a program reads a setting, the value comes from the highest layer that sets
 
 1. The default built into the program (lowest).
 2. The program's own settings file in the home tree (`tui/`, `agent/` or `daemon-host/settings.json`).
-3. The program's project settings file (`<project>/.goodvibes/tui/settings.json`, `<project>/.goodvibes/agent/settings.json`, or for the daemon `<working directory>/.goodvibes/daemon-host/settings.json`), for keys a project may set.
-4. The shared settings file, for the five `tts.*` keys it holds.
+3. The project settings file (`<project>/.goodvibes/settings.json`, shared across `goodvibes`, `goodvibes-agent`, and the daemon; legacy per-program `.goodvibes/{tui,agent,daemon-host}/settings.json` files migrate once into it), for keys a project may set.
+4. The shared settings file, for the six keys it holds (`provider.decisionRouter`, `tts.provider`, `tts.voice`, `tts.speed`, `tts.llmProvider` and `tts.llmModel`).
 5. The daemon settings file, for daemon-owned keys.
 6. Launch options, for this run only (highest): `-c <key>=<value>` (or `--config`), `--enable <feature>`, `--disable <feature>`, `--model`, `--provider`, `--just-vibes`, `--yolo`, and the daemon's `--hostname` and `--port`.
 
@@ -274,7 +274,7 @@ Inside the terminal app:
 
 Inside Agent:
 
-- `/settings` opens the settings screen. `/settings list`, `/settings get <key>`, `/settings set <key> <value>` and `/settings reset <key>` read and change settings without the screen.
+- `/settings` lists what it does; `/settings open [topic|key|words]` opens the settings screen directly, and `/settings list`, `/settings get <key>`, `/settings set <key> <value>` and `/settings reset <key>` read and change settings without the screen, matching the terminal app.
 
 For one launch only:
 

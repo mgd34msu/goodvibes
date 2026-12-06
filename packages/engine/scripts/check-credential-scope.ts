@@ -35,10 +35,11 @@
 //
 // Usage:
 //   bun run credential-scope:check
-//   bun scripts/check-credential-scope.ts
+//   bun packages/engine/scripts/check-credential-scope.ts
 
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
+import ts from 'typescript';
 import {
   findCredentialScopeDeclaration,
 } from '../platform/src/platform/config/credential-scope-registry.ts';
@@ -50,8 +51,14 @@ import { DEFAULT_POLICY } from '../platform/src/platform/channels/reply-policy.t
 import type { ChannelSurface } from '../platform/src/platform/channels/types.ts';
 import { structuredCredentialConfigSchemaFailures } from '../platform/src/platform/config/structured-credential-config.ts';
 
-const REPO_ROOT = process.env['CREDENTIAL_SCOPE_ROOT'] ?? resolve(import.meta.dir, '..');
-const DEFAULT_DIRS = ['platform/src'];
+const REPO_ROOT = process.env['CREDENTIAL_SCOPE_ROOT'] ?? resolve(import.meta.dir, '..', '..', '..');
+const DEFAULT_DIRS = [
+  'packages/engine/platform/src',
+  'packages/engine/terminal-shell/src',
+  'products/tui/src',
+  'products/agent/src',
+  'products/daemon/src',
+];
 const SCAN_DIRS: readonly string[] = process.env['CREDENTIAL_SCOPE_DIRS_JSON']
   ? (JSON.parse(process.env['CREDENTIAL_SCOPE_DIRS_JSON']!) as string[])
   : DEFAULT_DIRS;
@@ -133,12 +140,15 @@ function buildConstantTable(files: readonly string[]): ReadonlyMap<string, strin
   // The optional type annotation must not cross a line or a statement: `[^=]`
   // alone matched newlines, so `declare const secrets: {...};` swallowed the
   // NEXT declaration's name and the real constant never entered the table.
-  const declaration = /(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*[^=;\n]+?)?=\s*([^;\n]+);/g;
+  // Only top-level declarations (`^`) enter the cross-file constant table, so a
+  // local `const key = ...` inside a function never shadows passthrough `key`
+  // parameters in other files.
+  const declaration = /^(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*[^=;\n]+?)?=\s*([^;\n]+);/gm;
   // `GOOGLE_SECRET_KEYS = { appPassword: daemonSecretKeyFor('surfaces.email.password') }`
   //, a member of an object literal, which is how the derived key sets are
   // written. Resolved to `OBJECT.member` entries so a call that names one is
   // checked rather than written off as computed.
-  const objectLiteral = /(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*[^=]+)?=\s*\{([\s\S]*?)\n\}/g;
+  const objectLiteral = /^(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::\s*[^=]+)?=\s*\{([\s\S]*?)\n\}/gm;
   const member = /([A-Za-z_$][A-Za-z0-9_$]*)\s*:\s*([^,\n]+)/g;
   const sources = files.map((file) => withoutComments(readFileSync(file, 'utf-8')));
 
@@ -297,6 +307,106 @@ function statesScope(args: string): boolean {
   return /\bscope\s*:/.test(args);
 }
 
+const SECRET_RECEIVER_NAMES = new Set(['secret', 'secrets', 'secretsManager', 'secretStore', 'store']);
+const HELPER_WRITE_NAMES = new Set(['storeSecret', 'setSecret']);
+
+function propertyNameText(name: ts.PropertyName): string | undefined {
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
+  return undefined;
+}
+
+function objectHasProperty(obj: ts.ObjectLiteralExpression, propName: string): boolean {
+  return obj.properties.some((prop) => {
+    if (ts.isPropertyAssignment(prop)) return propertyNameText(prop.name) === propName;
+    if (ts.isShorthandPropertyAssignment(prop)) return prop.name.text === propName;
+    return false;
+  });
+}
+
+function objectHasStringProperty(obj: ts.ObjectLiteralExpression, propName: string, expectedValue: string): boolean {
+  return obj.properties.some((prop) => {
+    if (!ts.isPropertyAssignment(prop) || propertyNameText(prop.name) !== propName) return false;
+    return (ts.isStringLiteral(prop.initializer) || ts.isNoSubstitutionTemplateLiteral(prop.initializer))
+      && prop.initializer.text === expectedValue;
+  });
+}
+
+function isAstWriteCall(call: ts.CallExpression): boolean {
+  const callee = call.expression;
+  if (ts.isIdentifier(callee)) return HELPER_WRITE_NAMES.has(callee.text);
+  if (ts.isPropertyAccessExpression(callee)) {
+    const method = callee.name.text;
+    if (HELPER_WRITE_NAMES.has(method)) return true;
+    if (method !== 'set') return false;
+    const target = callee.expression;
+    if (ts.isIdentifier(target)) return SECRET_RECEIVER_NAMES.has(target.text);
+    if (ts.isPropertyAccessExpression(target) && target.name.text === 'secrets') {
+      return target.expression.kind === ts.SyntaxKind.ThisKeyword
+        || (ts.isIdentifier(target.expression) && target.expression.text === 'deps');
+    }
+  }
+  return false;
+}
+
+function callStatesScopeAst(call: ts.CallExpression, sourceFile: ts.SourceFile): boolean {
+  if (call.arguments.some((arg) => ts.isObjectLiteralExpression(arg) && objectHasProperty(arg, 'scope'))) return true;
+  const openParen = sourceFile.text.indexOf('(', call.expression.end);
+  if (openParen === -1) return false;
+  return statesScope(callArguments(sourceFile.text, openParen));
+}
+
+function bodyScopesEveryWrite(body: ts.ConciseBody, sourceFile: ts.SourceFile): boolean {
+  let writeCount = 0;
+  let allScoped = true;
+  const visit = (node: ts.Node): void => {
+    if (!allScoped) return;
+    if (ts.isCallExpression(node) && isAstWriteCall(node)) {
+      writeCount += 1;
+      if (!callStatesScopeAst(node, sourceFile)) allScoped = false;
+    } else if (ts.isObjectLiteralExpression(node) && objectHasStringProperty(node, 'kind', 'set-secret')) {
+      writeCount += 1;
+      if (!objectHasProperty(node, 'scope')) allScoped = false;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(body);
+  return writeCount > 0 && allScoped;
+}
+
+/**
+ * Local `setSecret` / `storeSecret` helpers defined in this file whose body
+ * explicitly pins a `scope:` on every write they emit. Parsed with the
+ * TypeScript AST so comments, unrelated `scope:` properties, or helpers with an
+ * unscoped second write never count; removing `scope:` from any write in the
+ * helper immediately re-flags its callers.
+ */
+function localScopedHelpers(source: string): ReadonlySet<string> {
+  const sourceFile = ts.createSourceFile('check.ts', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const status = new Map<string, boolean>();
+  const record = (name: string, body: ts.ConciseBody): void => {
+    const scoped = bodyScopesEveryWrite(body, sourceFile);
+    status.set(name, (status.get(name) ?? true) && scoped);
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name && HELPER_WRITE_NAMES.has(node.name.text) && node.body) {
+      record(node.name.text, node.body);
+    } else if (
+      ts.isVariableDeclaration(node)
+      && ts.isIdentifier(node.name)
+      && HELPER_WRITE_NAMES.has(node.name.text)
+      && node.initializer
+      && (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
+    ) {
+      record(node.name.text, node.initializer.body);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  const helpers = new Set<string>();
+  for (const [name, ok] of status) if (ok) helpers.add(name);
+  return helpers;
+}
+
 /** Covered by the registry, or derived from a daemon-owned config path. */
 function isClassified(key: string): boolean {
   if (listDaemonOwnedSecretKeys().has(key)) return true;
@@ -344,6 +454,7 @@ function checkFile(path: string, constants: ReadonlyMap<string, string>): Findin
   // secret writes use it (push/vapid.ts), but only in a file that is about
   // secrets at all, otherwise every cache in the codebase is a finding.
   const aboutSecrets = /secret/i.test(source);
+  const scopedHelpers = localScopedHelpers(source);
   const findings: Finding[] = [];
   const lineStarts: number[] = [0];
   for (let i = 0; i < source.length; i += 1) if (source[i] === '\n') lineStarts.push(i + 1);
@@ -365,6 +476,8 @@ function checkFile(path: string, constants: ReadonlyMap<string, string>): Findin
     const args = callArguments(source, openParen);
     if (isDefinition(args)) continue;
     if (statesScope(args)) continue;
+    const helperName = /^(setSecret|storeSecret)\s*\($/.exec(match[0])?.[1];
+    if (helperName !== undefined && scopedHelpers.has(helperName)) continue;
 
     const key = resolvedKey(args, constants);
     const line = lineOf(match.index);
@@ -407,12 +520,12 @@ function checkFile(path: string, constants: ReadonlyMap<string, string>): Findin
  */
 function checkDeclarationsCoverCredentials(): Finding[] {
   const findings: Finding[] = structuredCredentialConfigSchemaFailures(CONFIG_SCHEMA).map(({ key, reason }) => ({
-    file: 'platform/src/platform/config/structured-credential-config.ts', line: 0, snippet: key, reason,
+    file: 'packages/engine/platform/src/platform/config/structured-credential-config.ts', line: 0, snippet: key, reason,
   }));
   for (const { key } of undeclaredSchemaKeys()) {
     if (!looksLikeSecretKey(key)) continue;
     findings.push({
-      file: 'platform/src/platform/config/secret-bearing-config-keys.ts',
+      file: 'packages/engine/platform/src/platform/config/secret-bearing-config-keys.ts',
       line: 0,
       snippet: key,
       reason: `"${key}" is named like a credential but is not declared in SECRET_BEARING_CONFIG_PATHS; declare it.`,
@@ -436,8 +549,8 @@ function checkDeclarationsCoverCredentials(): Finding[] {
  * checking nothing.
  */
 function checkChannelSecretNamesAreClassified(): Finding[] {
-  const registryFile = 'platform/src/platform/config/credential-scope-registry.ts';
-  const accountsFile = 'platform/src/platform/channels/builtin/accounts.ts';
+  const registryFile = 'packages/engine/platform/src/platform/config/credential-scope-registry.ts';
+  const accountsFile = 'packages/engine/platform/src/platform/channels/builtin/accounts.ts';
   const names = new Set<string>();
   for (const surface of Object.keys(DEFAULT_POLICY) as ChannelSurface[]) {
     for (const target of getBuiltinSetupSchema(surface).secretTargets) {
@@ -511,7 +624,7 @@ function main(): void {
     console.error(`    ${finding.reason}\n`);
   }
   console.error('A credential nothing classifies is a credential nothing can route. See');
-  console.error('platform/src/platform/config/credential-scope-registry.ts for the rule.');
+  console.error('packages/engine/platform/src/platform/config/credential-scope-registry.ts for the rule.');
   process.exit(1);
 }
 

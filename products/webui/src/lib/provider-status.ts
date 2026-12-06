@@ -144,7 +144,7 @@ export function deriveProviderStatus(record: unknown): ProviderStatus {
   const { configured, configuredVia } = extractConfigured(record);
   const routes = extractRoutes(record).map(normalizeRoute);
 
-  const meaningful = routes.filter((route) => route.freshness in FRESHNESS_RANK);
+  const meaningful = routes.filter((route) => Object.hasOwn(FRESHNESS_RANK, route.freshness));
   if (meaningful.length > 0) {
     const worst = meaningful.reduce((worstSoFar, route) =>
       FRESHNESS_RANK[route.freshness] > FRESHNESS_RANK[worstSoFar.freshness] ? route : worstSoFar,

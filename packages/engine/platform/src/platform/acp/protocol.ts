@@ -186,11 +186,21 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, label: string): 
  * sent to the child), so only the reading half of the SDK's ndjson stream is
  * needed and it is done here.
  */
+/** Maximum single NDJSON line length accepted from an ACP child (16 MiB). */
+export const MAX_ACP_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
+
 export function readNdJsonMessages(input: ReadableStream<Uint8Array>): ReadableStream<unknown> {
   const decoder = new TextDecoder();
   // The line not yet ended, as the pieces it arrived in: each chunk is scanned once, and a long line is joined once.
   let pending: string[] = [];
+  let pendingChars = 0;
+  const overflowError = (): Error =>
+    new Error(`ACP NDJSON message exceeded maximum line length of ${MAX_ACP_NDJSON_LINE_CHARS} characters`);
   const emitLine = (line: string, controller: TransformStreamDefaultController<unknown>): void => {
+    if (line.length > MAX_ACP_NDJSON_LINE_CHARS) {
+      controller.error(overflowError());
+      return;
+    }
     const trimmed = line.trim();
     if (!trimmed) return;
     try { controller.enqueue(JSON.parse(trimmed) as unknown); }
@@ -202,23 +212,61 @@ export function readNdJsonMessages(input: ReadableStream<Uint8Array>): ReadableS
       let start = 0;
       let end = text.indexOf('\n');
       if (end < 0) {
-        if (text) pending.push(text);
+        if (text) {
+          pendingChars += text.length;
+          if (pendingChars > MAX_ACP_NDJSON_LINE_CHARS) {
+            pending = [];
+            pendingChars = 0;
+            controller.error(overflowError());
+            return;
+          }
+          pending.push(text);
+        }
         return;
       }
-      pending.push(text.slice(0, end));
+      const head = text.slice(0, end);
+      if (pendingChars + head.length > MAX_ACP_NDJSON_LINE_CHARS) {
+        pending = [];
+        pendingChars = 0;
+        controller.error(overflowError());
+        return;
+      }
+      pending.push(head);
       emitLine(pending.join(''), controller);
       pending = [];
+      pendingChars = 0;
       start = end + 1;
       while ((end = text.indexOf('\n', start)) >= 0) {
-        emitLine(text.slice(start, end), controller);
+        const segment = text.slice(start, end);
+        if (segment.length > MAX_ACP_NDJSON_LINE_CHARS) {
+          controller.error(overflowError());
+          return;
+        }
+        emitLine(segment, controller);
         start = end + 1;
       }
-      if (start < text.length) pending.push(text.slice(start));
+      if (start < text.length) {
+        const tail = text.slice(start);
+        if (tail.length > MAX_ACP_NDJSON_LINE_CHARS) {
+          controller.error(overflowError());
+          return;
+        }
+        pending.push(tail);
+        pendingChars = tail.length;
+      }
     },
     flush(controller) {
-      pending.push(decoder.decode());
+      const rest = decoder.decode();
+      if (pendingChars + rest.length > MAX_ACP_NDJSON_LINE_CHARS) {
+        pending = [];
+        pendingChars = 0;
+        controller.error(overflowError());
+        return;
+      }
+      pending.push(rest);
       emitLine(pending.join(''), controller);
       pending = [];
+      pendingChars = 0;
     },
   }));
 }

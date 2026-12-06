@@ -111,27 +111,39 @@ export class UdpClusterTransport implements ClusterTransport {
     socket.on('message', (payload) => {
       onMessage(payload.toString('utf8'));
     });
-    socket.on('error', (error) => {
-      // A transient network error must not take the daemon down with it; the
-      // election simply stops hearing peers, and the watchdog covers that.
-      this.options.logger.warn('cluster: multicast socket error', { error: error.message });
-    });
 
-    await new Promise<void>((resolve, reject) => {
-      const onError = (error: Error): void => reject(error);
-      socket.once('error', onError);
-      socket.bind({ port: this.options.port, exclusive: false }, () => {
-        socket.removeListener('error', onError);
-        resolve();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error): void => reject(error);
+        socket.once('error', onError);
+        socket.bind({ port: this.options.port, exclusive: false }, () => {
+          socket.removeListener('error', onError);
+          resolve();
+        });
       });
-    });
 
-    // Loopback ON so processes on THIS host coordinate through the identical
-    // mechanism as processes on other hosts, one protocol, one code path.
-    socket.setMulticastLoopback(true);
-    // TTL 1 keeps traffic on the local link, which is the whole scope of this
-    // protocol. It must never be routed off the LAN.
-    socket.setMulticastTTL(1);
+      socket.on('error', (error) => {
+        // A transient network error must not take the daemon down with it; the
+        // election simply stops hearing peers, and the watchdog covers that.
+        this.options.logger.warn('cluster: multicast socket error', { error: error.message });
+      });
+
+      // Loopback ON so processes on THIS host coordinate through the identical
+      // mechanism as processes on other hosts, one protocol, one code path.
+      socket.setMulticastLoopback(true);
+      // TTL 1 keeps traffic on the local link, which is the whole scope of this
+      // protocol. It must never be routed off the LAN.
+      socket.setMulticastTTL(1);
+    } catch (error) {
+      socket.removeAllListeners();
+      try {
+        socket.close();
+      } catch {
+        // Already closed or never bound.
+      }
+      if (this.socket === socket) this.socket = null;
+      throw error;
+    }
 
     this.joined = [];
     const failures: string[] = [];

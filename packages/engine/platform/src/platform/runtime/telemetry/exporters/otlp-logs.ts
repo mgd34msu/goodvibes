@@ -370,6 +370,7 @@ export class OtlpLogExporter {
             ...this.headers,
           },
           body: JSON.stringify(doc),
+          redirect: 'manual',
           signal: controller.signal,
         }),
       );

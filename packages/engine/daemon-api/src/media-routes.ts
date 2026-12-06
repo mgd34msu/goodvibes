@@ -309,7 +309,7 @@ async function handleVoiceTts(context: DaemonMediaRouteContext, req: Request): P
   try {
     const result = await context.voiceService.synthesize(
       providerId,
-      input,
+      { ...input, signal: req.signal },
     );
     return Response.json(result);
   } catch (error) {
@@ -393,6 +393,7 @@ async function handleVoiceStt(context: DaemonMediaRouteContext, req: Request): P
         language: typeof body.language === 'string' ? body.language : undefined,
         modelId: typeof body.modelId === 'string' ? body.modelId : undefined,
         prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
+        signal: req.signal,
         metadata: typeof body.metadata === 'object' && body.metadata !== null ? body.metadata as Record<string, unknown> : {},
       },
     );
@@ -468,6 +469,7 @@ async function handleMediaAnalyze(context: DaemonMediaRouteContext, req: Request
       artifact,
       prompt: typeof body.prompt === 'string' ? body.prompt : undefined,
       modelId: typeof body.modelId === 'string' ? body.modelId : undefined,
+      signal: req.signal,
       metadata: typeof body.metadata === 'object' && body.metadata !== null ? body.metadata as Record<string, unknown> : {},
     }));
   } catch (error) {
@@ -678,7 +680,7 @@ async function handleMediaGenerate(context: DaemonMediaRouteContext, req: Reques
       modelId: typeof body.modelId === 'string' ? body.modelId : undefined,
       options,
       metadata: typeof body.metadata === 'object' && body.metadata !== null ? body.metadata as Record<string, unknown> : {},
-    }));
+    }, { signal: req.signal }));
   } catch (error) {
     return readServiceErrorResponse(error);
   }

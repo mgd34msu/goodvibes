@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from 'fs';
-import { join, resolve, isAbsolute } from 'path';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'fs';
+import { join, relative, resolve, isAbsolute, sep } from 'path';
 import { logger } from '../utils/logger.js';
 import { createPluginAPI, PluginTierRefusalError, type PluginAPIContext } from './api.js';
 import { loadLimitedPluginInSandbox } from './sandbox-worker.js';
@@ -24,7 +24,6 @@ import {
 } from '../runtime/plugins/trust.js';
 import { readInstalledBundleGuard } from '../runtime/ecosystem/installed-bundle-guard.js';
 import { contentDigest } from '../utils/target-ref.js';
-import { sha256Base64Url } from '../utils/sha256.js';
 
 export interface PluginPathOptions {
   readonly cwd: string;
@@ -261,24 +260,15 @@ export interface PluginLoaderDeps {
  * plugin's files per start or trust change.
  */
 export function pluginContentDigest(discovered: DiscoveredPlugin): string | null {
-  const root = resolve(discovered.pluginDir);
-  const files: Array<readonly [string, string]> = [];
-  const walk = (relativeDir: string): void => {
-    for (const entry of readdirSync(join(root, relativeDir), { withFileTypes: true })) {
-      const relativePath = relativeDir === '' ? entry.name : `${relativeDir}/${entry.name}`;
-      const path = join(root, relativePath);
-      if (entry.isSymbolicLink()) files.push([relativePath, `link:${readlinkSync(path)}`]);
-      else if (entry.isDirectory()) walk(relativePath);
-      else if (entry.isFile()) files.push([relativePath, sha256Base64Url(readFileSync(path))]);
-    }
-  };
+  const dir = resolve(discovered.pluginDir);
   try {
-    walk('');
+    const snap = computePluginDirectorySnapshot(dir, {
+      main: typeof discovered.manifest.main === 'string' ? discovered.manifest.main : undefined,
+    });
+    return contentDigest({ manifest: discovered.manifest, files: snap.allFiles });
   } catch {
     return null;
   }
-  files.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-  return contentDigest({ manifest: discovered.manifest, files });
 }
 
 /**
@@ -354,15 +344,25 @@ export async function loadPlugin(
   const entryFile = manifest.main ?? 'index.js';
   const entryPath = join(pluginDir, entryFile);
 
-  // Path traversal guard: resolved entry must remain within pluginDir
+  // Path traversal guard: both lexical and realpath-resolved entry must remain within pluginDir
   const resolvedEntry = resolve(entryPath);
   const resolvedPluginDir = resolve(pluginDir);
-  if (!resolvedEntry.startsWith(resolvedPluginDir + '/') && resolvedEntry !== resolvedPluginDir) {
+  const lexicalRel = relative(resolvedPluginDir, resolvedEntry);
+  if (isAbsolute(lexicalRel) || lexicalRel === '..' || lexicalRel.startsWith(`..${sep}`)) {
     return fail(`entry '${entryFile}' resolves outside the plugin directory`, 'error');
   }
 
-  if (!existsSync(entryPath)) {
+  let realPluginDir: string;
+  let realEntry: string;
+  try {
+    realPluginDir = realpathSync(resolvedPluginDir);
+    realEntry = realpathSync(resolvedEntry);
+  } catch {
     return fail(`entry file not found: ${entryPath}`);
+  }
+  const realRel = relative(realPluginDir, realEntry);
+  if (isAbsolute(realRel) || realRel === '..' || realRel.startsWith(`..${sep}`)) {
+    return fail(`entry '${entryFile}' resolves outside the plugin directory`, 'error');
   }
 
   // A plugin installed from a pinned bundle registers only what its recorded grant allows.
@@ -413,13 +413,13 @@ export async function loadPlugin(
   try {
     let entry: PluginEntryPoint;
     if (useIsolatedSandbox) {
-      const sandboxed = await loadLimitedPluginInSandbox(entryPath, pluginDir);
+      const sandboxed = await loadLimitedPluginInSandbox(realEntry, realPluginDir);
       loaded.cleanup.push(sandboxed.dispose);
       entry = sandboxed.entry;
     } else {
       // Trusted plugins run in-process; Bun supports TS imports directly.
       // Append cache-bust query param on reload so Bun re-executes the module.
-      const importPath = cacheBust !== undefined ? `${entryPath}?t=${cacheBust}` : entryPath;
+      const importPath = cacheBust !== undefined ? `${realEntry}?t=${cacheBust}` : realEntry;
       const mod = await import(importPath) as unknown;
 
       // Validate module shape before casting

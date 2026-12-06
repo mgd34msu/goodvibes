@@ -16,8 +16,9 @@
  * holding `SKILL.md` (the folder may carry the skill's supporting files).
  */
 
-import { existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { projectFilesHeld } from '../utils/prompt-loader.js';
 
 /** Where a skill was found: the project, the user's home, or a caller-supplied directory. */
@@ -39,16 +40,67 @@ export interface SkillRootPaths {
  * The skill directories for one product surface, in search order. When the working
  * directory is the home directory, each directory is listed once, as the project's.
  */
-/** Walk ancestors from `startDir` up to the git root (or home) looking for `.agents/skills` folders. */
+function isWithinDir(child: string, parent: string): boolean {
+  const rel = relative(parent, child);
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+}
+
+function resolveTempRoots(): ReadonlySet<string> {
+  const roots = new Set<string>([resolve('/tmp'), resolve(tmpdir())]);
+  for (const candidate of ['/tmp', tmpdir()]) {
+    try {
+      roots.add(realpathSync(candidate));
+    } catch {
+      // Ignore unresolvable temp alias.
+    }
+  }
+  return roots;
+}
+
+/**
+ * Walk ancestors from `startDir` up to the git root (or stopping before `homeDir` / temp roots)
+ * looking for `.agents/skills` folders.
+ *
+ * - Stops BEFORE probing `homeDir` so `$HOME/.agents/skills` stays `'global'`.
+ * - Never walks into temp roots (`/tmp`, `os.tmpdir()`).
+ * - If `startDir` is outside `homeDir` and has no `.git` ancestor, does not walk arbitrary parent directories.
+ */
 function ancestorAgentSkillDirs(startDir: string, homeDir?: string): string[] {
   const found: string[] = [];
   const stopAt = homeDir ? resolve(homeDir) : undefined;
-  let current = resolve(startDir);
+  const tempRoots = resolveTempRoots();
+  const start = resolve(startDir);
+
+  if (stopAt && start === stopAt) return found;
+  if (tempRoots.has(start)) return found;
+
+  // Check whether `start` lies inside a git repo before walking ancestors outside `$HOME`.
+  let hasGitAncestor = false;
+  {
+    let probe = start;
+    for (let depth = 0; depth < 12; depth++) {
+      if (stopAt && probe === stopAt) break;
+      if (tempRoots.has(probe)) break;
+      if (existsSync(join(probe, '.git'))) {
+        hasGitAncestor = true;
+        break;
+      }
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+  }
+  if ((!stopAt || !isWithinDir(start, stopAt)) && !hasGitAncestor) {
+    return found;
+  }
+
+  let current = start;
   for (let depth = 0; depth < 12; depth++) {
+    if (stopAt && current === stopAt) break;
+    if (tempRoots.has(current)) break;
     const candidate = join(current, '.agents', 'skills');
     if (existsSync(candidate)) found.push(candidate);
     if (existsSync(join(current, '.git'))) break;
-    if (stopAt && current === stopAt) break;
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;

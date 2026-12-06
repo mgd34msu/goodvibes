@@ -28,8 +28,8 @@
  * Output (committed, package-exported): contracts/src/generated/webui-facade.ts
  *
  * Usage:
- *   bun scripts/generate-webui-facade.ts          # regenerate
- *   bun scripts/generate-webui-facade.ts --check  # exit 1 on drift
+ *   bun packages/engine/scripts/generate-webui-facade.ts          # regenerate
+ *   bun packages/engine/scripts/generate-webui-facade.ts --check  # exit 1 on drift
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -137,8 +137,8 @@ export function render(contract: OperatorContractManifest): string {
     `/**`,
     ` * GENERATED. Do not edit. Regenerate with \`bun run refresh:contracts\`.`,
     ` *`,
-    ` * The mechanical transport layer for the webui facade (src/lib/goodvibes.ts),`,
-    ` * emitted from the operator contract by scripts/generate-webui-facade.ts. The`,
+    ` * The mechanical transport layer for the webui facade (products/webui/src/lib/goodvibes.ts),`,
+    ` * emitted from the operator contract by packages/engine/scripts/generate-webui-facade.ts. The`,
     ` * webui keeps its ergonomic wrappers (route interpolation, per-family typed`,
     ` * call sites) hand-written on top of these generated primitives.`,
     ` *`,

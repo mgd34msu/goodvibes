@@ -837,13 +837,14 @@ export class SQLiteStore {
     const target = options.schemaVersion ?? 1;
     const storeName = options.storeName ?? 'sqlite store';
     assertSynchronous(() => this.beforeInitialRead?.(), 'SQLiteStore: initial read owner must complete synchronously');
-    if (persistent) mkdirSync(dirname(path!), { recursive: true });
+    if (persistent) mkdirSync(dirname(path!), { recursive: true, mode: 0o700 });
     const existed = persistent && existsSync(path!);
     // The store holds user content: a new file is private to its owner, and
     // SQLite gives its WAL and shared-memory files the same mode.
     if (persistent && !existed) closeSync(openSync(path!, 'a', 0o600));
     const db = new (bunDatabase())(persistent ? path! : ':memory:', { create: true });
     try {
+      db.run('PRAGMA busy_timeout = 5000');
       const plain = statementDatabase(db);
       const scalar = (sql: string) => Number(plain.exec(sql)[0]?.values[0]?.[0] ?? 0);
       let tables: number;

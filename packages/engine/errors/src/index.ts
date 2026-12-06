@@ -34,7 +34,7 @@ export {
   absent, assertNeverObserved, failedRead, present, presentOr,
   type Observed, type Page, type Selection,
 } from './observed.js';
-export { installJudgmentPort, installJudgmentRuntimeScope, judgmentPort, restoreJudgmentPort, JudgmentPortMissingError, JudgmentRuntimeRetiredError } from './judgment-port.js';
+export { installJudgmentPort, installJudgmentRuntimeScope, judgmentPort, restoreJudgmentPort, retireJudgmentPort, JudgmentPortMissingError, JudgmentRuntimeRetiredError } from './judgment-port.js';
 export { assertDecisionModelsEnabled, decisionModelPolicyState, installDecisionModelPolicyObserver, DecisionModelsDisabledError,
   tryClassicDecisionFallback, runDecisionOrClassic, DECISION_MODEL_POLICIES, DECISION_MODEL_POLICY_LABELS, DEFAULT_DECISION_MODEL_POLICY, decisionModelFailingLine, decisionModelPolicyLabel, decisionModelUse, parseDecisionModelPolicy, DECISION_MODEL_POLICY_HEADER,
   readDecisionModelPolicyHeader, type NoDecisionModelReason, type DecisionModelFailureState, type DecisionModelUse, type DecisionModelPolicy, type DecisionModelPolicyState } from './decision-policy.js';
@@ -77,3 +77,4 @@ export {
 
 export { admitRegex, compileLegacyRegex, createSharedRegexTester, RegexAdmissionError,
   type AdmittedRegex, type SharedRegexTester, type RegexAdmissionOptions, type RegexMatch } from './regex-admission.js';
+export { registry as errorsJudgmentRegistry } from './judgment-registry.js';

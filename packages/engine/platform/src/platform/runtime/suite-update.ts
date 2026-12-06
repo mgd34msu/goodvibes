@@ -4,12 +4,14 @@
  * per-product downloaders.
  */
 import { assertSynchronousJudgmentGuard } from '@goodvibes/judgment/decisions';
+import { isLoopbackHost } from '@goodvibes/engine/transport-http/paths';
 import { lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { homedir } from 'node:os';
-import { resolveGoodVibesDaemonHome } from '../config/goodvibes-home.js';
+import { resolveGoodVibesDaemonHome, resolveGoodVibesHome } from '../config/goodvibes-home.js';
 import { recordInstalledProgramHashes } from '../daemon/program-hashes.js';
+import { cancelResponseBody, readBoundedResponseBytes, readBoundedResponseText } from '../utils/bounded-response.js';
 import { logger } from '../utils/logger.js';
+import { classifyResolvedAddress } from './network/destination.js';
 import { applyVerifiedUpdate, CHECKSUM_MANIFEST_NAME, parseChecksumFile, rollbackKeptPrevious, sha256, UpdateTransactionError,
   verifyChecksum, withUpdateCancellation, type DaemonCurrentReader, type UpdateFetchLike, type UpdateRequestOptions } from './self-update-core.js';
 import { assertStagedClientReaderCompatible } from './client-reader-update.js';
@@ -51,7 +53,7 @@ export interface SuiteUpdateResult {
  * logged: the update stands, and that daemon then records them once at its start.
  */
 function recordProgramsAfterSwap(installFolder: string): void {
-  try { recordInstalledProgramHashes(installFolder, resolveGoodVibesDaemonHome(homedir())); }
+  try { recordInstalledProgramHashes(installFolder, resolveGoodVibesDaemonHome(resolveGoodVibesHome())); }
   catch (error) { logger.warn('The updated programs could not be recorded in the daemon\'s home; the daemon records them at its next start', { error: error instanceof Error ? error.message : String(error) }); }
 }
 
@@ -144,6 +146,69 @@ function nativeDaemon(plan: SuiteUpdatePlan) {
   return plan.programs.find(program => program.readerKind === 'linux-daemon');
 }
 
+const SUITE_UPDATE_MAX_REDIRECTS = 5;
+const SUITE_UPDATE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+async function fetchSuiteAsset(
+  fetchImpl: UpdateFetchLike,
+  initialUrl: string,
+  signal: AbortSignal,
+  selected: () => void,
+): Promise<Awaited<ReturnType<UpdateFetchLike>>> {
+  let current: URL;
+  try {
+    current = new URL(initialUrl);
+  } catch {
+    throw new Error(`Invalid suite update URL: ${initialUrl}`);
+  }
+  if (current.protocol !== 'http:' && current.protocol !== 'https:') {
+    throw new Error(`Suite update URL must use http or https (got ${current.protocol})`);
+  }
+  if (current.username || current.password) {
+    throw new Error('Suite update URL must not include credentials');
+  }
+  for (let hop = 0; ; hop += 1) {
+    signal.throwIfAborted();
+    selected();
+    const response = await fetchImpl(current.toString(), { redirect: 'manual', signal });
+    signal.throwIfAborted();
+    selected();
+    if (!SUITE_UPDATE_REDIRECT_STATUSES.has(response.status)) {
+      return response;
+    }
+    const location = response.headers.get('location');
+    await cancelResponseBody(response);
+    signal.throwIfAborted();
+    selected();
+    if (!location) {
+      throw new Error(`Suite update redirect (HTTP ${response.status}) missing Location header`);
+    }
+    if (hop >= SUITE_UPDATE_MAX_REDIRECTS) {
+      throw new Error(`Suite update exceeded redirect limit (${SUITE_UPDATE_MAX_REDIRECTS})`);
+    }
+    let next: URL;
+    try {
+      next = new URL(location, current);
+    } catch {
+      throw new Error(`Suite update redirect target is invalid: ${location}`);
+    }
+    if (next.protocol !== 'http:' && next.protocol !== 'https:') {
+      throw new Error(`Suite update redirect must use http or https (got ${next.protocol})`);
+    }
+    if (current.protocol === 'https:' && next.protocol !== 'https:') {
+      throw new Error('Suite update refused HTTPS-to-HTTP downgrade redirect');
+    }
+    if (next.username || next.password) {
+      throw new Error('Suite update redirect must not include credentials');
+    }
+    const bare = next.hostname.replace(/^\[|\]$/g, '');
+    if (!bare || isLoopbackHost(bare) || classifyResolvedAddress(bare) !== null) {
+      throw new Error(`Suite update redirect targets a non-public host (${bare || 'empty'})`);
+    }
+    current = next;
+  }
+}
+
 export async function applySuiteUpdate(options: SuiteUpdateOptions): Promise<SuiteUpdateResult> {
   // Capture host methods and effect-bearing choices before any network await.
   options = { ...options, io: captureUpdateFileIo(options.io ?? realUpdateFileIo) };
@@ -163,10 +228,12 @@ export async function applySuiteUpdate(options: SuiteUpdateOptions): Promise<Sui
   try {
     selected();
     const manifest = await withUpdateCancellation({ ...(options.signal ? { signal: options.signal } : {}) }, async signal => {
-      const response = await options.fetchImpl(`${options.downloadBaseUrl}/${CHECKSUM_MANIFEST_NAME}`, { signal });
-      signal.throwIfAborted(); selected();
-      if (!response.ok) throw new Error('Suite release checksum manifest download failed');
-      const text = await response.text(); signal.throwIfAborted(); selected();
+      const response = await fetchSuiteAsset(options.fetchImpl, `${options.downloadBaseUrl}/${CHECKSUM_MANIFEST_NAME}`, signal, selected);
+      if (!response.ok) {
+        await cancelResponseBody(response);
+        throw new Error('Suite release checksum manifest download failed');
+      }
+      const text = await readBoundedResponseText(response, 2 * 1024 * 1024, 'suite checksum manifest'); signal.throwIfAborted(); selected();
       const checksums = parseChecksumFile(text);
       // A current suite release is complete. Missing members never downgrade
       // to a binary-only update or a source build on the user's machine.
@@ -175,10 +242,12 @@ export async function applySuiteUpdate(options: SuiteUpdateOptions): Promise<Sui
       for (const { selection } of directories) {
         const expected = checksums.get(selection.assetName);
         if (!expected) throw new Error(`Suite release is missing ${selection.assetName}`);
-        const response = await options.fetchImpl(`${options.downloadBaseUrl}/${selection.assetName}`, { signal });
-        signal.throwIfAborted(); selected();
-        if (!response.ok) throw new Error(`Suite directory asset download failed: ${selection.assetName}`);
-        const bytes = Buffer.from(await response.arrayBuffer()); signal.throwIfAborted(); selected();
+        const response = await fetchSuiteAsset(options.fetchImpl, `${options.downloadBaseUrl}/${selection.assetName}`, signal, selected);
+        if (!response.ok) {
+          await cancelResponseBody(response);
+          throw new Error(`Suite directory asset download failed: ${selection.assetName}`);
+        }
+        const bytes = Buffer.from(await readBoundedResponseBytes(response, 256 * 1024 * 1024, selection.assetName)); signal.throwIfAborted(); selected();
         options.onReceived?.(selection.assetName, bytes.byteLength, bytes.byteLength);
         // One published archive integrity check at download, never a runtime
         // directory identity or a repeated per-file checksum scan.
@@ -197,7 +266,10 @@ export async function applySuiteUpdate(options: SuiteUpdateOptions): Promise<Sui
     }
     selected();
     const fetchImpl: UpdateFetchLike = (url, init) => url === `${options.downloadBaseUrl}/${CHECKSUM_MANIFEST_NAME}`
-      ? Promise.resolve(new Response(manifest.text)) : options.fetchImpl(url, init);
+      ? Promise.resolve(new Response(manifest.text))
+      : init?.redirect !== undefined
+        ? options.fetchImpl(url, init)
+        : fetchSuiteAsset(options.fetchImpl, url, init?.signal ?? new AbortController().signal, selected);
     const daemonTargets = daemon ? resolveDaemonNativeTargets(daemon.path, options.platform, options.arch) ?? [] : [];
     const daemonPaths = new Set(daemonTargets.map(file => file.path));
     let publishedFiles: (() => void) | undefined;

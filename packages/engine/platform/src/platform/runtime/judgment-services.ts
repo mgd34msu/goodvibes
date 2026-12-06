@@ -1,8 +1,8 @@
 import { revealOrNull, type Secret } from '../security/secret.js';
 import { composeJudgmentVolumeMonitor, type JudgmentVolumeMonitorHandle } from './judgment-volume-monitor.js';
 import { activateClassicFallback, configureDecisionModelPolicy, noteDecisionModelAnswered, noteDecisionModelFailure, resetDecisionModelEpisode } from './decision-policy.js';
-import { assertDecisionModelsEnabled } from '@goodvibes/engine/errors';
-import { bindJudgmentPortAuthority, installJudgmentPort, restoreJudgmentPort } from '@goodvibes/engine/errors';
+import { assertDecisionModelsEnabled, errorsJudgmentRegistry } from '@goodvibes/engine/errors';
+import { bindJudgmentPortAuthority, installJudgmentPort, restoreJudgmentPort, retireJudgmentPort } from '@goodvibes/engine/errors';
 import { createJudgmentSourceLifetime } from './judgment-source-lifetime.js';
 import { claimJudgmentRuntimeScope } from './judgment-runtime-scope.js';
 import {
@@ -88,6 +88,7 @@ const PLATFORM_JUDGMENT_REGISTRIES = [
   contractJudgmentRegistry,
   coreJudgmentRegistry,
   daemonJudgmentRegistry,
+  errorsJudgmentRegistry,
   gateJudgmentRegistry,
   googleJudgmentRegistry,
   hooksJudgmentRegistry,
@@ -393,13 +394,21 @@ export async function decisionModelReadiness(
   const missing = (kind: 'policy' | 'key' | 'store' | 'rejected', sentence: string): DecisionModelReadiness =>
     ({ usable: false, endpoint, model, missing: kind, keySource, keyName, sentence });
   if (source.config.get('judgment.policy') === 'No Decision Model') {
-    return missing('policy', 'No decision model is used: "When the decision model is missing or fails" (judgment.policy) is set to No Decision Model.');
+    return missing('policy', 'No decision model is used: "Jev fallback policy" (judgment.policy) is set to No Decision Model.');
   }
-  const present = async (where: JudgmentKeySource, name: string): Promise<boolean> => {
-    if (where === 'none') return true;
-    if (where === 'env') return text(source.env[name]) !== '';
+  const hasStored = async (name: string): Promise<boolean> => {
     const stored = await source.secrets.get(name);
     return stored !== null && !stored.empty && text(stored.reveal('dispatch')) !== '';
+  };
+  const present = async (where: JudgmentKeySource, name: string): Promise<boolean> => {
+    if (where === 'none') return true;
+    if (where === 'env') {
+      if (text(source.env[name]) !== '') return true;
+      // Match settingsKey(): under systemd/launchd without inherited shell env vars,
+      // allow a key stored in the daemon secret store to satisfy 'env' too.
+      try { return await hasStored(name); } catch { return false; }
+    }
+    return hasStored(name);
   };
   let primary: boolean;
   try { primary = await present(keySource, keyName); }
@@ -758,11 +767,16 @@ export function composeJudgment(input: JudgmentServicesInput): JudgmentServices 
   // A daemon composing this runtime inside its scope: its readings keep this port.
   claimJudgmentRuntimeScope(port);
   input.disposal.add('judgment port and decision log', () => {
+    // Detach and retire the port from global installation synchronously at shutdown start
+    // before any disposal hook or abort listener runs, while letting in-flight calls that
+    // already hold the port reference finish draining their records to SQLite.
     retired.add(port);
-    retention.dispose();
-    sourceLifetime.dispose();
+    retired.add(browserPort);
+    retireJudgmentPort(browserPort);
     restoreJudgmentPort(port, previous !== undefined && !retired.has(previous) ? previous : undefined);
     lifetime.abort(new JudgmentError('aborted', 'the judgment runtime is shutting down'));
+    retention.dispose();
+    sourceLifetime.dispose();
     if (active.size === 0) { decisionLog[Symbol.dispose](); return; }
     // Keep returning the promise even through DisposalRegistry's legacy void
     // shape: AsyncDisposalRegistry observes it and waits before older owners.
@@ -775,7 +789,10 @@ export function composeJudgment(input: JudgmentServicesInput): JudgmentServices 
       limit,
       ...(options?.includeCalibration === true ? {} : { excludeSite: CALIBRATION_SITE }),
     });
-    return computeStatisticalDrift(entries, options);
+    return computeStatisticalDrift(entries, {
+      ...options,
+      accuracyFloors: options?.accuracyFloors ?? collectPlatformBatteryAccuracyFloors(),
+    });
   };
   let driftMonitor: StatisticalDriftMonitorHandle | undefined;
   if (input.startDriftMonitor !== false) {

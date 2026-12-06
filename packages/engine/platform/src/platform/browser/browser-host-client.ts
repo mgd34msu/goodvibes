@@ -6,6 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { BrowserContext, Page } from 'playwright-core';
 import { types as nodeTypes } from 'node:util';
 import { captureOwnedJson } from '../gate/judgment-input.js';
+import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
 import { OwnedScope } from '../utils/owned-work.js';
 
 /**
@@ -71,6 +72,9 @@ export function browserHostScriptPath(): string {
   return candidates.find((path) => existsSync(path)) ?? candidates[0]!;
 }
 
+/** Default upper bound on one stdout JSON-RPC frame from the browser host helper. */
+export const DEFAULT_MAX_HOST_FRAME_CHARS = 32 * 1024 * 1024;
+
 export interface BrowserHostOptions {
   /** An explicit host-script location, for a build that stages it elsewhere. */
   readonly scriptPath?: string | undefined;
@@ -79,6 +83,8 @@ export interface BrowserHostOptions {
    * build was installed. The platform ships no installer, so the product says it.
    */
   readonly missingScriptFix?: string | undefined;
+  /** Upper bound on one stdout frame from the helper process. Defaults to {@link DEFAULT_MAX_HOST_FRAME_CHARS}. */
+  readonly maxFrameChars?: number | undefined;
 }
 
 export class BrowserHostClient {
@@ -92,9 +98,19 @@ export class BrowserHostClient {
   private readonly pending = new Map<number, PendingCall>();
   private nextId = 1;
   private readonly options: BrowserHostOptions;
+  private readonly maxFrameChars: number;
 
   constructor(options: BrowserHostOptions = {}) {
-    this.options = Object.freeze({ scriptPath: options.scriptPath, missingScriptFix: options.missingScriptFix });
+    const maxFrameChars = options.maxFrameChars ?? DEFAULT_MAX_HOST_FRAME_CHARS;
+    if (!Number.isSafeInteger(maxFrameChars) || maxFrameChars <= 0) {
+      throw new RangeError('BrowserHostClient maxFrameChars must be a positive safe integer');
+    }
+    this.maxFrameChars = maxFrameChars;
+    this.options = Object.freeze({
+      scriptPath: options.scriptPath,
+      missingScriptFix: options.missingScriptFix,
+      maxFrameChars,
+    });
   }
 
   start(): Promise<void> {
@@ -178,7 +194,7 @@ export class BrowserHostClient {
       if (this.#closing) throw this.closedError();
       let child: ChildProcessWithoutNullStreams;
       try {
-        child = spawn(runtime, [script], { stdio: ['pipe', 'pipe', 'pipe'] });
+        child = spawn(runtime, [script], { stdio: ['pipe', 'pipe', 'pipe'], env: inheritedEnvWithoutCredentials() });
       } catch (error) {
         lastError = error instanceof Error ? error.message : String(error);
         continue;
@@ -250,16 +266,44 @@ export class BrowserHostClient {
     // for the whole stream: a character split across two pipe chunks is
     // decoded once both halves have arrived.
     let buffer = '';
+    let overflowed = false;
+    const maxFrameChars = this.maxFrameChars;
     const decoder = new StringDecoder('utf8');
+    const failOverflow = (): void => {
+      if (overflowed) return;
+      overflowed = true;
+      buffer = '';
+      child.stdout.removeListener('data', data);
+      host.startupError ??= `browser host output frame exceeded ${maxFrameChars} characters`;
+      host.startup?.finish(false);
+      this.retireHost(child);
+      for (const [id, call] of this.pending) {
+        if (call.child !== child) continue;
+        this.pending.delete(id);
+        call.reject(new BrowserHostError(
+          `The browser host sent an oversized frame (exceeded ${maxFrameChars} characters).`,
+          'Attach again using a new browser connection.',
+        ));
+      }
+      this.terminateHost(child);
+    };
     const data = (chunk: Buffer): void => {
-      if (host.closed) return;
+      if (host.closed || overflowed) return;
       buffer += decoder.write(chunk);
       let index = buffer.indexOf('\n');
       while (index >= 0) {
+        if (index > maxFrameChars) {
+          failOverflow();
+          return;
+        }
         const line = buffer.slice(0, index).trim();
         buffer = buffer.slice(index + 1);
         if (line) this.handleLine(line, child);
+        if (host.closed || overflowed) return;
         index = buffer.indexOf('\n');
+      }
+      if (buffer.length > maxFrameChars) {
+        failOverflow();
       }
     };
     const exit = (): void => {

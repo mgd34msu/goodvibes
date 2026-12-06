@@ -15,6 +15,7 @@ export function renderGoodVibesVersion(binary = 'goodvibes'): string {
 /** Commands served before the shared parser runs, so they are not in its catalog. */
 const PRE_PARSER_COMMANDS: readonly { readonly name: string; readonly aliases: readonly string[]; readonly subcommands: readonly string[] }[] = [
   { name: 'acp', aliases: [], subcommands: [] },
+  { name: 'docs', aliases: [], subcommands: [] },
   { name: 'host', aliases: [], subcommands: ['pair', 'unpair'] },
 ];
 
@@ -72,6 +73,7 @@ export function renderGoodVibesHelp(binary = 'goodvibes'): string {
     '  -C, --cd <dir>                 Set working directory for this launch',
     '      --working-dir <dir>        Alias for --cd',
     '      --daemon-home <dir>        Override daemon home for daemon-backed commands',
+    '      --ssh <target>             Run file and exec tools on a remote SSH host ([user@]host[:port][:/dir])',
     '  -c, --config <key=value>       Override a config value for this launch',
     '      --enable <feature>         Enable a platform feature for this launch',
     '      --disable <feature>        Disable a platform feature for this launch',
@@ -85,8 +87,8 @@ export function renderGoodVibesHelp(binary = 'goodvibes'): string {
     '      --no-alt-screen            Keep output in normal terminal scrollback',
     '      --inline                   Render inline on the main screen with native scrollback',
     '      --accessible               Screen-reader-friendly linear inline mode',
-    '      --port <port>              Port for server/web commands',
-    '      --hostname <host>          Hostname for server/web commands (--host is an alias)',
+    '      --port <port>              Port for server/web and ps commands',
+    '      --hostname <host>          Hostname for server/web and ps commands (--host is an alias)',
     '      --open                     Open browser when supported',
     '  -r, --resume [id|latest]       Resume saved session when supported',
     '  -s, --session <id>             run: attach to a specific session',
@@ -235,6 +237,27 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
     line: 'List/show in-process tasks or submit a non-interactive task',
     examples: ['tasks list', 'tasks submit "check provider readiness"'],
   },
+  ps: {
+    usage: [
+      'ps [list] [--all|-a] [--flat] [--wide|-w] [-q|--quiet] [--orphaned] [--hung|--stalled] [--project <dir>] [--kind <kind>] [--machine <host>] [--sort elapsed|cost|state|id] [--watch [seconds]] [--host <host>] [--port <port>] [--json]',
+      'ps inspect <id-or-prefix> [--host <host>] [--port <port>] [--json]',
+      'ps stop <id-or-prefix...> [--no-cascade] [--host <host>] [--port <port>] [--json]',
+      'ps clean [--dry-run] [--orphaned] [--hung|--stalled] [--stalled-for <dur>] [--project <dir>] [--kind <kind>] [--include-detached] [--host <host>] [--port <port>] [--json]',
+      'ps wait <id-or-prefix> [--timeout <dur>] [--host <host>] [--port <port>] [--json]',
+    ],
+    summary:
+      'List, inspect, stop, wait for, or clean jobs running on the GoodVibes daemon (agents, contracts, workflows, schedules, watchers, background processes) with client-origin provenance. Never auto-starts a stopped daemon.',
+    line: 'List, inspect, stop, wait for, or clean daemon jobs',
+    examples: [
+      'ps',
+      'ps --wide --all',
+      'ps --orphaned -q',
+      'ps inspect agent-1234',
+      'ps stop agent-1234',
+      'ps clean --dry-run',
+      'ps wait contract-1234 --timeout 5m',
+    ],
+  },
   surfaces: {
     usage: [
       'surfaces [list]',
@@ -272,6 +295,13 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
       'Run GoodVibes as an Agent Client Protocol agent on stdin/stdout so an ACP editor (Zed and others) can drive it. Stdout carries only protocol frames; messages go to stderr. Ends when the editor closes stdin. Prompt input is text only and session restore (loadSession) is not supported. For an MCP client use `goodvibes-daemon mcp serve`.',
     line: 'Run as an Agent Client Protocol agent over stdio (for editors)',
     examples: ['acp'],
+  },
+  docs: {
+    usage: ['docs [topic] [--tiny] [--list] [--limit-tokens <n>] [--offset <bytes>] [--json]'],
+    summary:
+      'Read a token-bounded slice from GoodVibes generated documentation (`docs/llms-tiny.txt`, `docs/llms-index.json`, `docs/llms-full.txt`). With no topic, prints the compact orientation sheet (`--tiny`); `--list` lists indexed sections; a topic reads the matching section in byte-offset chunks.',
+    line: 'Read token-bounded slices of GoodVibes documentation',
+    examples: ['docs', 'docs --list', 'docs architecture --limit-tokens 2000', 'docs --tiny --json'],
   },
   pair: { ...COMMON_COMMAND_HELP['pair'], line: 'Mint a named device token on the connected host; print its link and QR code' },
   web: {
@@ -322,6 +352,7 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
     usage: [
       'plugin init <name> [directory]',
       'plugin validate <path>',
+      'plugin install git:<url>[@ref] [--yes]',
       'plugin bundles browse <index-url-or-file>',
       'plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]',
       'plugin bundles uninstall <id>',
@@ -331,11 +362,12 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
       'plugin capabilities <name>',
     ],
     summary:
-      'Scaffold a minimal valid plugin (manifest.json + entry file), validate a plugin directory against the plugin loader checks, browse/install/uninstall/list SHA-256-pinned capability bundles from a governed marketplace index (--ref picks a git ref when the bundle source is a git remote; without --yes, install prints the activation plan and changes nothing), or set and inspect a plugin\'s trust tier (what it may register), which every GoodVibes app on this machine applies the next time it starts the plugin. Bundle installs are never unpinned; a missing or mismatched --sha256 is refused, not overridable. Marking a plugin trusted when its signature does not verify needs --yes.',
-    line: 'Scaffold, validate or trust a plugin, or manage SHA-256-pinned capability bundles',
+      'Scaffold a minimal valid plugin (manifest.json + entry file), validate a plugin directory against the plugin loader checks, install a plugin from a git repository (`plugin install git:<url>[@ref] [--yes]`; previews what would be installed without --yes), browse/install/uninstall/list SHA-256-pinned capability bundles from a governed marketplace index (--ref picks a git ref when the bundle source is a git remote; without --yes, install prints the activation plan and changes nothing), or set and inspect a plugin\'s trust tier (what it may register), which every GoodVibes app on this machine applies the next time it starts the plugin. Bundle installs are never unpinned; a missing or mismatched --sha256 is refused, not overridable. Marking a plugin trusted when its signature does not verify needs --yes.',
+    line: 'Scaffold, validate, install or trust a plugin, or manage SHA-256-pinned capability bundles',
     examples: [
       'plugin init my-plugin',
       'plugin validate .goodvibes/plugins/my-plugin',
+      'plugin install git:https://github.com/org/my-plugin@v1.0.0 --yes',
       'plugin bundles browse ./marketplace-index.json',
       'plugin bundles install ./bundle.json --sha256 <64-hex> --yes',
       'plugin bundles uninstall my-bundle',

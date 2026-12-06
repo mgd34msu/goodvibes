@@ -10,7 +10,7 @@ extension surface:
 
 - `@goodvibes/engine/platform/browser/knowledge` for the base knowledge/wiki WebUI.
 - `@goodvibes/engine/platform/browser/homeassistant` for Home Assistant panels.
-- `@goodvibes/engine/platform/browser/agent` (`createBrowserAgentPlatform`) for the GoodVibes Agent surface: the agent's own knowledge/wiki space under `/api/goodvibes-agent/knowledge`, plus work-plan, artifact, and companion-chat routes.
+- `@goodvibes/engine/platform/browser/agent` (`createBrowserAgentPlatform`) for the GoodVibes Agent surface: the Agent knowledge routes under `/api/goodvibes-agent/knowledge` (backed by the daemon's single shared `knowledge-wiki.sqlite` store, with any legacy `knowledge-agent.sqlite` carried over once), plus work-plan, artifact, and companion-chat routes.
 
 ```ts
 import { createBrowserGoodVibesPlatform } from '@goodvibes/engine/platform/browser';

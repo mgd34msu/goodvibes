@@ -15,6 +15,7 @@
  */
 import { DiscordIntegration, SlackIntegration, ntfyBaseUrl } from '../../integrations/index.js';
 import { fetchWithTimeout } from '../../utils/fetch-with-timeout.js';
+import { encodeSafePathSegment } from '../../utils/path-segment.js';
 import { TelegramApiError, TelegramBotApi } from '../telegram/api.js';
 import { resolveMSTeamsAccessToken } from '../delivery/shared.js';
 import type { ChannelSurface } from '../types.js';
@@ -36,6 +37,7 @@ export interface CredentialProbeResult {
 }
 
 const PROBE_TIMEOUT_MS = 10_000;
+const PROBE_MAX_BODY_BYTES = 64 * 1024;
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
@@ -46,7 +48,50 @@ function errorText(error: unknown): string {
 }
 
 function trimBase(url: string): string {
-  return url.replace(/\/+$/, '');
+  let end = url.length;
+  while (end > 0 && url.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  return end === url.length ? url : url.slice(0, end);
+}
+
+async function readBoundedProbeText(response: Response, maxBytes = PROBE_MAX_BODY_BYTES): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return new TextDecoder().decode(bytes.byteLength > maxBytes ? bytes.subarray(0, maxBytes) : bytes);
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let result = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - totalBytes;
+      if (value.byteLength >= remaining) {
+        if (remaining > 0) {
+          result += decoder.decode(value.subarray(0, remaining), { stream: true });
+        }
+        cancelled = true;
+        await reader.cancel('Credential probe response body exceeded limit').catch(() => undefined);
+        break;
+      }
+      totalBytes += value.byteLength;
+      result += decoder.decode(value, { stream: true });
+    }
+    result += decoder.decode();
+    return result;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
 }
 
 /** GET `url` and read the answer; the reason quotes the provider's status and a short body. */
@@ -58,11 +103,19 @@ async function probeHttp(
 ): Promise<CredentialProbeResult> {
   let response: Response;
   try {
-    response = await fetchWithTimeout(url, { method: 'GET', headers }, PROBE_TIMEOUT_MS);
+    response = await fetchWithTimeout(url, { method: 'GET', headers, redirect: 'manual' }, PROBE_TIMEOUT_MS);
   } catch (error) {
     return { ok: false, probed: true, reason: `${label} could not be reached: ${errorText(error)}` };
   }
-  const raw = await response.text().catch(() => '');
+  if (response.status >= 300 && response.status < 400) {
+    await response.body?.cancel().catch(() => undefined);
+    return {
+      ok: false,
+      probed: true,
+      reason: `${label} answered with a redirect (HTTP ${response.status}), which is not followed so credentials are not sent to another host.`,
+    };
+  }
+  const raw = await readBoundedProbeText(response, PROBE_MAX_BODY_BYTES).catch(() => '');
   let body: Record<string, unknown> = {};
   try {
     const parsed: unknown = raw ? JSON.parse(raw) : {};
@@ -194,7 +247,15 @@ async function probeOnce(
       const token = await resolveSurfaceSecret(deps, 'whatsapp', 'primary');
       if (!token) return missing('WhatsApp', 'access token');
       const phoneNumberId = text(config.get('surfaces.whatsapp.phoneNumberId'));
-      return probeHttp('Meta Cloud API', `https://graph.facebook.com/v20.0/${phoneNumberId ? encodeURIComponent(phoneNumberId) : 'me'}`,
+      let pathSegment = 'me';
+      if (phoneNumberId) {
+        try {
+          pathSegment = encodeSafePathSegment(phoneNumberId, 'WhatsApp phone number id');
+        } catch (error) {
+          return notProbed(false, errorText(error));
+        }
+      }
+      return probeHttp('Meta Cloud API', `https://graph.facebook.com/v20.0/${pathSegment}`,
         { Authorization: `Bearer ${token}` }, (body) => text(body['display_phone_number']) || text(body['name']));
     }
     case 'telephony': {
@@ -209,7 +270,13 @@ async function probeOnce(
       const authToken = await resolveSurfaceSecret(deps, 'telephony', 'authToken');
       if (!accountSid) return notProbed(false, 'Twilio has no account SID. Set surfaces.telephony.accountSid.');
       if (!authToken) return missing('Twilio', 'auth token');
-      return probeHttp('Twilio', `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}.json`,
+      let encodedAccountSid: string;
+      try {
+        encodedAccountSid = encodeSafePathSegment(accountSid, 'Twilio account SID');
+      } catch (error) {
+        return notProbed(false, errorText(error));
+      }
+      return probeHttp('Twilio', `https://api.twilio.com/2010-04-01/Accounts/${encodedAccountSid}.json`,
         { Authorization: `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString('base64')}` },
         (body) => text(body['friendly_name']));
     }

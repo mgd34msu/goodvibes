@@ -61,14 +61,22 @@ async function rankMatchedFiles(
   matchedFiles: Map<string, { content: string; matches: ContentMatch[] }>,
   pattern: string,
   projectRoot: string,
+  signal?: AbortSignal,
 ): Promise<Map<string, { content: string; matches: ContentMatch[] }>> {
-  return decisionOrClassic(() => rankDecisionMatchedFiles(matchedFiles, pattern, projectRoot), async () => {
+  return decisionOrClassic(() => rankDecisionMatchedFiles(matchedFiles, pattern, projectRoot, signal), async () => {
+    signal?.throwIfAborted();
     await assertCapturedToolAccessCurrent();
     return new Map([...matchedFiles].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
   });
 }
 
-async function rankDecisionMatchedFiles(matchedFiles: Map<string, { content: string; matches: ContentMatch[] }>, pattern: string, projectRoot: string): Promise<Map<string, { content: string; matches: ContentMatch[] }>> {
+async function rankDecisionMatchedFiles(
+  matchedFiles: Map<string, { content: string; matches: ContentMatch[] }>,
+  pattern: string,
+  projectRoot: string,
+  signal?: AbortSignal,
+): Promise<Map<string, { content: string; matches: ContentMatch[] }>> {
+  signal?.throwIfAborted();
   const candidates = Array.from(matchedFiles, ([file, { matches }]) => ({
     id: file,
     content: contentMatchView(relative(projectRoot, file) || file, matches),
@@ -76,6 +84,7 @@ async function rankDecisionMatchedFiles(matchedFiles: Map<string, { content: str
   await assertCapturedToolAccessCurrent();
   const { ranked } = await contentRank.rerank(judgmentPort(CONTENT_RANK_SITE), pattern, candidates, {
     site: CONTENT_RANK_SITE,
+    ...(signal ? { signal } : {}),
   });
   return new Map(ranked.map(({ id }) => [id, matchedFiles.get(id)!] as const));
 }
@@ -352,7 +361,7 @@ async function scanContentQuery(
   noteRestricted();
 
   if (query.ranked && matchedFiles.size > 1) {
-    matchedFiles = await rankMatchedFiles(matchedFiles, searchedPattern, projectRoot);
+    matchedFiles = await rankMatchedFiles(matchedFiles, searchedPattern, projectRoot, options.signal);
   }
 
   const expandTo = output.expand_to;

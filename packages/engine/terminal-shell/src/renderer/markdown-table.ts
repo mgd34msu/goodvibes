@@ -125,7 +125,8 @@ function flattenCellChars(raw: string, isHdr: boolean): StyledChar[] {
     } else {
       style.fg = style.fg || activeTokens().text;
     }
-    for (const ch of token.text) out.push({ char: ch, style });
+    const cleanText = token.text.replace(/[\x00-\x1f\x7f-\x9f]/g, '');
+    for (const ch of cleanText) out.push({ char: ch, style });
   }
   return out;
 }
@@ -199,6 +200,7 @@ function padLineToCells(lineChars: readonly StyledChar[], maxW: number, isHdr: b
   let w = 0;
   for (const sc of lineChars) {
     const cw = charWidth(sc.char);
+    if (cw <= 0) continue;
     if (w + cw > maxW) break; // wrapping already guaranteed the fit; defensive only
     cells.push(createStyledCell(sc.char, sc.style));
     if (cw === 2) cells.push(createStyledCell('', sc.style)); // wide char placeholder
@@ -290,12 +292,12 @@ function emitStyledLines(
     const line = new Array(width).fill(null).map(() => createStyledCell(' ')) as Cell[];
     let x = indent;
     for (const sc of lineChars) {
-      if (x < width) line[x] = createStyledCell(sc.char, sc.style);
-      x++;
-      if (charWidth(sc.char) === 2) {
-        if (x < width) line[x] = createStyledCell('', sc.style);
-        x++;
-      }
+      const cw = charWidth(sc.char);
+      if (cw <= 0) continue;
+      if (x + cw > width) break;
+      line[x] = createStyledCell(sc.char, sc.style);
+      if (cw === 2) line[x + 1] = createStyledCell('', sc.style);
+      x += cw;
     }
     out.push(line);
   }

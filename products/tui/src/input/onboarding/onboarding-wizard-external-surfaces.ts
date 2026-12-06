@@ -47,7 +47,7 @@ function normalizeConfigValue(value: unknown): string {
 
 function readConfigPath(config: unknown, key: ConfigKey): unknown {
   return key.split('.').reduce<unknown>((cursor, part) => (
-    typeof cursor === 'object' && cursor !== null && part in cursor
+    typeof cursor === 'object' && cursor !== null && Object.hasOwn(cursor, part)
       ? (cursor as Record<string, unknown>)[part]
       : undefined
   ), config);

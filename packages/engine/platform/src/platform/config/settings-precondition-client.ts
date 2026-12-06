@@ -13,8 +13,11 @@ import { isSecretBearingConfigKey } from './secret-bearing-config-keys.js';
 import { configKeyScope, describeConfigOwnership } from './config-ownership.js';
 import { deriveControlPlaneBaseUrl } from './control-plane-base-url.js';
 import { daemonRecordBaseUrl, detachedDaemonProcessAlive, detachedDaemonRuntimePath, type DetachedDaemonRuntimeHint } from '../runtime/detached-daemon-runtime.js';
-import type { ConfigWriteRoute, DaemonConfigEndpoint, DaemonConfigRouterDeps } from './daemon-config-route.js';
+import { probeDaemonIdentity, type ConfigWriteRoute, type DaemonConfigEndpoint, type DaemonConfigRouterDeps } from './daemon-config-route.js';
 import { snapshotJudgmentInput } from '../gate/judgment-input.js';
+import { cancelResponseBody, readBoundedResponseJson } from '../utils/bounded-response.js';
+
+const SETTINGS_PRECONDITION_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 import { SettingsRefusalError, refusalText } from './settings-refusal.js';
 import {
   hasFields, isRecord as record, pickFields, settingsApplyFailure, settingsCaptureRefusal, settingsOwnerBase, settingsOwnerHeaders,
@@ -64,6 +67,31 @@ const headers = settingsOwnerHeaders;
 function runtimeRecordUnreadable(path: string): Error {
   return settingsOwnerRefusal({ code: 'DAEMON_RECORD_UNREADABLE', state: 'settings change not sent; nothing was applied',
     reason: `The daemon's runtime record ${path} could not be read`, next: ['Restart the daemon so it writes its runtime record again', 'Check the file\'s permissions'], retryable: true });
+}
+function unprovenDaemon(endpointUrl: string): Error {
+  return settingsOwnerRefusal({
+    code: 'DAEMON_IDENTITY_UNPROVEN',
+    state: 'settings change not sent; nothing was applied',
+    reason: `The listener at ${endpointUrl} did not prove it holds the operator token, so the token was not sent to it`,
+    next: [
+      'If it is the GoodVibes daemon, restart it with this version (an older daemon gives no identity proof)',
+      'Otherwise stop the program holding that port',
+    ],
+    status: 401,
+    retryable: false,
+  });
+}
+function unreachableRuntimeDaemon(endpointUrl: string): Error {
+  return settingsOwnerRefusal({
+    code: 'DAEMON_UNREACHABLE',
+    state: 'settings change not applied; the daemon was not reached',
+    reason: `The daemon recorded at ${endpointUrl} did not answer as the GoodVibes daemon`,
+    next: [
+      'Start the daemon with `goodvibes-daemon start-service` (or `goodvibes-daemon serve` in a terminal), then check it with `goodvibes-daemon status`',
+      'Check controlPlane.host and controlPlane.port in the settings',
+    ],
+    retryable: true,
+  });
 }
 interface RuntimeObservation { readonly value: DetachedDaemonRuntimeHint | null; readonly stamp: string; }
 function readRecord(dir: string): RuntimeObservation {
@@ -142,18 +170,18 @@ export async function resolvePreparedConfigWriteRoute(key: string, deps: DaemonC
   const runtimeEndpoint: DaemonConfigEndpoint | null = runtime && detachedDaemonProcessAlive(runtime, isProcessAlive)
     ? Object.freeze({ baseUrl: baseUrl({ baseUrl: daemonRecordBaseUrl(runtime), source: 'runtime' }), token, source: 'running-daemon record', certain: true }) : null;
   const bindingEndpoint: DaemonConfigEndpoint | null = bindingSnapshot
-    ? Object.freeze({ baseUrl: deriveControlPlaneBaseUrl(bindingSnapshot, 'loopback'), token, source: 'control-plane binding in the daemon config', certain: true }) : null;
-  for (const endpoint of [runtimeEndpoint, bindingEndpoint]) {
-    if (!endpoint) continue;
-    let answered = false;
-    try {
-      const response = await fetchImpl(`${baseUrl(endpoint)}/config`, { method: 'GET', headers: headers(endpoint), redirect: 'error', signal: AbortSignal.timeout(timeoutMs) });
-      answered = response.status < 500 && !response.redirected;
-    } catch { /* Probe is only discovery; no writes or fallback after capture. */ }
-    if (answered) return finish({ mode: 'daemon', scope, reason, endpoint });
+    ? Object.freeze({ baseUrl: baseUrl({ baseUrl: deriveControlPlaneBaseUrl(bindingSnapshot, 'loopback'), source: 'control-plane binding in the daemon config' }), token, source: 'control-plane binding in the daemon config', certain: true }) : null;
+  const candidates: DaemonConfigEndpoint[] = [];
+  if (runtimeEndpoint) candidates.push(runtimeEndpoint);
+  if (bindingEndpoint && bindingEndpoint.baseUrl !== runtimeEndpoint?.baseUrl) candidates.push(bindingEndpoint);
+  for (const endpoint of candidates) {
+    const identity = await probeDaemonIdentity(endpoint, { fetchImpl, probeTimeoutMs: timeoutMs });
+    if (identity === 'proven') return finish({ mode: 'daemon', scope, reason, endpoint });
+    if (identity === 'unproven') throw unprovenDaemon(endpoint.baseUrl);
   }
-  // A live-pid runtime record promised a daemon: retain loud unavailability.
-  if (runtimeEndpoint) return finish({ mode: 'daemon', scope, reason, endpoint: runtimeEndpoint });
+  // A live-pid runtime record promised a daemon: fail loudly here rather than
+  // handing an unproven/absent endpoint to captureRemoteSettingsPrecondition.
+  if (runtimeEndpoint) throw unreachableRuntimeDaemon(runtimeEndpoint.baseUrl);
   return finish({ mode: 'local', scope, reason });
 }
 
@@ -228,7 +256,12 @@ export async function captureRemoteSettingsPrecondition(
   } catch (error) { throw settingsOwnerTransportFailure(SUBJECT, error, { url: endpointUrl, applying: false }).error; }
   if (!response.ok || response.redirected) throw await settingsCaptureRefusal(SUBJECT, response);
   let payload: unknown;
-  try { payload = await response.json(); } catch { throw settingsOwnerVersionMismatch(SUBJECT, 'the capture answer is not JSON', false); }
+  try {
+    payload = await readBoundedResponseJson(response, SETTINGS_PRECONDITION_MAX_RESPONSE_BYTES, 'Settings precondition capture');
+  } catch {
+    await cancelResponseBody(response);
+    throw settingsOwnerVersionMismatch(SUBJECT, 'the capture answer is not JSON', false);
+  }
   const arm = record(payload) && record(payload.settingsPrecondition) ? payload.settingsPrecondition : undefined;
   if (!arm || !hasFields(arm, ['version', 'action', 'facts', 'serving']) || arm.version !== 1 || arm.action !== 'captured'
     || typeof arm.serving !== 'string' || !arm.serving || arm.serving.length > 128) {
@@ -312,7 +345,12 @@ export async function applyRemoteSettingsPrecondition(handle: RemoteSettingsPrec
   const unreadable = (detail: string): RemoteSettingsReceipt => Object.freeze({ status: 'unknown', completedPaths: none, receiptUnreadable: true,
     failure: settingsOwnerVersionMismatch(SUBJECT, detail, true).refusal });
   let payload: unknown;
-  try { payload = await response.json(); } catch { return unreadable('the write answer is not JSON'); }
+  try {
+    payload = await readBoundedResponseJson(response, SETTINGS_PRECONDITION_MAX_RESPONSE_BYTES, 'Settings precondition write');
+  } catch {
+    await cancelResponseBody(response);
+    return unreadable('the write answer is not JSON');
+  }
   const arm = record(payload) && record(payload.settingsPrecondition) ? payload.settingsPrecondition : undefined;
   if (!arm || arm.version !== 1 || arm.action !== 'written' || arm.requestId !== entry.requestId) return unreadable('the write answer lacks the version 1 fields');
   return readReceipt(arm.receipt, entry.facts) ?? unreadable('the receipt does not match the captured destinations');

@@ -317,6 +317,7 @@ export function createAgentDaemonVerbCaller(options: AgentDaemonVerbCallerOption
             // The envelope the route requires: `body` must be PRESENT even when
             // empty, or the route refuses with a 400 naming the shape it wanted.
             body: JSON.stringify({ body: input ?? {} }),
+            redirect: 'error',
             signal,
           },
         );

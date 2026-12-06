@@ -14,9 +14,9 @@ function cleanText(value: string): string {
     .replace(/\u0000/g, ' ')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
     .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]$/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
@@ -82,14 +82,21 @@ function uniqueStrings(values: Iterable<string>, limit: number): string[] {
 
 /** Local work bound on raw-stream strings kept for the one readability reading. */
 const MAX_RAW_PDF_TEXT_CANDIDATES = 2048;
+/** Cumulative decompressed byte budget across FlateDecode streams in raw fallback. */
+const MAX_RAW_PDF_INFLATED_BYTES = 16 * 1024 * 1024;
 /** Headings kept from a PDF outline. */
 const MAX_PDF_OUTLINE_SECTIONS = 64;
+
+const PDF_LINK_TRAILING_PUNCTUATION = new Set(['.', ',', ';', ':', '!', '?', "'", '"']);
 
 /** A link is kept when it parses as an http(s) URL; no reading per link. */
 function pdfLinks(text: string): string[] {
   const links: string[] = [];
   for (const match of text.matchAll(/\bhttps?:\/\/[^\s)>\]]+/g)) {
-    const candidate = match[0].replace(/[.,;:!?'"]+$/, '');
+    const raw = match[0];
+    let end = raw.length;
+    while (end > 0 && PDF_LINK_TRAILING_PUNCTUATION.has(raw[end - 1]!)) end -= 1;
+    const candidate = end === raw.length ? raw : raw.slice(0, end);
     try {
       const url = new URL(candidate);
       if ((url.protocol === 'http:' || url.protocol === 'https:') && url.hostname) links.push(candidate);
@@ -123,6 +130,12 @@ interface PdfJsExtractionAttempt {
 interface RawPdfExtractionDiagnostics {
   failedFlateDecodeStreams: number;
   firstFlateDecodeError?: string | undefined;
+  inflatedBudgetExceeded?: boolean | undefined;
+}
+
+interface RawPdfInflateBudget {
+  remaining: number;
+  exceeded: boolean;
 }
 
 export async function extractPdf(buffer: Buffer, owner: KnowledgeExtractionOwner = createKnowledgeExtractionOwner()): Promise<KnowledgeExtractionResult> {
@@ -224,8 +237,11 @@ async function extractPdfRawStreams(buffer: Buffer, initialWarnings: readonly st
   const texts: string[] = [];
   const seenHex = new Set<string>();
   const diagnostics: RawPdfExtractionDiagnostics = { failedFlateDecodeStreams: 0 };
+  const inflateBudget: RawPdfInflateBudget = { remaining: MAX_RAW_PDF_INFLATED_BYTES, exceeded: false };
   for (const { dictionary, rawChunk } of rawPdfStreams(body)) {
-    const chunk = decodePdfStreamChunk(dictionary, rawChunk, diagnostics);
+    if (inflateBudget.exceeded) break;
+    const chunk = decodePdfStreamChunk(dictionary, rawChunk, diagnostics, inflateBudget);
+    if (inflateBudget.exceeded) break;
     texts.push(...extractLiteralStrings(chunk), ...extractHexStrings(chunk, seenHex));
     if (texts.length >= MAX_RAW_PDF_TEXT_CANDIDATES) break;
   }
@@ -241,6 +257,11 @@ async function extractPdfRawStreams(buffer: Buffer, initialWarnings: readonly st
     warnings.push(
       `Failed to inflate ${diagnostics.failedFlateDecodeStreams} FlateDecode PDF stream(s); extracted readable text from remaining streams.`
       + (diagnostics.firstFlateDecodeError ? ` First error: ${diagnostics.firstFlateDecodeError}` : ''),
+    );
+  }
+  if (diagnostics.inflatedBudgetExceeded) {
+    warnings.push(
+      `Stopped expanding FlateDecode PDF streams after exceeding the ${MAX_RAW_PDF_INFLATED_BYTES}-byte decompression budget.`,
     );
   }
   return {
@@ -324,67 +345,97 @@ function decodePdfStreamChunk(
   dictionary: string,
   rawChunk: string,
   diagnostics: RawPdfExtractionDiagnostics,
+  budget: RawPdfInflateBudget,
 ): string {
   if (!/\/FlateDecode\b/i.test(dictionary)) return rawChunk;
+  if (budget.remaining <= 0) {
+    budget.exceeded = true;
+    diagnostics.inflatedBudgetExceeded = true;
+    return '';
+  }
   try {
-    return inflateSync(Buffer.from(rawChunk, 'latin1')).toString('latin1');
+    const inflated = inflateSync(Buffer.from(rawChunk, 'latin1'), { maxOutputLength: budget.remaining + 1 });
+    if (inflated.byteLength > budget.remaining) {
+      budget.remaining = 0;
+      budget.exceeded = true;
+      diagnostics.inflatedBudgetExceeded = true;
+      return '';
+    }
+    budget.remaining -= inflated.byteLength;
+    return inflated.toString('latin1');
   } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null | undefined)?.code;
+    if (code === 'ERR_BUFFER_TOO_LARGE') {
+      budget.remaining = 0;
+      budget.exceeded = true;
+      diagnostics.inflatedBudgetExceeded = true;
+      return '';
+    }
     diagnostics.failedFlateDecodeStreams += 1;
     diagnostics.firstFlateDecodeError ??= summarizeError(error);
     return '';
   }
 }
 
-function extractLiteralStrings(chunk: string): string[] {
-  const values: string[] = [];
-  let index = 0;
-  while (index < chunk.length) {
-    if (chunk[index] !== '(') {
-      index += 1;
-      continue;
-    }
-    const parsed = readPdfLiteralString(chunk, index + 1);
-    if (parsed) {
-      values.push(parsed.value);
-      index = parsed.nextIndex;
-    } else {
-      index += 1;
-    }
-  }
-  return values;
+interface PdfLiteralSpan {
+  readonly start: number;
+  readonly end: number;
 }
 
-function readPdfLiteralString(chunk: string, start: number): { readonly value: string; readonly nextIndex: number } | undefined {
-  let depth = 1;
+function extractLiteralStrings(chunk: string): string[] {
+  const stack: Array<{ readonly start: number; readonly children: PdfLiteralSpan[] }> = [];
+  const spans: PdfLiteralSpan[] = [];
   let escaped = false;
-  let value = '';
-  for (let index = start; index < chunk.length; index += 1) {
+  for (let index = 0; index < chunk.length; index += 1) {
     const char = chunk[index]!;
-    if (escaped) {
-      const decoded = decodePdfEscape(char, chunk.slice(index + 1, index + 3));
-      value += decoded.value;
-      index += decoded.consumed;
-      escaped = false;
-      continue;
+    if (stack.length > 0) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (char === '\\') {
+        escaped = true;
+        continue;
+      }
+      if (char === '(') {
+        stack.push({ start: index, children: [] });
+        continue;
+      }
+      if (char === ')') {
+        const frame = stack.pop()!;
+        const span: PdfLiteralSpan = { start: frame.start, end: index };
+        if (stack.length === 0) spans.push(span);
+        else stack[stack.length - 1]!.children.push(span);
+      }
+    } else if (char === '(') {
+      stack.push({ start: index, children: [] });
     }
-    if (char === '\\') {
-      escaped = true;
-      continue;
-    }
-    if (char === '(') {
-      depth += 1;
-      value += char;
-      continue;
-    }
-    if (char === ')') {
-      depth -= 1;
-      if (depth === 0) return { value, nextIndex: index + 1 };
-      value += char;
-      continue;
-    }
-    value += char;
   }
-  return undefined;
+  // Unclosed outer `(` frames never closed before EOF; salvage any balanced inner literal spans.
+  for (const frame of stack) {
+    for (const child of frame.children) spans.push(child);
+  }
+  return spans.map((span) => decodePdfLiteralSpan(chunk, span.start + 1, span.end));
+}
+
+function decodePdfLiteralSpan(chunk: string, start: number, end: number): string {
+  const parts: string[] = [];
+  let segmentStart = start;
+  for (let index = start; index < end; index += 1) {
+    if (chunk[index] !== '\\') continue;
+    if (index > segmentStart) parts.push(chunk.slice(segmentStart, index));
+    if (index + 1 >= end) {
+      segmentStart = end;
+      break;
+    }
+    const nextChar = chunk[index + 1]!;
+    const decoded = decodePdfEscape(nextChar, chunk.slice(index + 2, Math.min(index + 4, end)));
+    parts.push(decoded.value);
+    index += 1 + decoded.consumed;
+    segmentStart = index + 1;
+  }
+  if (segmentStart < end) parts.push(chunk.slice(segmentStart, end));
+  return parts.join('');
 }
 
 function decodePdfEscape(char: string, following: string): { readonly value: string; readonly consumed: number } {

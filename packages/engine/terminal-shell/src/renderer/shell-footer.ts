@@ -1,6 +1,7 @@
 import { createEmptyLine, type Line } from '@goodvibes/engine/platform/platform/types';
 import { getDisplayWidth, truncateDisplay } from '@goodvibes/engine/platform/platform/utils';
 import { calcSessionCost, isModelPriced, type SessionPricing } from '@goodvibes/engine/platform/platform/providers';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { voiceCaptureRowVisible, type VoiceCaptureIndicatorState } from '../voice-capture-status.js';
 import type { ShellFooterView } from '../shell-footer-view.js';
 import { formatUsd } from '../format.js';
@@ -11,6 +12,7 @@ import { getSharedModeFlash } from '../session-permission-mode.js';
 import { copyOutcomeWords, lastCopyOutcome } from '../clipboard.js';
 import { renderThrobberLine, type ThrobberState } from './throbber.js';
 import { renderBackToBottomPill, type BackToBottomState } from './back-to-bottom.js';
+import { tagFooterRegion } from './footer-targets.js';
 import { voiceCaptureChip } from './voice-capture-chip.js';
 
 export interface SharedShellFooterOptions {
@@ -195,7 +197,7 @@ export function dismissStaleDaemonOfflineNotices<Entry extends { readonly key: s
 /** Format and draw a single-line queued-prompt pill above the composer when mid-turn input is waiting. */
 export function renderQueuedPromptsLine(width: number, prompts: readonly string[]): Line | null {
   const cleaned = prompts
-    .map((entry) => entry.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim())
+    .map((entry) => stripAllAnsi(entry).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim())
     .filter((entry) => entry.length > 0);
   if (cleaned.length === 0) return null;
   const t = activeTokens();
@@ -274,7 +276,7 @@ export function createShellFooter<Options extends SharedShellFooterOptions>(port
     // The back-to-bottom pill is a fill row: a full empty row keeps it off any text row above it.
     if (options.backToBottom) {
       if (above.length > 0) above.push(blankRow(options.width));
-      above.push(renderBackToBottomPill(options.width, options.backToBottom));
+      above.push(renderBackToBottomPill(options.width, options.backToBottom, tagFooterRegion));
     }
     // A full empty row keeps these rows off the transcript (a view's body ends with one already).
     if (above.length > 0 && !view) lines.push(blankRow(options.width));

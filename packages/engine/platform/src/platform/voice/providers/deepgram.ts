@@ -1,3 +1,4 @@
+import { DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../../utils/bounded-response.js';
 import type { VoiceProvider } from '../types.js';
 import {
   buildStatus,
@@ -63,7 +64,7 @@ export function createDeepgramProvider(): VoiceProvider {
       if (!response.ok) {
         throw await voiceHttpError('Deepgram', 'transcription', response);
       }
-      const payload = await response.json() as DeepgramTranscriptionResponse;
+      const payload = await readBoundedResponseJson<DeepgramTranscriptionResponse>(response, DEFAULT_MAX_RESPONSE_BYTES, 'Deepgram transcription');
       const text = payload.results?.channels?.[0]?.alternatives?.[0]?.transcript?.trim();
       if (!text) throw new Error('Deepgram transcription response missing transcript');
       return {

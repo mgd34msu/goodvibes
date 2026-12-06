@@ -23,13 +23,14 @@
  * memory-session.ts, knowledge.ts, profile.ts, templates.ts), the same the
  * model, an outside agent and a script run.
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { definePlace, type PlaceAction, type PlaceDetailLine, type PlaceFollow, type PlaceItem, type PlaceList, type PlaceRow } from './place-types.js';
 import { MEMORY_STORE_ACTIONS, MEMORY_STORE_LISTS } from './memory-stores-entries.js';
 
 const record = (value: unknown): Readonly<Record<string, unknown>> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const rows = (value: unknown): ReadonlyArray<Readonly<Record<string, unknown>>> => Array.isArray(value) ? value.map(record) : [];
 /** Text from another process, with control characters taken out before it is shown. */
-const plain = (value: unknown): string => typeof value === 'string' ? value.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ') : '';
+const plain = (value: unknown): string => typeof value === 'string' ? stripAllAnsi(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ') : '';
 const time = (value: unknown): string => typeof value === 'number' && Number.isFinite(value) ? `${new Date(value).toISOString().slice(0, 16).replace('T', ' ')} UTC` : 'not said';
 const plural = (count: number, one: string): string => `${count} ${one}${count === 1 ? '' : 's'}`;
 
@@ -292,8 +293,8 @@ export const MEMORY_PLACE = definePlace<Item>({
       detail: (item): readonly PlaceDetailLine[] => {
         const entry = item as RecordItem;
         return [
-          { label: 'What it is', text: CLASS_WORDS[entry.cls] ?? entry.cls },
-          { label: 'Applies to', text: SCOPE_WORDS[entry.scope] ?? entry.scope },
+          { label: 'What it is', text: Object.hasOwn(CLASS_WORDS, entry.cls) ? CLASS_WORDS[entry.cls]! : entry.cls },
+          { label: 'Applies to', text: Object.hasOwn(SCOPE_WORDS, entry.scope) ? SCOPE_WORDS[entry.scope]! : entry.scope },
           { label: 'Review', text: `${REVIEW_WORDS[entry.state]}, ${entry.confidence}% sure`, ...(entry.state === 'stale' || entry.state === 'contradicted' ? { tone: 'warning' as const } : {}) },
           ...(entry.staleReason ? [{ label: 'Why', text: entry.staleReason, tone: 'muted' as const }] : []),
           ...(entry.tags.length > 0 ? [{ label: 'Tags', text: entry.tags.join(', ') }] : []),
@@ -314,12 +315,12 @@ export const MEMORY_PLACE = definePlace<Item>({
       empty: 'Nothing proposed: when memory is tidied while you are away, records that disagree or repeat each other show here.',
       row: (item) => {
         const proposal = item as ProposalItem;
-        return { title: proposal.reason, right: PROPOSAL_WORDS[proposal.state] ?? proposal.state, mark: 'waiting' };
+        return { title: proposal.reason, right: Object.hasOwn(PROPOSAL_WORDS, proposal.state) ? PROPOSAL_WORDS[proposal.state]! : proposal.state, mark: 'waiting' };
       },
       detail: (item) => {
         const proposal = item as ProposalItem;
         return [
-          { label: 'What it is', text: PROPOSAL_WORDS[proposal.state] ?? proposal.state },
+          { label: 'What it is', text: Object.hasOwn(PROPOSAL_WORDS, proposal.state) ? PROPOSAL_WORDS[proposal.state]! : proposal.state },
           { label: 'Records', text: proposal.records.join(', ') },
           { text: '' },
           { text: proposal.reason },
@@ -427,14 +428,14 @@ export const MEMORY_PLACE = definePlace<Item>({
       row: (item) => {
         const job = item as JobItem;
         return {
-          title: job.job, right: JOB_WORDS[job.state] ?? job.state,
+          title: job.job, right: Object.hasOwn(JOB_WORDS, job.state) ? JOB_WORDS[job.state]! : job.state,
           mark: job.state === 'failed' ? 'attention' : job.state === 'running' || job.state === 'queued' ? 'running' : 'ok',
         };
       },
       detail: (item) => {
         const job = item as JobItem;
         return [
-          { label: 'State', text: JOB_WORDS[job.state] ?? job.state },
+          { label: 'State', text: Object.hasOwn(JOB_WORDS, job.state) ? JOB_WORDS[job.state]! : job.state },
           ...(job.requestedAt ? [{ label: 'Asked for', text: time(job.requestedAt) }] : []),
           ...(job.completedAt ? [{ label: 'Ended', text: time(job.completedAt) }] : []),
           ...(job.error ? [{ label: 'What went wrong', text: job.error, tone: 'warning' as const }] : []),

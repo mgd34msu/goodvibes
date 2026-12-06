@@ -161,11 +161,11 @@ export const MODEL_BACKUP: CapabilityDefinition<ModelsCapabilityServices> = {
     const match = (await models.providerApi.listModels({ selectableOnly: true })).find((model) => model.registryKey === wanted || model.modelId === wanted);
     if (!match) throw new CapabilityRefusal(`No model you can use is named ${wanted}; the backups were not changed.`, 'The Models list in Models and providers shows them.', 'NOT_FOUND');
     const order = backupOrder(models);
-    if (order.includes(match.registryKey)) return { text: `${match.registryKey} is already a backup. Backup models, in order: ${order.join(', ')}.`, data: { backups: order } };
+    if (order.includes(match.registryKey)) return { text: `${match.registryKey} is already a fallback model. Fallback models, in order: ${order.join(', ')}.`, data: { backups: order } };
     const next = [...order, match.registryKey];
     models.configManager.set('provider.fallbackModels', next);
     models.announce({ updated: [match.providerId] });
-    return { text: `Backup models, in order: ${next.join(', ')}.`, data: { backups: next } };
+    return { text: `Fallback models, in order: ${next.join(', ')}.`, data: { backups: next } };
   },
 };
 
@@ -182,7 +182,7 @@ export const MODEL_DROP_BACKUP: CapabilityDefinition<ModelsCapabilityServices> =
     const next = order.filter((key) => key !== values.model);
     models.configManager.set('provider.fallbackModels', next);
     models.announce({ updated: [] });
-    return { text: next.length === 0 ? 'No backup model is left: a turn that fails stops and says why.' : `Backup models, in order: ${next.join(', ')}.`, data: { backups: next } };
+    return { text: next.length === 0 ? 'No fallback model is left: a turn that fails stops and says why.' : `Fallback models, in order: ${next.join(', ')}.`, data: { backups: next } };
   },
 };
 
@@ -494,7 +494,7 @@ export const PROVIDER_LIST: CapabilityDefinition<ModelsCapabilityServices> = {
     const pinnedTarget = models.providerOptimizer.pinnedTarget;
     const lines = [
       defaultModel ? `Default model: ${defaultModel} (a conversation that chose its own keeps it).` : 'No default model yet.',
-      backups.length === 0 ? 'No backup model: a turn that fails stops and says why.' : `Backup models, in order: ${backups.join(', ')}.`,
+      backups.length === 0 ? 'No fallback model: a turn that fails stops and says why.' : `Fallback models, in order: ${backups.join(', ')}.`,
       '',
       providerRows.length === 0 ? 'No provider is set up yet: add one of your own or sign in with a subscription.' : 'Providers:',
       ...providerRows.map((row) => `  ${row.inUse ? '▶' : ' '} ${row.id}${row.custom ? '  (your own)' : ''}${row.signIn === 'signed-in' ? `  (signed in with a subscription, ${row.expiresAt ? `until ${iso(row.expiresAt)}` : 'no expiry'})` : row.signIn === 'waiting' ? '  (sign-in waiting for its code)' : row.signIn === 'expired' ? '  (subscription sign-in ended)' : ''}${row.setUp ? '' : row.signIn === 'can-sign-in' ? '  (can sign in with a subscription)' : '  (not set up)'}`),

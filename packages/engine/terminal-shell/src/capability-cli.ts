@@ -28,7 +28,13 @@ import { cliWithFileWorkHere } from './bundle-file-work.js';
 import { configuredDaemonIsThisMachine } from '@goodvibes/engine/platform/platform/runtime/client/daemon-target-resolver';
 import { resolveRemoteDaemonTarget, type DaemonFetch } from './cluster-remote-daemon-target.js';
 import { CAPABILITY_DO_USAGE, CAPABILITY_FIND_USAGE, type CapabilityCliVerb } from './capability-cli-help.js';
-import { CALL_PROGRAM_KEY_HEADER, COMMAND_LINE_CLIENT, markCommandLineCall, programRegistrationFor } from '@goodvibes/engine/platform/platform/runtime/client';
+import {
+  CALL_CLIENT_HOST_HEADER,
+  CALL_CLIENT_PID_HEADER,
+  CALL_CLIENT_PROGRAM_HEADER,
+  CALL_CLIENT_STARTED_AT_HEADER,
+} from '@goodvibes/engine/daemon-api';
+import { CALL_PROGRAM_KEY_HEADER, COMMAND_LINE_CLIENT, markCommandLineCall, programCallHeaders, programRegistrationFor } from '@goodvibes/engine/platform/platform/runtime/client';
 import { WAITING_LINES_HEADER } from '@goodvibes/engine/daemon-api/control-routes';
 
 export { CAPABILITY_CLI_HELP, CAPABILITY_CLI_VERBS, CAPABILITY_DO_USAGE, CAPABILITY_FIND_USAGE, type CapabilityCliVerb } from './capability-cli-help.js';
@@ -72,16 +78,21 @@ function usage(input: CapabilityCliInput, problem: string): number {
 function parseDoArgs(args: readonly string[]): { readonly id: string; readonly inputs: Record<string, string> } | { readonly problem: string } {
   let id: string | undefined;
   const inputs: Record<string, string> = {};
+  let literalsOnly = false;
   for (let index = 0; index < args.length; index += 1) {
     const word = args[index]!;
+    if (!literalsOnly && word === '--') {
+      literalsOnly = true;
+      continue;
+    }
     let pair: string | undefined;
-    if (word === '--input' || word === '-i') {
+    if (!literalsOnly && (word === '--input' || word === '-i')) {
       pair = args[index + 1];
       index += 1;
       if (pair === undefined) return { problem: '--input needs key=value after it' };
-    } else if (word.startsWith('--input=')) {
+    } else if (!literalsOnly && word.startsWith('--input=')) {
       pair = word.slice('--input='.length);
-    } else if (word.startsWith('-')) {
+    } else if (!literalsOnly && word.startsWith('-')) {
       return { problem: `${word} is not an option of do; it takes --input key=value` };
     } else if (id === undefined) {
       id = word;
@@ -92,8 +103,10 @@ function parseDoArgs(args: readonly string[]): { readonly id: string; readonly i
     const eq = pair.indexOf('=');
     if (eq <= 0) return { problem: `--input ${pair} is not key=value` };
     const key = pair.slice(0, eq).trim();
+    if (!key) return { problem: `--input ${pair} is not key=value` };
     const value = pair.slice(eq + 1);
-    inputs[key] = inputs[key] === undefined ? value : `${inputs[key]}\n${value}`;
+    const nextValue = Object.hasOwn(inputs, key) ? `${inputs[key]}\n${value}` : value;
+    Object.defineProperty(inputs, key, { value: nextValue, enumerable: true, writable: true, configurable: true });
   }
   if (!id) return { problem: 'name the capability to run (capability ids come from find)' };
   return { id, inputs };
@@ -118,8 +131,11 @@ export async function runCapabilityCli(input: CapabilityCliInput): Promise<numbe
   // capabilities/command-line-hold.ts, is no longer read).
   markCommandLineCall(input.caller ?? 'daemon');
   if (input.verb === 'find') {
-    if (input.args.some((word) => word.startsWith('--'))) return usage(input, 'find takes only the words of what you need (and --output json)');
-    const need = input.args.join(' ').trim();
+    const ddIndex = input.args.indexOf('--');
+    const optionWords = ddIndex >= 0 ? input.args.slice(0, ddIndex) : input.args;
+    const literalWords = ddIndex >= 0 ? input.args.slice(ddIndex + 1) : [];
+    if (optionWords.some((word) => word.startsWith('--'))) return usage(input, 'find takes only the words of what you need (and --output json)');
+    const need = [...optionWords, ...literalWords].join(' ').trim();
     if (!need) return usage(input, 'say what you need in words');
     const outcome = await input.invoke('capabilities.find', { need }, { explicitUserRequest: false });
     if (!outcome.ok) return failure(input, outcome);
@@ -169,13 +185,16 @@ export async function waitingLinesRead(response: Response): Promise<Response> {
   let last: { readonly status: number; readonly body: unknown } | undefined;
   const take = (text: string): void => {
     if (!text.trim()) return;
-    let value: { readonly waiting?: { readonly question?: unknown; readonly where?: unknown }; readonly status?: unknown; readonly body?: unknown };
-    try { value = JSON.parse(text) as typeof value; } catch { return; }
-    if (value.waiting) {
-      const question = typeof value.waiting.question === 'string' ? value.waiting.question.replace(/\s+/g, ' ').trim() : 'this act';
-      const where = typeof value.waiting.where === 'string' ? value.waiting.where : 'answer it in GoodVibes';
+    let raw: unknown;
+    try { raw = JSON.parse(text) as unknown; } catch { return; }
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return;
+    const value = raw as { readonly waiting?: unknown; readonly status?: unknown; readonly body?: unknown };
+    if (value.waiting !== null && typeof value.waiting === 'object' && !Array.isArray(value.waiting)) {
+      const waiting = value.waiting as { readonly question?: unknown; readonly where?: unknown };
+      const question = typeof waiting.question === 'string' ? waiting.question.replace(/\s+/g, ' ').trim() : 'this act';
+      const where = typeof waiting.where === 'string' ? waiting.where : 'answer it in GoodVibes';
       process.stderr.write(`Waiting for your answer: ${question.replace(/[.?!]?$/, '.')} ${where.charAt(0).toUpperCase()}${where.slice(1).replace(/[.]?$/, '.')}\n`);
-    } else if (typeof value.status === 'number') {
+    } else if (typeof value.status === 'number' && Number.isInteger(value.status) && value.status >= 200 && value.status <= 599) {
       last = { status: value.status, body: value.body };
     }
   };
@@ -216,14 +235,21 @@ export function daemonTargetInvoke(runtime: {
       },
       configManager: runtime.configManager,
       daemonHomeDir: runtime.daemonHomeDirectory ?? resolveGoodVibesDaemonHome(runtime.homeDirectory),
+      homeDirectory: runtime.homeDirectory,
       ...(target.readToken ? { readToken: target.readToken } : {}),
     });
     if (!resolved.ok) return resolved;
     const base = fetchImpl ?? createNetworkFetch(globalThis.fetch, runtime.configManager);
     // This program's registration with the daemon of this machine (none for another machine's, or one that issues none).
     const registration = await programRegistrationFor(resolved.target.baseUrl, resolved.target.token);
-    // Named as the command line it is (`x-goodvibes-client: cli`), with the person's claim only where `do` gives it.
-    const claimed: DaemonFetch = (url, init) => base(url, { ...init, headers: { ...(init?.headers as Record<string, string> | undefined),
+    const callOrigin = programCallHeaders();
+    const originHeaders: Record<string, string> = {};
+    for (const name of [CALL_CLIENT_PROGRAM_HEADER, CALL_CLIENT_PID_HEADER, CALL_CLIENT_HOST_HEADER, CALL_CLIENT_STARTED_AT_HEADER] as const) {
+      const value = callOrigin[name];
+      if (value !== undefined) originHeaders[name] = value;
+    }
+    // Named as the command line it is (`x-goodvibes-client: cli`), with client-origin provenance and the person's claim only where `do` gives it.
+    const claimed: DaemonFetch = (url, init) => base(url, { ...init, headers: { ...originHeaders, ...(init?.headers as Record<string, string> | undefined),
       'x-goodvibes-client': COMMAND_LINE_CLIENT, ...(registration ? { [CALL_PROGRAM_KEY_HEADER]: registration } : {}),
       ...(options.explicitUserRequest ? { 'x-goodvibes-explicit-user-request': 'true' } : {}),
       // A `do` is told, in the same answer, when its act starts waiting on a card (one line on standard error).

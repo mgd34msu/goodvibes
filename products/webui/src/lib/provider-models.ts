@@ -67,8 +67,12 @@ export function reasoningOptionsForModel(
         ? options.levels.filter((level): level is string => typeof level === 'string' && level.length > 0)
         : [];
       if (levels.length === 0) return null;
-      const effectiveByRequested = Object.fromEntries(Object.entries(asRecord(options.effectiveByRequested))
-        .filter((entry): entry is [string, string | null] => entry[1] === null || typeof entry[1] === 'string' && levels.includes(entry[1])));
+      const effectiveByRequested: Record<string, string | null> = Object.create(null);
+      for (const [requested, effective] of Object.entries(asRecord(options.effectiveByRequested))) {
+        if (effective === null || (typeof effective === 'string' && levels.includes(effective))) {
+          effectiveByRequested[requested] = effective;
+        }
+      }
       return { levels, source: firstString(options, ['source']) || 'unknown',
         ...(Object.hasOwn(options, 'effectiveByRequested') ? { effectiveByRequested } : {}) };
     }

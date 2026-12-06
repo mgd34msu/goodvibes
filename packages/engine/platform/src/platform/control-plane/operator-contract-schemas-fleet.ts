@@ -132,6 +132,27 @@ const PROCESS_SCHEDULE_FACTS_SCHEMA = objectSchema({
   since: NUMBER_SCHEMA,
 }, []);
 
+export const PROCESS_ORIGIN_SCHEMA = objectSchema({
+  host: STRING_SCHEMA,
+  program: STRING_SCHEMA,
+  pid: NUMBER_SCHEMA,
+  startedAt: NUMBER_SCHEMA,
+  processIdentity: STRING_SCHEMA,
+  device: STRING_SCHEMA,
+  principal: STRING_SCHEMA,
+  sessionId: STRING_SCHEMA,
+  projectRoot: STRING_SCHEMA,
+  detached: BOOLEAN_SCHEMA,
+  alive: BOOLEAN_SCHEMA,
+}, []);
+
+export const FLEET_DAEMON_INFO_SCHEMA = objectSchema({
+  host: STRING_SCHEMA,
+  pid: NUMBER_SCHEMA,
+  version: STRING_SCHEMA,
+  startedAt: NUMBER_SCHEMA,
+}, ['host', 'pid', 'version', 'startedAt']);
+
 export const PROCESS_NODE_SCHEMA = objectSchema({
   id: STRING_SCHEMA,
   kind: PROCESS_KIND_SCHEMA,
@@ -160,6 +181,8 @@ export const PROCESS_NODE_SCHEMA = objectSchema({
   sessionRef: PROCESS_SESSION_REF_SCHEMA,
   check: PROCESS_CHECK_SUMMARY_SCHEMA,
   observed: PROCESS_OBSERVED_SCHEMA,
+  origin: PROCESS_ORIGIN_SCHEMA,
+  projectRoot: STRING_SCHEMA,
 }, ['id', 'kind', 'serves', 'label', 'state', 'elapsedMs', 'costState', 'capabilities'], { additionalProperties: true });
 
 export const FLEET_SNAPSHOT_OUTPUT_SCHEMA = objectSchema({
@@ -167,6 +190,7 @@ export const FLEET_SNAPSHOT_OUTPUT_SCHEMA = objectSchema({
   nodes: arraySchema(PROCESS_NODE_SCHEMA),
   truncated: BOOLEAN_SCHEMA,
   totalCount: NUMBER_SCHEMA,
+  daemon: FLEET_DAEMON_INFO_SCHEMA,
 }, ['capturedAt', 'nodes', 'truncated', 'totalCount']);
 
 export const FLEET_LIST_INPUT_SCHEMA = objectSchema({
@@ -181,7 +205,41 @@ export const FLEET_LIST_OUTPUT_SCHEMA = objectSchema({
   nextCursor: STRING_SCHEMA,
   hasMore: BOOLEAN_SCHEMA,
   capturedAt: NUMBER_SCHEMA,
+  daemon: FLEET_DAEMON_INFO_SCHEMA,
 }, ['items', 'hasMore', 'capturedAt']);
+
+export const FLEET_CLEAN_INPUT_SCHEMA = objectSchema({
+  dryRun: BOOLEAN_SCHEMA,
+  orphaned: BOOLEAN_SCHEMA,
+  hung: BOOLEAN_SCHEMA,
+  stalledForMs: NUMBER_SCHEMA,
+  projectRoot: STRING_SCHEMA,
+  includeDetached: BOOLEAN_SCHEMA,
+  kinds: arraySchema(PROCESS_KIND_SCHEMA),
+}, []);
+
+const FLEET_CLEAN_MATCH_SCHEMA = objectSchema({
+  id: STRING_SCHEMA,
+  kind: PROCESS_KIND_SCHEMA,
+  label: STRING_SCHEMA,
+  state: PROCESS_STATE_SCHEMA,
+  reason: enumSchema(['orphaned', 'hung']),
+  detail: STRING_SCHEMA,
+  projectRoot: STRING_SCHEMA,
+  origin: PROCESS_ORIGIN_SCHEMA,
+  stopped: BOOLEAN_SCHEMA,
+}, ['id', 'kind', 'label', 'state', 'reason', 'detail', 'stopped']);
+
+export const FLEET_CLEAN_OUTPUT_SCHEMA = objectSchema({
+  dryRun: BOOLEAN_SCHEMA,
+  daemonHost: STRING_SCHEMA,
+  daemon: FLEET_DAEMON_INFO_SCHEMA,
+  inspected: NUMBER_SCHEMA,
+  matched: arraySchema(FLEET_CLEAN_MATCH_SCHEMA),
+  stopped: NUMBER_SCHEMA,
+  affected: STRING_LIST_SCHEMA,
+  skipped: NUMBER_SCHEMA,
+}, ['dryRun', 'daemonHost', 'inspected', 'matched', 'stopped', 'affected', 'skipped']);
 
 export const FLEET_ARCHIVE_INPUT_SCHEMA = objectSchema({
   id: STRING_SCHEMA,

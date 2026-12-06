@@ -6,8 +6,13 @@ import type { ShellPathService } from '@goodvibes/engine/platform/platform/runti
 import { redactSensitiveDataAsync } from '@goodvibes/engine/platform/platform/utils';
 import { createTasksClient, type DaemonVerbCaller } from '@goodvibes/engine/platform/platform/runtime/client';
 import { cliCommandDone, cliCommandRefusal, formatJsonOrText, type CliCommandOutput } from './cli-output.js';
+import { optionArgsOf } from './cli-parser-engine.js';
 interface WorkspaceCommandRuntime {
-  readonly cli: { readonly commandArgs: readonly string[]; readonly flags: { readonly outputFormat?: string | undefined } };
+  readonly cli: {
+    readonly commandArgs: readonly string[];
+    readonly literalArgs?: readonly string[] | undefined;
+    readonly flags: { readonly outputFormat?: string | undefined };
+  };
 }
 interface WorkspaceCommandServices {
   readonly sessionManager: SessionManager;
@@ -33,8 +38,29 @@ export function createCliWorkspaceCommands<Runtime extends WorkspaceCommandRunti
       cliCommandRefusal(runtime.cli, 'session_ambiguous', `Ambiguous session: ${target}. Use an exact ID: ${matches.map((session) => session.name).join(', ')}`);
     const notFound = (target: string): CliCommandOutput =>
       cliCommandRefusal(runtime.cli, 'session_not_found', `Session not found${policy.inline ? ': ' : ' '}${target}`, [`${policy.binary(runtime)} sessions list`]);
+    const optionArgs = optionArgsOf(runtime.cli);
+    const literalArgs = runtime.cli.literalArgs ?? [];
+    const sessionsUsage = `Usage: ${policy.binary(runtime)} sessions list|show <id>|export <id> [path]|resume <id>`;
+    if (optionArgs.length === 0 && literalArgs.length > 0) {
+      return usage(sessionsUsage);
+    }
+    if (optionArgs.some((arg) => arg.startsWith('--'))) {
+      return usage(sessionsUsage);
+    }
+    const [sub = 'list', ...optionRest] = optionArgs;
+    const rest = [...optionRest, ...literalArgs];
+    if (sub === 'list') {
+      if (rest.length > 0) return usage(`Usage: ${policy.binary(runtime)} sessions list`);
+    } else if (sub === 'show' || sub === 'info') {
+      if (rest.length !== 1 || !rest[0]!.trim()) return usage(`Usage: ${policy.binary(runtime)} sessions show <id|name>`);
+    } else if (sub === 'export') {
+      if (rest.length < 1 || rest.length > 2 || !rest[0]!.trim()) return usage(`Usage: ${policy.binary(runtime)} sessions export <id|name> [path]`);
+    } else if (sub === 'resume') {
+      if (rest.length !== 1 || !rest[0]!.trim()) return usage(`Usage: ${policy.binary(runtime)} sessions resume <id|name>`);
+    } else {
+      return usage(sessionsUsage);
+    }
     return await withRuntimeServices(runtime, async (services) => {
-      const [sub = 'list', ...rest] = runtime.cli.commandArgs;
       const sessions = services.sessionManager.list();
       if (sub === 'list') {
         const value = sessions;
@@ -52,8 +78,7 @@ export function createCliWorkspaceCommands<Runtime extends WorkspaceCommandRunti
         ));
       }
       if (sub === 'show' || sub === 'info') {
-        const target = rest.join(' ').trim();
-        if (!target) return usage(`Usage: ${policy.binary(runtime)} sessions show <id|name>`);
+        const target = rest[0]!.trim();
         const candidates = findSessionCandidates(sessions, target);
         if (candidates.length > 1) return ambiguous(target, candidates);
         const found = candidates[0];
@@ -71,9 +96,8 @@ export function createCliWorkspaceCommands<Runtime extends WorkspaceCommandRunti
         ));
       }
       if (sub === 'export') {
-        const target = rest[0];
+        const target = rest[0]!.trim();
         const outputPath = rest[1];
-        if (!target) return usage(`Usage: ${policy.binary(runtime)} sessions export <id|name> [path]`);
         const candidates = findSessionCandidates(sessions, target);
         if (candidates.length > 1) return ambiguous(target, candidates);
         const found = candidates[0];
@@ -87,23 +111,31 @@ export function createCliWorkspaceCommands<Runtime extends WorkspaceCommandRunti
           writeFileSync(targetPath, text, { encoding: 'utf-8', mode: 0o600 });
           // The mode above applies only when the file is created; an export over an older, wider file must still end owner-only.
           chmodSync(targetPath, 0o600);
-          return cliCommandDone(policy.inline ? `Session exported: ${targetPath}` : 'Session exported\n  path ' + targetPath);
+          return cliCommandDone(formatJsonOrText(runtime.cli)(
+            { ok: true, action: 'export', session: found.name, path: targetPath },
+            policy.inline ? `Session exported: ${targetPath}` : 'Session exported\n  path ' + targetPath,
+          ));
         }
         return cliCommandDone(text.trimEnd());
       }
-      if (sub === 'resume') {
-        const target = rest.join(' ').trim();
-        return target ? null : usage(`Usage: ${policy.binary(runtime)} sessions resume <id|name>`);
-      }
-      return usage(`Usage: ${policy.binary(runtime)} sessions list|show <id>|export <id> [path]|resume <id>`);
+      return null;
     });
   }
   async function handleTasks(runtime: Runtime): Promise<CliCommandOutput> {
-    const [sub = 'list', ...rest] = runtime.cli.commandArgs;
-    if (sub === 'submit') return policy.submit(runtime, rest);
     const usage = (text: string): CliCommandOutput => cliCommandRefusal(runtime.cli, 'usage', text);
-    if (sub !== 'list' && sub !== 'show') return usage(`Usage: ${policy.binary(runtime)} tasks list|show <taskId>${policy.allowSubmit ? '|submit <prompt>' : ''}`);
-    if (sub === 'show' && !rest[0]) return usage(`Usage: ${policy.binary(runtime)} tasks show <taskId>`);
+    const optionArgs = optionArgsOf(runtime.cli);
+    const literalArgs = runtime.cli.literalArgs ?? [];
+    const tasksUsage = `Usage: ${policy.binary(runtime)} tasks list|show <taskId>${policy.allowSubmit ? '|submit <prompt>' : ''}`;
+    if (optionArgs.length === 0 && literalArgs.length > 0) {
+      return usage(tasksUsage);
+    }
+    const [sub = 'list', ...optionRest] = optionArgs;
+    const rest = [...optionRest, ...literalArgs];
+    if (sub === 'submit') return policy.submit(runtime, rest);
+    if (optionArgs.some((arg) => arg.startsWith('--'))) return usage(tasksUsage);
+    if (sub !== 'list' && sub !== 'show') return usage(tasksUsage);
+    if (sub === 'list' && rest.length > 0) return usage(`Usage: ${policy.binary(runtime)} tasks list`);
+    if (sub === 'show' && (rest.length !== 1 || !rest[0]!.trim())) return usage(`Usage: ${policy.binary(runtime)} tasks show <taskId>`);
     return await withRuntimeServices(runtime, async (services) => {
       // This process started a moment ago, so its own store is near empty; the tasks a user means run in the daemon.
       const store = services.runtimeStore;

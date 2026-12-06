@@ -111,7 +111,12 @@ export async function runPreparedSendCommand(args: ParsedSendArgs, deps: SendCom
   let message = args.words.join(' ');
   if (message.trim().length === 0) {
     if (deps.stdinIsTty) return answer(2, 'No message given. Pass an argument or pipe text on stdin.');
-    try { message = (await deps.readStdin()).replace(/\n+$/, ''); }
+    try {
+      const rawStdin = await deps.readStdin();
+      let end = rawStdin.length;
+      while (end > 0 && rawStdin.charCodeAt(end - 1) === 10 /* '\n' */) end -= 1;
+      message = end === rawStdin.length ? rawStdin : rawStdin.slice(0, end);
+    }
     catch { return answer(1, 'Could not read the message from stdin; nothing was sent.'); }
   }
   if (message.trim().length === 0) return answer(2, 'The message was empty; nothing was sent.');

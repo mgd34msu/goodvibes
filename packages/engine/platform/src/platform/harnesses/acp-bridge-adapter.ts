@@ -13,12 +13,14 @@
  */
 import { randomUUID } from 'node:crypto';
 import {
+  MAX_ACP_NDJSON_LINE_CHARS,
   messageChunkText,
   permissionOutcomeFor,
   stopAcpChild,
   wellFormedPermissionOptions,
   type AcpPermissionOptionLike,
 } from '../acp/protocol.js';
+import { spawnContained, type ContainedProcess } from '../runtime/sandbox/contained-spawn.js';
 import { summarizeError } from '../utils/error-display.js';
 import { drainStderrTail } from '../utils/stderr-tail.js';
 import { VERSION } from '../version.js';
@@ -33,6 +35,7 @@ import {
   type DiscoveredHostedHarness,
   type HostedHarnessApprovalDecision,
   type HostedHarnessApprovalHandler,
+  type HostedHarnessApprovalKind,
   type HostedHarnessApprovalRequest,
   type HostedHarnessErrorStage,
   type HostedHarnessEvent,
@@ -48,7 +51,7 @@ import {
 export type AcpBridgeSpawnFn = (
   cmd: string[],
   opts: { readonly cwd: string; readonly env: Record<string, string> },
-) => ReturnType<typeof Bun.spawn>;
+) => ReturnType<typeof Bun.spawn> | ContainedProcess;
 
 export interface AcpBridgeAdapterDeps {
   readonly spawn?: AcpBridgeSpawnFn | undefined;
@@ -59,6 +62,7 @@ export interface AcpBridgeAdapterDeps {
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
 const PROGRESS_TAIL_CHARS = 400;
+const OUTPUT_CAP_CHARS = 64_000;
 
 interface PendingRpcRequest {
   readonly method: string;
@@ -81,6 +85,7 @@ function withHandshakeTimeout<T>(promise: Promise<T>, timeoutMs: number, label: 
     const timer = setTimeout(() => {
       reject(new Error(`${label} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
     promise.then(
       (value) => { clearTimeout(timer); resolve(value); },
       (error: unknown) => { clearTimeout(timer); reject(error); },
@@ -125,15 +130,17 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
   private progressAt: number | undefined;
   private turnCount = 0;
   private acpSessionId: string | undefined;
-  private pendingApproval: HostedHarnessApprovalRequest | undefined;
+  private readonly pendingApprovals = new Map<string, HostedHarnessApprovalRequest>();
+  private approvalSeq = 0;
   private error: { readonly stage: HostedHarnessErrorStage; readonly message: string } | undefined;
 
-  private child: ReturnType<typeof Bun.spawn> | null = null;
+  private child: ReturnType<typeof Bun.spawn> | ContainedProcess | null = null;
   private stdinSink: import('bun').FileSink | null = null;
   private stderrTail: { tail(): string } | null = null;
   private nextRequestId = 1;
   private readonly pendingRequests = new Map<number, PendingRpcRequest>();
   private activeTurnOutput: string | null = null;
+  private activeTurnOutputTruncated = false;
   private turnAbort: AbortController | null = null;
   private turnAbortCleanup: (() => void) | null = null;
   private readonly lifetime = new AbortController();
@@ -172,12 +179,21 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       ...(this.options.env !== undefined ? { extraEnv: this.options.env } : {}),
     });
     const spawnFn: AcpBridgeSpawnFn = this.deps.spawn ?? ((cmd, opts) =>
-      Bun.spawn(cmd, {
+      spawnContained({
+        argv: cmd,
         cwd: opts.cwd,
         env: opts.env,
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
+        origin: 'project',
+        sandboxPolicy: 'host',
+        containment: {
+          boundary: 'host-allowed',
+          network: 'on',
+          writable: [opts.cwd],
+          reason: `Official ${this.harness.title} ACP stdio CLI harness`,
+        },
       }));
 
     let stage: HostedHarnessErrorStage = 'spawn';
@@ -263,6 +279,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
   }
 
   snapshot(): HostedHarnessSessionSnapshot {
+    const pendingApproval = this.pendingApprovals.values().next().value;
     const title = this.options.title ?? `${this.harness.title}: ${this.options.cwd}`;
     return {
       id: this.id,
@@ -281,7 +298,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       maxTurns: this.maxTurns,
       ...(this.options.model !== undefined ? { model: this.options.model } : {}),
       ...(this.acpSessionId !== undefined ? { threadId: this.acpSessionId } : {}),
-      ...(this.pendingApproval !== undefined ? { pendingApproval: this.pendingApproval } : {}),
+      ...(pendingApproval !== undefined ? { pendingApproval } : {}),
       ...(this.error !== undefined ? { error: this.error } : {}),
     };
   }
@@ -338,7 +355,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     this.state = 'failed';
     this.completedAt = this.now();
     this.error = { stage, message };
-    this.pendingApproval = undefined;
+    this.pendingApprovals.clear();
     this.clearTurnAbort(true);
     this.lifetime.abort();
     const err = new Error(message);
@@ -347,6 +364,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     }
     this.pendingRequests.clear();
     this.activeTurnOutput = null;
+    this.activeTurnOutputTruncated = false;
     this.emit({
       type: 'session.error',
       sessionId: this.id,
@@ -393,22 +411,63 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     const reader = stdout.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    const failOverflow = (): void => {
+      buffer = '';
+      this.failSession(
+        'turn',
+        `${this.harness.title} ACP NDJSON message exceeded maximum line length of ${MAX_ACP_NDJSON_LINE_CHARS} characters`,
+      );
+      void this.drainChild().catch(() => {});
+    };
     void (async () => {
       try {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
           if (!value) continue;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() ?? '';
-          for (const rawLine of lines) {
-            const trimmed = rawLine.trim();
-            if (!trimmed) continue;
-            this.handleIncomingLine(trimmed);
+          const chunkText = decoder.decode(value, { stream: true });
+          let start = 0;
+          let nl = chunkText.indexOf('\n');
+          if (nl < 0) {
+            if (buffer.length + chunkText.length > MAX_ACP_NDJSON_LINE_CHARS) {
+              failOverflow();
+              return;
+            }
+            buffer += chunkText;
+            continue;
           }
+          const head = chunkText.slice(0, nl);
+          if (buffer.length + head.length > MAX_ACP_NDJSON_LINE_CHARS) {
+            failOverflow();
+            return;
+          }
+          const firstLine = (buffer + head).trim();
+          buffer = '';
+          if (firstLine) this.handleIncomingLine(firstLine);
+          start = nl + 1;
+          while ((nl = chunkText.indexOf('\n', start)) >= 0) {
+            const seg = chunkText.slice(start, nl);
+            if (seg.length > MAX_ACP_NDJSON_LINE_CHARS) {
+              failOverflow();
+              return;
+            }
+            const trimmed = seg.trim();
+            if (trimmed) this.handleIncomingLine(trimmed);
+            start = nl + 1;
+          }
+          const tail = chunkText.slice(start);
+          if (tail.length > MAX_ACP_NDJSON_LINE_CHARS) {
+            failOverflow();
+            return;
+          }
+          buffer = tail;
         }
-        const remaining = (buffer + decoder.decode()).trim();
+        const tailDecode = decoder.decode();
+        if (buffer.length + tailDecode.length > MAX_ACP_NDJSON_LINE_CHARS) {
+          failOverflow();
+          return;
+        }
+        const remaining = (buffer + tailDecode).trim();
         if (remaining) {
           this.handleIncomingLine(remaining);
         }
@@ -493,18 +552,34 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     const requestId = asString(toolCall['toolCallId']) ?? `acp-perm-${randomUUID().slice(0, 8)}`;
     const toolName = asString(toolCall['title']) ?? asString(toolCall['kind']) ?? 'acp_tool';
     const rawInput = asRecord(toolCall['rawInput']) ?? {};
+    const locations = Array.isArray(toolCall['locations']) ? toolCall['locations'] : undefined;
+    const rawAcpKind = asString(toolCall['kind']);
+    const normalizedKind = rawAcpKind?.trim().toLowerCase();
+    const acpKind = normalizedKind && normalizedKind.length > 0 ? normalizedKind : undefined;
+    const input: Record<string, unknown> = {
+      ...rawInput,
+      ...(locations !== undefined && rawInput['locations'] === undefined ? { locations } : {}),
+    };
+    const approvalKind: HostedHarnessApprovalKind = acpKind === 'execute'
+      ? 'command'
+      : acpKind === 'edit' || acpKind === 'delete' || acpKind === 'move'
+        ? 'file-change'
+        : 'tool';
     const request: HostedHarnessApprovalRequest = {
       requestId,
       sessionId: this.id,
       harnessId: this.harnessId,
-      kind: asString(toolCall['kind']) === 'execute' ? 'command' : asString(toolCall['kind']) === 'edit' ? 'file-change' : 'tool',
+      kind: approvalKind,
       toolName,
       summary: `${this.harness.title}: ${toolName}`,
-      input: rawInput,
+      input,
       cwd: this.options.cwd,
+      ...(acpKind !== undefined ? { acpKind } : {}),
+      ...(locations !== undefined ? { locations } : {}),
     };
 
-    this.pendingApproval = request;
+    const approvalKey = `${requestId}:${++this.approvalSeq}`;
+    this.pendingApprovals.set(approvalKey, request);
     if (this.state === 'running') {
       this.state = 'awaiting-approval';
     }
@@ -523,10 +598,8 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     } catch (error) {
       decision = { approved: false, reason: summarizeError(error) };
     } finally {
-      if (this.pendingApproval?.requestId === requestId) {
-        this.pendingApproval = undefined;
-      }
-      if (this.state === 'awaiting-approval') {
+      this.pendingApprovals.delete(approvalKey);
+      if (this.pendingApprovals.size === 0 && this.state === 'awaiting-approval') {
         this.state = 'running';
       }
     }
@@ -560,8 +633,16 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
 
     const text = messageChunkText(update as { sessionUpdate?: unknown; content?: unknown });
     if (text) {
-      if (this.activeTurnOutput !== null) {
-        this.activeTurnOutput += text;
+      if (this.activeTurnOutput !== null && !this.activeTurnOutputTruncated) {
+        const room = OUTPUT_CAP_CHARS - this.activeTurnOutput.length;
+        if (room <= 0) {
+          this.activeTurnOutputTruncated = true;
+        } else if (text.length <= room) {
+          this.activeTurnOutput += text;
+        } else {
+          this.activeTurnOutput += text.slice(0, room);
+          this.activeTurnOutputTruncated = true;
+        }
       }
       this.progress = ((this.progress ?? '') + text).slice(-PROGRESS_TAIL_CHARS);
       this.progressAt = this.now();
@@ -625,6 +706,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     this.turnCount += 1;
     const turnId = `acp-turn-${this.turnCount}`;
     this.activeTurnOutput = '';
+    this.activeTurnOutputTruncated = false;
     this.beginTurnAbort();
     this.state = 'running';
     this.emit({
@@ -643,8 +725,12 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       });
       const rec = asRecord(raw);
       const stopReason = asString(rec?.['stopReason']) ?? 'end_turn';
-      const output = this.activeTurnOutput ?? '';
+      const rawOutput = this.activeTurnOutput ?? '';
+      const output = this.activeTurnOutputTruncated
+        ? `${rawOutput}\n[output truncated at ${OUTPUT_CAP_CHARS} characters]`
+        : rawOutput;
       this.activeTurnOutput = null;
+      this.activeTurnOutputTruncated = false;
       this.clearTurnAbort(false);
       if (this.isLive()) {
         this.state = 'idle';
@@ -661,6 +747,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       return { output, stopReason, turnId };
     } catch (error) {
       this.activeTurnOutput = null;
+      this.activeTurnOutputTruncated = false;
       this.clearTurnAbort(false);
       const message = summarizeError(error);
       if (isRateLimitOrQuotaError(message)) {
@@ -728,7 +815,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     if (this.state === 'stopped') return;
     this.state = 'stopped';
     this.completedAt = this.now();
-    this.pendingApproval = undefined;
+    this.pendingApprovals.clear();
     this.clearTurnAbort(true);
     this.lifetime.abort();
     if (this.acpSessionId && this.stdinSink) {
@@ -744,6 +831,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     }
     this.pendingRequests.clear();
     this.activeTurnOutput = null;
+    this.activeTurnOutputTruncated = false;
     await this.drainChild();
     this.emit({
       type: 'session.stopped',

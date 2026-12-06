@@ -12,6 +12,8 @@ export type { ShellEntrypointRoots } from '@goodvibes/engine/terminal-shell/cli-
 // its overrides. Each command's own module graph loads when it is chosen, so
 // `status` never loads the headless turn and neither loads the terminal UI.
 import { headlessRunFlagErrors } from '@goodvibes/engine/terminal-shell/headless-turn-events';
+import { commandValues } from '@goodvibes/engine/terminal-shell/cli-arguments';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { join } from 'node:path';
 import { DAEMON_STATE_SURFACE_ROOT } from '@goodvibes/engine/platform/platform/daemon/lifecycle-marker';
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
@@ -49,6 +51,33 @@ export type PreparedShellCliRuntime = {
   readonly bootstrapWorkingDir: string;
   readonly bootstrapHomeDirectory: string;
 };
+
+export type StatusOrDoctorCliRoute =
+  | { readonly kind: 'run' }
+  | { readonly kind: 'usage'; readonly usage: string };
+
+export function resolveStatusOrDoctorCliRoute(
+  cli: {
+    readonly command: string;
+    readonly commandArgs: readonly string[];
+    readonly literalArgs?: readonly string[] | undefined;
+  },
+  binary = 'goodvibes-agent',
+): StatusOrDoctorCliRoute {
+  const optionArgs = optionArgsOf(cli);
+  const literalArgs = cli.literalArgs ?? [];
+  if (cli.command === 'status') {
+    return optionArgs.length === 0 && literalArgs.length === 0
+      ? { kind: 'run' }
+      : { kind: 'usage', usage: `Usage: ${binary} status [--json]` };
+  }
+  if (cli.command === 'doctor') {
+    return optionArgs.every((arg) => arg === '--strict') && literalArgs.length === 0
+      ? { kind: 'run' }
+      : { kind: 'usage', usage: `Usage: ${binary} doctor [--strict] [--json]` };
+  }
+  return { kind: 'run' };
+}
 
 export function resolveShellEntrypointOwnership(
   roots: ShellEntrypointRoots,
@@ -109,9 +138,27 @@ export async function prepareShellCliRuntime(
       useSelectedProfile: cli.command !== 'profiles',
     });
   } catch (error) {
-    writeFatalLine(error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
     // A malformed name is a usage error; a profile that does not exist is a refusal.
-    process.exit(error instanceof AgentProfileUsageError ? 2 : 1);
+    if (error instanceof AgentProfileUsageError) {
+      await refuseUsage([message]);
+    }
+    const format = cli.flags.outputFormat;
+    if (format === 'json' || format === 'stream-json') {
+      if (cli.command === 'run') {
+        const { writeNativeHeadlessResult } = await import('./native-headless.ts');
+        writeNativeHeadlessResult(
+          { exitCode: 1, response: '', error: message, stopReason: 'error' },
+          format,
+          writeExitingStdoutLine,
+        );
+      } else {
+        writeExitingStdoutLine(JSON.stringify({ ok: false, kind: 'profile_not_found', error: message }, null, 2));
+      }
+    } else {
+      writeFatalLine(message);
+    }
+    process.exit(1);
   }
   const { workingDirectory: bootstrapWorkingDir, homeDirectory: bootstrapHomeDirectory } = ownership;
   // The activity log is the project's, whatever folder of it the program was opened in.
@@ -162,17 +209,41 @@ export async function prepareShellCliRuntime(
     process.exit(await runNativeHeadlessCommand(commandRuntime, native.mode, native.run));
   }
 
-  if (cli.command === 'onboarding' && cli.commandArgs[0] === 'status') {
-    const { runOnboardingStatusCommand } = await import('./status-command.ts');
-    process.exit(await runOnboardingStatusCommand(commandRuntime));
-  }
-
-  if (cli.command === 'onboarding' && cli.commandArgs[0] === 'preflight') {
-    const { runSetupPreflightCommand } = await import('./status-command.ts');
-    process.exit(await runSetupPreflightCommand(commandRuntime));
+  if (cli.command === 'onboarding') {
+    const onboardingOptionArgs = optionArgsOf(cli);
+    const onboardingLiteralArgs = cli.literalArgs ?? [];
+    const onboardingPositionals = commandValues(onboardingOptionArgs, {
+      booleanFlags: new Set(['--with-code']),
+      valuedFlags: new Set(['--name']),
+    });
+    const onboardingSub = onboardingPositionals[0];
+    if (onboardingPositionals.length === 0 && (onboardingOptionArgs.length > 0 || onboardingLiteralArgs.length > 0)) {
+      await refuseUsage([`Usage: ${binary} onboarding [status|preflight|pair|unpair]`]);
+    }
+    if (onboardingSub === 'status') {
+      if (onboardingOptionArgs.length !== 1 || onboardingLiteralArgs.length > 0) {
+        await refuseUsage([`Usage: ${binary} onboarding status`]);
+      }
+      const { runOnboardingStatusCommand } = await import('./status-command.ts');
+      process.exit(await runOnboardingStatusCommand(commandRuntime));
+    }
+    if (onboardingSub === 'preflight') {
+      if (onboardingOptionArgs.length !== 1 || onboardingLiteralArgs.length > 0) {
+        await refuseUsage([`Usage: ${binary} onboarding preflight`]);
+      }
+      const { runSetupPreflightCommand } = await import('./status-command.ts');
+      process.exit(await runSetupPreflightCommand(commandRuntime));
+    }
+    if (onboardingSub !== undefined && onboardingSub !== 'pair' && onboardingSub !== 'unpair') {
+      await refuseUsage([`Usage: ${binary} onboarding [status|preflight|pair|unpair]`]);
+    }
   }
 
   if (cli.command === 'status' || cli.command === 'doctor') {
+    const route = resolveStatusOrDoctorCliRoute(cli, binary);
+    if (route.kind === 'usage') {
+      await refuseUsage([route.usage]);
+    }
     const { runStatusCommand } = await import('./status-command.ts');
     process.exit(await runStatusCommand(commandRuntime));
   }

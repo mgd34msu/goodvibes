@@ -45,7 +45,7 @@ import { CONFIG_SCHEMA } from '../config/schema.js';
 const APPROVED_PRIVATE_RANGES: ReadonlySet<ResolvedAddressRange> = new Set(['loopback', 'private', 'link-local', 'unique-local', 'shared']);
 
 function normalizeHost(host: string): string {
-  return host.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return host.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
 }
 
 let privateDeliveryHostsName: string | undefined;
@@ -77,7 +77,7 @@ export class PrivateDeliveryHostRefusedError extends Error {
 }
 
 function isBlockedHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host) return true;
   if (host === 'localhost' || host.endsWith('.localhost')) return true;
   if (isIP(host)) return classifyResolvedAddress(host) !== null;
@@ -96,13 +96,14 @@ function validateWebhookDeliveryUrl(rawUrl: string, allowHttp: boolean, approved
     return { ok: false, error: 'Invalid webhook URL' };
   }
   if (parsed.protocol !== 'https:' && !(allowHttp && parsed.protocol === 'http:')) {
-    return { ok: false, error: 'Webhook URL must use https' };
+    return { ok: false, error: allowHttp ? 'Webhook URL must use https or http' : 'Webhook URL must use https' };
   }
   if (parsed.username || parsed.password) {
     return { ok: false, error: 'Webhook URL must not include credentials' };
   }
   if (isBlockedHostname(parsed.hostname)) {
     const host = normalizeHost(parsed.hostname);
+    if (!host) return { ok: false, error: 'Webhook URL host is not allowed' };
     const range = isIP(host) ? classifyResolvedAddress(host) : 'loopback';
     if (approvedPrivateHosts !== undefined && range !== null && APPROVED_PRIVATE_RANGES.has(range)) {
       if (hostIsApproved(host, approvedPrivateHosts)) return { ok: true, url: parsed.toString() };

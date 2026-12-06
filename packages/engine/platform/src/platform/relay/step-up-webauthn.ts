@@ -94,13 +94,31 @@ export function parseAuthenticatorData(bytes: Uint8Array<ArrayBuffer>): ParsedAu
 
 // ── Minimal CBOR reader (only what a COSE_Key EC2 map needs) ──────────────────
 
+const MAX_CBOR_MAP_PAIRS = 64;
+const MAX_CBOR_DEPTH = 8;
+
 interface CborCursor { readonly bytes: Uint8Array<ArrayBuffer>; offset: number; }
+
+function ensureCborBytes(cur: CborCursor, count: number): void {
+  if (count < 0 || cur.offset + count > cur.bytes.length) {
+    throw new Error('truncated CBOR input');
+  }
+}
 
 function readCborLength(cur: CborCursor, info: number): number {
   if (info < 24) return info;
-  if (info === 24) return cur.bytes[cur.offset++]!;
-  if (info === 25) { const v = (cur.bytes[cur.offset]! << 8) | cur.bytes[cur.offset + 1]!; cur.offset += 2; return v; }
+  if (info === 24) {
+    ensureCborBytes(cur, 1);
+    return cur.bytes[cur.offset++]!;
+  }
+  if (info === 25) {
+    ensureCborBytes(cur, 2);
+    const v = (cur.bytes[cur.offset]! << 8) | cur.bytes[cur.offset + 1]!;
+    cur.offset += 2;
+    return v;
+  }
   if (info === 26) {
+    ensureCborBytes(cur, 4);
     const v = new DataView(cur.bytes.buffer, cur.bytes.byteOffset + cur.offset, 4).getUint32(0, false);
     cur.offset += 4;
     return v;
@@ -110,7 +128,9 @@ function readCborLength(cur: CborCursor, info: number): number {
 
 type CborValue = number | Uint8Array<ArrayBuffer> | Map<number, CborValue>;
 
-function readCborValue(cur: CborCursor): CborValue {
+function readCborValue(cur: CborCursor, depth = 0): CborValue {
+  if (depth > MAX_CBOR_DEPTH) throw new Error('CBOR recursion depth exceeded');
+  ensureCborBytes(cur, 1);
   const initial = cur.bytes[cur.offset++]!;
   const major = initial >> 5;
   const info = initial & 0x1f;
@@ -121,16 +141,18 @@ function readCborValue(cur: CborCursor): CborValue {
       return -1 - readCborLength(cur, info);
     case 2: { // byte string
       const len = readCborLength(cur, info);
+      ensureCborBytes(cur, len);
       const out = cur.bytes.subarray(cur.offset, cur.offset + len).slice();
       cur.offset += len;
       return out;
     }
     case 5: { // map
       const pairs = readCborLength(cur, info);
+      if (pairs > MAX_CBOR_MAP_PAIRS) throw new Error('CBOR map pair limit exceeded');
       const map = new Map<number, CborValue>();
       for (let i = 0; i < pairs; i += 1) {
-        const key = readCborValue(cur);
-        const value = readCborValue(cur);
+        const key = readCborValue(cur, depth + 1);
+        const value = readCborValue(cur, depth + 1);
         if (typeof key === 'number') map.set(key, value);
       }
       return map;
@@ -146,12 +168,14 @@ function readCborValue(cur: CborCursor): CborValue {
  * the key is not a well-formed P-256 ES256 EC2 key.
  */
 export function coseP256ToRawPoint(cose: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> | null {
+  const cur: CborCursor = { bytes: cose, offset: 0 };
   let map: CborValue;
   try {
-    map = readCborValue({ bytes: cose, offset: 0 });
+    map = readCborValue(cur, 0);
   } catch {
     return null;
   }
+  if (cur.offset !== cose.length) return null;
   if (!(map instanceof Map)) return null;
   const kty = map.get(1); // 2 = EC2
   const crv = map.get(-1); // 1 = P-256
@@ -173,26 +197,34 @@ export function coseP256ToRawPoint(cose: Uint8Array<ArrayBuffer>): Uint8Array<Ar
  */
 export function derToRawEcdsaSignature(der: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> | null {
   if (der.length < 8 || der[0] !== 0x30) return null;
-  let offset = 2;
-  // The SEQUENCE length byte at [1] can be short-form; these signatures are tiny.
+  // The SEQUENCE length byte at [1] must be short-form and match the exact payload length.
   if (der[1]! & 0x80) return null;
+  if (der[1]! !== der.length - 2) return null;
+  let offset = 2;
   const readInt = (): Uint8Array<ArrayBuffer> | null => {
+    if (offset + 2 > der.length) return null;
     if (der[offset] !== 0x02) return null;
     const len = der[offset + 1]!;
     offset += 2;
-    if (offset + len > der.length) return null;
+    if (len === 0 || (len & 0x80) !== 0 || offset + len > der.length) return null;
     let value = der.subarray(offset, offset + len);
     offset += len;
-    // Strip a leading 0x00 sign byte, then left-pad to 32.
-    while (value.length > 1 && value[0] === 0x00) value = value.subarray(1);
-    if (value.length > 32) return null;
+    // Enforce strict canonical ASN.1 DER positive integer encoding:
+    // reject negative integers, allow at most one leading 0x00 byte and only
+    // when the next byte has its high bit set, then verify 1 <= length <= 32.
+    if ((value[0]! & 0x80) !== 0) return null;
+    if (value.length > 1 && value[0] === 0x00) {
+      if ((value[1]! & 0x80) === 0) return null;
+      value = value.subarray(1);
+    }
+    if (value.length < 1 || value.length > 32) return null;
     const padded = new Uint8Array(32);
     padded.set(value, 32 - value.length);
     return padded;
   };
   const r = readInt();
   const s = readInt();
-  if (!r || !s) return null;
+  if (!r || !s || offset !== der.length) return null;
   const raw = new Uint8Array(64);
   raw.set(r, 0);
   raw.set(s, 32);
@@ -274,7 +306,13 @@ export async function verifyStepUpAssertion(params: StepUpVerifyParams): Promise
   const expectedRpIdHash = await sha256(new TextEncoder().encode(params.rpId) as Uint8Array<ArrayBuffer>);
   if (toBase64Url(parsedAuth.rpIdHash) !== toBase64Url(expectedRpIdHash)) return { ok: false, reason: 'rpid-mismatch' };
 
-  const rawPoint = coseP256ToRawPoint(fromBase64Url(credential.publicKeyCose));
+  let publicKeyBytes: Uint8Array<ArrayBuffer>;
+  try {
+    publicKeyBytes = fromBase64Url(credential.publicKeyCose);
+  } catch {
+    return { ok: false, reason: 'bad-public-key' };
+  }
+  const rawPoint = coseP256ToRawPoint(publicKeyBytes);
   if (!rawPoint) return { ok: false, reason: 'bad-public-key' };
 
   let key: CryptoKey;

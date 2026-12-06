@@ -17,17 +17,12 @@ const BLOCKQUOTE_PREFIX = /^(?:\s{0,3}>\s?)+/;
 const HEADING_PREFIX = /^\s{0,3}#{1,6}\s+/;
 const LIST_BULLET_PREFIX = /^\s*(?:[-*+]|\d+\.)\s+/;
 
-const IMAGE = /!\[([^\]]*)\]\([^)]*\)/g;
-const LINK = /\[([^\]]*)\]\([^)]*\)/g;
 const AUTOLINK = /<((?:https?:\/\/|mailto:)[^\s<>]+)>/gi;
 const RAW_HTML_TAG = /<\/?[a-zA-Z!][^<>]*>/g;
 const INLINE_CODE = /`([^`]+)`/g;
 
 const STRIKETHROUGH = /~~(.+?)~~/g;
 const BOLD_STAR = /\*\*(.+?)\*\*/g;
-// Double-underscore bold guards against intraword use (snake__case style is rare
-// but the same protection as single-underscore emphasis costs nothing).
-const BOLD_UNDERSCORE = /(?<![\w])__(.+?)__(?![\w])/g;
 // Single-asterisk emphasis: content must not start/end with whitespace, which
 // keeps spaced math ("a * b") from pairing up as emphasis. Plain "2*3" never
 // matches at all, it only has one asterisk, so there is no pair to strip.
@@ -36,6 +31,91 @@ const ITALIC_STAR = /\*([^\s*](?:[^*]*[^\s*])?)\*/g;
 // snake_case_word intact, an underscore preceded or followed by a word
 // character is intraword, not an emphasis marker.
 const ITALIC_UNDERSCORE = /(?<![\w_])_([^\s_](?:[^_]*[^\s_])?)_(?![\w_])/g;
+
+function isWordChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
+
+/**
+ * Linear O(N) replacement for `/!\[([^\]]*)\]\([^)]*\)/g` (`imagesOnly=true`)
+ * and `/\[([^\]]*)\]\([^)]*\)/g` (`imagesOnly=false`). Caches the next `]` and
+ * `)` positions so repeated unclosed `![a](` or `[a](` never backtrack.
+ */
+function stripMarkdownLinks(line: string, imagesOnly: boolean): string {
+  const parts: string[] = [];
+  let cursor = 0;
+  let searchFrom = 0;
+  let nextCloseBracket = -1;
+  let nextCloseParen = -1;
+  const needle = imagesOnly ? '![' : '[';
+  const bracketOffset = imagesOnly ? 1 : 0;
+
+  while (searchFrom < line.length) {
+    const start = line.indexOf(needle, searchFrom);
+    if (start === -1) break;
+    const openBracket = start + bracketOffset;
+    if (nextCloseBracket <= openBracket) {
+      nextCloseBracket = line.indexOf(']', openBracket + 1);
+      if (nextCloseBracket === -1) break;
+    }
+    if (line[nextCloseBracket + 1] !== '(') {
+      searchFrom = openBracket + 1;
+      continue;
+    }
+    if (nextCloseParen <= nextCloseBracket + 1) {
+      nextCloseParen = line.indexOf(')', nextCloseBracket + 2);
+      if (nextCloseParen === -1) break;
+    }
+    parts.push(line.slice(cursor, start), line.slice(openBracket + 1, nextCloseBracket));
+    cursor = nextCloseParen + 1;
+    searchFrom = cursor;
+  }
+
+  if (cursor === 0) return line;
+  parts.push(line.slice(cursor));
+  return parts.join('');
+}
+
+/**
+ * Linear O(N) replacement for `/(?<![\w])__(.+?)__(?![\w])/g`. Guards against
+ * intraword double-underscores (`snake__case`) without quadratic backtracking
+ * on repeated unclosed ` __a` sequences.
+ */
+function stripBoldUnderscore(line: string): string {
+  const parts: string[] = [];
+  let cursor = 0;
+  let searchFrom = 0;
+
+  while (searchFrom < line.length) {
+    const open = line.indexOf('__', searchFrom);
+    if (open === -1) break;
+    if (open > 0 && isWordChar(line[open - 1])) {
+      searchFrom = open + 1;
+      continue;
+    }
+    let close = -1;
+    let probe = open + 3; // Require at least 1 character inside `__...__`.
+    while (probe < line.length) {
+      const candidate = line.indexOf('__', probe);
+      if (candidate === -1) break;
+      if (candidate + 2 >= line.length || !isWordChar(line[candidate + 2])) {
+        close = candidate;
+        break;
+      }
+      probe = candidate + 1;
+    }
+    if (close === -1) break;
+    parts.push(line.slice(cursor, open), line.slice(open + 2, close));
+    cursor = close + 2;
+    searchFrom = cursor;
+  }
+
+  if (cursor === 0) return line;
+  parts.push(line.slice(cursor));
+  return parts.join('');
+}
 
 /**
  * Strips markdown formatting for speech, keeping the words. Pure and
@@ -79,14 +159,14 @@ function stripInline(line: string): string {
   // Images and links resolve to their visible text first, so emphasis markers
   // wrapping a link (`**[text](url)**`) strip cleanly afterward instead of
   // leaving stray brackets.
-  result = result.replace(IMAGE, '$1');
-  result = result.replace(LINK, '$1');
+  result = stripMarkdownLinks(result, true);
+  result = stripMarkdownLinks(result, false);
   result = result.replace(AUTOLINK, (_match, url: string) => autolinkSpokenForm(url));
   result = result.replace(RAW_HTML_TAG, '');
   result = result.replace(INLINE_CODE, '$1');
   result = result.replace(STRIKETHROUGH, '$1');
   result = result.replace(BOLD_STAR, '$1');
-  result = result.replace(BOLD_UNDERSCORE, '$1');
+  result = stripBoldUnderscore(result);
   result = result.replace(ITALIC_STAR, '$1');
   result = result.replace(ITALIC_UNDERSCORE, '$1');
   return result;

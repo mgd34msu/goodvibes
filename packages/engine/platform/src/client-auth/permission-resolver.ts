@@ -8,6 +8,11 @@
 
 import type { ControlPlaneAuthSnapshot } from './control-plane-auth-snapshot.js';
 
+function scopeMatches(granted: string, required: string): boolean {
+  if (granted === '*' || granted === required) return true;
+  return granted.length > 2 && granted.endsWith(':*') && required.startsWith(granted.slice(0, -1));
+}
+
 export class PermissionResolver {
   readonly #snapshot: ControlPlaneAuthSnapshot;
 
@@ -52,17 +57,17 @@ export class PermissionResolver {
 
   /** Return true when the principal holds the given scope. */
   hasScope(scope: string): boolean {
-    return this.#snapshot.scopes.includes(scope);
+    return this.#snapshot.scopes.some((granted) => scopeMatches(granted, scope));
   }
 
   /** Return true when the principal holds ALL of the given scopes. */
   hasAllScopes(scopes: readonly string[]): boolean {
-    return scopes.every((scope) => this.#snapshot.scopes.includes(scope));
+    return scopes.every((scope) => this.hasScope(scope));
   }
 
   /** Return true when the principal holds ANY of the given scopes. */
   hasAnyScope(scopes: readonly string[]): boolean {
-    return scopes.some((scope) => this.#snapshot.scopes.includes(scope));
+    return scopes.some((scope) => this.hasScope(scope));
   }
 
   /** Expose the raw snapshot for direct inspection. */

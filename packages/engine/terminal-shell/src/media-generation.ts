@@ -18,6 +18,7 @@ import { mediaOutputKindOf } from '@goodvibes/engine/platform/platform/media';
 import { RefusalError, refusal } from '@goodvibes/engine/errors';
 import { ToolInputProjectionError } from '@goodvibes/engine/platform/platform/tools/input-projection';
 import { assertDeliveryCurrent, type DeliveryLifetime } from '@goodvibes/engine/platform/platform/utils';
+import { stripAllAnsi } from './ansi-sanitize.js';
 
 /** Who asked for the media: the running program and the path inside it, kept with every artifact. */
 export interface MediaOrigin {
@@ -251,7 +252,7 @@ async function runAndStore(
     // The reason a write was refused (non-public URI, mime, size, disk) tells a
     // permanent refusal from a transient one; without it the caller regenerates
     // and pays for a second provider call.
-    const reason = (error instanceof Error ? error.message : String(error)).replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 300);
+    const reason = stripAllAnsi(error instanceof Error ? error.message : String(error)).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim().slice(0, 300);
     throw new Error(`Media generation stopped after ${artifacts.length} confirmed artifact writes${reason ? ` (${reason})` : ''}. The provider request completed; any interrupted write may also have completed. Inspect stored artifacts before retrying.`, { cause: error });
   }
   if (artifacts.length === 0) throw new Error(`Media provider ${generated.providerId} did not return artifacts.`);

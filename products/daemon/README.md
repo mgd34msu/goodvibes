@@ -8,6 +8,7 @@ The [suite installer](../../docs/installation.md) installs the daemon and sets i
 
 ```sh
 goodvibes-daemon status            # ask the running daemon what it is doing
+goodvibes-daemon ps                # list, inspect, stop, wait for, or clean daemon jobs
 goodvibes-daemon service-status    # whether the service is installed and running
 goodvibes-daemon restart-service   # restart the service
 goodvibes-daemon webui status      # where the web UI is served and who can reach it
@@ -23,7 +24,7 @@ Run with no command, it serves in the foreground; `goodvibes-daemon install-serv
 - [Configuration](docs/configuration.md): exact homes, layers, persistent keys and runtime overlays
 - [Hosted sessions](docs/hosted-sessions.md): Jev authority, trust, detach/kill, leases and recovery
 - [Inbox sources](../../packages/engine/docs/channel-surfaces.md#inbox-sources): the Slack, Discord and email inboxes it mirrors, screening, retention and machine groups
-- [Suite installation and uninstall](../../docs/installation.md): install released suite binaries and configure the Linux user service
+- [Suite installation and uninstall](../../docs/installation.md): install released suite binaries and configure the user service (systemd on Linux, launchd on macOS)
 - [Troubleshooting](docs/troubleshooting.md): startup, authentication, binding, services and tool refusals
 
 How the daemon fits with the terminal app, the Agent and the web UI, and what it holds: [How GoodVibes works](../../docs/how-goodvibes-works.md).

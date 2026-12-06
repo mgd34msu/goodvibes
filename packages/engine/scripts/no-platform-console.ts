@@ -64,7 +64,7 @@ function scanFile(file: string): Finding[] {
 if (import.meta.main) {
   const findings = walk(SCAN_ROOT).flatMap(scanFile);
   if (findings.length === 0) {
-    console.log('platform-console-check: OK - no executable console.* calls in engine/src/platform.');
+    console.log('platform-console-check: OK - no executable console.* calls in packages/engine/platform/src/platform.');
     process.exit(0);
   }
 

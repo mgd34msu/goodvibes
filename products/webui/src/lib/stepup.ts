@@ -28,7 +28,7 @@
  * a not-yet-registered passkey are each surfaced distinctly, never swallowed.
  */
 
-import { accountKey } from './account-storage';
+import { accountKey, accountStorage } from './account-storage';
 
 /** The request header a step-up assertion rides on. Mirrors the platform's STEP_UP_ASSERTION_HEADER. */
 export const STEP_UP_ASSERTION_HEADER = 'x-goodvibes-stepup-assertion';
@@ -109,7 +109,7 @@ export function describeStepUpError(error: unknown): string {
       case 'user-cancelled':
         return 'Verification was cancelled. The action was not completed.';
       case 'no-credential':
-        return 'None of the passkeys the daemon lists is on this device. Register one in Settings under Sign-in while connected directly to the daemon (same network), then try again.';
+        return 'None of the passkeys the daemon lists is on this device. Register one in Settings › Memory & Profile › Owner profile & sign-in (under Step-up verification) while connected directly to the daemon (same network), then try again.';
       case 'ceremony-failed':
       default:
         return error.message || 'The passkey ceremony did not complete.';
@@ -168,9 +168,10 @@ export interface RegisteredCredentialRecord {
 }
 
 export function getRegisteredCredential(): RegisteredCredentialRecord | null {
-  if (typeof localStorage === 'undefined') return null;
+  const storage = accountStorage();
+  if (!storage) return null;
   try {
-    const raw = localStorage.getItem(registeredCredentialKey());
+    const raw = storage.getItem(registeredCredentialKey());
     if (!raw) return null;
     const parsed = JSON.parse(raw) as RegisteredCredentialRecord;
     return typeof parsed?.credentialId === 'string' ? parsed : null;
@@ -180,18 +181,20 @@ export function getRegisteredCredential(): RegisteredCredentialRecord | null {
 }
 
 export function setRegisteredCredential(record: RegisteredCredentialRecord): void {
-  if (typeof localStorage === 'undefined') return;
+  const storage = accountStorage();
+  if (!storage) return;
   try {
-    localStorage.setItem(registeredCredentialKey(), JSON.stringify(record));
+    storage.setItem(registeredCredentialKey(), JSON.stringify(record));
   } catch {
     // A storage failure just means the assert step cannot pass allowCredentials; not fatal.
   }
 }
 
 export function clearRegisteredCredential(): void {
-  if (typeof localStorage === 'undefined') return;
+  const storage = accountStorage();
+  if (!storage) return;
   try {
-    localStorage.removeItem(registeredCredentialKey());
+    storage.removeItem(registeredCredentialKey());
   } catch {
     // ignore
   }

@@ -178,7 +178,12 @@ export function primaryLanAddress(addresses: readonly string[] = lanServerNames(
 
 /** A label for a machine under the group's name: its host name in lower case, letters, digits and hyphens. */
 export function machineLabel(hostName: string, fallback: string): string {
-  const label = hostName.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 63);
+  const dashed = hostName.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+  let start = 0;
+  let end = dashed.length;
+  while (start < end && dashed.charCodeAt(start) === 45 /* '-' */) start += 1;
+  while (end > start && dashed.charCodeAt(end - 1) === 45 /* '-' */) end -= 1;
+  const label = dashed.slice(start, end).slice(0, 63);
   return label || fallback.toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 12) || 'node';
 }
 

@@ -58,6 +58,31 @@ export const MEMORY_VALUE_OPTIONS: readonly string[] = [
 /** The options the memory command reads as bare flags. */
 export const MEMORY_FLAG_OPTIONS: readonly string[] = ['semantic', 'vector', 'yes'];
 const VALUE_OPTIONS: ReadonlySet<string> = new Set(MEMORY_VALUE_OPTIONS);
+const MEMORY_VALUED_FLAGS: ReadonlySet<string> = new Set(MEMORY_VALUE_OPTIONS.map((name) => `--${name}`));
+
+function extractMemorySubcommand(args: readonly string[]): {
+  readonly sub: string | undefined;
+  readonly rest: readonly string[];
+  readonly hasLiteralAfterMissingSub: boolean;
+} {
+  let ddIndex = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === '--') {
+      ddIndex = i;
+      break;
+    }
+    if (!token.startsWith('--')) {
+      return { sub: token, rest: [...args.slice(0, i), ...args.slice(i + 1)], hasLiteralAfterMissingSub: false };
+    }
+    if (token.includes('=')) continue;
+    if (MEMORY_VALUED_FLAGS.has(token)) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('--')) i += 1;
+    }
+  }
+  return { sub: undefined, rest: args, hasLiteralAfterMissingSub: ddIndex >= 0 && ddIndex + 1 < args.length };
+}
 interface CommandSuccess<TData> {
   readonly ok: true;
   readonly kind: string;
@@ -106,6 +131,10 @@ export function parseOptions(args: readonly string[]): ParsedOptions {
   const positionals: string[] = [];
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index] ?? '';
+    if (arg === '--') {
+      positionals.push(...args.slice(index + 1));
+      break;
+    }
     if (!arg.startsWith('--')) {
       positionals.push(arg);
       continue;
@@ -213,7 +242,10 @@ const WRITING_SUBCOMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 function isWritingSubcommand(normalized: string, rest: readonly string[]): boolean {
-  if (normalized === 'vector' || normalized === 'vectors') return (rest[0] ?? 'status').toLowerCase() === 'rebuild';
+  if (normalized === 'vector' || normalized === 'vectors') {
+    const { sub: vectorSub, hasLiteralAfterMissingSub } = extractMemorySubcommand(rest);
+    return !hasLiteralAfterMissingSub && (vectorSub ?? 'status').toLowerCase() === 'rebuild';
+  }
   return WRITING_SUBCOMMANDS.has(normalized);
 }
 
@@ -536,7 +568,8 @@ async function handleAdd(runtime: CliCommandRuntime, store: MemoryCommandStore, 
 }
 
 async function handleShow(runtime: CliCommandRuntime, store: MemoryCommandStore, args: readonly string[]): Promise<CliCommandOutput> {
-  const id = args[0];
+  const options = parseOptions(args);
+  const id = options.positionals[0];
   if (!id) return failure(runtime, 'invalid_memory_command', 'Usage: goodvibes-agent memory show <id>', 2);
   const record = await store.access.get(id);
   if (!record) return failure(runtime, 'memory_not_found', `Memory record not found ${id}`, 1);
@@ -545,7 +578,8 @@ async function handleShow(runtime: CliCommandRuntime, store: MemoryCommandStore,
 }
 
 async function handleQueue(runtime: CliCommandRuntime, store: MemoryCommandStore, args: readonly string[]): Promise<CliCommandOutput> {
-  const limit = parseLimit(args[0], 10);
+  const options = parseOptions(args);
+  const limit = parseLimit(options.positionals[0] ?? optionValue(options, 'limit'), 10);
   const records = await store.access.reviewQueue(limit);
   return success(
     runtime,
@@ -592,7 +626,8 @@ async function handleReviewShortcut(
   state: Extract<MemoryReviewState, 'stale' | 'contradicted'>,
   args: readonly string[],
 ): Promise<CliCommandOutput> {
-  const [id, ...reasonParts] = args;
+  const options = parseOptions(args);
+  const [id, ...reasonParts] = options.positionals;
   if (!id || reasonParts.length === 0) {
     return failure(
       runtime,
@@ -642,6 +677,7 @@ async function handleEdit(runtime: CliCommandRuntime, store: MemoryCommandStore,
   }
   if (!hasFlag(options, 'yes'))
     return failure(runtime, 'confirmation_required', `Refusing to edit memory record ${id} without --yes.`, 2);
+  assertNoSecretLikeMemoryText([summary ?? '', detail ?? '', ...(tags ?? [])]);
   const record = await store.access.update(id, {
     ...(summary !== undefined ? { summary } : {}),
     ...(detail !== undefined ? { detail } : {}),
@@ -731,7 +767,8 @@ async function handleImport(runtime: CliCommandRuntime, store: MemoryCommandStor
 }
 
 async function handleInspect(runtime: CliCommandRuntime, args: readonly string[]): Promise<CliCommandOutput> {
-  const pathArg = args[0];
+  const options = parseOptions(args);
+  const pathArg = options.positionals[0];
   if (!pathArg) return failure(runtime, 'invalid_memory_command', 'Usage: goodvibes-agent memory handoff-inspect <path>', 2);
   const path = resolvePath(runtime, pathArg);
   const bundle = readBundle(path);
@@ -739,7 +776,11 @@ async function handleInspect(runtime: CliCommandRuntime, args: readonly string[]
 }
 
 async function handleVector(runtime: CliCommandRuntime, store: MemoryCommandStore, args: readonly string[]): Promise<CliCommandOutput> {
-  const sub = (args[0] ?? 'status').toLowerCase();
+  const { sub: vectorSub, hasLiteralAfterMissingSub } = extractMemorySubcommand(args);
+  if (hasLiteralAfterMissingSub) {
+    return failure(runtime, 'invalid_memory_command', 'Usage: goodvibes-agent memory vector [status|doctor|rebuild]', 2);
+  }
+  const sub = (vectorSub ?? 'status').toLowerCase();
   if (sub === 'status') {
     const stats = await store.access.vectorStats();
     return success(
@@ -800,8 +841,11 @@ async function handleVector(runtime: CliCommandRuntime, store: MemoryCommandStor
 
 export async function handleMemoryCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
   try {
-    const [sub = 'list', ...rest] = commandArgsWithLiteralMarker(runtime.cli);
-    const normalized = sub.toLowerCase();
+    const { sub, rest, hasLiteralAfterMissingSub } = extractMemorySubcommand(commandArgsWithLiteralMarker(runtime.cli));
+    if (hasLiteralAfterMissingSub) {
+      return failure(runtime, 'invalid_memory_command', usage(), 2);
+    }
+    const normalized = (sub ?? 'list').toLowerCase();
     if (normalized === 'handoff-inspect' || normalized === 'inspect') return await handleInspect(runtime, rest);
     return await withMemoryCommandStore(runtime, isWritingSubcommand(normalized, rest), async (store) => {
       if (normalized === 'list' || normalized === 'ls') return handleList(runtime, store, rest);

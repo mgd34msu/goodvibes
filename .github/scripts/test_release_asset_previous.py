@@ -1,11 +1,13 @@
 """The previous-release choice, against scratch git repositories."""
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 
-from resolve_previous_release import resolve
+from resolve_previous_release import PUBLISHED, resolve
 
 REPOSITORY = 'owner/repository'
 
@@ -93,6 +95,42 @@ class PreviousRelease(unittest.TestCase):
                                    capture_output=True, text=True)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertEqual(output.read_text(), f'tag=v1.0.0\nsource={source}\n')
+
+    def test_a_prerelease_draft_or_assetless_release_is_skipped(self):
+        self.commit('v3.1.0')
+        self.commit('v3.2.0')
+        self.commit('v3.2.1')
+        self.commit('v3.2.2')
+        self.commit('v3.3.0')
+        releases = [
+            {'tag_name': 'v3.1.0', 'draft': False, 'prerelease': False, 'assets': [{'name': 'a.tar.gz'}]},
+            {'tag_name': 'v3.2.0', 'draft': False, 'prerelease': True, 'assets': [{'name': 'b.tar.gz'}]},
+            {'tag_name': 'v3.2.1', 'draft': True, 'prerelease': False, 'assets': [{'name': 'c.tar.gz'}]},
+            {'tag_name': 'v3.2.2', 'draft': False, 'prerelease': False, 'assets': []},
+        ]
+
+        def gh_with_jq(*args):
+            jq_index = args.index('--jq')
+            jq_filter = args[jq_index + 1]
+            self.assertEqual(jq_filter, PUBLISHED)
+            if shutil.which('jq'):
+                return subprocess.run(
+                    ['jq', '-r', jq_filter],
+                    input=json.dumps(releases),
+                    capture_output=True,
+                    text=True,
+                )
+            self.assertIn('select(.prerelease | not)', jq_filter)
+            kept = [
+                r['tag_name'] for r in releases
+                if not r['draft'] and not r['prerelease'] and len(r['assets']) > 0
+            ]
+            return subprocess.CompletedProcess(args, 0, ''.join(f'{tag}\n' for tag in kept), '')
+
+        self.assertEqual(
+            resolve('v3.3.0', 'refs/tags/v3.3.0^', REPOSITORY, gh=gh_with_jq),
+            ('v3.1.0', self.git('rev-parse', 'v3.1.0^{commit}')),
+        )
 
     def test_a_first_release_says_the_upgrade_proof_is_skipped(self):
         self.commit('v1.0.0')

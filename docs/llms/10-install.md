@@ -12,7 +12,7 @@ Terms used here:
 - A provider is a model service (for example OpenRouter or Anthropic).
 - The suite is the three programs plus the web UI bundle, the browser driver and the native libraries, all from one release. When a later step of an install fails, the replaced programs are put back and so is the browser driver the run had replaced, so the programs and the driver stay from one release.
 - The install directory is the directory that holds the programs. It is `~/.local/bin` unless an option changes it.
-- A release is a tagged GoodVibes version such as `v3.6.0`, published at `https://github.com/mgd34msu/goodvibes/releases`.
+- A release is a tagged GoodVibes version such as `v{{release}}`, published at `https://github.com/mgd34msu/goodvibes/releases`.
 
 This part describes release {{release}}.
 
@@ -119,31 +119,31 @@ curl -fsSL https://goodvibes.sh/install.sh | sh
 On a new Linux x64 machine where `~/.local/bin` is not on `PATH`, the shell is bash and the user is `alex`, these are the lines the installer prints, in order. Words in angle brackets are filled in at run time.
 
 ```text
-Installing GoodVibes v3.6.0 for linux-x64 into /home/alex/.local/bin
+Installing GoodVibes v{{release}} for linux-x64 into /home/alex/.local/bin
 
-Installing goodvibes v3.6.0 ...
+Installing goodvibes v{{release}} ...
   installed  /home/alex/.local/bin/goodvibes
 
-Installing goodvibes-daemon v3.6.0 ...
+Installing goodvibes-daemon v{{release}} ...
   installed  /home/alex/.local/bin/goodvibes-daemon
-  running:   goodvibes-daemon 3.6.0
+  running:   goodvibes-daemon {{release}}
 
 Added /home/alex/.local/bin to PATH in /home/alex/.bashrc (installer-managed; uninstall removes it).
 
-Installed: goodvibes 3.6.0
+Installed: goodvibes {{release}}
   installed  /home/alex/.local/bin/lib/sqlite-vec-linux-x64/vec0.so
 
-Installing the web UI v3.6.0 ...
-  installed  /home/alex/.local/bin/webui/3.6.0
+Installing the web UI v{{release}} ...
+  installed  /home/alex/.local/bin/webui/{{release}}
   installed  /home/alex/.local/bin/playwright-core
 
-Installing goodvibes-agent v3.6.0 ...
+Installing goodvibes-agent v{{release}} ...
   installed  /home/alex/.local/bin/goodvibes-agent
-  running:   goodvibes-agent 3.6.0
+  running:   goodvibes-agent {{release}}
 
 Installing the wake-word model ...
   wake-word model: Wake-word model installed and verified: "hey goodvibes" <model version> (<size>). Turn it on with voice.wake.enabled, nothing further to download.
-  web UI: served by the daemon from /home/alex/.local/bin/webui/3.6.0
+  web UI: served by the daemon from /home/alex/.local/bin/webui/{{release}}
     http://127.0.0.1:3421
     reachable from this machine only (the control-plane listener is bound to loopback).
     To reach it from another device on your network:  goodvibes-daemon webui enable --lan
@@ -171,8 +171,8 @@ When the daemon or the web UI is not running as asked, the closing lines start w
 | `Daemon service:   NOT set up; see the NOTE above. Then run: <dir>/goodvibes-daemon install-service` | `install-service` failed, or the daemon could not report on its service (user service manager unreachable). |
 | `Daemon service:   installed but NOT running; inspect it with: <dir>/goodvibes-daemon service-status` | `install-service` exited `3`. |
 | `Daemon restart:   NOT done; a daemon may still run the previous version, or none may be running. See the NOTE above.` | A service restart or reload failed, the daemon of a restarted systemd unit exited before it was serving, or a daemon started by hand exited before it was serving again. |
-
-`Automatic updates: NOT turned off` and `Decision policy:  NOT saved` are printed the same way but do not change the exit status.
+| `Automatic updates: NOT turned off (the daemon refused the write); see the NOTE above.` | `--no-auto-update` could not be saved; the installer exits `4`. |
+| `Decision policy:  NOT saved (the daemon refused the write); set it with: <dir>/goodvibes-daemon config set judgment.policy '<policy>'` | `--decision-policy` could not be saved; the installer exits `4`. |
 
 The `wake-word model:` line is one of these, depending on what happened:
 
@@ -198,13 +198,13 @@ When `curl` itself cannot download the script (no network, DNS failure, proxy), 
 Every option can be given as an environment variable on the `sh` side of the pipe:
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.6.0 GOODVIBES_WEBUI=0 sh
+curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v{{release}} GOODVIBES_WEBUI=0 sh
 ```
 
 Some options also exist as command-line flags. With `curl | sh`, flags follow `sh -s --`:
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v3.6.0 --no-service
+curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v{{release}} --no-service
 ```
 
 A downloaded copy of the script takes the same flags directly:
@@ -223,7 +223,7 @@ Usage: install.sh [--version VERSION] [--bin-dir DIR] [--from-dir DIR] [--no-ser
 GOODVIBES_VERSION selects one monorepo release (default: latest). No source build is performed.
 
 Options:
-  --version VERSION     Install this release, such as v3.6.0, for every program (default: latest;
+  --version VERSION     Install this release, such as v{{release}}, for every program (default: latest;
                         also GOODVIBES_VERSION).
   --bin-dir|--install-dir DIR  Put the commands in DIR (default: ~/.local/bin; also GOODVIBES_INSTALL_DIR).
   --from-dir DIR        Install from DIR, a directory holding the release files and their SHA256SUMS.txt,
@@ -251,7 +251,7 @@ The complete list of installer options and environment variables, generated from
 
 | Option | Values and default | Effect |
 | --- | --- | --- |
-| `GOODVIBES_VERSION` or `--version VERSION` | `latest` (default) or a release tag | Selects the release for every program. `latest` follows GitHub's "latest release" redirect for `mgd34msu/goodvibes`. A tag may be written `v3.6.0` or `3.5.0`; the installer adds the `v`. A tag must look like `vX.Y.Z`, optionally followed by `-` or `+` and letters, digits, dots or hyphens; anything else is `INSTALL_E009`. `--version` with no value is `INSTALL_E110`. Here `--version` selects a release; it does not print the installer's version. |
+| `GOODVIBES_VERSION` or `--version VERSION` | `latest` (default) or a release tag | Selects the release for every program. `latest` follows GitHub's "latest release" redirect for `mgd34msu/goodvibes`. A tag may be written `v{{release}}` or `3.5.0`; the installer adds the `v`. A tag must look like `vX.Y.Z`, optionally followed by `-` or `+` and letters, digits, dots or hyphens; anything else is `INSTALL_E009`. `--version` with no value is `INSTALL_E110`. Here `--version` selects a release; it does not print the installer's version. |
 | `GOODVIBES_INSTALL_DIR` or `--bin-dir DIR` (alias `--install-dir DIR`) | `$HOME/.local/bin` | The directory that receives the programs and their support files. It is created when missing. A relative path or a symbolic link is resolved to its physical directory once at the start. The web UI goes to `<dir>/webui`, the browser driver to `<dir>/playwright-core`, native libraries to `<dir>/lib`. |
 | `GOODVIBES_DAEMON_SERVICE=0` or `--no-service` | `1` (default) | Skips first-run service registration and, when no daemon service is installed, records the choice with `goodvibes-daemon config set service.enabled false`. `service.enabled` is a daemon setting, read by the daemon before it would install itself as a service at its first idle moment and by `goodvibes doctor`, so a daemon started by hand stays without a service and doctor does not ask for one. The installer then prints `Daemon service setup skipped (--no-service); ...` followed by the daemon's path. `--service` (or `GOODVIBES_DAEMON_SERVICE=1`) turns it back on. Any value other than `1` means skip. An already installed service is left installed, recorded as it is, and refreshed and restarted on upgrade. The installer starts no daemon. When neither the flag nor the variable is given and `service.enabled` is already `false` (for example after `goodvibes-daemon uninstall-service`), no service is set up: the installer prints `Daemon service: off by your choice (service.enabled is false), so none was set up.` and `goodvibes-daemon install-service` as the way to turn it on. |
 | `GOODVIBES_AUTO_UPDATE=0` or `--no-auto-update` | `1` (default) | Runs `goodvibes-daemon config set update.auto false` and `goodvibes-daemon config set update.autoUpdateAtLaunch false` before any program starts. Both are daemon settings, kept in `~/.goodvibes/daemon/settings.json` and read by the daemon, the terminal app and the Agent, so none of the three updates itself, from its first launch. The closing lines say `Automatic updates: off for goodvibes, goodvibes-daemon and goodvibes-agent.` If the daemon refuses a write, the install still finishes and says how to turn them off. Update later by running the installer again. Any value other than `0` leaves updates on. |
@@ -259,7 +259,7 @@ The complete list of installer options and environment variables, generated from
 | `--decision-policy POLICY` | a value of the `judgment.policy` setting (quote one that contains spaces) | After the programs are installed, runs `goodvibes-daemon config set judgment.policy POLICY`, which checks the value against the setting and, when it refuses, names the allowed ones. Without this flag the policy is not changed. If the daemon refuses the write, the install still finishes and the closing lines say `Decision policy:  NOT saved` with the command to run. What each policy means is in the permissions and decisions part of this file. |
 | `GOODVIBES_AGENT=0` | `1` (default) | Skips downloading and installing `goodvibes-agent`. An Agent installed earlier stays at its earlier version. The automatic updates and `/update apply` update only the programs present beside the running one, so they never add an Agent that is absent; to add it later, run the install command again without `GOODVIBES_AGENT=0`. The browser driver is still installed, because the daemon and the terminal app use it too. Any value other than `1` means skip. |
 | `GOODVIBES_WEBUI=0` | `1` (default) | Skips the web UI bundle and leaves the daemon's web UI settings untouched. The installer prints how to serve a bundle later. Any value other than `1` means skip. |
-| `GOODVIBES_WAKE_MODEL=0` | `1` (default) | Skips `goodvibes-daemon provision-wake-model`, which downloads and checksum-verifies the "hey goodvibes" wake-word model into `~/.goodvibes/voice/wake/` (`models/` and `front-end/` below it). Use it on a machine without internet access to that host, or when the wake word is not wanted. A failed download never fails the install, and a running daemon retries at every start. `/voice wake-setup` fetches it later. The environment variable `GOODVIBES_SKIP_WAKE_MODEL_DOWNLOAD=1` (also `true` or `yes`) makes the daemon's own provisioning skip the download. |
+| `GOODVIBES_WAKE_MODEL=0` | `1` (default) | Skips `goodvibes-daemon provision-wake-model`, which downloads and checksum-verifies the "hey goodvibes" wake-word model into `~/.goodvibes/voice/wake/` (`models/` and `front-end/` below it). Use it on a machine without internet access to that host, or when the wake word is not wanted. A failed download never fails the install, and a running daemon retries at every start. `goodvibes-daemon provision-wake-model` (or System → Voice in Places) fetches it later. The environment variable `GOODVIBES_SKIP_WAKE_MODEL_DOWNLOAD=1` (also `true` or `yes`) makes the daemon's own provisioning skip the download. |
 | `GOODVIBES_RESTART_DAEMON=0` | `1` (default) | On an upgrade, leaves running daemon and Agent processes alone. They keep running the old programs until restarted. A refreshed service definition then takes effect only at the next `goodvibes-daemon restart-service`; the installer says so. |
 | `GOODVIBES_SHADOW_REMOVE` | `ask` (default), `1`, `0` | What to do when another copy of `goodvibes`, `goodvibes-daemon` or `goodvibes-agent` appears earlier on `PATH`. `ask` prompts on the terminal (`/dev/tty`), `1` removes recognised copies without asking, `0` only reports. Any value other than `1` or `0` means `ask`. See [When another copy of a command is found on PATH](#when-another-copy-of-a-command-is-found-on-path). |
 | `GOODVIBES_UNINSTALL=1` or `--uninstall` | `0` (default) | Uninstalls instead of installing. No release is downloaded. See [Uninstalling](#uninstalling). |
@@ -282,7 +282,7 @@ curl -fsSL https://goodvibes.sh/install.sh | sh
 Install one exact release:
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.6.0 sh
+curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v{{release}} sh
 ```
 
 Install into a different directory, for example `~/bin`:
@@ -305,10 +305,10 @@ Install with automatic updates off from the first launch:
 curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --no-auto-update
 ```
 
-Install on a machine with no route to GitHub: copy the release's assets, its `SHA256SUMS.txt` and `install.sh` into one directory (from another machine, `gh release download v3.6.0 -R mgd34msu/goodvibes -D goodvibes-v3.6.0`), then run the installer from that copy:
+Install on a machine with no route to GitHub: copy the release's assets, its `SHA256SUMS.txt` and `install.sh` into one directory (from another machine, `gh release download v{{release}} -R mgd34msu/goodvibes -D goodvibes-v{{release}}`), then run the installer from that copy:
 
 ```sh
-sh install.sh --from-dir ./goodvibes-v3.6.0 --no-auto-update
+sh install.sh --from-dir ./goodvibes-v{{release}} --no-auto-update
 ```
 
 With no service, no daemon runs until one is started by hand (`cd ~ && nohup goodvibes-daemon >/dev/null 2>&1 &`). The terminal app and the Agent never start a daemon that has no service: at start they only start an installed service that is stopped, and otherwise say that no daemon answers.
@@ -322,7 +322,7 @@ curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_AGENT=0 GOODVIBES_WEBUI=0
 Install unattended (CI, a provisioning script, no terminal). Older copies on `PATH` are then removed only when `GOODVIBES_SHADOW_REMOVE=1`; with the default, an unanswerable question leaves them in place and the install still succeeds:
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.6.0 GOODVIBES_SHADOW_REMOVE=1 sh
+curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v{{release}} GOODVIBES_SHADOW_REMOVE=1 sh
 ```
 
 Upgrade an existing installation to the newest release: run the same install command again. See [Updating](#updating).
@@ -363,14 +363,14 @@ Paths below use the default install directory `~/.local/bin` and the `linux-x64`
 | `~/.local/bin/lib/sqlite-vec-linux-x64/vec0.so` | The vector-search extension (`vec0.dylib` under `sqlite-vec-darwin-<arch>` on macOS). All three programs load it from here. |
 | `~/.local/bin/lib/sqlite-darwin-<arch>/libsqlite3.dylib` and `libsqlite3.dylib.json` | macOS only. The SQLite library the daemon uses, and its record. |
 | `~/.local/bin/playwright-core/` | The browser driver used by browser tools. Browsers themselves are downloaded later into a separate cache when first needed (`goodvibes-agent browser provision`). Holds `.goodvibes-release.json` naming its release. |
-| `~/.local/bin/webui/<version>/` | The web UI bundle for that release, for example `webui/3.6.0/`. Every release the installer installs gets its own directory; older ones are never deleted by the installer. Holds `.goodvibes-release.json`. |
+| `~/.local/bin/webui/<version>/` | The web UI bundle for that release, for example `webui/{{release}}/`. Every release the installer installs gets its own directory; older ones are never deleted by the installer. Holds `.goodvibes-release.json`. |
 | `~/.local/bin/.goodvibes-reader-requirements.json` | Written by the programs when saved data needs a minimum reader. The installer only reads it. Never delete it to force a downgrade. |
 | `~/.local/bin/<program>.previous` and other `*.previous` files | Rollback copies kept by an automatic update or `/update apply`. See [Rolling back](#rolling-back). |
 | `~/.config/systemd/user/goodvibes.service` | Linux. The daemon's service, written by `goodvibes-daemon install-service`. |
 | `~/Library/LaunchAgents/sh.goodvibes.daemon.plist` | macOS. The daemon's service, written by `goodvibes-daemon install-service`. |
 | `~/.goodvibes/` | All settings, sessions, memory, keys and tokens. Created by the programs on first use. Kept by every uninstall. |
 | `~/.goodvibes/voice/` | The managed voice files. The wake-word model is in `~/.goodvibes/voice/wake/` (`models/`, `front-end/`). |
-| `~/.goodvibes/logs/activity.md` | The daemon's activity log when its working directory is the home directory (as for the release service). It is renamed to `activity.md.1` at 10 MB. Every program writes such a log under `<its working directory>/.goodvibes/logs/`. |
+| `~/.goodvibes/daemon/records/.goodvibes/logs/activity.md` | The daemon's activity log (`<daemon home>/records/.goodvibes/logs/activity.md`, default `~/.goodvibes/daemon/records/.goodvibes/logs/activity.md`). It is renamed to `activity.md.1` at 10 MB. Other programs write their own activity log under `<their working directory>/.goodvibes/logs/`. |
 | `~/.goodvibes/daemon/service/` | The service's own state directory: the pid file and log of the `manual` platform. The log path the status reports here (`systemd.log`, `launchd.log`) is written only by the `manual` platform (see [Using the service manager directly](#using-the-service-manager-directly)). |
 | One line pair in `~/.bashrc`, `~/.bash_profile`, `~/.zshrc`, `~/.config/fish/config.fish` or `~/.profile` | The PATH line, only when the install directory was not on `PATH`. |
 
@@ -452,10 +452,10 @@ and exits with status `3`. The programs are installed and the service is set up;
 
 | Status | Meaning |
 | --- | --- |
-| `0` | Installed (or uninstalled) and every command name reaches the installed copy. Notes printed with `NOTE:` did not fail the install. |
+| `0` | Installed (or uninstalled), the daemon and web UI run as asked, and every command name reaches the installed copy. Advisory `NOTE:` lines (such as a skipped optional wake-word model) still exit `0`; post-install failures exit `4` below. |
 | `1` | Refused or failed. The message ends with an id such as `(INSTALL_E036)`. If the failure came after programs began to be replaced, the previous programs were put back unless the message says otherwise. |
 | `3` | Installed, but another copy earlier on `PATH` still answers a command name. |
-| `4` | Installed, with the problems listed above it (the daemon service not set up or not running, a restart not done, a choice not saved). |
+| `4` | Installed, with the problems listed above it (a daemon service not set up or not running, a failed restart, an unconfigured web UI, or an unsaved `--no-service`, `--no-auto-update`, or `--decision-policy` choice). |
 | `129`, `130`, `143` | Interrupted by a hang-up, Ctrl-C or a termination signal. The installer first undid any partial replacement. |
 
 Every refusal is printed to standard error as `install.sh: <sentence> (INSTALL_E###)`. The id never changes meaning between releases; look it up in [Installer errors and their fixes](#installer-errors-and-their-fixes).
@@ -472,7 +472,7 @@ Once replacement has begun, every replaced file is kept as `<file>.goodvibes-pre
 
 ```text
 install.sh: installation did not finish. The previous programs were restored and the installation claims were released; running services were not touched.
-install.sh: to try again, re-run the installer: curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.6.0 sh
+install.sh: to try again, re-run the installer: curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v{{release}} sh
 ```
 
 If the previous files cannot all be put back, the installer keeps the claims, the backups and the journal, and prints one command per file instead:
@@ -542,7 +542,7 @@ RestartMaxDelaySec=300
 WantedBy=default.target
 ```
 
-The unit carries no `--hostname` or `--port`: the daemon reads its address from settings at every start, so a changed `controlPlane.port` needs only a restart, not a new unit. It carries `--daemon-home <dir>` only when the daemon home was moved away from `<tree root>/.goodvibes/daemon`, and `Environment=GOODVIBES_HOME=<dir>` only when the tree root was moved (see [Moved homes: `GOODVIBES_HOME`, `GOODVIBES_DAEMON_HOME` and `GOODVIBES_AGENT_HOME`](#moved-homes-goodvibes_home-goodvibes_daemon_home-and-goodvibes_agent_home)). The working directory is the home directory unless the owner chose another.
+The unit carries no `--hostname` or `--port`: the daemon reads its address from settings at every start, so a changed `controlPlane.port` needs only a restart, not a new unit. It carries `--daemon-home <dir>` only when the daemon home was moved away from `<tree root>/.goodvibes/daemon`, and `Environment=GOODVIBES_HOME=<dir>` only when the tree root was moved (see [Moved homes: `GOODVIBES_HOME`, `GOODVIBES_DAEMON_HOME` and `GOODVIBES_AGENT_HOME`](#moved-homes-goodvibes_home-goodvibes_daemon_home-and-goodvibes_agent_home)). The working directory is the home directory (or `GOODVIBES_HOME` when the tree root was moved): the daemon has no working folder of its own.
 
 The macOS plist has the keys `Label`, `GoodVibesManagedBy`, `ProgramArguments`, `WorkingDirectory`, `RunAtLoad` (true), `KeepAlive` and, when needed, `EnvironmentVariables`. The `GoodVibesManagedBy` key marks it as written by GoodVibes.
 
@@ -716,8 +716,8 @@ Where the daemon's output goes:
 
 | Platform | Standard output and error | The daemon's activity log |
 | --- | --- | --- |
-| Linux (systemd) | The user journal: `journalctl --user -u goodvibes.service`. | `<working directory>/.goodvibes/logs/activity.md`; for the release service, whose working directory is the home directory, `~/.goodvibes/logs/activity.md`. |
-| macOS (launchd) | Not kept. The plist names no `StandardOutPath` or `StandardErrorPath`, so launchd discards both. | `~/.goodvibes/logs/activity.md`, as on Linux. |
+| Linux (systemd) | The user journal: `journalctl --user -u goodvibes.service`. | `<daemon home>/records/.goodvibes/logs/activity.md` (default `~/.goodvibes/daemon/records/.goodvibes/logs/activity.md`). |
+| macOS (launchd) | Not kept. The plist names no `StandardOutPath` or `StandardErrorPath`, so launchd discards both. | `<daemon home>/records/.goodvibes/logs/activity.md` (default `~/.goodvibes/daemon/records/.goodvibes/logs/activity.md`), as on Linux. |
 | `manual` platform | The file `service.logPath`, default `~/.goodvibes/daemon/service/manual.log`. | As above. |
 
 `service-status` and `goodvibes doctor` always report a log path `~/.goodvibes/daemon/service/<platform>.log` (`systemd.log`, `launchd.log`). Only the `manual` platform writes that file; on systemd and launchd it never exists and `goodvibes doctor` shows it as `(not written yet)`.
@@ -750,26 +750,25 @@ kill <pid>                          # SIGTERM: the daemon stops in order; wait u
 cd ~ && nohup goodvibes-daemon >/dev/null 2>&1 &
 ```
 
-Start it from the home directory, as the release installer does, so its working directory (and so its activity log and its project settings) is the home directory. When `service-status` exits `0` or `3` instead, a service exists (possibly installed by the daemon's own promotion); use `goodvibes-daemon restart-service`.
+The daemon has no working folder (the directory it is started in means nothing to it; its activity log and records live under `<daemon home>/records/.goodvibes/`, and it reads no `<working directory>/.goodvibes/` project layer). Starting from `~` simply keeps the background process from holding another directory open. When `service-status` exits `0` or `3` instead, a service exists (possibly installed by the daemon's own promotion); use `goodvibes-daemon restart-service`.
 
 ### A second daemon as its own service
 
 The terminal app manages one daemon service per user: the one named by `service.serviceName` (default `goodvibes`, or `sh.goodvibes.daemon` on macOS). A second daemon can run as a service of its own, managed with the daemon's service commands, under systemd and launchd alike: both definitions carry the moved home (`Environment=GOODVIBES_HOME=...`, the plist's `EnvironmentVariables`). An installer upgrade restarts every daemon service GoodVibes wrote for this user, the second one included. A Windows scheduled task carries no environment, and the `manual` platform has no service manager, so there a daemon with a moved home is refused with exit `2` and a line saying so (`A daemon with a moved home (GOODVIBES_HOME, GOODVIBES_DAEMON_HOME or --daemon-home) cannot run as a Windows scheduled task: a task created by schtasks carries no environment variables, ...`).
 
-A second daemon needs its own tree (`GOODVIBES_HOME`, or its own `--daemon-home`), its own port and its own service name (see [Moved homes: `GOODVIBES_HOME`, `GOODVIBES_DAEMON_HOME` and `GOODVIBES_AGENT_HOME`](#moved-homes-goodvibes_home-goodvibes_daemon_home-and-goodvibes_agent_home)). Steps, with `~/gv-second` as its tree and `~/gv-second/work` as its working directory:
+A second daemon needs its own tree (`GOODVIBES_HOME`, or its own `--daemon-home`), its own port and its own service name (see [Moved homes: `GOODVIBES_HOME`, `GOODVIBES_DAEMON_HOME` and `GOODVIBES_AGENT_HOME`](#moved-homes-goodvibes_home-goodvibes_daemon_home-and-goodvibes_agent_home)). Steps, with `~/gv-second` as its tree:
 
 ```sh
-mkdir -p ~/gv-second/work
-cd ~/gv-second/work                                               # first: the daemon also reads <working dir>/.goodvibes/ as project settings
+mkdir -p ~/gv-second
 export GOODVIBES_HOME="$HOME/gv-second"
 goodvibes-daemon config set controlPlane.port 3431                # its own port (the first daemon keeps 3421)
 goodvibes-daemon config set service.serviceName goodvibes-second  # its own unit name
 goodvibes-daemon install-service
 ```
 
-Run these from the second daemon's working directory, never from the home directory: every daemon command also reads `<working directory>/.goodvibes/` as a project layer, and run from `~` that would be the first daemon's own files.
+The daemon has no working folder: every daemon command reads settings from its selected tree (`GOODVIBES_HOME`) and daemon home, never from `<working directory>/.goodvibes/`, so you can run these commands from any directory.
 
-On Linux this writes `~/.config/systemd/user/goodvibes-second.service` (on macOS `~/Library/LaunchAgents/goodvibes-second.plist`) with `ExecStart=<install dir>/goodvibes-daemon`, `WorkingDirectory=` the directory it was run from, and `Environment=GOODVIBES_HOME=/home/<user>/gv-second`, and starts it. Manage it with the same `GOODVIBES_HOME` set and from the same working directory: `goodvibes-daemon service-status`, `stop-service`, `start-service`, `restart-service`, `uninstall-service`. With a moved home, `start-service` and `restart-service` first check that the installed definition matches this program, tree, daemon home and working directory, and otherwise refuse with `Service activation refused: the installed definition does not match the selected executable, tree, daemon home and workspace. No service was changed.`
+On Linux this writes `~/.config/systemd/user/goodvibes-second.service` (on macOS `~/Library/LaunchAgents/goodvibes-second.plist`) with `ExecStart=<install dir>/goodvibes-daemon`, `WorkingDirectory=/home/<user>/gv-second` (its tree home), and `Environment=GOODVIBES_HOME=/home/<user>/gv-second`, and starts it. Manage it with the same `GOODVIBES_HOME` set: `goodvibes-daemon service-status`, `stop-service`, `start-service`, `restart-service`, `uninstall-service`. With a moved home, `start-service` and `restart-service` first check that the installed definition matches this program, tree and daemon home, and otherwise refuse with `Service activation refused: the installed definition does not match the selected executable, tree, daemon home and workspace. No service was changed.`
 
 What to know:
 
@@ -779,7 +778,7 @@ What to know:
 - Point the terminal app and the Agent at it with `GOODVIBES_HOME=~/gv-second goodvibes` and `GOODVIBES_HOME=~/gv-second goodvibes-agent`; the Agent then still needs to be paired with it (see [Pairing the Agent with the daemon](#pairing-the-agent-with-the-daemon)).
 - Leave cluster settings and channel settings (`surfaces.*`) off in the second tree unless both daemons are meant to answer the same channels.
 
-Without a service, run the second daemon by hand: `cd ~/gv-second/work && GOODVIBES_HOME=~/gv-second nohup goodvibes-daemon >/dev/null 2>&1 &`.
+Without a service, run the second daemon by hand: `GOODVIBES_HOME=~/gv-second nohup goodvibes-daemon >/dev/null 2>&1 &`.
 
 ### Service settings
 
@@ -870,7 +869,7 @@ Only a release ("binary") installation updates itself. A program run from source
 
 1. The first check runs `update.firstCheckSeconds` (default 30) seconds after start, never later than one interval. Later checks run every `update.intervalMinutes` (default 60) minutes.
 2. A check asks the release feed named by `update.releasesUrl` for the latest tag. When it is newer than the running daemon, the daemon downloads and checksum-verifies the release.
-3. The daemon waits until no work is in flight, then replaces the files. Each replaced file is kept as `<file>.previous` for rollback. One previous version is kept for going back, about 830 MB for a linux-x64 suite with the web UI: the programs and their companion files as `<file>.previous` beside them in the install directory (`~/.local/bin` by default), the browser driver as `playwright-core.previous` there, and the web UI as `<webui directory>.previous` (for example `~/.local/bin/webui/3.6.0.previous`). The next update replaces that copy; nothing else it downloaded or unpacked is left behind. From that last idle check until it restarts, the daemon takes no new work: a request that would start or change something (any method other than `GET` or `HEAD`, and over the WebSocket any call whose method is not a read) is answered `503` with code `DAEMON_ADMISSION_CLOSED` and `Retry-After: 5`, and reads and status still answer. A channel message that arrives meanwhile (Telegram, Slack, Discord, Mattermost, ntfy including its remote-chat topic, Home Assistant chat, the generic webhook and the other chat channels) is accepted and saved but neither read nor started, and no notice is sent: it is answered once, after the restart (a Home Assistant reply arrives as its event). A message in a delegated Telegram review chat is not taken: it stays with Telegram and is read after the restart. A GitHub webhook event is answered `202` with `outcome: waiting-for-restart`, saved, and its agent started once after the restart. A "yes" to a work proposal is kept the same way, with any direction added to it, and its work starts after the restart. Scheduled automation jobs and check-ins, watcher runs, knowledge schedules, trigger actions, memory consolidation, the daily store snapshot and the timed retention sweeps start nothing either. What fell due runs after the restart: an automation occurrence once (within `automation.catchUpWindowMinutes`), a trigger's owed action once (a condition still true fires again), consolidation at its next idle or scheduled pass, and the store snapshot at the first hourly check. When the files are not replaced after all, or the service manager refuses the handover before the daemon stops, it takes work again at once and starts what it held.
+3. The daemon waits until no work is in flight, then replaces the files. Each replaced file is kept as `<file>.previous` for rollback. One previous version is kept for going back, about 830 MB for a linux-x64 suite with the web UI: the programs and their companion files as `<file>.previous` beside them in the install directory (`~/.local/bin` by default), the browser driver as `playwright-core.previous` there, and the web UI as `<webui directory>.previous` (for example `~/.local/bin/webui/{{release}}.previous`). The next update replaces that copy; nothing else it downloaded or unpacked is left behind. From that last idle check until it restarts, the daemon takes no new work: a request that would start or change something (any method other than `GET` or `HEAD`, and over the WebSocket any call whose method is not a read) is answered `503` with code `DAEMON_ADMISSION_CLOSED` and `Retry-After: 5`, and reads and status still answer. A channel message that arrives meanwhile (Telegram, Slack, Discord, Mattermost, ntfy including its remote-chat topic, Home Assistant chat, the generic webhook and the other chat channels) is accepted and saved but neither read nor started, and no notice is sent: it is answered once, after the restart (a Home Assistant reply arrives as its event). A message in a delegated Telegram review chat is not taken: it stays with Telegram and is read after the restart. A GitHub webhook event is answered `202` with `outcome: waiting-for-restart`, saved, and its agent started once after the restart. A "yes" to a work proposal is kept the same way, with any direction added to it, and its work starts after the restart. Scheduled automation jobs and check-ins, watcher runs, knowledge schedules, trigger actions, memory consolidation, the daily store snapshot and the timed retention sweeps start nothing either. What fell due runs after the restart: an automation occurrence once (within `automation.catchUpWindowMinutes`), a trigger's owed action once (a condition still true fires again), consolidation at its next idle or scheduled pass, and the store snapshot at the first hourly check. When the files are not replaced after all, or the service manager refuses the handover before the daemon stops, it takes work again at once and starts what it held.
 4. The daemon stops in order, then the service manager starts the new version. Under systemd it asks for a service restart. When it was started by hand on Linux, it installs the systemd user unit and hands over to it. On macOS a one-time launchd helper restarts it after the old process exits; a daemon on macOS that launchd does not supervise is not updated this way, so update it with the installer or `/update apply`.
 5. The daemon logs and records a receipt that begins `updated from 3.4.8 to 3.5.0 at <YYYY-MM-DD HH:MM>` and names the programs and directories it replaced. The time is in `daemon.timezone`, else the owner profile's zone, else the machine's own zone; the zone is named after the time (`<YYYY-MM-DD HH:MM> <zone>`) only when it is not the machine's.
 
@@ -952,7 +951,7 @@ The lines each outcome prints (`<new>` and `<current>` are versions such as `v3.
 
 After `requires recovery`, run the install command again: it recovers a transaction whose process is gone, or stops with `INSTALL_E120` and names the files to put back (see [Installer errors and their fixes](#installer-errors-and-their-fixes)).
 
-A running Agent also checks while it runs, on the daemon's schedule (`update.firstCheckSeconds`, then `update.intervalMinutes`). It replaces itself only at an idle moment: nothing typed in the composer, no open dialog, no turn, helper or background process running, no channel message in flight and no approval waiting. Then it says `updated to v3.6.0, restarting onto the new version`, exits in order and restarts with `--resume <session>` for the conversation on screen. The terminal app has no while-running updater.
+A running Agent also checks while it runs, on the daemon's schedule (`update.firstCheckSeconds`, then `update.intervalMinutes`). It replaces itself only at an idle moment: nothing typed in the composer, no open dialog, no turn, helper or background process running, no channel message in flight and no approval waiting. Then it says `updated to v{{release}}, restarting onto the new version`, exits in order and restarts with `--resume <session>` for the conversation on screen. The terminal app has no while-running updater.
 
 A launch or Agent update replaces the daemon program on disk too, but the running daemon keeps its version until it restarts. Restart it with `goodvibes-daemon restart-service`.
 
@@ -971,7 +970,7 @@ The Agent writes why its while-running updater is off to its activity log (`<wor
 | The terminal app | `~/.goodvibes/tui/settings.json` | `update.launchCheckTimeoutMs`, `update.applyTimeoutMs` | The next launch. |
 | The Agent | `~/.goodvibes/agent/settings.json` | `update.launchCheckTimeoutMs`, `update.applyTimeoutMs`, `update.intervalMinutes`, `update.firstCheckSeconds` | The next launch. |
 
-When the daemon's file `~/.goodvibes/daemon-host/settings.json` does not exist yet, the first `goodvibes-daemon` command that opens its settings for writing creates it as a copy of `~/.goodvibes/tui/settings.json` (when that exists); from then on the two files are separate. The commands that do this are every daemon command except `version`, `help`, `completion`, `check-install-reader`, `provision-wake-model`, `mcp` and `webui ... --json`; serving makes the copy at the moment the daemon activates. The same copy is made inside the daemon's working directory (`<working dir>/.goodvibes/daemon-host/settings.json` from `<working dir>/.goodvibes/tui/settings.json`). On a release install, the installer's own `goodvibes-daemon webui enable` (and `config set judgment.policy`, `service-status --json`) is the first such command, so the copy is made during the install from whatever `~/.goodvibes/tui/settings.json` holds at that moment.
+When the daemon's file `~/.goodvibes/daemon-host/settings.json` does not exist yet, the first `goodvibes-daemon` command that opens its settings for writing creates it as a copy of `~/.goodvibes/tui/settings.json` (when that exists); from then on the two files are separate. The commands that do this are every daemon command except `version`, `help`, `completion`, `check-install-reader`, `provision-wake-model`, `mcp` and `webui ... --json`; serving makes the copy at the moment the daemon activates. On a release install, the installer's own `goodvibes-daemon webui enable` (and `config set judgment.policy`, `service-status --json`) is the first such command, so the copy is made during the install from whatever `~/.goodvibes/tui/settings.json` holds at that moment.
 
 The terminal app and the Agent always look for releases at the GoodVibes repository's latest release; `update.releasesUrl` changes only the daemon.
 
@@ -1000,7 +999,7 @@ How to set an update setting for each program:
 | --- | --- | --- |
 | Any (`update.auto`, `update.autoUpdateAtLaunch`) | `goodvibes-daemon config set update.auto false`, `/settings set update.autoUpdateAtLaunch false` inside `goodvibes`, or `/settings set ...` inside `goodvibes-agent` | `~/.goodvibes/daemon/settings.json`, the one file all three read |
 | The daemon (its other `update.*` keys) | `goodvibes-daemon config set update.intervalMinutes 120` | `~/.goodvibes/daemon-host/settings.json` |
-| The terminal app (its other `update.*` keys) | `/settings set update.launchCheckTimeoutMs 5000` inside `goodvibes`, or the settings screen (`/settings update`) | `~/.goodvibes/tui/settings.json` |
+| The terminal app (its other `update.*` keys) | `/settings set update.launchCheckTimeoutMs 5000` inside `goodvibes`, or the settings screen (`/settings open update`) | `~/.goodvibes/tui/settings.json` |
 | The Agent (its other `update.*` keys) | `/settings set update.intervalMinutes 120` inside `goodvibes-agent` | `~/.goodvibes/agent/settings.json` |
 
 `goodvibes-daemon config get update.auto` prints the daemon's current value. `goodvibes-daemon config set` prints `update.auto = false` and `written to disk.`; restart the daemon for an `update.*` change to apply.
@@ -1046,13 +1045,13 @@ There is no move command. The supported way is to uninstall from the old directo
 
 With `OLD` the current directory (for example `~/.local/bin`) and `NEW` the target (for example `~/opt/goodvibes/bin`):
 
-1. Quit every `goodvibes` and `goodvibes-agent`, and note the version: `goodvibes --version`. If a second daemon service runs from the same program (see [A second daemon as its own service](#a-second-daemon-as-its-own-service)), remove it now, from its working directory and with its `GOODVIBES_HOME`: `cd <its working directory> && GOODVIBES_HOME=<its tree> goodvibes-daemon uninstall-service`. The uninstaller knows only the default service, so a second service would otherwise keep pointing at the deleted `$OLD/goodvibes-daemon` and fail at every login.
+1. Quit every `goodvibes` and `goodvibes-agent`, and note the version: `goodvibes --version`. If a second daemon service runs from the same program (see [A second daemon as its own service](#a-second-daemon-as-its-own-service)), remove it now with its `GOODVIBES_HOME`: `GOODVIBES_HOME=<its tree> goodvibes-daemon uninstall-service`. The uninstaller knows only the default service, so a second service would otherwise keep pointing at the deleted `$OLD/goodvibes-daemon` and fail at every login.
 2. Carry over the saved-data reader record, so the new directory keeps the same protection against installing a release too old for the data: `mkdir -p "$NEW" && cp -p "$OLD/.goodvibes-reader-requirements.json" "$NEW/"` (skip when the file does not exist).
 3. Uninstall from the old directory. This removes the GoodVibes service, stops hand-started processes, deletes the programs and removes the old PATH line: `curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_INSTALL_DIR="$OLD" GOODVIBES_UNINSTALL=1 sh`.
 4. Install the same version into the new directory: `curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v<version> GOODVIBES_INSTALL_DIR="$NEW" sh` (for an installation without a service: `curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v<version> GOODVIBES_INSTALL_DIR="$NEW" sh -s -- --no-service`). The installer writes a new service that runs `$NEW/goodvibes-daemon`, points the daemon at `$NEW/webui/<version>` and adds a PATH line for `$NEW`.
 5. Remove what the uninstall kept in the old directory: `rm -rf -- "$OLD/webui" "$OLD/playwright-core" "$OLD/playwright-core.previous"` and `rm -f -- "$OLD/.goodvibes-reader-requirements.json"`; remove `$OLD` itself when it is empty and was used only for GoodVibes.
 6. Open a new shell and check: `command -v goodvibes` names `$NEW/goodvibes`, `goodvibes-daemon service-status` shows the service running, and `goodvibes-daemon webui status` names `$NEW/webui/<version>`.
-7. Install a removed second daemon service again, the same way as before: `cd <its working directory> && GOODVIBES_HOME=<its tree> goodvibes-daemon install-service`. Its settings in `<its tree>/.goodvibes/` (port, `service.serviceName`) were not touched, so it comes back under the same name, now running `$NEW/goodvibes-daemon`.
+7. Install a removed second daemon service again, the same way as before: `GOODVIBES_HOME=<its tree> goodvibes-daemon install-service`. Its settings in `<its tree>/.goodvibes/` (port, `service.serviceName`) were not touched, so it comes back under the same name, now running `$NEW/goodvibes-daemon`.
 
 What does not carry over: the `*.previous` rollback copies (so `/update rollback` has nothing to restore until the next update), and anything the owner added to the old `webui` or `playwright-core` directories.
 
@@ -1061,7 +1060,7 @@ What does not carry over: the `*.previous` rollback copies (so `/update rollback
 To stay on one release and stop every automatic update:
 
 1. Turn off every automatic update: `goodvibes-daemon config set update.auto false` and `goodvibes-daemon config set update.autoUpdateAtLaunch false` (one setting file read by all three programs).
-2. Install the release to stay on: `curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v3.6.0 --no-auto-update` (`--no-auto-update` does step 1 for you). The installer restarts the daemon, which then reads `update.auto false`.
+2. Install the release to stay on: `curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v{{release}} --no-auto-update` (`--no-auto-update` does step 1 for you). The installer restarts the daemon, which then reads `update.auto false`.
 3. Check: `goodvibes-daemon update` shows `updates:  off: update.auto is not true, so this daemon will not update itself`.
 
 To resume updates, set the same keys back to `true` (or run `goodvibes-daemon config unset update.auto`) and restart the programs.
@@ -1073,7 +1072,7 @@ Installing an older release over a newer one works only when the older programs 
 Install with `--no-auto-update` (or `GOODVIBES_AUTO_UPDATE=0`):
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v3.6.0 --no-auto-update
+curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v{{release}} --no-auto-update
 ```
 
 Before any program starts, the installer writes `update.auto` and `update.autoUpdateAtLaunch` as `false` in the daemon's settings file, which the daemon, the terminal app and the Agent all read, so none of them updates itself from its first launch. Combine it with the other options, for example `--no-service`, `--bin-dir` or `--from-dir`. Behind a proxy, add the variables shown in [Network access, proxies and machines without internet](#network-access-proxies-and-machines-without-internet).
@@ -1294,6 +1293,16 @@ Any other option prints `Unknown option: <option>` and exits `1`; `--prefix` wit
 
 ## Building and installing from a source checkout
 
+### Nix flake (`flake.nix`)
+
+On `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`, the repository also provides a pinned `flake.nix` + `flake.lock`:
+
+- `nix develop` enters a pinned development shell (`bun`, `nodejs_22`, `coreutils`, `git`, `ripgrep`, `python3`, `jq`, and `bubblewrap` on Linux).
+- `nix build .#goodvibes` builds runnable wrappers (`result/bin/goodvibes`, `result/bin/goodvibes-agent`, `result/bin/goodvibes-daemon`) that launch Bun with `--no-env-file --config=/dev/null` so untrusted workspace `.env` or `bunfig.toml` files are never auto-loaded.
+- The Nix package is offline-safe by default: it fails closed unless `node_modules` was bundled via a `bunDeps` fixed-output derivation, `vendor/bun-cache` or `GOODVIBES_OFFLINE_CACHE=/path/to/bun-cache` is supplied for offline hydration, or the user explicitly opts in with `GOODVIBES_ALLOW_RUNTIME_INSTALL=1`.
+
+### `scripts/install-from-checkout.sh`
+
 `scripts/install-from-checkout.sh` builds every program from a clone of the repository and installs the result with its own layout, its own private data directory and its own systemd unit. It is a separate installation method from the release installer; the two must not share an install directory.
 
 ### Requirements
@@ -1356,7 +1365,7 @@ Re-run to update from the current checkout. Use ./scripts/uninstall.sh to remove
 | `--workspace DIR` | the checkout directory | The project the installer pairs the terminal app in (the daemon's service starts in the home: the daemon has no working folder). Must be an existing directory, not the home directory, not `/`, and not inside the program or data directory. |
 | `--port PORT` | `3421`; on an update, the daemon's current `controlPlane.port` | The daemon's port (`controlPlane.port`), 1024 to 65535. |
 | `--no-service` / `--service` | `--service`; on an update, the daemon's current `service.enabled` | Whether to install and start the daemon's systemd user unit (`goodvibes.service`, or the name set in `service.serviceName`). |
-| `--decision-policy POLICY` | unchanged | `Hybrid` or `Decision Model Only` (the "When the decision model is missing or fails" choices), saved as `judgment.policy`. |
+| `--decision-policy POLICY` | unchanged | `Hybrid`, `Decision Model Only`, or `No Decision Model` (the "Jev fallback policy" choices), saved as `judgment.policy`. |
 | `--uninstall [--prefix DIR] [--purge]` | | Must be the first argument. Runs `scripts/uninstall.sh` with the remaining arguments. |
 | `--help`, `-h` | | Prints the help. Must be the first argument. |
 
@@ -1543,7 +1552,7 @@ Many ids guard against something changing the install directory, a claim file or
 | `INSTALL_E006` | could not resolve the latest release tag for mgd34msu/goodvibes | `curl` could not reach GitHub. | Check the network and proxy, or set `GOODVIBES_VERSION=vX.Y.Z`. |
 | `INSTALL_E007` | could not resolve the latest release tag | GitHub gave no tag (with `wget`, or an empty redirect). | As `INSTALL_E006`. |
 | `INSTALL_E008` | All products use GOODVIBES_VERSION; remove conflicting per-product version overrides. | `GOODVIBES_DAEMON_VERSION`, `GOODVIBES_AGENT_VERSION` or `GOODVIBES_WEBUI_VERSION` differs from `GOODVIBES_VERSION`. | `unset GOODVIBES_DAEMON_VERSION GOODVIBES_AGENT_VERSION GOODVIBES_WEBUI_VERSION`. |
-| `INSTALL_E009` | Invalid release version: `<v>` | The tag is not `vX.Y.Z[-suffix]`. | Use a tag from the releases page, for example `v3.6.0`. |
+| `INSTALL_E009` | Invalid release version: `<v>` | The tag is not `vX.Y.Z[-suffix]`. | Use a tag from the releases page, for example `v{{release}}`. |
 | `INSTALL_E010` | Missing or ambiguous checksum: `<file>`. Release `<v>` is incomplete; no source build will be attempted. | The release's checksum list has no line (or more than one line) for a file this platform needs. | Choose another release with `GOODVIBES_VERSION`. |
 | `INSTALL_E011` | Checksum mismatch: `<file>` | The download was corrupted or altered (often a proxy). | Retry; if it persists, check the network path. |
 | `INSTALL_E012` | Could not extract the verified browser driver. | `tar` failed (disk full, `$TMPDIR` problem). | Free space or set `TMPDIR`; retry. |
@@ -1603,7 +1612,7 @@ Many ids guard against something changing the install directory, a claim file or
 | `INSTALL_E103` | A WebUI update holds `<lock>`; nothing was removed. | As `INSTALL_E102`, for the web UI. | As `INSTALL_E102`. |
 | `INSTALL_E104` to `INSTALL_E106` | The selected uninstall directory is unavailable / Could not retain / changed. | Uninstall: the install directory is not a directory, or changed. | Check `GOODVIBES_INSTALL_DIR`, retry. |
 | `INSTALL_E107` to `INSTALL_E109` | An original native library directory changed during uninstall / The original native library root changed. | Uninstall: `lib` changed while files were removed. Remaining files were kept. | Retry the uninstall. |
-| `INSTALL_E110` | `<flag>` needs a value | `--version`, `--bin-dir`, `--install-dir` or `--decision-policy` without a value. | Give the value. |
+| `INSTALL_E110` | `<flag>` needs a value | `--version`, `--bin-dir`, `--install-dir`, `--decision-policy` or `--from-dir` without a value. | Give the value. |
 | `INSTALL_E112` | Unknown option: `<flag>`. Use --help for released-version installation; source builds use scripts/install-from-checkout.sh. | An unknown flag. | See `--help`. Source builds use `scripts/install-from-checkout.sh`. |
 | `INSTALL_E113` | The installed uninstaller of `<prefix>` is missing; nothing was removed. | Uninstall of a checkout installation whose `uninstall.js` is gone, run with no checkout beside the script. | From a clone: `./scripts/uninstall.sh --prefix <prefix>`. |
 | `INSTALL_E114` | A checkout installation owns `<path>`; nothing was changed. | The install directory holds a checkout installation's commands. | Run `<prefix>/commands/goodvibes-uninstall`, move the data if wanted (the message prints the `mv` command), then retry. |
@@ -1619,6 +1628,12 @@ Many ids guard against something changing the install directory, a claim file or
 | `INSTALL_E122` | The installed uninstaller of `<prefix>` is missing and no Bun was found to run this checkout's copy; nothing was removed. | As `INSTALL_E113`, with a checkout but no Bun. | Install Bun, then run the printed `bun <checkout>/scripts/uninstall.ts --prefix <prefix>`. |
 | `INSTALL_E123` | the latest release of mgd34msu/goodvibes is `<tag>`, which is not a suite release; set GOODVIBES_VERSION=vX.Y.Z | The newest release on GitHub is not a suite release. | Set `GOODVIBES_VERSION` to the newest `vX.Y.Z` tag. |
 | `INSTALL_E124` | Every program was replaced, but the swap journal in `<dir>` could not be marked finished, so the previous programs are being put back. | Disk full or no permission at the last step. | Free space, retry. |
+| `INSTALL_E125` | `<file>` is not in the release directory `<dir>`; copy every file of the release (and its SHA256SUMS.txt) there | `--from-dir` / `GOODVIBES_RELEASE_DIR` is missing a release asset needed for this platform. | Copy every file of the release (and its `SHA256SUMS.txt`) into `<dir>`, then retry. |
+| `INSTALL_E126` | could not copy `<file>` | Copying a file from the `--from-dir` release directory into staging failed (permissions, disk full, or file removed). | Check permissions and free space in `<dir>` and `$TMPDIR`, then retry. |
+| `INSTALL_E127` | `<dir>` has no SHA256SUMS.txt; copy the whole release there, including that file | `--from-dir` / `GOODVIBES_RELEASE_DIR` does not contain `SHA256SUMS.txt`. | Copy the release's `SHA256SUMS.txt` into `<dir>`, then retry. |
+| `INSTALL_E128` | cannot tell which release `<dir>` holds; name it with --version vX.Y.Z | `SHA256SUMS.txt` in `<dir>` does not name a `goodvibes-webui-bundle-<version>.tar.gz` file and `--version` was not given. | Pass `--version vX.Y.Z` (or set `GOODVIBES_VERSION=vX.Y.Z`). |
+| `INSTALL_E129` | `<dir>` holds release `v<dir_version>`, not `<version>` | `--version` / `GOODVIBES_VERSION` does not match the release version named in `<dir>/SHA256SUMS.txt`. | Omit `--version`, pass the matching version, or point `--from-dir` at the directory for `<version>`. |
+| `INSTALL_E130` | the release directory given with --from-dir (GOODVIBES_RELEASE_DIR) does not exist | The path passed to `--from-dir` or `GOODVIBES_RELEASE_DIR` does not exist or is not a readable directory. | Check the path and retry. |
 | `INSTALL_E131` | a download was redirected to `<url>`, which is not https; nothing more was downloaded | With only `wget` installed, a download redirected to a plain-http address (or more than 10 times). | Install `curl`, or copy the release files over https into a directory and run the installer with `--from-dir`. |
 
 Messages without an id:
@@ -1628,7 +1643,8 @@ Messages without an id:
 | `install.sh: this run's installation claims in <dir> changed while it ran, so they were left in place. ...` | The install finished or stopped, but its claims could not be released safely. | Retry once nothing else runs; claims of finished processes are released automatically. |
 | `install.sh: original uninstall claims changed; inspect retained transaction files in <dir> before retrying.` | The same, for an uninstall. | Look at the `*.update-transaction` files, then retry. |
 | `PROBLEM: ...` and `Install FAILED to become reachable: ...` | See [When another copy of a command is found on PATH](#when-another-copy-of-a-command-is-found-on-path). Exit `3`. | As described there. |
-| `NOTE: the installed ... failed`, `NOTE: restart failed; restart it yourself with: ...` and other `NOTE:` lines | A late step did not finish. The install succeeded. | Run the command the note prints. |
+| `NOTE: restart failed; ...`, `NOTE: goodvibes-daemon install-service exited ...`, `NOTE: the bundle is on disk but the daemon was not configured to serve it. ...`, `NOTE: the decision policy was not saved; ...`, `NOTE: automatic updates could not be turned off; ...`, `NOTE: the no-service choice could not be saved, ...` and other post-install failure `NOTE:` lines | The programs were installed, but a post-install step failed (failed daemon restart or reload, daemon service not set up or not running, unconfigured web UI, or unsaved `--no-service`, `--no-auto-update`, or `--decision-policy`). Ends with `Installed, with the problems above.` and exits `4`. | Run the command the note prints. |
+| Other advisory `NOTE:` lines (for example `NOTE: could not write <file>; ...`, `NOTE: GOODVIBES_RESTART_DAEMON=0; ...`, or a custom service definition left untouched) | Informational note on a late or skipped step. The install succeeded (exit `0`). | Follow the note if you want that step applied. |
 | `curl: (22) The requested URL returned error: 404` (or another `curl:`/`wget:` error) with no id | A download failed: most often the tag in `GOODVIBES_VERSION` does not exist, or the network dropped. Nothing installed was changed. | Check the tag on `https://github.com/mgd34msu/goodvibes/releases` and the network, then retry. |
 | `mkdir: cannot create directory ...` or `mktemp: ...` with no id | The install directory or `$TMPDIR` is not writable. | Choose a writable `GOODVIBES_INSTALL_DIR` or `TMPDIR`. |
 
@@ -1652,19 +1668,19 @@ Sections, in order:
 | --- | --- |
 | header | `workingDir` and `homeDir`. |
 | `Provider:` | The provider, the model (`provider:model`), the reasoning effort and what this model supports, the sign-in in use (for example `API key (OPENROUTER_API_KEY)`), and where the model list comes from. |
-| `Decision model:` | The "When the decision model is missing or fails" choice (`judgment.policy`) and whether a decision model is in use. |
+| `Decision model:` | The "Jev fallback policy" choice (`judgment.policy`) and whether a decision model is in use. |
 | `Auth:` | The permission mode with its meaning, `behavior.autoApprove`, the secret storage policy, and whether the local user store, the bootstrap credential and the operator token file exist (with their paths). |
 | `Service:` | `service.enabled`, `service.autostart`, `service.restartOnFailure`, the platform, whether the service is installed and running, its pid, the definition path and the log path. |
 | `Surfaces:` | Whether the control plane, the HTTP listener and the web surface are on, with their addresses (defaults `127.0.0.1:3421`, `127.0.0.1:3422`, `127.0.0.1:3423`), and whether other machines are served (`controlPlane.enabled`). The web UI itself is served on the control plane's address. |
 | `Onboarding:` | Whether the first-run marker exists, its scope and time. |
 | `Crashes:` | Recorded crashes, from `~/.goodvibes/tui/crashes.jsonl`. |
 | `Workspace:` | Trust level (`trusted`, `restricted` or `undecided`), whether the workspace is registered for checkpoints, and its root. |
-| `Exec sandbox:` | Whether the command sandbox is active and available (bubblewrap on Linux) and whether network isolation is confirmed. |
+| `Exec sandbox:` | Whether the command sandbox is active and available (bubblewrap (`bwrap`) on Linux or Seatbelt (`sandbox-exec`) on macOS) and whether network isolation is confirmed. |
 | `Relay:` | Relay settings. |
 | `Exposure (report only: no changes made):` | For each surface: on or off, local or network, address, how it authenticates, and its browser origin policy. |
 | `Warnings:` | One block per finding: `[<severity>:<area>:<id>] <summary>`, then `cause:`, `impact:` and `action:` lines. A service or endpoint finding is one record with one remedy: `goodvibes service status` and `service check` print the same summary with that remedy under it as `Fix: <action>`, and `goodvibes-agent doctor` prints the same record for an endpoint or log finding. |
 
-All service findings use the terminal app's own `service.*` values, from `~/.goodvibes/tui/settings.json` (see [Service settings](#service-settings)). A command that writes the daemon's file (`goodvibes-daemon config set service.<key> ...`) changes what the daemon does, not what `goodvibes doctor` reports. The auth findings use the terminal app's files `~/.goodvibes/tui/auth-users.json` and `~/.goodvibes/tui/auth-bootstrap.txt`. `<endpoint>` is one of `controlPlane`, `httpListener` and `web`. The `<area>` in each `[<severity>:<area>:<id>]` line is `service` (the `service-*`, `endpoint-*` and `unrecognized-host-mode-*` findings), `onboarding`, `auth` (the two `network-surface-*` findings), `security` (`auto-approve-enabled`, `allow-all-permissions`), `secrets`, `network` (`network-http-listener-enabled`, `control-plane-cors-wildcard-origin`), `install` and `sandbox`. The table lists every finding `goodvibes doctor` can show; the Provider, Decision model, Crashes, Workspace and Relay sections only report and add no findings. The control plane is "on" whenever the daemon is enabled (`daemon.enabled`, default `true`); it "serves other machines" when `controlPlane.enabled` is also `true`. A surface is network-reachable when it is on and its host mode is not `local` and its host is not a loopback address.
+All service findings read the daemon-owned `service.*` values from `~/.goodvibes/daemon/settings.json` (see [Service settings](#service-settings)), so `goodvibes-daemon config set service.<key> ...` updates what both the daemon and `goodvibes doctor` see. The auth findings use the terminal app's files `~/.goodvibes/tui/auth-users.json` and `~/.goodvibes/tui/auth-bootstrap.txt`. `<endpoint>` is one of `controlPlane`, `httpListener` and `web`. The `<area>` in each `[<severity>:<area>:<id>]` line is `service` (the `service-*`, `endpoint-*` and `unrecognized-host-mode-*` findings), `onboarding`, `auth` (the two `network-surface-*` findings), `security` (`auto-approve-enabled`, `allow-all-permissions`), `secrets`, `network` (`network-http-listener-enabled`, `control-plane-cors-wildcard-origin`), `install` and `sandbox`. The table lists every finding `goodvibes doctor` can show; the Provider, Decision model, Crashes, Workspace and Relay sections only report and add no findings. The control plane is always on (every program uses the daemon; `daemon.enabled` is retired and kept only for 3.5.0 rollback compatibility — use `daemon.connectedHost.enabled: false` to stop dialing any daemon and `service.autostart: false` to stop starting the daemon service at login); it "serves other machines" when `controlPlane.enabled` is `true`. A surface is network-reachable when it is on and its host mode is not `local` and its host is not a loopback address.
 
 | Finding id | Severity | Reported exactly when | What clears it |
 | --- | --- | --- | --- |
@@ -1843,7 +1859,7 @@ One checkbox per surface: Slack, Discord, Telegram, ntfy, Outbound webhook, Home
 
 ### Setup form rows: one setup screen per chosen surface
 
-Each starts with **Auto-start this surface**: **Yes** saves `surfaces.<surface>.enabled` as `true`, so it starts with the daemon; **No** saves the values but leaves it off until Settings > Surfaces turns it on. The fields below it are that surface's settings (`surfaces.<surface>.<key>`). Fields marked recommended never block saving. Secret fields (tokens, passwords, signing secrets) are stored in the secret store and the setting keeps a `goodvibes://` reference. What each field means, and the full setup of each surface from start to first message, is in the automation and services part of this file.
+Each starts with **Auto-start this surface**: **Yes** saves `surfaces.<surface>.enabled` as `true`, so it starts with the daemon; **No** saves the values but leaves it off until Settings → Channels & Mail turns it on. The fields below it are that surface's settings (`surfaces.<surface>.<key>`). Fields marked recommended never block saving. Secret fields (tokens, passwords, signing secrets) are stored in the secret store and the setting keeps a `goodvibes://` reference. What each field means, and the full setup of each surface from start to first message, is in the automation and services part of this file.
 
 | Surface | Fields |
 | --- | --- |
@@ -1884,16 +1900,16 @@ Each starts with **Auto-start this surface**: **Yes** saves `surfaces.<surface>.
 
 | Field | Options and default | Setting |
 | --- | --- | --- |
-| Default provider + model | Enter opens the model picker. | `provider.model` |
-| Reasoning effort | Instant, Low, Medium (default), High | `provider.reasoningEffort` |
+| Default model | Enter opens the model picker. | `provider.model` |
+| Thinking effort | Instant, Low, Medium (default), High | `provider.reasoningEffort` |
 
 ### Setup form rows: Shell experience
 
 | Field | Options and default | Setting |
 | --- | --- | --- |
-| Human-in-the-Loop (HITL) mode | Quiet (only important attention requests), Balanced (default), Operator (keep operational activity visible) | `behavior.hitlMode` |
-| Guidance verbosity | Minimal (default), Guided, Off | `behavior.guidanceMode` |
-| When GoodVibes asks | Ask me, Jev decides (default), Just vibes, YOLO | `permissions.mode` (`ask-me`, `jev-decides`, `just-vibes`, `yolo`) |
+| Supervision verbosity | Quiet (only important attention requests), Balanced (default), Operator (keep operational activity visible) | `behavior.hitlMode` |
+| Guidance level | Minimal (default), Guided, Off | `behavior.guidanceMode` |
+| Approval mode | Ask me, Jev decides (default), Just vibes, YOLO | `permissions.mode` (`ask-me`, `jev-decides`, `just-vibes`, `yolo`) |
 
 The permission modes are explained in the permissions part of this file. YOLO is reported as a risk by `goodvibes doctor`.
 
@@ -1943,8 +1959,7 @@ The Agent picks the credential it sends to the daemon in this order; the first s
 ### Settings, models and providers after setup
 
 - A row of System, Setup opens one topic's form with the current settings loaded.
-- `/model` changes the model; `/settings` opens every setting; `/settings set <key> <value>` sets one in the terminal app.
-- `/settings set <key> <value>` sets one in the Agent.
+- `/model` changes the model; in both the terminal app and Agent, `/settings` lists settings actions, `/settings open [topic|key|words]` opens the settings screen, and `/settings set <key> <value>` sets a key directly.
 - `goodvibes-daemon config set <key> <value>` sets one for the daemon.
 
 These are described in full in the terminal app, Agent and daemon parts of this file.

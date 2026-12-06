@@ -1,6 +1,6 @@
 # Documentation
 
-This directory contains the current product documentation for `goodvibes-tui`.
+This directory contains the current product documentation for `goodvibes`.
 
 ## Guides
 
@@ -11,7 +11,7 @@ This directory contains the current product documentation for `goodvibes-tui`.
   The layered settings model, a curated key-settings table, permission modes and the policy/trust system, plus the TUI-owned namespaces you add by hand to settings.json, covering the checkpoint root guard, the scriptable statusline, session behavior, notification alert classes, and launch-time self-update.
 
 - [Deployment and services](deployment-and-services.md)
-  TUI-only mode, adopting or autostarting the daemon, the in-process HTTP listener, inbound TLS, outbound trust configuration, control-plane entrypoints, the service registry and secret references, profiles and setup transfer, and integration helpers.
+  TUI-only mode, adopting or autostarting the daemon, daemon-hosted HTTP listener configuration and status, inbound TLS, outbound trust configuration, control-plane entrypoints, the service registry and secret references, profiles and setup transfer, and integration helpers.
 
 - [Remote access: a home server setup](remote-access.md)
   Step-by-step continuity setup covering the daemon on an always-on box, webui from any browser, TUI over SSH, Tailscale for reachability and TLS, and validation with `goodvibes doctor`.
@@ -31,8 +31,8 @@ This directory contains the current product documentation for `goodvibes-tui`.
 - [Knowledge, artifacts, and multimodal](knowledge-artifacts-and-multimodal.md)
   Session memory, durable memory, structured knowledge, connectors, extractors, embeddings, artifacts, and multimodal analysis.
 
-- [Project planning](project-planning.md)
-  TUI-owned conversational planning loop, passive platform planning artifacts, project-scoped knowledge spaces, readiness evaluation, and the Planning modal.
+- [Plans and the checklist](project-planning.md)
+  Work plans in the Work place, read-only Plan mode, the shared `~/.goodvibes/work-plans.sqlite` checklist, and read-only retired planning history in Work's History tab.
 
 - [Channels, remote runtime, and API](channels-remote-and-api.md)
   Omnichannel surfaces, reply routing, remote peers, node-host contracts, and the daemon/control-plane HTTP + streaming surfaces.
@@ -59,7 +59,7 @@ This directory contains the current product documentation for `goodvibes-tui`.
   Built-in tool families and a per-tool reference, slash-command families, the full keyboard-binding reference, the agent/archetype and hook systems, MCP and plugin extensibility, and the operator, diagnostics, and workflow surfaces that tie them together.
 
 - [Sandbox](sandbox.md)
-  The per-command exec sandbox, its writable-path and egress lists, REPL evaluations running through it, and `sandbox.mcpIsolation` (MCP servers as host processes, or each inside its own bubblewrap boundary).
+  The per-command exec sandbox (bubblewrap on Linux, Seatbelt `sandbox-exec` on macOS), its writable-path, egress allowlist, egress-domain proxy (`sandbox.egressDomains`) and secret-injection (`sandbox.secretInjections`) settings, REPL evaluations running through it, and `sandbox.mcpIsolation` (`auto` by default, `contained`, or `disabled`, plus per-server `sandbox` overrides in `mcp.json`).
 
 - [Changelog](../CHANGELOG.md)
   The terminal app's release history, including the releases before the suite (0.18 to 0.24). Suite releases are in the [release notes](../../../docs/releases/).

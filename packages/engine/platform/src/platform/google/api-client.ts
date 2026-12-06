@@ -30,6 +30,8 @@
  */
 
 import { redactSecretsFromMessage } from './oauth-loopback.js';
+import { cancelResponseBody, readBoundedResponseText } from '../utils/bounded-response.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 import { redactDiagnosticText } from '../utils/redaction.js';
 import type { GoogleTokenManager } from './token-manager.js';
 import type { GoogleDisabledService, GoogleRequestRepair } from './connection-repair.js';
@@ -440,12 +442,24 @@ function validateHeaderValue(value: string, field: string): string | null {
   return null;
 }
 
+const MAX_EMAIL_ADDRESS_LENGTH = 320;
+
+function isValidEmailAddress(trimmed: string): boolean {
+  if (trimmed.length === 0 || trimmed.length > MAX_EMAIL_ADDRESS_LENGTH) return false;
+  if (/\s/.test(trimmed)) return false;
+  const at = trimmed.indexOf('@');
+  if (at <= 0 || at !== trimmed.lastIndexOf('@')) return false;
+  const domain = trimmed.slice(at + 1);
+  return domain.length >= 3 && domain.slice(1, -1).includes('.');
+}
+
 function validateAddress(value: string, field: string): string | null {
   const structural = validateHeaderValue(value, field);
   if (structural !== null) return structural;
+  const trimmed = value.trim();
   // Deliberately permissive on the local part, strict on structure.
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim())) {
-    return `The ${field} "${value.trim()}" is not a valid email address.`;
+  if (!isValidEmailAddress(trimmed)) {
+    return `The ${field} "${trimmed}" is not a valid email address.`;
   }
   return null;
 }
@@ -458,7 +472,7 @@ function encodeSubject(subject: string): string {
 }
 
 function base64Url(value: string): string {
-  return Buffer.from(value, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return Buffer.from(value, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/(?<!=)=+$/, '');
 }
 
 function decodeBase64Url(value: string): string {
@@ -577,10 +591,14 @@ export class GoogleApiClient {
       };
     }
 
+    const timeout = AbortSignal.timeout(30_000);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
     let response: Response;
     try {
       response = await this.fetchPort.fetch(url, {
         ...init,
+        redirect: 'manual',
+        signal,
         headers: {
           ...(init.headers ?? {}),
           Authorization: `Bearer ${tokenOutcome.token.accessToken}`,
@@ -598,6 +616,7 @@ export class GoogleApiClient {
     }
 
     if (response.status === 401 && retryOnUnauthorized) {
+      await cancelResponseBody(response);
       const refreshed = await this.tokens.forceRefresh();
       if (refreshed.ok) return this.attempt(url, init, false);
       return {
@@ -609,7 +628,12 @@ export class GoogleApiClient {
       };
     }
 
-    const raw = redactSecretsFromMessage(await response.text().catch(() => ''), [tokenOutcome.token.accessToken]);
+    const maxBodyBytes = response.ok ? 16 * 1024 * 1024 : 256 * 1024;
+    const bodyText = await readBoundedResponseText(response, maxBodyBytes, 'Google API').catch(async () => {
+      await cancelResponseBody(response);
+      return '';
+    });
+    const raw = redactSecretsFromMessage(bodyText, [tokenOutcome.token.accessToken]);
     let parsed: unknown = null;
     try {
       parsed = raw.length > 0 ? JSON.parse(raw) : null;
@@ -728,7 +752,7 @@ export class GoogleApiClient {
     params.set('format', 'metadata');
     for (const header of METADATA_HEADERS) params.append('metadataHeaders', header);
     const result = await this.request(
-      `${GMAIL_BASE}/messages/${encodeURIComponent(id)}?${params.toString()}`,
+      `${GMAIL_BASE}/messages/${encodeSafePathSegment(id, 'Gmail message id')}?${params.toString()}`,
     );
     if (!result.ok) return result;
     const record = isRecord(result.value) ? result.value : {};
@@ -767,7 +791,7 @@ export class GoogleApiClient {
     // A summary shows a handful of headers; asking for only those keeps every
     // other header a sender wrote out of memory and off the wire.
     if (format === 'metadata') for (const header of METADATA_HEADERS) params.append('metadataHeaders', header);
-    const result = await this.request(`${GMAIL_BASE}/messages/${encodeURIComponent(id)}?${params.toString()}`);
+    const result = await this.request(`${GMAIL_BASE}/messages/${encodeSafePathSegment(id, 'Gmail message id')}?${params.toString()}`);
     if (!result.ok) return result;
     const record = isRecord(result.value) ? result.value : {};
     const payload = isRecord(record.payload) ? record.payload : {};
@@ -951,7 +975,7 @@ export class GoogleApiClient {
     const events: CalendarEventRecord[] = [];
     for (;;) {
       const result = await this.request(
-        `${CALENDAR_BASE}/${encodeURIComponent(calendarId)}/events?${params.toString()}`,
+        `${CALENDAR_BASE}/${encodeSafePathSegment(calendarId, 'Google calendar id')}/events?${params.toString()}`,
       );
       if (!result.ok) {
         return events.length === 0
@@ -973,7 +997,7 @@ export class GoogleApiClient {
 
   async getEvent(id: string, calendarId = 'primary'): Promise<GoogleApiResult<CalendarEventRecord>> {
     const result = await this.request(
-      `${CALENDAR_BASE}/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(id)}`,
+      `${CALENDAR_BASE}/${encodeSafePathSegment(calendarId, 'Google calendar id')}/events/${encodeSafePathSegment(id, 'Google calendar event id')}`,
     );
     if (!result.ok) return result;
     const event = toCalendarEvent(result.value);
@@ -1005,7 +1029,7 @@ export class GoogleApiClient {
     };
     const query = attendees.length > 0 && input.notifyAttendees === true ? '?sendUpdates=all' : '';
 
-    const result = await this.request(`${CALENDAR_BASE}/${encodeURIComponent(calendarId)}/events${query}`, {
+    const result = await this.request(`${CALENDAR_BASE}/${encodeSafePathSegment(calendarId, 'Google calendar id')}/events${query}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -1050,7 +1074,7 @@ export class GoogleApiClient {
       ...(input.status === undefined ? {} : { status: input.status }),
     };
     const query = input.notifyAttendees === true ? '?sendUpdates=all' : '';
-    const result = await this.request(`${CALENDAR_BASE}/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(id)}${query}`, {
+    const result = await this.request(`${CALENDAR_BASE}/${encodeSafePathSegment(calendarId, 'Google calendar id')}/events/${encodeSafePathSegment(id, 'Google calendar event id')}${query}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
@@ -1075,7 +1099,7 @@ export class GoogleApiClient {
     options: { readonly ifMatch?: string; readonly notifyAttendees?: boolean } = {},
   ): Promise<GoogleApiResult<{ readonly deleted: boolean }>> {
     const query = options.notifyAttendees === true ? '?sendUpdates=all' : '';
-    const result = await this.request(`${CALENDAR_BASE}/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(id)}${query}`, {
+    const result = await this.request(`${CALENDAR_BASE}/${encodeSafePathSegment(calendarId, 'Google calendar id')}/events/${encodeSafePathSegment(id, 'Google calendar event id')}${query}`, {
       method: 'DELETE',
       ...(options.ifMatch === undefined ? {} : { headers: { 'If-Match': options.ifMatch } }),
     });

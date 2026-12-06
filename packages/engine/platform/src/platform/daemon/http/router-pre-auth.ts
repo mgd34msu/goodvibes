@@ -17,7 +17,7 @@ import { handleOperatorLogin, handleOperatorLogout } from '../operator-login.js'
 import { expectProgramNonce, PROGRAM_NONCE_PATH } from '../program-socket.js';
 import { isSurfaceIngressEnabled } from '../surface-policy.js';
 import { webAppLink } from '../web-app-link.js';
-import { ownBrowserOrigins } from './browser-origin.js';
+import { ownBrowserOrigins, refuseCookieWriteFromOtherOrigin } from './browser-origin.js';
 import { handleBrowserNodeSession, handleBrowserSession } from './browser-session.js';
 import { authenticationRequiredResponse, jsonErrorResponse } from './error-response.js';
 import {
@@ -173,9 +173,9 @@ export async function dispatchPreAuthRoutes(deps: RouterPreAuthDeps, req: Reques
     if (!isLocalOrigin(req) || req.headers.has('origin') || deps.principalOf(req)?.credentialKind !== 'local') {
       return jsonErrorResponse({ error: 'Only a program on the daemon\'s own machine, holding its operator token, names its secret here.', code: 'FORBIDDEN' }, { status: 403 });
     }
-    let nonce: unknown;
-    try { nonce = ((await req.json()) as { nonce?: unknown } | null)?.nonce; } catch { nonce = undefined; }
-    return expectProgramNonce(nonce) ? new Response(null, { status: 204 }) : jsonErrorResponse({ error: 'nonce must be 64 hex characters', code: 'INVALID_ARGUMENT' }, { status: 400 });
+    const body = await deps.parseJsonBody(req);
+    if (body instanceof Response) return body;
+    return expectProgramNonce(body.nonce) ? new Response(null, { status: 204 }) : jsonErrorResponse({ error: 'nonce must be 64 hex characters', code: 'INVALID_ARGUMENT' }, { status: 400 });
   }
   // A session may end itself even when it no longer passes the gate's other checks.
   if (url.pathname === '/logout' && req.method === 'POST') {
@@ -295,6 +295,11 @@ export async function dispatchPreAuthRoutes(deps: RouterPreAuthDeps, req: Reques
     return context.controlPlaneGateway.renderWebUi();
   }
   if (url.pathname === '/api/control-plane/auth' && req.method === 'GET') {
+    const hasBearer = /^Bearer\s+\S+/i.test(req.headers.get('authorization') ?? '');
+    if (!hasBearer && extractOperatorAuthToken(req)) {
+      const refused = refuseCookieWriteFromOtherOrigin(req, () => ownBrowserOrigins(context.configManager, context.listenerBinding));
+      if (refused) return refused;
+    }
     const apiResponse = await deps.dispatchRequest(req);
     if (apiResponse) return renewSessionCookie(context, req, apiResponse);
   }

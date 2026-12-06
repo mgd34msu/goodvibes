@@ -25,6 +25,7 @@
  */
 // The program's readers of its own lists (this conversation, its sandbox sessions) are in safety-sources.ts, so a
 // browser loads this declaration.
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { definePlace, type PlaceDetailLine, type PlaceItem, type PlaceList } from './place-types.js';
 
 export interface SafetyItem extends PlaceItem {
@@ -36,8 +37,8 @@ export interface SafetyItem extends PlaceItem {
   readonly fill: string;
 }
 
-/** Text from another process or a file, with control characters taken out before it is drawn. */
-const plain = (value: unknown): string => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ').trim() : '';
+/** Text from another process or a file, with ANSI, control, and bidi characters taken out before it is drawn. */
+const plain = (value: unknown): string => typeof value === 'string' ? stripAllAnsi(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').trim() : '';
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
@@ -75,11 +76,11 @@ function ruleItems(output: unknown): readonly SafetyItem[] {
       id: plain(rule.id), state: carried ? 'carried' : effect || 'rule', fill: plain(rule.id),
       title: tool === '*' ? `${said.charAt(0).toUpperCase()}${said.slice(1)}` : `${tool}: ${said}`,
       // A never-run rule's title already says it is refused: the row keeps its width for the command.
-      right: tier === 'never-run' ? undefined : EFFECT_WORDS[effect] ?? effect,
+      right: tier === 'never-run' ? undefined : (Object.hasOwn(EFFECT_WORDS, effect) ? EFFECT_WORDS[effect]! : effect),
       mark: effect === 'deny' ? 'paused' : effect === 'allow' ? 'attention' : 'ok',
       lines: [
         { label: 'Tool', text: tool === '*' ? 'any tool' : tool },
-        { label: 'Then', text: EFFECT_WORDS[effect] ?? effect },
+        { label: 'Then', text: Object.hasOwn(EFFECT_WORDS, effect) ? EFFECT_WORDS[effect]! : effect },
         { label: 'Kind', text: tier === 'never-run' ? 'never run, in every mode' : `${plain(rule.id).startsWith('owner-') ? 'added by you' : `remembered from an answer${madeIn ? ` to ${madeIn}` : ''}`} (${tier})` },
         // The project by its name; its folder below it.
         { label: 'Where', text: project ? `in ${project.split(/[\\/]/).filter(Boolean).pop() ?? project}` : carried ? `Every project (carried from ${carried})` : 'every project' },
@@ -98,7 +99,7 @@ function secretItems(output: unknown): readonly SafetyItem[] {
     const where = Array.isArray(secret.where) ? secret.where.map(plain).filter(Boolean) : [];
     return {
       id: plain(secret.key), state, fill: plain(secret.key), title: plain(secret.key),
-      ...(state !== 'stored' ? { right: SECRET_WORDS[state] ?? state } : secret.overridden === true ? { right: 'overridden' } : {}),
+      ...(state !== 'stored' ? { right: Object.hasOwn(SECRET_WORDS, state) ? SECRET_WORDS[state]! : state } : secret.overridden === true ? { right: 'overridden' } : {}),
       mark: state === 'waiting' ? 'waiting' : 'ok',
       lines: [
         ...where.map((place) => ({ label: 'Kept', text: place })),
@@ -118,7 +119,7 @@ function folderItems(output: unknown): readonly SafetyItem[] {
   const state = plain(folder.state);
   if (!state) return [];
   return [{
-    id: 'this-folder', state, fill: plain(folder.folder), title: plain(folder.folder).split('/').filter(Boolean).pop() || 'This folder', right: FOLDER_WORDS[state] ?? state,
+    id: 'this-folder', state, fill: plain(folder.folder), title: plain(folder.folder).split('/').filter(Boolean).pop() || 'This folder', right: Object.hasOwn(FOLDER_WORDS, state) ? FOLDER_WORDS[state]! : state,
     mark: state === 'trusted' ? 'ok' : state === 'restricted' ? 'paused' : 'attention',
     lines: [
       { label: 'Folder', text: plain(folder.folder) },
@@ -161,9 +162,9 @@ function principalItems(output: unknown): readonly SafetyItem[] {
     const identities = rows(principal.identities).map((identity) => `${plain(identity.channel)}: ${plain(identity.value)}`);
     return {
       id: plain(principal.id), state: kind || 'user', fill: plain(principal.id), title: plain(principal.name) || plain(principal.id),
-      right: KIND_WORDS[kind] ?? kind, mark: 'ok',
+      right: Object.hasOwn(KIND_WORDS, kind) ? KIND_WORDS[kind]! : kind, mark: 'ok',
       lines: [
-        { label: 'Is', text: KIND_WORDS[kind] ?? kind },
+        { label: 'Is', text: Object.hasOwn(KIND_WORDS, kind) ? KIND_WORDS[kind]! : kind },
         ...(identities.length > 0 ? identities.map((identity) => ({ label: 'Known as', text: identity })) : [{ label: 'Known as', text: 'no identity on any channel yet', tone: 'muted' as const }]),
       ],
     };
@@ -240,7 +241,7 @@ function policyItems(output: unknown): readonly SafetyItem[] {
     items.push({
       id: 'policy-candidate', state, fill: '', title: plain(candidate.id), right: state === 'promoting' ? 'ready to enforce' : 'candidate', mark: state === 'promoting' ? 'waiting' : 'paused',
       lines: [
-        { label: 'Candidate', text: CANDIDATE_WORDS[state] ?? state },
+        { label: 'Candidate', text: Object.hasOwn(CANDIDATE_WORDS, state) ? CANDIDATE_WORDS[state]! : state },
         { label: 'Rules', text: String(candidate.rules ?? 0) },
         ...(plain(candidate.file) ? [{ label: 'File', text: plain(candidate.file) }] : []),
         { label: 'Reviewed', text: changes === undefined ? 'not yet: nothing is enforced until it is reviewed and enforced' : `it decides ${changes} recorded call${changes === 1 ? '' : 's'} differently` },
@@ -313,7 +314,7 @@ function list(id: string, label: string, noun: string, source: PlaceList<SafetyI
 const RUN_ITEMS: Readonly<Record<string, (output: unknown) => readonly SafetyItem[]>> = {
   'secrets.list': secretItems, 'security.folder': folderItems, 'security.tokens': tokenItems, 'security.policy': policyItems, 'security.sandbox': boundaryItems,
 };
-const run = (id: string): PlaceList<SafetyItem>['source'] => ({ kind: 'daemon', method: 'capabilities.run', input: { id, inputs: {} }, items: RUN_ITEMS[id] ?? tokenItems });
+const run = (id: string): PlaceList<SafetyItem>['source'] => ({ kind: 'daemon', method: 'capabilities.run', input: { id, inputs: {} }, items: Object.hasOwn(RUN_ITEMS, id) ? RUN_ITEMS[id]! : tokenItems });
 
 export const SAFETY_PLACE = definePlace<SafetyItem>({
   id: 'safety',
@@ -322,7 +323,7 @@ export const SAFETY_PLACE = definePlace<SafetyItem>({
   lists: [
     list('conversation', 'This conversation', 'this conversation\'s permissions', { kind: 'program', name: 'safety-conversation', items: programItems }, 'This program says nothing about its permissions.'),
     list('rules', 'Rules', 'the permission rules', { kind: 'daemon', method: 'capabilities.run', input: { id: 'permissions.rules', inputs: {} }, items: ruleItems },
-      'No rules: every call is decided under When GoodVibes asks.', { domains: ['workspace', 'gate'], events: ['approval-update'], lists: ['safety'] }),
+      'No rules: every call is decided under Approval mode.', { domains: ['workspace', 'gate'], events: ['approval-update'], lists: ['safety'] }),
     list('secrets', 'Secrets', 'your secrets', run('secrets.list'), 'No secrets stored yet.', SAFETY_LIST),
     list('folder', 'This folder', 'this folder\'s trust', run('security.folder'), 'The daemon did not say whether this folder is trusted.', SAFETY_LIST),
     list('users', 'Sign-in', 'who may sign in', { kind: 'daemon', method: 'local_auth.status', input: {}, items: userItems }, 'Nobody may sign in to the web app yet.', SAFETY_LIST),
@@ -333,7 +334,7 @@ export const SAFETY_PLACE = definePlace<SafetyItem>({
     list('grants', 'Phone grants', 'the phones\' always-allow grants', { kind: 'daemon', method: 'devices.grants.list', input: {}, items: grantItems },
       'No always-allow grants: every phone capability asks each time.', { domains: ['workspace'], events: [], lists: ['paired-devices'] }),
     list('policy', 'Policy', 'the policy in force', run('security.policy'),
-      'No policy bundle is loaded: every call is decided by your rules and When GoodVibes asks.', SAFETY_LIST),
+      'No policy bundle is loaded: every call is decided by your rules and Approval mode.', SAFETY_LIST),
     list('sandbox-setting', 'Sandbox setting', 'how commands and MCP servers are contained', run('security.sandbox'),
       'The daemon did not say how commands and MCP servers are contained.', SAFETY_LIST),
     // Only the terminal app starts sandbox sessions.

@@ -180,6 +180,7 @@ export async function readDaemonStatusPayload(
   const timer = setTimeout(() => { controller.abort(); }, options.timeoutMs ?? 2000);
   try {
     const response = await fetchImpl(`${connection.baseUrl}/status`, {
+      redirect: 'error',
       signal: controller.signal,
       ...(connection.token ? { headers: { authorization: `Bearer ${connection.token}` } } : {}),
     });

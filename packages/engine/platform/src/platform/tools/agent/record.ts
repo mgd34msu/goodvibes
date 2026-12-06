@@ -4,6 +4,7 @@ import type { ExecutionIntent } from '../../runtime/execution-intents.js';
 import type { TurnInjectionRecord } from '../../agents/turn-knowledge-injection.js';
 import type { ProgressBearingRecord } from '../../agents/progress-audience.js';
 import type { ContractAgentRole } from '../../../events/contract.js';
+import type { ProcessOrigin } from '../../runtime/fleet/types.js';
 import type { AgentInput } from './schema.js';
 import type { DelegatedWorkRunView } from './work-delegation.js';
 import type { DecisionModelPolicyState } from '@goodvibes/engine/errors';
@@ -79,6 +80,8 @@ export interface AgentRecord extends ProgressBearingRecord {
    * (automation, hooks); such an agent is listed to no session's model.
    */
   sessionId?: string | undefined;
+  /** Originating client provenance (host, program, PID, principal), propagated from binding or parent. */
+  clientOrigin?: ProcessOrigin | undefined;
   /**
    * What this run's spending is for, as Money, Spending names it (`schedule "Morning brief"`, `work "Add retries"`,
    * `shared session "Support"`): set by the host that started it, else taken from the agent that started it or the

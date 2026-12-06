@@ -12,7 +12,7 @@ Missing assets or mismatched checksums stop installation before replacing progra
 To pin the complete suite:
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.6.0 sh
+curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.10.0 sh
 ```
 
 The installer uses POSIX shell, curl or wget, tar, and sha256sum or shasum.
@@ -36,10 +36,13 @@ is required.
 | `GOODVIBES_DAEMON_SERVICE=0` | Skip first-run service registration |
 | `GOODVIBES_RESTART_DAEMON=0` | Leave running daemon/agent processes untouched |
 | `GOODVIBES_SHADOW_REMOVE=ask|0|1` | Prompt, report only, or remove recognized older commands that shadow this installation |
+| `GOODVIBES_AUTO_UPDATE=0` | Disable automatic self-updates (`update.auto` and `update.autoUpdateAtLaunch`) from the first launch |
+| `GOODVIBES_RELEASE_DIR=DIR` | Install offline from a local directory containing release assets and `SHA256SUMS.txt` |
 | `GOODVIBES_UNINSTALL=1` | Uninstall managed programs/services while preserving user data |
 
-`--version`, `--bin-dir`, `--no-service`, `--service`, `--decision-policy` and
-`--uninstall` can also be passed through `sh -s --`. A decision policy is changed
+`--version`, `--bin-dir`, `--install-dir`, `--from-dir`, `--no-service`,
+`--service`, `--no-auto-update`, `--decision-policy`, and `--uninstall` can also
+be passed through `sh -s --`. A decision policy is changed
 only when explicitly selected; installing software does not require a live
 judgment-model connection. Provider account setup remains in the application.
 If the daemon cannot save the selected policy, the installation still finishes
@@ -63,9 +66,11 @@ installer runs `goodvibes-daemon install-service`, which writes the service, sta
 it and enables login lingering when it can (its lines say whether the daemon starts
 at boot or at login). On every upgrade it runs `goodvibes-daemon refresh-service`,
 which rewrites a service definition GoodVibes wrote earlier to the current launch
-(an older release's pinned `--hostname`/`--port`, an explicit `--daemon-home` or a
-moved program are all replaced), keeps a copy at `<definition>.bak.<timestamp>`
-and keeps the working directory it named; the restart that follows applies it. A
+(an older release's pinned `--hostname`/`--port`, an explicit `--daemon-home`, a
+moved program, or an older project working directory are all replaced), keeps a
+copy at `<definition>.bak.<timestamp>` and sets `WorkingDirectory` to the home
+directory (the daemon has no working folder; any older project folder stays in
+the backup); the restart that follows applies it. A
 definition GoodVibes did not write is never written over or removed; the installer
 names it and the command that hands it back to the daemon. The service's name and
 whether GoodVibes wrote it come from `goodvibes-daemon service-status --json`
@@ -332,9 +337,33 @@ crash; a second install or uninstall started while one runs is refused and
 changes nothing. Uninstall removes the lock files. `./scripts/uninstall.sh` can
 be run again after a partial uninstall.
 
-When a service is installed, the checkout installer also pairs the local TUI
-with the daemon. If an earlier pairing attempt is recorded as unfinished, that
-step is skipped: the installation still completes, the daemon keeps running,
-and the installer prints how to clear the recorded attempt and the command that
-pairs afterwards. Any other pairing failure fails the installation and restores
-the previous version.
+Neither installer pairs the local TUI: the local TUI and Agent on this machine
+connect with the machine's operator token in the data directory. When a service
+is installed, the checkout installer registers `--workspace` with the daemon and
+verifies daemon intake readiness; if registration or readiness fails, the
+installation fails and rolls back to the previous version.
+
+## Installing with Nix (`flake.nix`)
+
+The repository ships a pinned `flake.nix` and `flake.lock` for `x86_64-linux`,
+`aarch64-linux`, and `aarch64-darwin` (Windows remains WSL2-only):
+
+```sh
+# Pinned development shell (bun, node 22, git, ripgrep, python3, jq, plus bubblewrap on Linux)
+nix develop
+
+# Build offline-safe runnable wrappers (result/bin/goodvibes, goodvibes-agent, goodvibes-daemon)
+nix build .#goodvibes
+```
+
+The Nix package never runs implicit network fetches during `buildPhase` or on
+first launch. Provide dependencies in one of three ways:
+
+1. **Bundled offline FOD:** override `packages.goodvibes.override { inherit bunDeps; }` (or vendor `./vendor/bun-cache` and run `nix build --offline .#goodvibes`).
+2. **Local offline Bun cache:** set `GOODVIBES_OFFLINE_CACHE=/path/to/bun-cache` before launching `./result/bin/goodvibes`.
+3. **Explicit one-time runtime hydration:** opt in with `GOODVIBES_ALLOW_RUNTIME_INSTALL=1 ./result/bin/goodvibes` to populate `${XDG_CACHE_HOME:-$HOME/.cache}/goodvibes-nix/` once using `--frozen-lockfile --ignore-scripts`.
+
+The generated launcher passes `--no-env-file --config=/dev/null` to Bun so
+untrusted `.env` or `bunfig.toml` files in the current working directory are
+never auto-loaded. For self-updates under Nix, set
+`GOODVIBES_SELF_UPDATE_COMMAND` to your Nix rebuild/upgrade command.

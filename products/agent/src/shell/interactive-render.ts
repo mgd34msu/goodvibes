@@ -128,6 +128,8 @@ export function createAgentFrameRenderer(deps: {
   const { modeManager, processManager, providerRegistry } = ctx.services;
 
   let lastResumeTokenSessionId = runtime.sessionId;
+  let rendering = false;
+  let rerenderRequested = false;
   const commitFrame = createInteractiveFrameCommitter({
     compositor,
     inlineFrameController,
@@ -137,6 +139,12 @@ export function createAgentFrameRenderer(deps: {
   return () => {
     // Outside the window where this app owns the screen: never paint before enter or after restore.
     if (!paintWindow.isOpen() || isExternalEditorOpen()) return;
+    if (rendering) {
+      rerenderRequested = true;
+      return;
+    }
+    rendering = true;
+    try {
     if (runtime.sessionId !== lastResumeTokenSessionId) {
       lastResumeTokenSessionId = runtime.sessionId;
       emitResumeToken();
@@ -144,13 +152,14 @@ export function createAgentFrameRenderer(deps: {
     const input = getInput();
     const pendingPermission = getPendingPermission();
     uiEvents.observe(readUiFrame(input, sessionViews.focus.current));
+    const currentFleet = ctx.services.fleetUnion.nodes();
     void herdrSession.update(
       buildAgentHerdrSessionUpdate({
         runtime,
         surface: ctx.services.surface,
         orchestrator,
         hookDispatcher,
-        fleetNodes: ctx.services.processRegistry.query().nodes,
+        fleetNodes: currentFleet,
         workingDir,
         input,
         pendingPermission,
@@ -164,7 +173,6 @@ export function createAgentFrameRenderer(deps: {
     const activeAgents = agentSnapshot.active;
     const managerActiveAgents = ctx.services.agentManager.list().filter((a) => a.status === 'running' || a.status === 'pending');
     const primaryActiveAgent = activeAgents.find((agent) => agent.latestProgress?.trim()) ?? activeAgents[0];
-    const currentFleet = ctx.services.fleetUnion.nodes();
     const activeAgentCounts = countActiveAgentsAndStalled({
       localAgents: managerActiveAgents,
       runtimeAgents: activeAgents,
@@ -318,29 +326,39 @@ export function createAgentFrameRenderer(deps: {
     setActiveConversationWidth(conversationWidth);
     conversation.setSplashSuppressed(false);
 
-    workTreeWiring.syncSession();
     conversation.workTree.reduceMotion = configManager.get('display.reduceMotion') === true;
     const waitingOnDelegatedWork = throbber?.activity.kind === 'agents' || throbber?.activity.kind === 'contract';
-    conversation.workTree.tickLive(undefined, waitingOnDelegatedWork);
-    conversation.flushHistory();
+    if (!viewFrame) {
+      workTreeWiring.syncSession();
+      conversation.workTree.tickLive(undefined, waitingOnDelegatedWork);
+      conversation.flushHistory();
+    }
+    if (conversation.consumeSplashTransition()) compositor.requestFullRepaint();
 
+    const thinkingRows = viewFrame ? [] : buildThinkingOverlay({ ...thinkingDeps, width: conversationWidth });
     let overlayRows = 0;
-    const thinkingRows = buildThinkingOverlay({ ...thinkingDeps, width: conversationWidth });
     overlayRows += thinkingRows.length;
     overlayRows += orchestrator.messageQueue.length * 3;
     if (input.searchManager.active || input.historySearch.active) {
       overlayRows += 1;
     }
 
-    const conversationViewport = buildConversationViewport({
-      conversation,
-      width: conversationWidth,
-      viewportHeight: vHeight,
-      scrollTop: transcript.top,
-      scrollLocked: transcript.locked,
-      overlayRows,
-    });
-    if (transcript.settle(conversationViewport.nextScrollTop, conversationViewport.maxScroll) && backToBottom && !viewFrame) {
+    const conversationViewport = viewFrame
+      ? null
+      : buildConversationViewport({
+          conversation,
+          width: conversationWidth,
+          viewportHeight: vHeight,
+          scrollTop: transcript.top,
+          scrollLocked: transcript.locked,
+          overlayRows,
+        });
+    if (
+      conversationViewport
+      && transcript.settle(conversationViewport.nextScrollTop, conversationViewport.maxScroll)
+      && backToBottom
+      && !viewFrame
+    ) {
       requestSelfRender();
     }
     const scrollTop = transcript.top;
@@ -348,12 +366,12 @@ export function createAgentFrameRenderer(deps: {
       ? viewFrame.body(vHeight)
       : conversation.isSplashShowing()
         ? drawSplashAdditions(
-            centerViewportContent(conversationViewport.viewport, conversationViewport.effectiveHeight, conversationWidth),
-            conversationViewport.effectiveHeight,
+            centerViewportContent(conversationViewport!.viewport, conversationViewport!.effectiveHeight, conversationWidth),
+            conversationViewport!.effectiveHeight,
             conversationWidth,
             { modeKey: keycapLabel(ctx.services.keybindingsManager.getComboLabel('cycle-permission-mode')) },
           )
-        : conversationViewport.viewport;
+        : conversationViewport!.viewport;
 
     const extraInlineRows: ReturnType<typeof stringToLine>[] = [];
     if (!viewFrame) {
@@ -387,7 +405,7 @@ export function createAgentFrameRenderer(deps: {
           : null,
       }),
       ownerQuestionCard,
-      { width, height, footerRows: shellFooterLines.length, hidden: pendingPermission !== null },
+      { width, height, footerRows: shellFooterLines.length, hidden: pendingPermission !== null || Boolean(viewFrame) },
     );
     input.surfacePointer.layers = layers;
     const promptFocusedNow = !input.indicatorFocused && !conversation.workTree.focused && viewFrame?.footer.disabledReason === undefined;
@@ -418,5 +436,12 @@ export function createAgentFrameRenderer(deps: {
       selection,
       searchManager: input.searchManager,
     });
+    } finally {
+      rendering = false;
+      if (rerenderRequested) {
+        rerenderRequested = false;
+        requestSelfRender();
+      }
+    }
   };
 }

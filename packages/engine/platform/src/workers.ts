@@ -244,22 +244,103 @@ function goodVibesWorkerRuntime(): GoodVibesWorkerRuntime {
     }
   }
 
-  function isPrivateDaemonHost(hostname: string): boolean {
-    const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
-    if (host === 'localhost' || host.endsWith('.localhost')) return true;
-    // The IPv6 unique-local and link-local prefixes only mean something in an IPv6
-    // literal; a DNS name that merely starts with fc or fd is an ordinary host.
-    if (host === '::1' || (host.includes(':') && (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')))) return true;
-    const parts = host.split('.').map((part) => Number(part));
-    if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-    const [a = -1, b = -1] = parts;
+  const DAEMON_FETCH_TIMEOUT_MS = 30_000;
+
+  function parseIpv4Octets(address: string): number[] | null {
+    const parts = address.split('.');
+    if (parts.length !== 4) return null;
+    const octets: number[] = [];
+    for (const part of parts) {
+      if (!/^\d{1,3}$/.test(part)) return null;
+      const value = Number(part);
+      if (!Number.isInteger(value) || value < 0 || value > 255) return null;
+      octets.push(value);
+    }
+    return octets;
+  }
+
+  function isPrivateIpv4Octets(octets: readonly number[]): boolean {
+    const a = octets[0] ?? -1;
+    const b = octets[1] ?? -1;
     return a === 10
       || a === 127
       || (a === 169 && b === 254)
       || (a === 172 && b >= 16 && b <= 31)
       || (a === 192 && b === 168)
       || (a === 100 && b >= 64 && b <= 127)
-      || a === 0;
+      || a === 0
+      || a >= 224;
+  }
+
+  function parseIpv6Groups(address: string): number[] | null {
+    let text = address;
+    const dotted = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(text);
+    if (dotted) {
+      const octets = parseIpv4Octets(dotted[2] ?? '');
+      if (!octets) return null;
+      text = `${dotted[1] ?? ''}${(((octets[0] ?? 0) << 8) | (octets[1] ?? 0)).toString(16)}:${(((octets[2] ?? 0) << 8) | (octets[3] ?? 0)).toString(16)}`;
+    }
+    const halves = text.split('::');
+    if (halves.length > 2) return null;
+    const parsePart = (part: string): number[] | null => {
+      if (part === '') return [];
+      const groups: number[] = [];
+      for (const group of part.split(':')) {
+        if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+        groups.push(Number.parseInt(group, 16));
+      }
+      return groups;
+    };
+    const head = parsePart(halves[0] ?? '');
+    const tail = halves.length === 2 ? parsePart(halves[1] ?? '') : [];
+    if (!head || !tail) return null;
+    if (halves.length === 1) return head.length === 8 ? head : null;
+    const fill = 8 - head.length - tail.length;
+    if (fill < 1) return null;
+    return [...head, ...new Array<number>(fill).fill(0), ...tail];
+  }
+
+  function stripTrailingChar(value: string, charCode: number): string {
+    let end = value.length;
+    while (end > 0 && value.charCodeAt(end - 1) === charCode) end -= 1;
+    return end === value.length ? value : value.slice(0, end);
+  }
+
+  function isPrivateDaemonHost(hostname: string): boolean {
+    const rawHost = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] ?? '';
+    const host = stripTrailingChar(rawHost, 46 /* '.' */);
+    if (!host) return true;
+    if (host === 'localhost' || host.endsWith('.localhost')) return true;
+    const ipv4 = parseIpv4Octets(host);
+    if (ipv4) return isPrivateIpv4Octets(ipv4);
+    if (host.includes(':')) {
+      const groups = parseIpv6Groups(host);
+      if (!groups) return true;
+      if (groups.every((group) => group === 0)) return true;
+      if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return true;
+      if (groups.slice(0, 5).every((group) => group === 0) && (groups[5] === 0xffff || groups[5] === 0)) {
+        const high = groups[6] ?? 0;
+        const low = groups[7] ?? 0;
+        return isPrivateIpv4Octets([high >> 8, high & 0xff, low >> 8, low & 0xff]);
+      }
+      if (groups[0] === 0x64 && groups[1] === 0xff9b && groups.slice(2, 6).every((group) => group === 0)) {
+        const high = groups[6] ?? 0;
+        const low = groups[7] ?? 0;
+        return isPrivateIpv4Octets([high >> 8, high & 0xff, low >> 8, low & 0xff]);
+      }
+      if (groups[0] === 0x2002) {
+        const high = groups[1] ?? 0;
+        const low = groups[2] ?? 0;
+        return isPrivateIpv4Octets([high >> 8, high & 0xff, low >> 8, low & 0xff]);
+      }
+      const first = groups[0] ?? 0;
+      if ((first & 0xffc0) === 0xfe80) return true;
+      if ((first & 0xfe00) === 0xfc00) return true;
+      if ((first & 0xffc0) === 0xfec0) return true;
+      if ((first & 0xff00) === 0xff00) return true;
+      return false;
+    }
+    return false;
   }
 
   // The operator token is attached to every proxied call, so the daemon URL must
@@ -275,23 +356,39 @@ function goodVibesWorkerRuntime(): GoodVibesWorkerRuntime {
     } catch {
       return { refusal: json({ error: 'GOODVIBES_DAEMON_URL is not a valid URL', code: 'DAEMON_URL_INVALID' }, 400) };
     }
+    if (url.username || url.password) {
+      return { refusal: json({ error: 'GOODVIBES_DAEMON_URL must not include embedded credentials', code: 'DAEMON_URL_CREDENTIALS' }, 400) };
+    }
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && envFlag(env.GOODVIBES_ALLOW_INSECURE_DAEMON_URL))) {
       return { refusal: json({ error: 'GOODVIBES_DAEMON_URL must use https unless GOODVIBES_ALLOW_INSECURE_DAEMON_URL=true', code: 'DAEMON_URL_INSECURE' }, 400) };
     }
     if (!envFlag(env.GOODVIBES_ALLOW_PRIVATE_DAEMON_URL) && isPrivateDaemonHost(url.hostname)) {
       return { refusal: json({ error: 'GOODVIBES_DAEMON_URL targets a private, loopback, or link-local host. Set GOODVIBES_ALLOW_PRIVATE_DAEMON_URL=true only for an intentional tunnel/private deployment.', code: 'DAEMON_URL_PRIVATE_HOST' }, 403) };
     }
-    url.pathname = url.pathname.replace(/\/+$/, '');
+    url.pathname = stripTrailingChar(url.pathname, 47 /* '/' */);
     url.search = '';
     url.hash = '';
-    return { baseUrl: url.toString().replace(/\/+$/, '') };
+    return { baseUrl: stripTrailingChar(url.toString(), 47 /* '/' */) };
   }
 
   function toDaemonBatchPath(pathname: string): string | null {
-    if (pathname.startsWith('/api/batch')) return pathname;
-    if (pathname.startsWith('/batch/')) return `/api${pathname}`;
-    if (pathname === '/batch') return '/api/batch';
-    return null;
+    let daemonPath: string | null = null;
+    if (pathname === '/api/batch' || pathname.startsWith('/api/batch/')) daemonPath = pathname;
+    else if (pathname === '/batch' || pathname.startsWith('/batch/')) daemonPath = `/api${pathname}`;
+    if (!daemonPath) return null;
+    const segments = daemonPath.split('/').slice(1);
+    for (const segment of segments) {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(segment);
+      } catch {
+        return null;
+      }
+      if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\') || segment.includes('\\')) {
+        return null;
+      }
+    }
+    return daemonPath;
   }
 
   /** Constant-time comparison that does not reveal the expected token's length early. */
@@ -359,6 +456,8 @@ function goodVibesWorkerRuntime(): GoodVibesWorkerRuntime {
       method: init.method,
       headers,
       body: init.body ?? null,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(DAEMON_FETCH_TIMEOUT_MS),
     });
   }
 
@@ -388,7 +487,10 @@ function goodVibesWorkerRuntime(): GoodVibesWorkerRuntime {
     if (!namespace) return null;
     const stub = namespace.get(namespace.idFromName('queue-budget'));
     const response = await stub.fetch(`https://coordinator${path}`, { method: 'POST', body: JSON.stringify(body) });
-    if (!response.ok) throw new Error(`the coordinator answered ${response.status}`);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`the coordinator answered ${response.status}`);
+    }
     return toRecord(await response.json());
   }
 
@@ -731,7 +833,10 @@ function goodVibesWorkerRuntime(): GoodVibesWorkerRuntime {
           let used: Record<string, unknown>;
           try {
             const answer = await stub.fetch('https://coordinator/budget');
-            if (!answer.ok) throw new Error(`the coordinator answered ${answer.status}`);
+            if (!answer.ok) {
+              await answer.body?.cancel().catch(() => undefined);
+              throw new Error(`the coordinator answered ${answer.status}`);
+            }
             used = toRecord(await answer.json());
           } catch (error) {
             console.warn('GoodVibes worker could not read the queue budget', { error: String(error) });
@@ -745,7 +850,12 @@ function goodVibesWorkerRuntime(): GoodVibesWorkerRuntime {
 
         if (url.pathname.startsWith('/batch/queue/jobs/') && request.method === 'GET') {
           if (!env.GOODVIBES_KV) return json({ error: 'No KV namespace is bound, so queued jobs are not tracked', code: 'JOB_STATUS_NOT_TRACKED', next: ['Read the job from the daemon at the jobPath the enqueue answer gave'] }, 404);
-          const jobId = decodeURIComponent(url.pathname.slice('/batch/queue/jobs/'.length));
+          let jobId: string;
+          try {
+            jobId = decodeURIComponent(url.pathname.slice('/batch/queue/jobs/'.length));
+          } catch {
+            return json({ error: 'The queued job id is not valid URL encoding', code: 'INVALID_JOB_ID' }, 400);
+          }
           const record = await kvGet(env, `job:${jobId}`);
           return record ? json({ jobId, ...record }) : json({ error: 'No queued job with that id is known', code: 'NOT_FOUND' }, 404);
         }
@@ -807,9 +917,12 @@ function goodVibesWorkerRuntime(): GoodVibesWorkerRuntime {
                 await recordDelivered(env, jobId, response);
                 const key = payload['payloadKey'];
                 if (typeof key === 'string' && key && env.GOODVIBES_ARTIFACTS) await env.GOODVIBES_ARTIFACTS.delete(key).catch(() => undefined);
+              } else {
+                await response.body?.cancel().catch(() => undefined);
               }
               message.ack?.();
             } else if (isRetryableStatus(response.status)) {
+              await response.body?.cancel().catch(() => undefined);
               message.retry?.();
             } else {
               // Any other 4xx (a bad body) fails the same way every time.
@@ -825,6 +938,7 @@ function goodVibesWorkerRuntime(): GoodVibesWorkerRuntime {
                   message.ack?.();
                   continue;
                 }
+                await held.body?.cancel().catch(() => undefined);
                 if (held.status !== 404 && isRetryableStatus(held.status)) {
                   message.retry?.();
                   continue;
@@ -856,6 +970,7 @@ function goodVibesWorkerRuntime(): GoodVibesWorkerRuntime {
           const excerpt = (await response.text().catch(() => '')).slice(0, 200);
           throw new Error(`GoodVibes batch tick was refused by the daemon with status ${response.status}${excerpt ? `: ${excerpt}` : ''}`);
         }
+        await response.body?.cancel().catch(() => undefined);
       },
     };
   }

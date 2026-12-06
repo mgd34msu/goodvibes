@@ -11,11 +11,14 @@ import type {
   ChannelDeliverySurfaceKind,
   ChannelDeliveryTarget,
 } from './types.js';
-import { instrumentedFetch } from '../../utils/fetch-with-timeout.js';
+import { fetchWithTimeout, instrumentedFetch } from '../../utils/fetch-with-timeout.js';
+import { encodeSafePathSegment } from '../../utils/path-segment.js';
 import { resolveReachableBaseUrl } from '../../utils/reachable-base-url.js';
 import { validatePublicWebhookUrl } from '../../utils/url-safety.js';
 import { HttpStatusError } from '@goodvibes/engine/errors';
 import { createHash } from 'node:crypto';
+
+const DEFAULT_DELIVERY_FETCH_TIMEOUT_MS = 30_000;
 
 /** The lifetime is checked only after payload preparation, without an intervening await. */
 export function deliveryFetch(
@@ -25,10 +28,21 @@ export function deliveryFetch(
   diagnosticMode: 'default' | 'opaque-url' = 'default',
 ): Promise<Response> {
   assertDeliveryCurrent(lifetime);
-  return runDeliveryPublication(lifetime, () => instrumentedFetch(url, {
-    ...init,
-    ...(lifetime.signal ? { signal: init?.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal } : {}),
-  }, diagnosticMode));
+  const { signal: initSignal, ...restInit } = init ?? {};
+  const signal = initSignal && lifetime.signal
+    ? AbortSignal.any([initSignal, lifetime.signal])
+    : initSignal ?? lifetime.signal;
+  const requestInit: RequestInit = {
+    ...restInit,
+    redirect: restInit.redirect ?? 'manual',
+    ...(signal ? { signal } : {}),
+  };
+  return runDeliveryPublication(lifetime, () => fetchWithTimeout(
+    url,
+    requestInit,
+    DEFAULT_DELIVERY_FETCH_TIMEOUT_MS,
+    (reqUrl, reqInit) => instrumentedFetch(reqUrl, reqInit, diagnosticMode),
+  ));
 }
 
 export function resolveChannelDeliverySurfaceKind(
@@ -124,7 +138,7 @@ export function splitForSurface(body: string, limit: number, maxParts: number): 
 }
 
 export function buildArtifactContentPath(artifactId: string): string {
-  return `/api/artifacts/${encodeURIComponent(artifactId)}/content`;
+  return `/api/artifacts/${encodeSafePathSegment(artifactId, 'artifact id')}/content`;
 }
 
 export function buildArtifactContentUrl(configManager: ConfigManager, artifactId: string): string | undefined {
@@ -254,7 +268,9 @@ export function firstNonEmpty(...values: Array<string | undefined | null>): stri
 }
 
 export function normalizeBaseUrl(value: string): string {
-  return value.replace(/\/+$/, '');
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
 }
 
 /** `credential` fingerprints the password the token was issued for, so a rotated or removed password is not served from the old token. */
@@ -290,7 +306,7 @@ export async function resolveMSTeamsAccessToken(
     client_secret: appPassword,
     scope: 'https://api.botframework.com/.default',
   });
-  const response = await deliveryFetch({ signal: lifetime.signal, assertCurrent: lifetime.assertCurrent }, `https://login.microsoftonline.com/${encodeURIComponent(tenantId)}/oauth2/v2.0/token`, {
+  const response = await deliveryFetch({ signal: lifetime.signal, assertCurrent: lifetime.assertCurrent }, `https://login.microsoftonline.com/${encodeSafePathSegment(tenantId, 'Microsoft Teams tenant id')}/oauth2/v2.0/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
@@ -323,22 +339,108 @@ export function extractResponseId(payload: unknown): string | undefined {
   const messageId = record.message_id;
   if (typeof messageId === 'number' && Number.isFinite(messageId)) return String(messageId);
   if (typeof messageId === 'string' && messageId.trim().length > 0) return messageId.trim();
+  const eventId = record.event_id;
+  if (typeof eventId === 'string' && eventId.trim().length > 0) return eventId.trim();
+  const sid = record.sid;
+  if (typeof sid === 'string' && sid.trim().length > 0) return sid.trim();
+  const guid = record.guid;
+  if (typeof guid === 'string' && guid.trim().length > 0) return guid.trim();
   const result = record.result;
-  if (result && typeof result === 'object') return extractResponseId(result);
+  if (result && typeof result === 'object') {
+    const nested = extractResponseId(result);
+    if (nested !== undefined) return nested;
+  }
+  if (Array.isArray(record.messages) && record.messages.length > 0) {
+    const firstMessageId = extractResponseId(record.messages[0]);
+    if (firstMessageId !== undefined) return firstMessageId;
+  }
+  const data = record.data;
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    const nestedData = extractResponseId(data);
+    if (nestedData !== undefined) return nestedData;
+  }
   return undefined;
+}
+
+const MAX_DELIVERY_JSON_BYTES = 1 * 1024 * 1024;
+const MAX_DELIVERY_TEXT_BYTES = 64 * 1024;
+
+export async function readBoundedResponseText(
+  response: Response,
+  maxBytes = MAX_DELIVERY_TEXT_BYTES,
+  mode: 'truncate' | 'throw' = 'truncate',
+): Promise<string> {
+  if (mode === 'throw' && !response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`Delivery response exceeded the ${maxBytes}-byte limit.`);
+      }
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      if (mode === 'throw') throw new Error(`Delivery response exceeded the ${maxBytes}-byte limit.`);
+      return new TextDecoder().decode(bytes.subarray(0, maxBytes));
+    }
+    return new TextDecoder().decode(bytes);
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      if (totalBytes + value.byteLength > maxBytes) {
+        if (mode === 'throw') {
+          cancelled = true;
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`Delivery response exceeded the ${maxBytes}-byte limit.`);
+        }
+        const remaining = maxBytes - totalBytes;
+        if (remaining > 0) {
+          text += decoder.decode(value.subarray(0, remaining), { stream: true });
+        }
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        break;
+      }
+      totalBytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
 }
 
 async function readResponsePayload(response: Response): Promise<unknown> {
   const contentType = response.headers.get('content-type') ?? '';
   if (contentType.includes('application/json')) {
     try {
-      return await response.json();
+      const raw = await readBoundedResponseText(response, MAX_DELIVERY_JSON_BYTES, 'throw');
+      return JSON.parse(raw) as unknown;
     } catch {
       return null;
     }
   }
   try {
-    const text = await response.text();
+    const text = await readBoundedResponseText(response, MAX_DELIVERY_TEXT_BYTES, 'truncate');
     return text.trim().length > 0 ? text : null;
   } catch {
     return null;

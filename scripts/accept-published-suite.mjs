@@ -139,7 +139,7 @@ export function installerServiceSetup(stdout) {
   if (stdout.includes('NOTE: goodvibes-daemon could not report on its service')) return 'not-reported';
   if (stdout.includes('No user service manager (systemd/launchd) is available')) return 'no-manager';
   if (stdout.includes('A daemon service definition already exists at ')) return 'existing-definition';
-  if (stdout.includes('Daemon service setup skipped (GOODVIBES_DAEMON_SERVICE=0)')) return 'skipped';
+  if (stdout.includes('Daemon service setup skipped (')) return 'skipped';
   return 'not-attempted';
 }
 

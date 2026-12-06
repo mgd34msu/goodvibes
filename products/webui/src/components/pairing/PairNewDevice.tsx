@@ -19,13 +19,15 @@ import { client as platformClient, GOODVIBES_BASE_URL, invokeOwnerMethod, type O
 import { PAIRING_OFFER_KINDS } from '../../lib/pairing';
 import { queryKeys } from '../../lib/queries';
 import { formatError, isDaemonUnreachableError } from '../../lib/errors';
+import { safeHttpUrl } from '../../lib/safe-url';
 import { Button } from '../ui/Button';
 import { Field, Input } from '../ui/Field';
 import type { ConfirmController } from '../ui/ConfirmDialog';
 
 /** The link the new device opens: the daemon's deep link, else this daemon's address with the fragment. */
 function pairingLink(result: { readonly deepLink?: string | undefined; readonly fragment: string }): string {
-  if (result.deepLink) return result.deepLink;
+  const safeDeepLink = safeHttpUrl(result.deepLink);
+  if (safeDeepLink) return safeDeepLink;
   const fragment = result.fragment.startsWith('#') ? result.fragment : `#${result.fragment}`;
   return `${GOODVIBES_BASE_URL.replace(/\/+$/, '')}/${fragment}`;
 }
@@ -190,6 +192,7 @@ export function PairNewDevice({ confirm }: { readonly confirm: ConfirmController
   }
 
   if (minted) {
+    const safeMintedLink = safeHttpUrl(minted.link);
     return (
       <div className="pair-new-device" role="region" aria-label={`Pairing ${minted.name}`}>
         {minted.forThisMachine ? (
@@ -212,7 +215,9 @@ export function PairNewDevice({ confirm }: { readonly confirm: ConfirmController
             <PairingQr text={minted.link} />
           </>
         )}
-        <a className="pair-new-device__link" href={minted.link} target="_blank" rel="noreferrer noopener">{minted.link}</a>
+        {safeMintedLink
+          ? <a className="pair-new-device__link" href={safeMintedLink} target="_blank" rel="noreferrer noopener">{minted.link}</a>
+          : <span className="pair-new-device__link">{minted.link}</span>}
         {codeShown ? (
           <p className="pair-new-device__code">
             Sign-in code, for a device that can only paste one: <code>{minted.token}</code>

@@ -15,6 +15,7 @@
  */
 
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
+import { stripAllAnsi } from '@goodvibes/engine/terminal-shell/ansi-sanitize';
 import { readStatuslineSettings, STATUSLINE_DEFAULT_TIMEOUT_MS, type StatuslineSettings } from '../config/tui-extension-settings.ts';
 
 /** Runs the shell command and resolves its raw stdout, or throws on failure/timeout. */
@@ -45,19 +46,15 @@ export interface ScriptableStatusline {
 }
 
 const MAX_OUTPUT_CHARS = 512;
-// Built from escape codes so no literal control byte appears in source.
-// CSI/ANSI escape sequences: ESC (0x1b) '[' params intermediates final-byte.
-const ANSI_ESCAPE = new RegExp('\\x1b\\[[0-9;?]*[ -/]*[@-~]', 'g');
-// C0 control characters (0x00-0x1f) and DEL (0x7f).
-const CONTROL_CHARS = new RegExp('[\\x00-\\x1f\\x7f]', 'g');
+// C0 control characters (0x00-0x1f), DEL (0x7f), C1 (0x80-0x9f), and Unicode bidi overrides/isolates.
+const CONTROL_AND_BIDI_CHARS = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
 
 /** Reduce raw command stdout to a single safe status line. Exported for testing. */
 export function sanitizeStatuslineOutput(raw: string): string | null {
-  const firstLine = raw.split('\n', 1)[0] ?? '';
+  const firstLine = stripAllAnsi(raw).split('\n', 1)[0] ?? '';
   const cleaned = firstLine
-    .replace(ANSI_ESCAPE, '')
     .replace(/\t/g, ' ')
-    .replace(CONTROL_CHARS, '')
+    .replace(CONTROL_AND_BIDI_CHARS, '')
     .trim();
   if (!cleaned) return null;
   return cleaned.length > MAX_OUTPUT_CHARS ? cleaned.slice(0, MAX_OUTPUT_CHARS) : cleaned;

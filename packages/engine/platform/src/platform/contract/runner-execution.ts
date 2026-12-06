@@ -112,6 +112,10 @@ export function createRunnerExecution(execDeps: RunnerExecutionDeps): RunnerExec
       if (run.contract.nativeSource === undefined) return undefined;
       return nativeContractActionSource(run.contract, native, run.abort.signal);
     },
+    clientOrigin(item) {
+      const run = item.contractId === undefined ? undefined : state.runs.get(item.contractId);
+      return run?.contract.clientOrigin;
+    },
     withCurrentExecution(item, execute) {
       const run = item.contractId === undefined ? undefined : state.runs.get(item.contractId);
       if (run === undefined || run.terminal || run.abort.signal.aborted) return Promise.reject(new DurableContractAdmissionError('boundary'));

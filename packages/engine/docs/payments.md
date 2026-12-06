@@ -2484,22 +2484,24 @@ involved. The webui, having no filesystem, does go over the wire, `invokeOperato
 `products/webui/src/lib/goodvibes.ts`.
 
 Only the new `payments.*` verbs (purchases, budget status, approve/deny/cancel)
-are operator methods, and each needs a `DIRECT_TRANSPORT_COVERAGE` decision in
-`test/transport-parity.test.ts`, a real client method or an explicit
-`'http-only'`. The gate fails until that decision is made, which is the point.
+are operator methods, and each client shorthand is covered by the contract
+coverage tests in `packages/engine/test/operator-client-coverage.test.ts` (and
+`packages/engine/test/peer-client-coverage.test.ts` for peer methods). The gate
+fails until every shorthand matches its contract route, which is the point.
 
 ### 10.2 Settings rows come for free; card entry does not
 
-`buildSettingGroups()` in
-`products/tui/src/input/settings-modal-data.ts` walks `CONFIG_SCHEMA` and builds
+`buildSettingGroups()` (and `buildScreenGroups()`) in
+`packages/engine/terminal-shell/src/settings-screen/rows.ts` walks `CONFIG_SCHEMA` and builds
 a row for every key automatically, deriving the category from the first path
 segment. So every scalar in `PaymentsConfig` gets a TUI row and a webui row with
 no per-field UI code, and the daemon-owned note is appended automatically by
 `daemon-owned-settings-descriptions.ts`.
 
-Card material must **not** use that path. The settings modal's inline editor
-echoes the raw edit buffer on screen, `currentSettingValue()` in
-`products/tui/src/renderer/settings-modal.ts` does not special-case a secret key
+Card material must **not** use that path. The settings screen's inline editor
+echoes the raw edit buffer on screen; `currentSettingValue()` in
+`packages/engine/terminal-shell/src/settings-screen/help.ts` (backed by
+`packages/engine/terminal-shell/src/renderer/settings-context.ts`) does not special-case a secret key
 while it is being edited, so `maskSecretValue()` only masks a value at rest.
 Card entry therefore routes through the concealed-input composer
 (`products/tui/src/input/concealed-input.ts`, `maskConcealedText`,
@@ -2514,7 +2516,7 @@ The TUI-side glue that turns a typed value into a `goodvibes://secrets/...`
 reference plus a secret-store write is
 `products/tui/src/config/secret-config.ts` (`buildSecretBackedConfigUpdate`,
 which re-exports the platform's secret-backed config helpers) and
-`input/settings-modal-secrets.ts`. Card entry itself is the capability
+`packages/engine/terminal-shell/src/settings-screen/writers.ts`. Card entry itself is the capability
 `payments.add-card` (`platform/capabilities/builtin/money.ts`), "Add a card" on
 the Money place's Cards tab, a form whose card fields are secret inputs (hidden
 as typed), checked and sent to the daemon in one `payments.cards.create`
@@ -2522,7 +2524,7 @@ request; the card never touches the terminal's own config or secret store.
 
 ### 10.3 Purchase windows in the product UI
 
-WebUI exposes **Settings → Payments → Purchases** beside card setup.
+WebUI exposes **Settings → Payments & Spend** (Purchases) beside card setup.
 It shows the daemon's exact notice and deadline, with approve/deny controls
 for an approval and proceed-now/cancel controls for a veto. The view refreshes
 the actual windows and drops stale account/connection data when the client

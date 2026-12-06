@@ -121,6 +121,7 @@ export function paintKeycapHints(line: Line, x: number, endX: number, hints: rea
   const put = (text: string, style: { fg: string; bg?: (string) | undefined; bold?: (boolean) | undefined }): void => {
     for (const ch of text) {
       const w = getDisplayWidth(ch);
+      if (w <= 0) continue;
       if (cx + w > endX || cx >= line.length) return;
       const prev = line[cx]!;
       line[cx] = { ...prev, char: ch, fg: style.fg, bg: style.bg ?? prev.bg, bold: style.bold ?? false, dim: false, underline: false, italic: false, strikethrough: false };

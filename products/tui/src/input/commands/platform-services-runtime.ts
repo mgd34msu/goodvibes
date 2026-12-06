@@ -19,6 +19,27 @@ defineList<CommandContext>({
   operator: { terminalOnly: 'the links open views of this terminal' },
 });
 
+function parseDeepLinkBundle(raw: unknown): DeepLinkBundle {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid deep-link bundle');
+  }
+  const record = raw as Record<string, unknown>;
+  if (record.version !== 1) {
+    throw new Error('Invalid deep-link bundle version');
+  }
+  if (typeof record.exportedAt !== 'number' || !Number.isFinite(record.exportedAt) || Number.isNaN(new Date(record.exportedAt).getTime())) {
+    throw new Error('Invalid deep-link bundle exportedAt');
+  }
+  if (!Array.isArray(record.links) || !record.links.every((entry): entry is string => typeof entry === 'string')) {
+    throw new Error('Invalid deep-link bundle links');
+  }
+  return {
+    version: 1,
+    exportedAt: record.exportedAt,
+    links: record.links,
+  };
+}
+
 function inspectDeepLinkBundle(bundle: DeepLinkBundle): string {
   return [
     'Saved links',
@@ -82,7 +103,7 @@ export function deepLinksOf(ctx: CommandContext): NonNullable<DeepLinkCapability
     inspect(path) {
       const targetPath = requireShellPaths(ctx).resolveWorkspacePath(path);
       try {
-        return inspectDeepLinkBundle(JSON.parse(readFileSync(targetPath, 'utf-8')) as DeepLinkBundle);
+        return inspectDeepLinkBundle(parseDeepLinkBundle(JSON.parse(readFileSync(targetPath, 'utf-8')) as unknown));
       } catch (error) {
         // Never the system's or the parser's words, which can quote the file (capabilities/path-inputs.ts).
         throw unreadableFile(targetPath, 'a link file', undefined, error, 'Nothing was read from it.');

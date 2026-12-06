@@ -115,6 +115,28 @@ describe('webui enable --lan and pair --lan guided HTTPS', () => {
     expect(plan.lines.join('\n')).toContain('PWA install, Web Push, WebAuthn passkeys, camera, and microphone');
     expect(plan.lines.join('\n')).toContain('--https-tailscale');
 
+    // R15-B7: askLocalDaemon sends redirect:'error' + timeout signal and cancels the unread /status response body.
+    let statusInit: RequestInit | undefined;
+    let statusBodyCancelled = false;
+    const statusProbe = await runPairCommand({
+      configManager: config,
+      daemonHomeDir: '/tmp/gv-daemon',
+      version: '3.8.0',
+      readToken: () => 'test-operator-token',
+      fetchImpl: (async (url: string, init?: RequestInit) => {
+        if (url.endsWith('/status')) {
+          statusInit = init;
+          return new Response(new ReadableStream<Uint8Array>({ cancel() { statusBodyCancelled = true; } }), { status: 401 });
+        }
+        return new Response('{}', { status: 200 });
+      }) as never,
+      flags: { host: undefined, port: undefined, token: undefined, lan: false, yes: false, json: false },
+    });
+    expect(statusProbe.exitCode).toBe(1);
+    expect(statusInit?.redirect).toBe('error');
+    expect(statusInit?.signal).toBeDefined();
+    expect(statusBodyCancelled).toBe(true);
+
     const paired = await runPairCommand({
       configManager: config,
       daemonHomeDir: '/tmp/gv-daemon',

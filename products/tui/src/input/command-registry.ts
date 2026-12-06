@@ -431,7 +431,7 @@ export class CommandRegistry extends platformCommands.CommandRegistry {
   override register(command: SlashCommand): void {
     // A command built from a description takes every generated field from it; one written over by hand is refused here.
     assertDescribedCommand(command);
-    const confirm = command.confirm ?? SHARED_COMMAND_CONFIRMATIONS[command.name];
+    const confirm = command.confirm ?? (Object.hasOwn(SHARED_COMMAND_CONFIRMATIONS, command.name) ? SHARED_COMMAND_CONFIRMATIONS[command.name] : undefined);
     super.register(withOwnerConfirmation<CommandContext, SlashCommand>(confirm ? { ...command, confirm } : command));
   }
   override get(name: string): SlashCommand | undefined {

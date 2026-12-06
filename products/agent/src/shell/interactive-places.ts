@@ -71,7 +71,14 @@ export function wireAgentOpenAgentsModal(deps: {
           commandContext.openPlace?.('messages', { list: 'calendar' });
           render();
         },
-        subscribe: (listener) => ctx.services.processRegistry.subscribe(() => listener()),
+        subscribe: (listener) => {
+          const unsubLocal = ctx.services.processRegistry.subscribe(() => listener());
+          const unsubUnion = ctx.services.fleetUnion.subscribe(() => listener());
+          return () => {
+            unsubLocal();
+            unsubUnion();
+          };
+        },
         requestRender: render,
         openSessionView: (target) => {
           if (sessionViews.open(target)) return true;
@@ -181,6 +188,10 @@ export function wireAgentPlacesAndFooterTargets(deps: {
     else if (target === 'commands') commandContext.openCommandPalette?.();
     else if (target === 'places') commandContext.openPlaceMenu?.();
     else if (target === 'usage') commandContext.openPlace?.('money', { list: 'spending' });
+    else if (target === 'bottom') {
+      if (input.sessionView?.active) input.sessionView.follow();
+      else input.transcriptScroll?.toBottom();
+    }
     render();
   };
 }

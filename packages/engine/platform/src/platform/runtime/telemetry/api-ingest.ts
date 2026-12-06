@@ -139,13 +139,13 @@ export function readExternalTelemetryMetrics(payload: Record<string, unknown>): 
         for (const signalKey of ['sum', 'gauge', 'histogram', 'exponentialHistogram', 'summary']) {
           const signal = metricRecord[signalKey];
           if (typeof signal !== 'object' || signal === null) continue;
-          const dataPoints = (signal as Record<string, unknown>)['dataPoints'];
-          if (!Array.isArray(dataPoints) || dataPoints.length === 0) continue;
+          const sanitizedSignal = sanitizeExternalMetricSignal(signal as Record<string, unknown>);
+          if (!sanitizedSignal) continue;
           found.push({
             name: metricRecord['name'],
             ...(typeof metricRecord['description'] === 'string' ? { description: metricRecord['description'] } : {}),
             ...(typeof metricRecord['unit'] === 'string' ? { unit: metricRecord['unit'] } : {}),
-            [signalKey]: signal,
+            [signalKey]: sanitizedSignal,
           });
           break;
         }
@@ -153,6 +153,113 @@ export function readExternalTelemetryMetrics(payload: Record<string, unknown>): 
     }
   }
   return found;
+}
+
+const MAX_EXTERNAL_METRIC_DEPTH = 16;
+const MAX_UNIX_NANO_DIGITS = 30;
+const UNSAFE_ATTRIBUTE_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+const NON_FINITE_NUMERIC_STRINGS: ReadonlySet<string> = new Set(['nan', 'infinity', '+infinity', '-infinity']);
+
+function isNonFiniteNumericValue(value: unknown): boolean {
+  if (typeof value === 'number') return !Number.isFinite(value);
+  if (typeof value === 'string') return NON_FINITE_NUMERIC_STRINGS.has(value.trim().toLowerCase());
+  return false;
+}
+
+function isFiniteNumericEntry(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || NON_FINITE_NUMERIC_STRINGS.has(trimmed.toLowerCase())) return false;
+    return Number.isFinite(Number(trimmed));
+  }
+  return false;
+}
+
+function hasInvalidNumericArray(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (!Array.isArray(value)) return true;
+  return !value.every(isFiniteNumericEntry);
+}
+
+function hasInvalidQuantileValues(value: unknown): boolean {
+  if (value === undefined) return false;
+  if (!Array.isArray(value)) return true;
+  for (const entry of value) {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return true;
+    const rec = entry as Record<string, unknown>;
+    if (rec['quantile'] !== undefined && !isFiniteNumericEntry(rec['quantile'])) return true;
+    if (rec['value'] !== undefined && !isFiniteNumericEntry(rec['value'])) return true;
+  }
+  return false;
+}
+
+function sanitizeExternalMetricValue(value: unknown, depth = 0): unknown {
+  if (depth > MAX_EXTERNAL_METRIC_DEPTH) return undefined;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (Array.isArray(value)) {
+    const out: unknown[] = [];
+    for (const item of value) {
+      const sanitized = sanitizeExternalMetricValue(item, depth + 1);
+      if (sanitized !== undefined) out.push(sanitized);
+    }
+    return out;
+  }
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const [key, raw] of Object.entries(record)) {
+      if (raw === undefined || UNSAFE_ATTRIBUTE_KEYS.has(key)) continue;
+      const sanitized = sanitizeExternalMetricValue(raw, depth + 1);
+      if (sanitized !== undefined) out[key] = sanitized;
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeExternalMetricDataPoint(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const record = raw as Record<string, unknown>;
+  // Reject data points with non-finite numeric values (numbers or JSON string encodings "NaN"/"Infinity"/"-Infinity").
+  for (const field of ['asDouble', 'asInt', 'sum', 'min', 'max', 'count', 'zeroCount'] as const) {
+    if (isNonFiniteNumericValue(record[field])) return undefined;
+  }
+  // Reject histogram/summary points whose bucket/bound/quantile arrays contain non-finite values instead of compacting.
+  if (hasInvalidNumericArray(record['explicitBounds'])) return undefined;
+  if (hasInvalidNumericArray(record['bucketCounts'])) return undefined;
+  if (hasInvalidQuantileValues(record['quantileValues'])) return undefined;
+  const sanitized = sanitizeExternalMetricValue(record) as Record<string, unknown> | undefined;
+  if (!sanitized) return undefined;
+  if (Array.isArray(sanitized['attributes'])) {
+    sanitized['attributes'] = (sanitized['attributes'] as unknown[]).filter((attr) => {
+      if (typeof attr !== 'object' || attr === null) return false;
+      const val = (attr as Record<string, unknown>)['value'];
+      if (typeof val !== 'object' || val === null) return false;
+      return Object.keys(val as Record<string, unknown>).length > 0;
+    });
+  }
+  return sanitized;
+}
+
+function sanitizeExternalMetricSignal(signal: Record<string, unknown>): Record<string, unknown> | undefined {
+  const rawPoints = signal['dataPoints'];
+  if (!Array.isArray(rawPoints) || rawPoints.length === 0) return undefined;
+  const dataPoints: Record<string, unknown>[] = [];
+  for (const point of rawPoints) {
+    const sanitizedPoint = sanitizeExternalMetricDataPoint(point);
+    if (sanitizedPoint) dataPoints.push(sanitizedPoint);
+  }
+  if (dataPoints.length === 0) return undefined;
+  const rest: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(signal)) {
+    if (key === 'dataPoints' || value === undefined || UNSAFE_ATTRIBUTE_KEYS.has(key)) continue;
+    const sanitized = sanitizeExternalMetricValue(value);
+    if (sanitized !== undefined) rest[key] = sanitized;
+  }
+  return { ...rest, dataPoints };
 }
 
 function buildIngestedTelemetryRecord(
@@ -185,7 +292,10 @@ function buildIngestedTelemetryRecord(
  */
 function parseUnixNanoToMs(value: unknown): number | undefined {
   if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? Math.floor(value / 1_000_000) : undefined;
-  if (typeof value === 'string' && /^\d+$/.test(value)) return Number(BigInt(value) / 1_000_000n);
+  if (typeof value === 'string' && value.length <= MAX_UNIX_NANO_DIGITS && /^\d+$/.test(value)) {
+    const ms = Number(BigInt(value) / 1_000_000n);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
   return undefined;
 }
 
@@ -200,18 +310,28 @@ function fromOtlpSpanKind(value: unknown): SpanKind {
   }
 }
 
-function fromOtlpAnyValue(value: unknown): AttributeValue | undefined {
+const MAX_ANY_VALUE_DEPTH = 32;
+
+export function fromOtlpAnyValue(value: unknown, depth = 0): AttributeValue | undefined {
+  if (depth >= MAX_ANY_VALUE_DEPTH) return undefined;
   const any = objectRecord(value);
   if (typeof any['stringValue'] === 'string') return any['stringValue'];
   if (typeof any['boolValue'] === 'boolean') return any['boolValue'];
-  if (typeof any['doubleValue'] === 'number') return any['doubleValue'];
-  if (typeof any['intValue'] === 'number') return any['intValue'];
-  if (typeof any['intValue'] === 'string' && /^-?\d+$/.test(any['intValue'])) return Number(any['intValue']);
+  if (typeof any['doubleValue'] === 'number') {
+    return Number.isFinite(any['doubleValue']) ? any['doubleValue'] : undefined;
+  }
+  if (typeof any['intValue'] === 'number') {
+    return Number.isFinite(any['intValue']) ? any['intValue'] : undefined;
+  }
+  if (typeof any['intValue'] === 'string' && /^-?\d+$/.test(any['intValue'])) {
+    const parsed = Number(any['intValue']);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
   const values = objectRecord(any['arrayValue'])['values'];
   if (Array.isArray(values)) {
-    const items = values.map(fromOtlpAnyValue);
+    const items = values.map((entry) => fromOtlpAnyValue(entry, depth + 1));
     if (items.every((item): item is string => typeof item === 'string')) return items;
-    if (items.every((item): item is number => typeof item === 'number')) return items;
+    if (items.every((item): item is number => typeof item === 'number' && Number.isFinite(item))) return items;
     if (items.every((item): item is boolean => typeof item === 'boolean')) return items;
   }
   return undefined;
@@ -220,9 +340,10 @@ function fromOtlpAnyValue(value: unknown): AttributeValue | undefined {
 function fromOtlpAttributes(value: unknown): SpanAttributes {
   const attributes: SpanAttributes = {};
   for (const entry of listNestedEntries(value)) {
-    if (typeof entry['key'] !== 'string') continue;
+    const key = entry['key'];
+    if (typeof key !== 'string' || UNSAFE_ATTRIBUTE_KEYS.has(key)) continue;
     const decoded = fromOtlpAnyValue(entry['value']);
-    if (decoded !== undefined) attributes[entry['key']] = decoded;
+    if (decoded !== undefined) attributes[key] = decoded;
   }
   return attributes;
 }

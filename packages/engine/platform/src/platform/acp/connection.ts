@@ -52,6 +52,7 @@ import type { HookDispatcher } from '../hooks/index.js';
 import { summarizeError } from '../utils/error-display.js';
 import type { AgentUsage } from '../../events/agents.js';
 import { spawnContained } from '../runtime/sandbox/contained-spawn.js';
+import { sanitizeHarnessEnvironment } from '../harnesses/env.js';
 
 /** Most streamed text kept as the run's `output`; beyond it the text is cut and says so. */
 const OUTPUT_CAP_CHARS = 64_000;
@@ -190,13 +191,14 @@ export class AcpConnection {
       // 1. Spawn child process with piped stdio
       // A runner started for someone else: the owner's own program (`goodvibes acp`) reads that from its environment,
       // so its session's agent is that caller's input, never the owner's turn (acp/connection-party.ts).
-      const childEnv = acpChildEnvironment(this.task.inputParty ?? turnInputParty());
+      const baseEnv = sanitizeHarnessEnvironment('acp', process.env);
+      const childEnv = acpChildEnvironment(this.task.inputParty ?? turnInputParty(), baseEnv);
       const cwd = this.task.workingDirectory || process.cwd();
       const spawned = spawnContained({
         argv: this.spawnCmd,
         // In the runner's project folder, never the folder the starting process runs in.
         cwd,
-        env: childEnv ?? process.env,
+        env: childEnv ?? baseEnv,
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',

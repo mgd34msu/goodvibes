@@ -1,7 +1,8 @@
 import { createCliSecretsCommand } from '@goodvibes/engine/terminal-shell/cli-secrets-command';
 import { createCliWorkspaceCommands } from '@goodvibes/engine/terminal-shell/cli-workspace-commands';
 import { createCliSubscriptionView } from '@goodvibes/engine/terminal-shell/cli-subscription-view';
-import { readOptionValue } from '@goodvibes/engine/terminal-shell/cli-arguments';
+import { cliCommandRefusal } from '@goodvibes/engine/terminal-shell/cli-output';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { withProviderServices, withSessionServices, type OneShotProviderServices, type OneShotSessionServices } from './one-shot-services.ts';
 import { createRuntimeSecretsManager, resolveGoodVibesDaemonHome } from '@goodvibes/engine/platform/platform/config';
 import { GOODVIBES_AGENT_SURFACE_ROOT } from '../config/surface.ts';
@@ -20,12 +21,44 @@ export async function askYesNoOnTerminal(question: string): Promise<boolean> {
   try { return /^y(es)?$/i.test((await rl.question(`${question} [y/N] `)).trim()); } finally { rl.close(); }
 }
 
+function parsePairingNameArg(
+  cli: CliCommandRuntime['cli'],
+): { readonly ok: true; readonly name: string | undefined } | { readonly ok: false } {
+  if ((cli.literalArgs?.length ?? 0) > 0) return { ok: false };
+  const optionArgs = optionArgsOf(cli);
+  let name: string | undefined;
+  for (let index = 0; index < optionArgs.length; index += 1) {
+    const token = optionArgs[index]!;
+    if (token === '--name') {
+      if (name !== undefined) return { ok: false };
+      const next = optionArgs[index + 1];
+      if (next === undefined || next.startsWith('--') || next.trim().length === 0) return { ok: false };
+      name = next;
+      index += 1;
+      continue;
+    }
+    if (token.startsWith('--name=')) {
+      if (name !== undefined) return { ok: false };
+      const value = token.slice('--name='.length);
+      if (value.trim().length === 0) return { ok: false };
+      name = value;
+      continue;
+    }
+    return { ok: false };
+  }
+  return { ok: true, name };
+}
+
 /**
  * `goodvibes-agent pair`: mint a named device token on the connected host and
  * print its `#pair=` link and QR. The Agent's own host credential is never printed.
  */
 export async function renderPairing(runtime: CliCommandRuntime): Promise<{ readonly output: string; readonly exitCode: number }> {
-  const name = readOptionValue(runtime.cli.commandArgs, '--name');
+  const parsedName = parsePairingNameArg(runtime.cli);
+  if (!parsedName.ok) {
+    return cliCommandRefusal(runtime.cli, 'usage', `Usage: ${runtime.cli.binary} pair [--name <device name>]`);
+  }
+  const name = parsedName.name;
   const json = runtime.cli.flags.outputFormat === 'json';
   const outcome = await mintAgentDevicePairing(
     createAgentDaemonVerbCaller({ configManager: runtime.configManager, homeDirectory: runtime.homeDirectory, invokeTimeoutMs: 15_000 }),

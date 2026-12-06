@@ -35,6 +35,7 @@ import type {
   ProcessKillOptions,
   ProcessControlFailure,
   ProcessNode,
+  ProcessOrigin,
   ProcessRegistry,
   ProcessState,
   ProcessUsage,
@@ -318,6 +319,7 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
   interface AgentOwner {
     readonly agentManager: ProcessRegistryDeps['agentManager'];
     readonly messageBus?: Pick<AgentMessageBus, 'send'> | undefined;
+    readonly projectRoot?: string | undefined;
   }
 
   interface ContractOwner {
@@ -353,7 +355,11 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       for (const record of source.agentManager.list()) {
         if (ownerByAgentId.has(record.id)) continue;
         agents.push(record);
-        ownerByAgentId.set(record.id, { agentManager: source.agentManager, messageBus: source.messageBus });
+        ownerByAgentId.set(record.id, {
+          agentManager: source.agentManager,
+          messageBus: source.messageBus,
+          ...(source.projectRoot !== undefined ? { projectRoot: source.projectRoot } : {}),
+        });
       }
     }
     return { agents, ownerByAgentId };
@@ -568,9 +574,16 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     withBindings: boolean,
   ): AgentAdapterContext {
     const contractIds = new Set<string>(contracts.map((contract) => contract.id));
+    const contractOriginById = new Map<string, ProcessOrigin>();
     const unitNodeIds = new Set<string>();
     const plannerContractByAgentId = new Map<string, string>();
     for (const contract of contracts) {
+      contractOriginById.set(
+        contract.id,
+        contract.clientOrigin
+          ? (contract.clientOrigin.projectRoot ? contract.clientOrigin : { ...contract.clientOrigin, projectRoot: contract.projectRoot })
+          : { program: contract.origin, projectRoot: contract.projectRoot },
+      );
       for (const plannerId of contract.plannerAgentIds) {
         if (!plannerContractByAgentId.has(plannerId)) plannerContractByAgentId.set(plannerId, contract.id);
       }
@@ -602,6 +615,8 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       priceProvenance: deps.priceProvenance,
       messageBusPresent: deps.messageBus !== undefined,
       messageBusForAgent: (agentId) => (ownerByAgentId.has(agentId) ? ownerByAgentId.get(agentId)?.messageBus : deps.messageBus) !== undefined,
+      projectRootForAgent: (agentId) => ownerByAgentId.get(agentId)?.projectRoot,
+      contractOriginFor: (contractId) => contractOriginById.get(contractId),
     };
   }
 
@@ -640,17 +655,17 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       const units = allContractUnits(contract);
       // Members exclude the owner: it runs no model, and its usage is filled
       // FROM these agents when the contract ends, so counting it would double.
-      const memberNodes = agentNodesOf([...contract.plannerAgentIds, ...contract.units.flatMap((unit) => unit.agentIds)])
+      const memberNodes = agentNodesOf([...contract.plannerAgentIds, ...units.flatMap((unit) => unit.agentIds)])
         .filter((node) => node.id !== contract.ownerAgentId);
-      const contractNode = adaptContract(contract, memberNodes, capturedAt);
-      nodes.push(contractNode);
       const ownerNode = agentNodeById.get(contract.ownerAgentId);
+      const contractNode = adaptContract(contract, memberNodes, capturedAt, ownerNode);
+      nodes.push(contractNode);
       if (ownerNode) {
         const repriced = repriceContractOwnerNode(ownerNode, contractNode);
         if (repriced !== ownerNode) ownerNodeOverrides.set(ownerNode.id, repriced);
       }
       for (const group of contract.groups) {
-        const groupAgents = contract.units.filter((unit) => unit.groupId === group.id).flatMap((unit) => unit.agentIds);
+        const groupAgents = units.filter((unit) => unit.groupId === group.id).flatMap((unit) => unit.agentIds);
         nodes.push(adaptContractGroup(group, contract, agentNodesOf(groupAgents), capturedAt));
       }
       for (const unit of units) {
@@ -763,9 +778,10 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       .map((agentId) => agentNode(agentId))
       .filter((node): node is ProcessNode => node !== undefined);
     const contractNodeFor = (contract: ContractView): ProcessNode => adaptContract(contract,
-      agentNodesOf([...contract.plannerAgentIds, ...contract.units.flatMap((unit) => unit.agentIds)])
+      agentNodesOf([...contract.plannerAgentIds, ...allContractUnits(contract).flatMap((unit) => unit.agentIds)])
         .filter((node) => node.id !== contract.ownerAgentId),
-      capturedAt);
+      capturedAt,
+      agentNode(contract.ownerAgentId));
 
     const asAgent = agentNode(id);
     if (asAgent) {
@@ -775,12 +791,13 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     }
     for (const contract of contracts()) {
       if (contractNodeId(contract.id) === id) return finish(contractNodeFor(contract));
+      const units = allContractUnits(contract);
       for (const group of contract.groups) {
         if (contractGroupNodeId(contract.id, group.id) !== id) continue;
-        const groupAgents = contract.units.filter((unit) => unit.groupId === group.id).flatMap((unit) => unit.agentIds);
+        const groupAgents = units.filter((unit) => unit.groupId === group.id).flatMap((unit) => unit.agentIds);
         return finish(adaptContractGroup(group, contract, agentNodesOf(groupAgents), capturedAt));
       }
-      for (const unit of allContractUnits(contract)) {
+      for (const unit of units) {
         if (contractUnitNodeId(contract.id, unit.id) !== id) continue;
         const unitBus = unitMessageBus(contract.id, unit.activeAgentId, ownerByAgentId, contractsBundle().ownerByContractId);
         return finish(adaptContractUnit(unit, contract, {
@@ -1140,10 +1157,6 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     }
     // An observed foreign agent's steer travels over its own control channel (tmux send-keys); stop is never offered.
     if (target.kind === 'observed-external') return steerObservedNode(deps.observedAgents, target, text, options);
-    const hasAnyMessageBus = deps.messageBus !== undefined || [...nativeSources.values()].some((source) => source.messageBus !== undefined);
-    if (!hasAnyMessageBus) {
-      return { queued: false, reason: 'steering is unavailable: no message bus configured' };
-    }
     switch (target.kind) {
       case 'agent': {
         const owner = agentOwnerOf(target.id);

@@ -393,6 +393,7 @@ async function fetchJsonWithTimeout(
   try {
     const response = await fetchImpl(url, {
       ...(token ? { headers: { authorization: `Bearer ${token}` } } : {}),
+      redirect: 'error',
       signal: controller.signal,
     });
     const text = await response.text();
@@ -814,10 +815,16 @@ function checkProviderAndModel(options: AgentSetupPreflightOptions): ProviderMod
 
   const configuredSet = new Set<string>(options.readyProviderIds ?? []);
 
+  const hasNonEmptyEnv = (name: string): boolean => {
+    if (!Object.hasOwn(env, name)) return false;
+    const value = env[name];
+    return typeof value === 'string' && value.trim().length > 0;
+  };
+
   // 1) Builtin API-key providers present in environment
   for (const id of API_KEY_PROVIDER_IDS) {
     const vars = BUILTIN_PROVIDER_ENV_KEYS[id] ?? [];
-    if (vars.some((name) => (env[name] ?? '').trim().length > 0)) {
+    if (vars.some(hasNonEmptyEnv)) {
       configuredSet.add(id);
     }
   }
@@ -841,7 +848,7 @@ function checkProviderAndModel(options: AgentSetupPreflightOptions): ProviderMod
   const builtin = builtinProviderNames();
   const customProviders = readCustomProviderNames(join(controlPlaneDir, 'providers'), builtin);
   for (const custom of customProviders) {
-    if (!custom.apiKeyEnv || (env[custom.apiKeyEnv] ?? '').trim().length > 0) {
+    if (!custom.apiKeyEnv || hasNonEmptyEnv(custom.apiKeyEnv)) {
       configuredSet.add(custom.name);
     }
   }
@@ -1186,7 +1193,11 @@ function checkVoice(options: AgentSetupPreflightOptions): VoicePreflight {
   const localSttReady = (managed.stt.binaryPresent && managed.stt.modelPresent) || customSttReady;
 
   const configuredCloud = CLOUD_VOICE_SPECS.filter((spec) =>
-    (BUILTIN_PROVIDER_ENV_KEYS[spec.catalogKey] ?? []).some((name) => (env[name] ?? '').trim().length > 0),
+    (BUILTIN_PROVIDER_ENV_KEYS[spec.catalogKey] ?? []).some((name) => {
+      if (!Object.hasOwn(env, name)) return false;
+      const value = env[name];
+      return typeof value === 'string' && value.trim().length > 0;
+    }),
   );
   const cloudProviders = configuredCloud.map((spec) => spec.id);
   const cloudSttReady = configuredCloud.some((spec) => spec.stt);

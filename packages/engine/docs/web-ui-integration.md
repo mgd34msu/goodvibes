@@ -42,7 +42,7 @@ When `controlPlane.webui.bundleDir` is empty, the daemon serves `web.staticAsset
 instead (default `dist/web`, resolved against the daemon's working directory). Setting
 only `controlPlane.webui.serve` therefore publishes whatever sits at `dist/web` under
 that directory without authentication, and a daemon started from another directory
-answers 404 for the shell. Set `bundleDir` explicitly to the bundle you mean to serve.
+answers 503 for page/shell loads (naming the setting) and 404 for asset requests. Set `bundleDir` explicitly to the bundle you mean to serve.
 
 For cross-machine reach, front the single daemon origin with `tailscale serve` over
 HTTPS: bundle + API arrive same-origin on the Tailscale hostname with zero CORS. This
@@ -75,9 +75,10 @@ For a browser-based web UI:
 WebUI. `@goodvibes/engine/platform/browser/homeassistant` is for Home Assistant
 panels and includes Home Graph routes without pulling the base knowledge/wiki
 route table. `@goodvibes/engine/platform/browser/agent` (via `createBrowserAgentPlatform`)
-scopes to the GoodVibes Agent surface: the agent's own knowledge/wiki space
-served under `/api/goodvibes-agent/knowledge`, plus work-plan, artifact, and
-companion-chat routes. `@goodvibes/engine/platform/browser` and
+scopes to the GoodVibes Agent surface: the Agent knowledge routes served under
+`/api/goodvibes-agent/knowledge` (backed by the daemon's single shared
+`knowledge-wiki.sqlite` store, with any legacy `knowledge-agent.sqlite` carried
+over once), plus work-plan, artifact, and companion-chat routes. `@goodvibes/engine/platform/browser` and
 `@goodvibes/engine/platform/web` remain full all-method browser clients for
 applications that need the entire operator contract.
 

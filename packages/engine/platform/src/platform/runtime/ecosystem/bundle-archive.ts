@@ -39,26 +39,63 @@ function octal(header: Uint8Array, offset: number, length: number): number {
 }
 
 /** A member path as it will be written under the install directory, or an error for one that could escape it. */
-function safeMemberPath(raw: string): string {
-  const path = raw.replace(/^\.\//, '').replace(/\/+$/, '');
-  if (!path) return '';
-  if (path.startsWith('/') || path.includes('\\') || path.split('/').some((part) => part === '..' || part === '')) {
+function safeMemberPath(raw: string, isDirectory = false): string {
+  if (raw.includes('\0')) {
+    throw new Error(`bundle archive member '${raw.replaceAll('\0', '\\0')}' is refused: members must be relative paths inside the bundle`);
+  }
+  if (!isDirectory && raw.endsWith('/')) {
+    throw new Error(`bundle archive member '${raw}' is refused: regular file paths must not end with '/'`);
+  }
+  const withoutLeadingDot = raw.replace(/^(?:\.\/)+/, '');
+  const path = isDirectory ? withoutLeadingDot.replace(/\/$/, '') : withoutLeadingDot;
+  if (path === '' || path === '.') {
+    if (isDirectory && (raw === '.' || /^(?:\.\/)+$/.test(raw) || /^(?:\.\/)+\.$/.test(raw))) {
+      return '';
+    }
+    throw new Error(`bundle archive member '${raw}' is refused: members must be relative paths inside the bundle`);
+  }
+  if (
+    path.startsWith('/')
+    || path.includes('\\')
+    || /^[A-Za-z]:/.test(path)
+    || path.split('/').some((part) => part === '.' || part === '..' || part === '')
+  ) {
     throw new Error(`bundle archive member '${raw}' is refused: members must be relative paths inside the bundle`);
   }
   return path;
 }
 
-/** Path overrides carried by a pax extended header (`path=` records). */
-function paxPath(data: Uint8Array): string | undefined {
-  const text = decoder.decode(data);
+/** Path overrides carried by a pax extended header (`path=` records), parsed by UTF-8 byte length. */
+function parsePaxHeader(data: Uint8Array, isGlobal: boolean): string | undefined {
   let found: string | undefined;
-  for (let index = 0; index < text.length;) {
-    const space = text.indexOf(' ', index);
-    if (space === -1) break;
-    const length = Number(text.slice(index, space));
-    if (!Number.isSafeInteger(length) || length <= 0) break;
-    const record = text.slice(space + 1, index + length - 1);
-    if (record.startsWith('path=')) found = record.slice('path='.length);
+  for (let index = 0; index < data.length;) {
+    const space = data.indexOf(0x20, index);
+    if (space === -1 || space === index) {
+      throw new Error('bundle archive has a malformed pax extended header');
+    }
+    const lengthText = decoder.decode(data.subarray(index, space));
+    if (!/^[0-9]+$/.test(lengthText)) {
+      throw new Error('bundle archive has a malformed pax extended header');
+    }
+    const length = Number(lengthText);
+    if (
+      !Number.isSafeInteger(length)
+      || length <= space - index + 1
+      || index + length > data.length
+      || data[index + length - 1] !== 0x0a
+    ) {
+      throw new Error('bundle archive has a malformed pax extended header');
+    }
+    const record = decoder.decode(data.subarray(space + 1, index + length - 1));
+    if (record.startsWith('size=') || record.startsWith('linkpath=')) {
+      throw new Error(`bundle archive pax header '${record.slice(0, record.indexOf('='))}' override is refused`);
+    }
+    if (record.startsWith('path=')) {
+      if (isGlobal) {
+        throw new Error('bundle archive global pax header path override is refused');
+      }
+      found = record.slice('path='.length);
+    }
     index += length;
   }
   return found;
@@ -66,8 +103,22 @@ function paxPath(data: Uint8Array): string | undefined {
 
 function readTar(bytes: Uint8Array): Map<string, Uint8Array> {
   const files = new Map<string, Uint8Array>();
+  const directories = new Set<string>();
   let offset = 0;
   let nextPath: string | undefined;
+  let hasPendingPax = false;
+
+  const ensureNoAncestorFileConflict = (memberPath: string): void => {
+    const parts = memberPath.split('/');
+    for (let i = 1; i < parts.length; i++) {
+      const ancestor = parts.slice(0, i).join('/');
+      if (files.has(ancestor)) {
+        throw new Error(`bundle archive member '${memberPath}' conflicts with file '${ancestor}'`);
+      }
+      directories.add(ancestor);
+    }
+  };
+
   while (offset + BLOCK <= bytes.length) {
     const header = bytes.subarray(offset, offset + BLOCK);
     if (header.every((byte) => byte === 0)) break;
@@ -77,18 +128,47 @@ function readTar(bytes: Uint8Array): Map<string, Uint8Array> {
     if (dataStart + size > bytes.length) throw new Error('bundle archive is truncated');
     const data = bytes.subarray(dataStart, dataStart + size);
     offset = dataStart + Math.ceil(size / BLOCK) * BLOCK;
-    if (type === 'x') { nextPath = paxPath(data); continue; }
-    if (type === 'g') continue; // global header (git archive writes the commit id here)
+    if (type === 'x') {
+      if (hasPendingPax) throw new Error('bundle archive has a duplicate pax extended header');
+      nextPath = parsePaxHeader(data, false);
+      hasPendingPax = true;
+      continue;
+    }
+    if (type === 'g') {
+      if (hasPendingPax) throw new Error('bundle archive has a dangling pax extended header');
+      parsePaxHeader(data, true);
+      continue; // global header (git archive writes the commit id here)
+    }
     const prefix = field(header, 345, 155);
     const name = nextPath ?? (prefix ? `${prefix}/${field(header, 0, 100)}` : field(header, 0, 100));
     nextPath = undefined;
-    if (type === '5') { safeMemberPath(name); continue; }
+    hasPendingPax = false;
+    if (type === '5') {
+      const dirPath = safeMemberPath(name, true);
+      if (dirPath) {
+        if (files.has(dirPath)) {
+          throw new Error(`bundle archive directory '${dirPath}' conflicts with a file of the same name`);
+        }
+        ensureNoAncestorFileConflict(dirPath);
+        directories.add(dirPath);
+      }
+      continue;
+    }
     if (type !== '0' && type !== '\0') {
       throw new Error(`bundle archive member '${name}' is refused: only regular files and directories are installed`);
     }
-    const path = safeMemberPath(name);
-    if (!path) continue;
+    const path = safeMemberPath(name, false);
+    if (files.has(path)) {
+      throw new Error(`bundle archive contains duplicate member '${path}'`);
+    }
+    if (directories.has(path)) {
+      throw new Error(`bundle archive member '${path}' conflicts with a directory of the same name`);
+    }
+    ensureNoAncestorFileConflict(path);
     files.set(path, data.slice());
+  }
+  if (hasPendingPax) {
+    throw new Error('bundle archive has a dangling pax extended header');
   }
   return files;
 }

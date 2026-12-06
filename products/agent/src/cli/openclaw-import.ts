@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { parseMarkdownFrontmatter, stripMarkdownFrontmatter } from '../agent/markdown-frontmatter.ts';
 
@@ -131,11 +131,21 @@ function firstFrontmatter(frontmatter: Record<string, string>, ...keys: readonly
   return undefined;
 }
 
+const MAX_IMPORT_FILE_BYTES = 4 * 1024 * 1024;
+
 function safeReadFile(path: string): string | null {
+  let fd: number | undefined;
   try {
-    return readFileSync(path, 'utf-8');
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_IMPORT_FILE_BYTES) return null;
+    return readFileSync(fd, 'utf-8');
   } catch {
     return null;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -363,7 +373,8 @@ function collectPermissions(root: string, skipped: SkippedEntry[]): PlannedPermi
         skipped.push({ path: full, reason: `allowlist entry "${entry}" is scoped to arguments; scoped allow not representable` });
         continue;
       }
-      const category = TOOL_CATEGORY_MAP[normalizeAllowlistEntry(entry)];
+      const normalizedEntry = normalizeAllowlistEntry(entry);
+      const category = Object.hasOwn(TOOL_CATEGORY_MAP, normalizedEntry) ? TOOL_CATEGORY_MAP[normalizedEntry] : undefined;
       if (category) {
         matched.push({ entry, category });
         categories.add(category);

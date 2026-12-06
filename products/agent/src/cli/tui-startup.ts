@@ -189,6 +189,8 @@ export function applyInitialTuiCliState(options: {
       // A handler that throws (a corrupt session file, say) must be said, not left to the process-level rejection handler.
       resumeSessionAndRender(commandRegistry, target, commandContext, render).catch((error: unknown) => {
         commandContext.print(`[Resume] Could not resume session ${target}: ${summarizeError(error)}`);
+        render();
+        runFirstRun();
       });
     } else {
       // Nothing to continue: say so, then start as a plain launch would, so a

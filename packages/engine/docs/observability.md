@@ -160,8 +160,9 @@ GET /api/control-plane/events?domains=turn,tools,forensics
 ```
 
 What a stream may carry is decided once, when it opens, from the credential.
-An admin (the operator token, a paired device, an admin user) receives every
-domain. A local user without the admin role receives only the domains and
+An admin (the operator token, or a paired device or admin user without a
+narrowing `scopes` list or holding `'*'`) receives every domain. A non-admin
+user (or a credential narrowed by `scopes`) receives only the domains and
 events that carry no setting values, approvals, tool arguments or output,
 conversation text (a task's prompt included), other people's sign-ins, or the
 owner's records (the work plan, a delivery's recipient): `providers`,
@@ -559,7 +560,7 @@ const observer = createConsoleObserver({ level: 'debug' });
 Output example:
 ```
 [platform:observer] auth transition anonymous → token (login)
-[platform:observer] transport recv http https://daemon.example.com/api/control-plane/auth/login status=200 142ms
+[platform:observer] transport recv http https://daemon.example.com/login status=200 142ms
 ```
 
 ### OpenTelemetry adapter
@@ -613,7 +614,7 @@ The following table shows which `PlatformObserver` callbacks each transport seam
 
 ### W3C traceparent propagation
 
-The transport layer can inject W3C Trace Context headers (`traceparent`, `tracestate`) into outgoing HTTP and realtime requests when an active OpenTelemetry span is available.
+The transport layer can inject W3C Trace Context headers (`traceparent`, `tracestate`) into outgoing HTTP and realtime requests from GoodVibes's active native trace context (zero external dependencies), falling back to an active OpenTelemetry span when no native span is active.
 
 Two helpers are exported from `@goodvibes/engine/platform/transport-core`:
 
@@ -623,17 +624,19 @@ import {
   injectTraceparentAsync,
 } from '@goodvibes/engine/platform/transport-core';
 
-// Async: uses dynamic import on first call, then caches. Use this for HTTP, SSE and WebSocket requests.
+// Async: injects GoodVibes's active native trace context first; if none is active,
+// falls back to `@opentelemetry/api` via dynamic import on first call (then caches).
+// Use this for HTTP, SSE and WebSocket requests.
 const headers: Record<string, string> = {};
 await injectTraceparentAsync(headers);
-// headers['traceparent'] = '00-<traceId>-<spanId>-01'  (if OTel span active)
+// headers['traceparent'] = '00-<traceId>-<spanId>-01'  (if native or OTel span active)
 
-// Synchronous: detects OTel only where a global `require` exists (CommonJS hosts).
-// In Bun and Node ES modules it finds nothing and sets no header.
+// Synchronous: injects GoodVibes's active native trace context first; if none is active,
+// falls back to `@opentelemetry/api` only where a global `require` exists (CommonJS hosts).
 injectTraceparent(headers);
 ```
 
-Both functions are no-ops when `@opentelemetry/api` is not installed or no active span exists. There is no hard dependency on `@opentelemetry/*`. Detection happens at runtime via dynamic import (async) or a global `require` (sync, CommonJS hosts only). Bundlers see no statically-analysable `import('@opentelemetry/api')`.
+Both functions first inject GoodVibes's active native W3C trace context (`traceparent`/`tracestate`) with zero external dependencies, falling back to `@opentelemetry/api` only when no native span is active. They become no-ops only when neither a native span nor an active `@opentelemetry/api` span exists. There is no hard dependency on `@opentelemetry/*`: OTel fallback detection happens at runtime via dynamic import (async) or a global `require` (sync, CommonJS hosts only), and bundlers see no statically-analysable `import('@opentelemetry/api')`.
 
 ---
 

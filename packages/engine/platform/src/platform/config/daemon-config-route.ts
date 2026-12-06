@@ -51,6 +51,14 @@ import { randomBytes } from 'node:crypto';
 import { fetchFailurePhase } from '../state/operation.js';
 import { readDotPath } from './shared-config-tier.js';
 import { isThisMachineHost } from '../runtime/client/daemon-target-resolver.js';
+import {
+  cancelResponseBody,
+  DEFAULT_MAX_RESPONSE_BYTES,
+  readBoundedResponseJson,
+  readBoundedResponseText,
+} from '../utils/bounded-response.js';
+
+const DAEMON_CONFIG_PROBE_MAX_BYTES = 64 * 1024;
 
 /** How to reach a daemon's control plane for config reads and writes. */
 export interface DaemonConfigEndpoint {
@@ -497,14 +505,25 @@ export async function probeDaemonIdentity(
     const response = await fetchImpl(`${endpoint.baseUrl.replace(/\/+$/, '')}/config`, {
       method: 'GET',
       headers: { 'content-type': 'application/json', [DAEMON_CHALLENGE_HEADER]: challenge },
+      redirect: 'error',
       signal: AbortSignal.timeout(deps.probeTimeoutMs ?? 2_000),
     });
-    if (response.status !== 401 && response.status !== 403) return 'absent';
+    if (response.redirected || (response.status !== 401 && response.status !== 403)) {
+      await cancelResponseBody(response);
+      return 'absent';
+    }
     const token = endpoint.token?.trim();
     const port = dialledPort(endpoint.baseUrl);
     const scheme = /^https:/i.test(endpoint.baseUrl.trim()) ? 'https' : 'http';
-    if (token && port !== undefined && verifyDaemonIdentityAnswer(token, challenge, response.headers, { port, scheme })) return 'proven';
-    if (!refusesWithDaemonAuthError(await response.text().catch(() => ''))) return 'absent';
+    if (token && port !== undefined && verifyDaemonIdentityAnswer(token, challenge, response.headers, { port, scheme })) {
+      await cancelResponseBody(response);
+      return 'proven';
+    }
+    const text = await readBoundedResponseText(response, DAEMON_CONFIG_PROBE_MAX_BYTES, 'Daemon identity probe').catch(async () => {
+      await cancelResponseBody(response);
+      return '';
+    });
+    if (!refusesWithDaemonAuthError(text)) return 'absent';
     return token ? 'unproven' : 'proven';
   } catch {
     return 'absent';
@@ -630,6 +649,7 @@ export async function applyDaemonConfigWrites(
       method: 'POST',
       headers: await writeHeaders(route.endpoint, deps),
       body: JSON.stringify({ entries: entries.map(({ key, value }) => ({ key, value })) }),
+      redirect: 'error',
       signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000),
     });
   } catch (error) {
@@ -637,8 +657,13 @@ export async function applyDaemonConfigWrites(
     return await settleManyByReadingBack(entries, route.endpoint, deps,
       new DaemonConfigOutcomeUnknownError(keys, route.endpoint.baseUrl, `no answer came (${describeCause(error)})`), route.reason);
   }
+  if (response.redirected) {
+    await cancelResponseBody(response);
+    throw new DaemonConfigRejectedError(keys, response.status, 'daemon config endpoint redirected');
+  }
   let text: string;
-  try { text = await response.text(); } catch (error) {
+  try { text = await readBoundedResponseText(response, DEFAULT_MAX_RESPONSE_BYTES, 'Daemon config write'); } catch (error) {
+    await cancelResponseBody(response);
     if (!response.ok) throw new DaemonConfigRejectedError(keys, response.status, response.statusText);
     return await settleManyByReadingBack(entries, route.endpoint, deps,
       new DaemonConfigOutcomeUnknownError(keys, route.endpoint.baseUrl, `its answer (HTTP ${response.status}) could not be read (${describeCause(error)})`), route.reason);
@@ -763,6 +788,7 @@ async function postDaemonConfig(
       method: 'POST',
       headers: await writeHeaders(endpoint, deps),
       body: JSON.stringify({ key, value }),
+      redirect: 'error',
       signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000),
     });
   } catch (error) {
@@ -770,8 +796,13 @@ async function postDaemonConfig(
     if (fetchFailurePhase(error) === 'before-send') throw new DaemonConfigUnreachableError(key, endpoint.baseUrl, describeCause(error));
     throw new DaemonConfigOutcomeUnknownError(key, endpoint.baseUrl, `no answer came (${describeCause(error)})`);
   }
+  if (response.redirected) {
+    await cancelResponseBody(response);
+    throw new DaemonConfigRejectedError(key, response.status, 'daemon config endpoint redirected');
+  }
   let text: string;
-  try { text = await response.text(); } catch (error) {
+  try { text = await readBoundedResponseText(response, DEFAULT_MAX_RESPONSE_BYTES, 'Daemon config write'); } catch (error) {
+    await cancelResponseBody(response);
     if (!response.ok) throw new DaemonConfigRejectedError(key, response.status, response.statusText);
     throw new DaemonConfigOutcomeUnknownError(key, endpoint.baseUrl, `its answer (HTTP ${response.status}) could not be read (${describeCause(error)})`);
   }
@@ -817,15 +848,21 @@ export async function readDaemonConfig(
     response = await fetchImpl(url, {
       method: 'GET',
       headers: daemonHeaders(endpoint),
+      redirect: 'error',
       signal: AbortSignal.timeout(deps.timeoutMs ?? 10_000),
     });
   } catch (error) {
     throw new DaemonConfigUnreachableError('(config read)', endpoint.baseUrl, describeCause(error));
   }
+  if (response.redirected) {
+    await cancelResponseBody(response);
+    throw new DaemonConfigRejectedError('(config read)', response.status, 'daemon config endpoint redirected');
+  }
   if (!response.ok) {
+    await cancelResponseBody(response);
     throw new DaemonConfigRejectedError('(config read)', response.status, response.statusText);
   }
-  return await response.json() as Record<string, unknown>;
+  return await readBoundedResponseJson<Record<string, unknown>>(response, DEFAULT_MAX_RESPONSE_BYTES, 'Daemon config read');
 }
 
 function daemonHeaders(endpoint: DaemonConfigEndpoint): Record<string, string> {

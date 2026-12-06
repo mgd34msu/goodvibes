@@ -222,6 +222,21 @@ export function buildDefaultDefinition(
     : definition;
 }
 
+const SERVICE_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$/;
+
+/**
+ * Validate a managed service name against traversal (`..`, `/`, `\`) and CLI flag injection (leading `-`).
+ * Throws when invalid so no path or service-manager command ever accepts an unsafe name.
+ */
+export function assertValidServiceName(serviceName: string): string {
+  if (!SERVICE_NAME_PATTERN.test(serviceName) || serviceName.includes('..')) {
+    throw new Error(
+      `Invalid service.serviceName "${serviceName}": must be 1-128 characters starting with a letter or digit, containing only letters, digits, ., _, @, or -, and no "..".`,
+    );
+  }
+  return serviceName;
+}
+
 /**
  * The unit name the service manager installs and manages. A product's default
  * replaces only the shared schema's pure default; a stored or overlaid name is
@@ -230,12 +245,15 @@ export function buildDefaultDefinition(
  * The one rule: status, install and update all name the unit through it.
  */
 export function resolveServiceName(configManager: ServiceNameSource, defaultServiceName?: string): string {
-  const fallback = defaultServiceName ?? 'daemon';
+  const fallback = assertValidServiceName(defaultServiceName ?? 'daemon');
   if (defaultServiceName !== undefined && typeof configManager.describeConfigKeySource === 'function') {
     const source = configManager.describeConfigKeySource('service.serviceName');
     if (source.tier === 'default' && (source.effectiveOrigin === undefined || source.effectiveOrigin === 'default')) return fallback;
   }
-  return String(configManager.get('service.serviceName') ?? fallback).trim() || fallback;
+  const raw = configManager.get('service.serviceName');
+  const configured = raw === undefined || raw === null ? '' : String(raw).trim();
+  if (!configured) return fallback;
+  return assertValidServiceName(configured);
 }
 
 export function resolveLogPath(
@@ -413,6 +431,32 @@ export function renderLaunchdPlist(definition: ManagedServiceDefinition, startAt
 }
 
 /**
+ * Wraps one word in double quotes as the Windows C runtime (`CommandLineToArgvW`)
+ * parses it: backslashes preceding a quote or the closing quote are doubled.
+ */
+function quoteWindowsWord(value: string): string {
+  let out = '"';
+  let backslashes = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]!;
+    if (ch === '\\') {
+      backslashes += 1;
+    } else if (ch === '"') {
+      out += `${'\\'.repeat(backslashes * 2 + 1)}"`;
+      backslashes = 0;
+    } else {
+      if (backslashes > 0) {
+        out += '\\'.repeat(backslashes);
+        backslashes = 0;
+      }
+      out += ch;
+    }
+  }
+  if (backslashes > 0) out += '\\'.repeat(backslashes * 2);
+  return `${out}"`;
+}
+
+/**
  * One word of a Windows command line, as the C runtime splits it: a word with
  * whitespace or a quote is wrapped in quotes, an inner quote is escaped, and
  * the backslashes before a quote (or the closing one) are doubled.
@@ -420,7 +464,21 @@ export function renderLaunchdPlist(definition: ManagedServiceDefinition, startAt
 function windowsWord(value: string): string {
   if (/[\x00\r\n]/.test(value)) throw new Error('A Windows task command cannot contain NUL or a line break.');
   if (value.length > 0 && !/[\s"]/.test(value)) return value;
-  return `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`;
+  return quoteWindowsWord(value);
+}
+
+/**
+ * One word of a command line executed via `cmd.exe /d /s /c "..."`: rejects
+ * characters cmd.exe expands or splits even inside quotes (`"`, `%`, control
+ * chars) and quotes any word containing whitespace, cmd.exe metacharacters,
+ * or cmd.exe token delimiters (`,`, `;`, `=`).
+ */
+function windowsCmdWord(value: string): string {
+  if (/["%\x00-\x1f]/.test(value)) {
+    throw new Error('The Windows task command cannot contain a quote, a percent sign or a control character when environment variables are set.');
+  }
+  if (value.length > 0 && !/[\s&|<>^()!,;=]/.test(value)) return value;
+  return quoteWindowsWord(value);
 }
 
 /**
@@ -430,9 +488,11 @@ function windowsWord(value: string): string {
  * the same homes the systemd unit and the LaunchAgent give it.
  */
 function windowsTaskRun(definition: ManagedServiceDefinition): string {
-  const command = [definition.command, ...definition.args].map(windowsWord).join(' ');
   const env = Object.entries(definition.env).filter(([, value]) => value.length > 0);
-  if (env.length === 0) return command;
+  if (env.length === 0) {
+    return [definition.command, ...definition.args].map(windowsWord).join(' ');
+  }
+  const command = [definition.command, ...definition.args].map(windowsCmdWord).join(' ');
   const assignments = env.map(([key, value]) => {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error('Invalid Windows task environment variable name.');
     // cmd.exe expands % and ends a quoted assignment at ", even inside quotes.
@@ -458,15 +518,67 @@ export function redactDefinitionSecrets(contents: string): string {
   let inLaunchdEnvironment = false;
   let pendingLaunchdKey = false;
   return contents.split('\n').map((line) => {
-    if (/^\s*Environment="?[A-Za-z_][A-Za-z0-9_]*=/.test(line)) {
-      return line.replace(/^(\s*Environment="?[A-Za-z_][A-Za-z0-9_]*=).*$/, '$1<redacted>');
+    if (/^\s*Environment\s*=\s*["']?[A-Za-z_][A-Za-z0-9_]*=/.test(line)) {
+      return line.replace(/^(\s*Environment\s*=\s*["']?[A-Za-z_][A-Za-z0-9_]*=).*$/, '$1<redacted>');
     }
-    if (/<key>EnvironmentVariables<\/key>/.test(line)) { inLaunchdEnvironment = true; return line; }
-    if (inLaunchdEnvironment && /<\/dict>/.test(line)) { inLaunchdEnvironment = false; return line; }
-    if (inLaunchdEnvironment && /<key>.*<\/key>/.test(line)) { pendingLaunchdKey = true; return line; }
-    if (inLaunchdEnvironment && pendingLaunchdKey && /<string>.*<\/string>/.test(line)) {
-      pendingLaunchdKey = false;
-      return line.replace(/<string>.*<\/string>/, '<string>&lt;redacted&gt;</string>');
+    if (inLaunchdEnvironment || line.includes('<key>EnvironmentVariables</key>')) {
+      let out = '';
+      let pos = 0;
+      while (pos < line.length) {
+        const idx = line.indexOf('<', pos);
+        if (idx === -1) {
+          out += line.slice(pos);
+          break;
+        }
+        out += line.slice(pos, idx);
+        if (line.startsWith('<key>EnvironmentVariables</key>', idx)) {
+          inLaunchdEnvironment = true;
+          pendingLaunchdKey = false;
+          out += '<key>EnvironmentVariables</key>';
+          pos = idx + '<key>EnvironmentVariables</key>'.length;
+          continue;
+        }
+        if (!inLaunchdEnvironment) {
+          out += '<';
+          pos = idx + 1;
+          continue;
+        }
+        if (line.startsWith('</dict>', idx)) {
+          inLaunchdEnvironment = false;
+          pendingLaunchdKey = false;
+          out += '</dict>';
+          pos = idx + '</dict>'.length;
+          continue;
+        }
+        if (line.startsWith('<key>', idx)) {
+          const close = line.indexOf('</key>', idx + 5);
+          if (close !== -1) {
+            pendingLaunchdKey = true;
+            const end = close + '</key>'.length;
+            out += line.slice(idx, end);
+            pos = end;
+            continue;
+          }
+        }
+        if (pendingLaunchdKey && line.startsWith('<string>', idx)) {
+          const close = line.indexOf('</string>', idx + 8);
+          if (close !== -1) {
+            pendingLaunchdKey = false;
+            out += '<string>&lt;redacted&gt;</string>';
+            pos = close + '</string>'.length;
+            continue;
+          }
+        }
+        out += '<';
+        pos = idx + 1;
+      }
+      return out;
+    }
+    if (/\bset\s+/i.test(line)) {
+      return line
+        .replace(/(^|[\s"&|])(set\s+\\"[A-Za-z_][A-Za-z0-9_]*=)[^"]*"/gi, '$1$2<redacted>\\"')
+        .replace(/(^|[\s"&|])(set\s+"[A-Za-z_][A-Za-z0-9_]*=)[^"]*"/gi, '$1$2<redacted>"')
+        .replace(/(^|[\s"&|])(set\s+[A-Za-z_][A-Za-z0-9_]*=)[^&|"\r\n]*/gi, '$1$2<redacted>');
     }
     return line;
   }).join('\n');
@@ -477,11 +589,12 @@ export function definitionPath(
   serviceName: string,
   paths: ManagedServicePaths,
 ): string {
+  const safeName = assertValidServiceName(serviceName);
   switch (platform) {
     case 'systemd':
-      return join(paths.homeDirectory, '.config', 'systemd', 'user', `${serviceName}.service`);
+      return join(paths.homeDirectory, '.config', 'systemd', 'user', `${safeName}.service`);
     case 'launchd':
-      return join(paths.homeDirectory, 'Library', 'LaunchAgents', `${serviceName}.plist`);
+      return join(paths.homeDirectory, 'Library', 'LaunchAgents', `${safeName}.plist`);
     case 'windows':
       return join(serviceStateDirectory(paths.homeDirectory), 'windows-task.txt');
     case 'manual':

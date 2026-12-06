@@ -3,6 +3,7 @@
  * A new provider exchanges once; subsequent callers share its live session. */
 import { readJsonFileOrQuarantine, writeJsonFileAtomicSafe } from '../utils/atomic-json-store.js';
 import { logger } from '../utils/logger.js';
+import { DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../utils/bounded-response.js';
 import { pinnedFetch } from '../runtime/network/destination.js';
 import { resolveCheckedAddresses } from '../tools/fetch/pinned-request.js';
 import { ProviderAttemptDeniedError } from './attempt-guard.js';
@@ -294,7 +295,7 @@ export class CopilotSessions {
       }
       if (!response.ok) throw new Error(`Copilot token exchange failed: HTTP ${response.status}`);
       let raw: unknown;
-      try { raw = await response.json(); }
+      try { raw = await readBoundedResponseJson(response, DEFAULT_MAX_RESPONSE_BYTES, 'Copilot session'); }
       catch { this.assertCurrent(owner); signal.throwIfAborted(); throw new Error('Invalid Copilot session response'); }
       this.assertCurrent(owner); signal.throwIfAborted();
       return parseSession(raw, domain);
@@ -329,7 +330,7 @@ export class CopilotSessions {
       this.assertCurrent(owner); signal.throwIfAborted();
       if (!response.ok) throw new Error(`${refused}the GitHub Copilot account read returned HTTP ${response.status}. The token has no Copilot access.`);
       let raw: unknown;
-      try { raw = await response.json(); }
+      try { raw = await readBoundedResponseJson(response, DEFAULT_MAX_RESPONSE_BYTES, 'GitHub Copilot account'); }
       catch { this.assertCurrent(owner); signal.throwIfAborted(); throw new Error(`${refused}the GitHub Copilot account answer was not JSON.`); }
       this.assertCurrent(owner); signal.throwIfAborted();
       const rawEndpoints = raw && typeof raw === 'object' ? (raw as Record<string, unknown>)['endpoints'] : undefined;

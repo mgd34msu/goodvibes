@@ -1,8 +1,8 @@
 /**
  * keys-capabilities.ts, the services the key capabilities run on in both
  * terminal programs (capabilities/builtin/keys.ts: keys.bind, keys.reset,
- * keys.reset-all, home `session`): the program's own key table. The Keys
- * place and the model's `capability_run` run the same definitions on it, so
+ * keys.reset-all, home `session`): the program's own key table. The System
+ * place (Keys tab) and the model's `capability_run` run the same definitions on it, so
  * what each says is the same. There is no slash command for them.
  */
 import { KEY_ACTIONS_LIST, CapabilityRefusal, type KeysCapabilityServices } from '@goodvibes/engine/platform/platform/capabilities';
@@ -39,7 +39,7 @@ function describe(table: KeysTable, action: string): string | undefined {
 export function keysServices(table: KeysTable, changed: () => void = () => {}): NonNullable<KeysCapabilityServices['keys']> {
   const known = (action: string): string => {
     const words = describe(table, action);
-    if (!words) throw new CapabilityRefusal(`No key action is named ${action}.`, 'The Keys place names every action', 'NOT_FOUND');
+    if (!words) throw new CapabilityRefusal(`No key action is named ${action}.`, 'The System place (Keys tab) names every action', 'NOT_FOUND');
     return words;
   };
   return {

@@ -966,7 +966,7 @@ function writeCompletedFoldMarker(
         null,
         2,
       ) + '\n',
-      { mode: 0o644, durable: false },
+      { mode: 0o600, durable: false },
     );
   } catch (err) {
     log.debug('session spine legacy fold marker write failed', { error: errorMessage(err) });

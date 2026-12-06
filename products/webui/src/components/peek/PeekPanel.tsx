@@ -10,7 +10,9 @@
  * phone. Focus moves in on open and returns to the opener on close; Escape
  * closes the peek and nothing underneath it.
  */
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { subscribeActiveRoute } from '../../lib/active-route';
+import { subscribeClientLifetime } from '../../lib/client-lifetime';
 import { Drawer } from '../ui/Drawer';
 
 export interface PeekContent {
@@ -56,23 +58,39 @@ export function PeekPanel({ payload, isOpen, onClose }: PeekPanelProps) {
   );
 }
 
-export function PeekProvider({ children }: { children: ReactNode }) {
+export function PeekProvider({ children, signedIn = true }: { children: ReactNode; signedIn?: boolean }) {
   const [payload, setPayload] = useState<PeekContent | null>(null);
 
-  const open = useCallback((next: PeekContent): void => {
-    setPayload(next);
+  useEffect(() => {
+    if (!signedIn) setPayload(null);
+  }, [signedIn]);
+
+  useEffect(() => {
+    const reset = () => setPayload(null);
+    const unsubLifetime = subscribeClientLifetime(reset);
+    const unsubRoute = subscribeActiveRoute(reset);
+    return () => {
+      unsubLifetime();
+      unsubRoute();
+    };
   }, []);
+
+  const open = useCallback((next: PeekContent): void => {
+    if (!signedIn) return;
+    setPayload(next);
+  }, [signedIn]);
 
   const close = useCallback((): void => {
     setPayload(null);
   }, []);
 
-  const value = useMemo<PeekContextValue>(() => ({ open, close, isOpen: payload !== null }), [open, close, payload]);
+  const visiblePayload = signedIn ? payload : null;
+  const value = useMemo<PeekContextValue>(() => ({ open, close, isOpen: visiblePayload !== null }), [open, close, visiblePayload]);
 
   return (
     <PeekContext.Provider value={value}>
       {children}
-      <PeekPanel payload={payload} isOpen={payload !== null} onClose={close} />
+      <PeekPanel payload={visiblePayload} isOpen={visiblePayload !== null} onClose={close} />
     </PeekContext.Provider>
   );
 }

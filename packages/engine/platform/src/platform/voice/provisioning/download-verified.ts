@@ -17,6 +17,9 @@
 import { createHash, type Hash } from 'node:crypto';
 import { closeSync, createReadStream, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { isLoopbackHost } from '@goodvibes/engine/transport-http/paths';
+import { classifyResolvedAddress } from '../../runtime/network/destination.js';
+import { cancelResponseBody } from '../../utils/bounded-response.js';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
 
@@ -58,7 +61,24 @@ const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
 const PROGRESS_STEP_BYTES = 1024 * 1024;
 /** Resumes in a row, within one attempt on one origin, while each one makes progress. */
 const MAX_RESUMES = 5;
+const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const HASH_READ_CHUNK = 1024 * 1024;
+
+function assertSafeDownloadUrl(targetUrl: string, baseUrl?: string): string {
+  const parsed = baseUrl ? new URL(targetUrl, baseUrl) : new URL(targetUrl);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`download URL must use https (got ${parsed.protocol})`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('download URL must not include credentials');
+  }
+  const bare = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!bare || isLoopbackHost(bare) || classifyResolvedAddress(bare) !== null) {
+    throw new Error(`download URL targets a non-public host (${bare || 'empty'})`);
+  }
+  return parsed.toString();
+}
 
 function checksumPin(value: string): string | undefined {
   return typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value) ? value.toLowerCase() : undefined;
@@ -235,65 +255,123 @@ export async function downloadVerifiedFile(options: VerifiedDownloadOptions): Pr
     let added = 0;
     let fd: number | undefined;
     try {
-      touch();
       options.onProgress?.('download', have > 0 ? `resuming ${url} at byte ${have}` : `fetching ${url}`, have);
-      const response = await doFetch(url, { signal, ...(have > 0 ? { headers: { Range: `bytes=${have}-` } } : {}) });
-      let offset = 0;
-      if (have > 0 && response.status === 206 && contentRangeStart(response.headers.get('content-range')) === have) {
-        offset = have;
-      } else if (response.status === 416 && have > 0) {
-        // The server will not serve from there; the partial is not trusted.
-        removeQuietly(partPath);
-        return { ok: false, reason: 'download-failed', error: `HTTP 416 resuming ${url}; the partial download was discarded`, progressed: true };
-      } else if (!response.ok || response.status === 206) {
-        return { ok: false, reason: 'download-failed', error: `HTTP ${response.status} for ${url}`, progressed: false };
-      }
-      if (!response.body) return { ok: false, reason: 'download-failed', error: `no response body from ${url}`, progressed: false };
-      const announced = Number(response.headers.get('content-length') ?? Number.NaN);
-      if (Number.isFinite(announced) && offset + announced !== expectedBytes) {
-        if (offset > 0) removeQuietly(partPath);
-        return { ok: false, reason: 'size-mismatch', error: `expected ${expectedBytes} bytes, the server announced ${offset + announced} (wrong asset)`, progressed: false };
-      }
-      // A resumed transfer hashes what is already on disk first, so the
-      // running hash covers the whole file.
-      const hash = offset > 0 ? await hashFile(partPath) : createHash('sha256');
-      fd = openSync(partPath, offset > 0 ? 'a' : 'w');
-      let done = offset;
-      let reported = done;
-      for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      let currentUrl = assertSafeDownloadUrl(url);
+      let response: Response;
+      for (let hop = 0; ; hop += 1) {
         touch();
-        if (done + chunk.byteLength > expectedBytes) {
-          closeSync(fd); fd = undefined;
+        response = await doFetch(currentUrl, {
+          signal,
+          redirect: 'manual',
+          ...(have > 0 ? { headers: { Range: `bytes=${have}-` } } : {}),
+        });
+        if (REDIRECT_STATUSES.has(response.status)) {
+          const location = response.headers.get('location');
+          await cancelResponseBody(response);
+          if (!location) {
+            throw new Error(`HTTP ${response.status} redirect missing Location header for ${currentUrl}`);
+          }
+          if (hop >= MAX_REDIRECTS) {
+            throw new Error(`too many redirects (limit ${MAX_REDIRECTS}) for ${url}`);
+          }
+          currentUrl = assertSafeDownloadUrl(location, currentUrl);
+          continue;
+        }
+        break;
+      }
+      let unownedBody: ReadableStream<Uint8Array> | null = response.body;
+      const cancelUnownedBody = async (): Promise<void> => {
+        if (!unownedBody) return;
+        const body = unownedBody;
+        unownedBody = null;
+        await body.cancel().catch(() => undefined);
+      };
+      try {
+        let offset = 0;
+        if (have > 0 && response.status === 206 && contentRangeStart(response.headers.get('content-range')) === have) {
+          offset = have;
+        } else if (response.status === 416 && have > 0) {
+          // The server will not serve from there; the partial is not trusted.
+          await cancelUnownedBody();
           removeQuietly(partPath);
-          return { ok: false, reason: 'size-mismatch', error: `expected ${expectedBytes} bytes, got more (wrong asset)`, progressed: false };
+          return { ok: false, reason: 'download-failed', error: `HTTP 416 resuming ${url}; the partial download was discarded`, progressed: true };
+        } else if (!response.ok || response.status === 206) {
+          await cancelUnownedBody();
+          return { ok: false, reason: 'download-failed', error: `HTTP ${response.status} for ${url}`, progressed: false };
         }
-        writeSync(fd, chunk);
-        hash.update(chunk);
-        done += chunk.byteLength;
-        added += chunk.byteLength;
-        if (done - reported >= PROGRESS_STEP_BYTES) {
-          reported = done;
-          options.onProgress?.('download', undefined, done);
+        if (!unownedBody) return { ok: false, reason: 'download-failed', error: `no response body from ${url}`, progressed: false };
+        if (!response.headers.has('transfer-encoding')) {
+          const rawLength = response.headers.get('content-length')?.trim();
+          if (rawLength && /^\d+$/.test(rawLength)) {
+            const announced = Number(rawLength);
+            if (Number.isSafeInteger(announced) && offset + announced !== expectedBytes) {
+              await cancelUnownedBody();
+              if (offset > 0) removeQuietly(partPath);
+              return { ok: false, reason: 'size-mismatch', error: `expected ${expectedBytes} bytes, the server announced ${offset + announced} (wrong asset)`, progressed: false };
+            }
+          }
         }
+        // A resumed transfer hashes what is already on disk first, so the
+        // running hash covers the whole file.
+        const hash = offset > 0 ? await hashFile(partPath) : createHash('sha256');
+        fd = openSync(partPath, offset > 0 ? 'a' : 'w');
+        let done = offset;
+        let reported = done;
+        const reader = unownedBody.getReader();
+        unownedBody = null;
+        let completed = false;
+        let cancelled = false;
+        try {
+          for (;;) {
+            const { done: streamDone, value: chunk } = await reader.read();
+            if (streamDone) {
+              completed = true;
+              break;
+            }
+            touch();
+            if (done + chunk.byteLength > expectedBytes) {
+              cancelled = true;
+              await reader.cancel('download exceeded expected byte count').catch(() => undefined);
+              closeSync(fd); fd = undefined;
+              removeQuietly(partPath);
+              return { ok: false, reason: 'size-mismatch', error: `expected ${expectedBytes} bytes, got more (wrong asset)`, progressed: false };
+            }
+            writeSync(fd, chunk);
+            hash.update(chunk);
+            done += chunk.byteLength;
+            added += chunk.byteLength;
+            if (done - reported >= PROGRESS_STEP_BYTES) {
+              reported = done;
+              options.onProgress?.('download', undefined, done);
+            }
+          }
+        } finally {
+          if (!completed && !cancelled) {
+            await reader.cancel().catch(() => undefined);
+          }
+          reader.releaseLock();
+        }
+        closeSync(fd); fd = undefined;
+        clearTimeout(idleTimer);
+        if (done !== expectedBytes) {
+          // The server ended the body cleanly short of the pin: a different file.
+          // A dropped connection throws instead and keeps its bytes for a resume.
+          removeQuietly(partPath);
+          return { ok: false, reason: 'size-mismatch', error: `expected ${expectedBytes} bytes, got ${done} (truncated or wrong asset)`, progressed: false };
+        }
+        options.onProgress?.('verify', 'verifying checksum', done);
+        const actual = hash.digest('hex');
+        if (actual !== expected) {
+          // Checksum mismatch: refuse and keep NOTHING.
+          removeQuietly(partPath);
+          return { ok: false, reason: 'checksum-mismatch', error: `sha256 mismatch: expected ${expected}, got ${actual}`, progressed: false };
+        }
+        renameSync(partPath, destPath);
+        options.onProgress?.('done', `installed ${destPath}`, done);
+        return { ok: true, path: destPath, bytes: done, skipped: false };
+      } finally {
+        await cancelUnownedBody();
       }
-      closeSync(fd); fd = undefined;
-      clearTimeout(idleTimer);
-      if (done !== expectedBytes) {
-        // The server ended the body cleanly short of the pin: a different file.
-        // A dropped connection throws instead and keeps its bytes for a resume.
-        removeQuietly(partPath);
-        return { ok: false, reason: 'size-mismatch', error: `expected ${expectedBytes} bytes, got ${done} (truncated or wrong asset)`, progressed: false };
-      }
-      options.onProgress?.('verify', 'verifying checksum', done);
-      const actual = hash.digest('hex');
-      if (actual !== expected) {
-        // Checksum mismatch: refuse and keep NOTHING.
-        removeQuietly(partPath);
-        return { ok: false, reason: 'checksum-mismatch', error: `sha256 mismatch: expected ${expected}, got ${actual}`, progressed: false };
-      }
-      renameSync(partPath, destPath);
-      options.onProgress?.('done', `installed ${destPath}`, done);
-      return { ok: true, path: destPath, bytes: done, skipped: false };
     } catch (error) {
       // The bytes received so far stay for the next attempt.
       return { ok: false, reason: 'download-failed', error: summarizeError(signal.aborted ? signal.reason ?? error : error), progressed: added > 0 };

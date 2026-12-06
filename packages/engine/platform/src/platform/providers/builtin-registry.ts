@@ -19,6 +19,7 @@ import type { BenchmarkEntry } from './model-benchmarks.js';
 import type { RuntimeEventBus } from '../runtime/events/index.js';
 import type { CanonicalModel } from './synthetic.js';
 import type { SubscriptionManager } from '../config/subscriptions.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 
 export interface ProviderRegistrar {
   register(provider: LLMProvider): void;
@@ -71,7 +72,7 @@ export function resolveCloudflareGatewayBaseUrl(settings?: CloudflareGatewaySett
   const accountId = settingOrEnv(settings, 'cloudflare.accountId', 'CLOUDFLARE_ACCOUNT_ID');
   const gatewayId = settingOrEnv(settings, 'cloudflare.aiGatewayId', 'CLOUDFLARE_AI_GATEWAY_ID');
   if (!accountId || !gatewayId) return null;
-  return `https://gateway.ai.cloudflare.com/v1/${encodeURIComponent(accountId)}/${encodeURIComponent(gatewayId)}/openai`;
+  return `https://gateway.ai.cloudflare.com/v1/${encodeSafePathSegment(accountId, 'Cloudflare account id')}/${encodeSafePathSegment(gatewayId, 'Cloudflare AI Gateway id')}/openai`;
 }
 
 /** Cloudflare AI Gateway with no account or gateway: it refuses to send, naming what is missing. */

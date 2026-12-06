@@ -35,6 +35,7 @@
  * datagrams per relayed decision. Outside a group nothing is sent.
  */
 import { randomUUID } from 'node:crypto';
+import { scopeMatches } from '@goodvibes/engine/daemon-api/route-helpers';
 import type { ClusterEnvelope } from '../cluster/protocol-envelope.js';
 import type { GroupTenantHost } from '../cluster/group-tenants.js';
 import { logger } from '../utils/logger.js';
@@ -143,7 +144,7 @@ function readRefusal(value: unknown): Refusal | null {
 }
 
 function holdsWriteApprovals(scopes: readonly string[]): boolean {
-  return scopes.includes('*') || scopes.includes('write:approvals');
+  return scopes.some((scope) => scopeMatches(scope, 'write:approvals'));
 }
 
 export class ApprovalRelay {

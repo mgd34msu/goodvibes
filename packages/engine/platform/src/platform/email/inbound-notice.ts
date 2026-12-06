@@ -329,7 +329,10 @@ function validatedDomain(value: string): ValidatedRegistrableDomain {
  * the field audit): a validated hostname costs nothing extra to escape.
  */
 function safeRegistrableDomain(rawHost: string): ValidatedRegistrableDomain {
-  const trimmed = rawHost.trim().toLowerCase().replace(/\.+$/, '');
+  const lowered = rawHost.trim().toLowerCase();
+  let end = lowered.length;
+  while (end > 0 && lowered[end - 1] === '.') end -= 1;
+  const trimmed = end === lowered.length ? lowered : lowered.slice(0, end);
   if (trimmed.length === 0) return validatedDomain('(unrecognized link)');
   let ascii: string;
   try {

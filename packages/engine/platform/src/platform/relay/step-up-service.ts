@@ -452,7 +452,10 @@ export class StepUpService {
     for (const entry of this.challenges.values()) if (entry.principalId === principalId) owned++;
     if (owned >= MAX_LIVE_STEP_UP_CHALLENGES_PER_PRINCIPAL) throw new StepUpChallengeLimitError(MAX_LIVE_STEP_UP_CHALLENGES_PER_PRINCIPAL);
     if (this.challenges.size >= MAX_LIVE_STEP_UP_CHALLENGES) throw new StepUpChallengeLimitError();
-    const ttl = Math.min(MAX_CHALLENGE_TTL_MS, Math.max(MIN_CHALLENGE_TTL_MS, input.ttlMs ?? DEFAULT_CHALLENGE_TTL_MS));
+    const requestedTtl = typeof input.ttlMs === 'number' && Number.isFinite(input.ttlMs)
+      ? input.ttlMs
+      : DEFAULT_CHALLENGE_TTL_MS;
+    const ttl = Math.min(MAX_CHALLENGE_TTL_MS, Math.max(MIN_CHALLENGE_TTL_MS, requestedTtl));
     const challenge = toBase64Url(this.randomChallenge());
     const id = toBase64Url(randomBytes(16));
     const expiresAt = this.now() + ttl;

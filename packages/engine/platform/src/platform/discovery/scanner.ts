@@ -8,6 +8,8 @@ import { WELL_KNOWN_LOCAL_PORTS } from '../providers/well-known-endpoints.js';
 import type { ShellPathService } from '../runtime/shell-paths.js';
 import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
 import { summarizeError } from '../utils/error-display.js';
+import { isLoopbackHost } from '../utils/reachable-base-url.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 import { capturePersistedServer } from './persisted-cache.js';
 import { getPersistedProvidersPath, loadPersistedProviders, type DiscoveryRoots } from './persisted-providers.js';
 
@@ -297,19 +299,77 @@ interface FetchResult {
   headers: Record<string, string>;
 }
 
+const MAX_DISCOVERY_JSON_BYTES = 2 * 1024 * 1024;
+
+async function readBoundedDiscoveryJson(response: Response, maxBytes = MAX_DISCOVERY_JSON_BYTES): Promise<unknown> {
+  if (!response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`Discovery response exceeded the ${maxBytes}-byte limit.`);
+      }
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`Discovery response exceeded the ${maxBytes}-byte limit.`);
+    }
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`Discovery response exceeded the ${maxBytes}-byte limit.`);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return JSON.parse(text) as unknown;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
+
 async function tryFetch(url: string, signal?: AbortSignal): Promise<FetchResult | null> {
   signal?.throwIfAborted();
+  let res: Response | undefined;
   try {
-    const res = await instrumentedFetch(url, {
+    res = await instrumentedFetch(url, {
+      redirect: 'manual',
       signal: requestSignal(PROBE_TIMEOUT_MS, signal),
     });
-    if (!res.ok) return null;
-    const body: unknown = await res.json();
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const body: unknown = await readBoundedDiscoveryJson(res);
     signal?.throwIfAborted();
     const headers: Record<string, string> = {};
     res.headers.forEach((value, key) => { headers[key.toLowerCase()] = value.toLowerCase(); });
     return { body, headers };
   } catch (err) {
+    await res?.body?.cancel().catch(() => undefined);
     logger.debug('discovery probe failed', { url, error: summarizeError(err) });
     return null;
   }
@@ -424,22 +484,39 @@ function ollamaLimit(data: JsonObject, infoSuffix: string, parameter: string): n
   return null;
 }
 
+type DiscoveryFetch = (url: string, init?: RequestInit) => Promise<Response>;
+
 /** One metadata request. A refusal, a timeout or a body that is not a JSON object reads as "not reported". */
-async function fetchJsonObject(url: string, signal: AbortSignal | undefined, init: RequestInit = {}): Promise<JsonObject | null> {
+async function fetchJsonObject(
+  url: string,
+  signal: AbortSignal | undefined,
+  init: RequestInit = {},
+  fetchImpl?: DiscoveryFetch | undefined,
+): Promise<JsonObject | null> {
+  let res: Response | undefined;
+  const fetcher = fetchImpl ?? instrumentedFetch;
   try {
-    const res = await instrumentedFetch(url, { ...init, signal: requestSignal(METADATA_TIMEOUT_MS, signal) });
-    if (!res.ok) return null;
-    const data: unknown = await res.json();
+    res = await fetcher(url, { ...init, redirect: 'manual', signal: requestSignal(METADATA_TIMEOUT_MS, signal) });
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const data: unknown = await readBoundedDiscoveryJson(res);
     return typeof data === 'object' && data !== null && !Array.isArray(data) ? data as JsonObject : null;
   } catch (err) {
+    await res?.body?.cancel().catch(() => undefined);
     logger.debug('[Scan] metadata request failed', { url, error: summarizeError(err) });
     return null;
   }
 }
 
 /** llama.cpp-style server-wide settings: `default_generation_settings.n_ctx` and `n_predict`. */
-async function fetchServerProps(origin: string, signal: AbortSignal | undefined): Promise<{ context: number | null; output: number | null }> {
-  const data = await fetchJsonObject(`${origin}/props`, signal);
+async function fetchServerProps(
+  origin: string,
+  signal: AbortSignal | undefined,
+  fetchImpl?: DiscoveryFetch | undefined,
+): Promise<{ context: number | null; output: number | null }> {
+  const data = await fetchJsonObject(`${origin}/props`, signal, {}, fetchImpl);
   const settings = data?.default_generation_settings;
   if (typeof settings !== 'object' || settings === null) return { context: null, output: null };
   const values = settings as JsonObject;
@@ -458,6 +535,7 @@ async function readModelLimits(
   models: string[],
   wantOutput: boolean,
   signal?: AbortSignal,
+  fetchImpl?: DiscoveryFetch | undefined,
 ): Promise<ModelLimits> {
   signal?.throwIfAborted();
   const origin = `http://${host}:${port}`;
@@ -482,7 +560,7 @@ async function readModelLimits(
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name: model }),
-        });
+        }, fetchImpl);
         if (data) record(model, ollamaLimit(data, 'context_length', 'num_ctx'), ollamaLimit(data, 'num_predict', 'num_predict'));
         // The same answer carries the model's size in its details.
         const details = data?.details;
@@ -494,7 +572,7 @@ async function readModelLimits(
 
     case 'llamacpp': {
       // llama.cpp typically serves one model; its server-wide settings apply to all.
-      const props = await fetchServerProps(origin, signal);
+      const props = await fetchServerProps(origin, signal, fetchImpl);
       for (const model of models) record(model, props.context, props.output);
       break;
     }
@@ -505,7 +583,7 @@ async function readModelLimits(
         // LM Studio's rich endpoint (/api/v1/models) carries max_context_length per model;
         // the generic per-model reading below is the fallback for context and the source of output limits.
         const listedSizes = new Map<string, string>();
-        const discovered = await discoverContextWindows(`${origin}/v1`, undefined, signal, listedSizes);
+        const discovered = await discoverContextWindows(`${origin}/v1`, undefined, signal, listedSizes, fetchImpl);
         for (const [modelId, size] of listedSizes) if (models.includes(modelId) || models.length === 0) sizes[modelId] = size;
         for (const [modelId, ctx] of discovered) {
           if (models.includes(modelId) || models.length === 0) record(modelId, ctx, null, ' (via discoverContextWindows)');
@@ -517,7 +595,13 @@ async function readModelLimits(
 
       const fields = serverType === 'vllm' ? VLLM_FIELDS : GENERIC_FIELDS;
       await eachModel(async (model) => {
-        const data = await fetchJsonObject(`${origin}/v1/models/${encodeURIComponent(model)}`, signal);
+        let encodedModel: string;
+        try {
+          encodedModel = encodeSafePathSegment(model, 'model id');
+        } catch {
+          return;
+        }
+        const data = await fetchJsonObject(`${origin}/v1/models/${encodedModel}`, signal, {}, fetchImpl);
         if (data) record(model, haveContext ? null : firstPositive(data, fields.context), firstPositive(data, fields.output));
       });
       if (serverType === 'vllm') break;
@@ -527,7 +611,7 @@ async function readModelLimits(
       const needOutput = wantOutput && Object.keys(outputLimits).length === 0;
       if (models.length > 0 && (needContext || needOutput)) {
         signal?.throwIfAborted();
-        const props = await fetchServerProps(origin, signal);
+        const props = await fetchServerProps(origin, signal, fetchImpl);
         for (const model of models) {
           record(model, needContext ? props.context : null, needOutput ? props.output : null, ' (via /props fallback)');
         }
@@ -550,8 +634,9 @@ export function fetchModelLimits(
   serverType: ServerType,
   models: string[],
   signal?: AbortSignal,
+  fetchImpl?: DiscoveryFetch | undefined,
 ): Promise<ModelLimits> {
-  return readModelLimits(host, port, serverType, models, true, signal);
+  return readModelLimits(host, port, serverType, models, true, signal, fetchImpl);
 }
 
 /**
@@ -565,8 +650,9 @@ export async function fetchModelContextWindows(
   serverType: ServerType,
   models: string[],
   signal?: AbortSignal,
+  fetchImpl?: DiscoveryFetch | undefined,
 ): Promise<Record<string, number>> {
-  return (await readModelLimits(host, port, serverType, models, false, signal)).contextWindows;
+  return (await readModelLimits(host, port, serverType, models, false, signal, fetchImpl)).contextWindows;
 }
 
 // ---------------------------------------------------------------------------
@@ -590,7 +676,7 @@ const SERVER_DISPLAY_NAMES: Record<string, string> = {
  * Builds a human-friendly provider name.
  */
 function buildServerName(serverType: ServerType, host: string, port: number): string {
-  const isLocal = host === '127.0.0.1' || host === 'localhost';
+  const isLocal = isLoopbackHost(host);
 
   if (serverType === 'unknown') {
     return `local-${host}:${port}`;

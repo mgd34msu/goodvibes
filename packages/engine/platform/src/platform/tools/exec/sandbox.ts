@@ -242,9 +242,11 @@ export async function resolveRuntimeSandboxPlan(
   };
   // The network is opened only for a command Jev reads as needing it AND whose
   // every command the owner listed (resolveExecSandboxPlan ANDs the two). The
-  // allowlist alone never opens it: `*` or a listed `git` must not give a
-  // command that needs no network the host network. A Classic fallback reads
-  // no need (null), so the network stays closed.
+  // allowlist alone never opens it when a decision model is active: `*` or a
+  // listed `git` must not give a command that needs no network the host
+  // network, and an unavailable/failed decision model keeps it closed. In
+  // intentional Classic mode (no decision model configured), only explicitly
+  // named commands on egressAllowlist (never bare `*`) may open direct network.
   const needs = await readCommandNeeds(command, workspaceDir, options);
   const allocateResources = options.allocateRunResources === true;
   const isSandboxedEligible = sandbox.featureEnabled

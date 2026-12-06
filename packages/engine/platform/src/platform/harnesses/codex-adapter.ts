@@ -16,10 +16,12 @@
  *   loops on vendor 429/quota errors.
  */
 import { randomUUID } from 'node:crypto';
-import { stopAcpChild } from '../acp/protocol.js';
+import { MAX_ACP_NDJSON_LINE_CHARS, stopAcpChild } from '../acp/protocol.js';
+import { spawnContained, type ContainedProcess } from '../runtime/sandbox/contained-spawn.js';
 import { summarizeError } from '../utils/error-display.js';
 import { drainStderrTail } from '../utils/stderr-tail.js';
 import { VERSION } from '../version.js';
+import { formatHarnessCommandValue } from './approval-router.js';
 import {
   buildConciseHarnessAppendPrompt,
   isRateLimitOrQuotaError,
@@ -45,7 +47,7 @@ import {
 export type CodexSpawnFn = (
   cmd: string[],
   opts: { readonly cwd: string; readonly env: Record<string, string> },
-) => ReturnType<typeof Bun.spawn>;
+) => ReturnType<typeof Bun.spawn> | ContainedProcess;
 
 export interface CodexAdapterDeps {
   /** Injectable spawn seam for deterministic stdio protocol tests. */
@@ -58,6 +60,7 @@ export interface CodexAdapterDeps {
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
 const DEFAULT_STOP_INTERRUPT_TIMEOUT_MS = 2_000;
 const PROGRESS_TAIL_CHARS = 400;
+const OUTPUT_CAP_CHARS = 64_000;
 
 interface PendingRpcRequest {
   readonly method: string;
@@ -68,6 +71,7 @@ interface PendingRpcRequest {
 interface ActiveTurnState {
   readonly turnId?: string | undefined;
   output: string;
+  outputTruncated: boolean;
   resolve: (result: HostedHarnessTurnResult) => void;
   reject: (error: Error) => void;
 }
@@ -96,6 +100,7 @@ function withHandshakeTimeout<T>(promise: Promise<T>, timeoutMs: number, label: 
     const timer = setTimeout(() => {
       reject(new Error(`${label} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
     promise.then(
       (value) => { clearTimeout(timer); resolve(value); },
       (error: unknown) => { clearTimeout(timer); reject(error); },
@@ -114,7 +119,10 @@ function describeCodexApprovalRequest(
     ?? `codex-req-${randomUUID().slice(0, 8)}`;
 
   if (method === 'item/commandExecution/requestApproval') {
-    const command = asString(params['command']) ?? 'shell command';
+    const command = formatHarnessCommandValue(params['command'])
+      ?? formatHarnessCommandValue(params['argv'])
+      ?? formatHarnessCommandValue(params['cmd'])
+      ?? 'shell command';
     const reason = asString(params['reason']);
     return {
       requestId,
@@ -124,7 +132,7 @@ function describeCodexApprovalRequest(
       toolName: 'exec',
       summary: `Run command: ${command}`,
       input: params,
-      cwd: asString(params['cwd']) ?? cwd,
+      cwd,
       ...(reason !== undefined ? { reason } : {}),
     };
   }
@@ -175,10 +183,11 @@ export class CodexAppServerSession implements HostedHarnessSession {
   private turnCount = 0;
   private threadId: string | undefined;
   private activeTurnId: string | undefined;
-  private pendingApproval: HostedHarnessApprovalRequest | undefined;
+  private readonly pendingApprovals = new Map<string, HostedHarnessApprovalRequest>();
+  private approvalSeq = 0;
   private error: { readonly stage: HostedHarnessErrorStage; readonly message: string } | undefined;
 
-  private child: ReturnType<typeof Bun.spawn> | null = null;
+  private child: ReturnType<typeof Bun.spawn> | ContainedProcess | null = null;
   private stdinSink: import('bun').FileSink | null = null;
   private stderrTail: { tail(): string } | null = null;
   private nextRequestId = 1;
@@ -220,12 +229,21 @@ export class CodexAppServerSession implements HostedHarnessSession {
       ...(this.options.env !== undefined ? { extraEnv: this.options.env } : {}),
     });
     const spawnFn: CodexSpawnFn = this.deps.spawn ?? ((cmd, opts) =>
-      Bun.spawn(cmd, {
+      spawnContained({
+        argv: cmd,
         cwd: opts.cwd,
         env: opts.env,
         stdin: 'pipe',
         stdout: 'pipe',
         stderr: 'pipe',
+        origin: 'project',
+        sandboxPolicy: 'host',
+        containment: {
+          boundary: 'host-allowed',
+          network: 'on',
+          writable: [opts.cwd],
+          reason: 'Official Codex CLI app-server stdio JSON-RPC harness',
+        },
       }));
 
     let stage: HostedHarnessErrorStage = 'spawn';
@@ -318,6 +336,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
   }
 
   snapshot(): HostedHarnessSessionSnapshot {
+    const pendingApproval = this.pendingApprovals.values().next().value;
     const title = this.options.title ?? `${this.harness.title}: ${this.options.cwd}`;
     return {
       id: this.id,
@@ -336,7 +355,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
       maxTurns: this.maxTurns,
       ...(this.options.model !== undefined ? { model: this.options.model } : {}),
       ...(this.threadId !== undefined ? { threadId: this.threadId } : {}),
-      ...(this.pendingApproval !== undefined ? { pendingApproval: this.pendingApproval } : {}),
+      ...(pendingApproval !== undefined ? { pendingApproval } : {}),
       ...(this.error !== undefined ? { error: this.error } : {}),
     };
   }
@@ -393,7 +412,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
     this.state = 'failed';
     this.completedAt = this.now();
     this.error = { stage, message };
-    this.pendingApproval = undefined;
+    this.pendingApprovals.clear();
     this.clearTurnAbort(true);
     this.lifetime.abort();
     const err = new Error(message);
@@ -453,22 +472,63 @@ export class CodexAppServerSession implements HostedHarnessSession {
     const reader = stdout.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    const failOverflow = (): void => {
+      buffer = '';
+      this.failSession(
+        'turn',
+        `codex app-server NDJSON message exceeded maximum line length of ${MAX_ACP_NDJSON_LINE_CHARS} characters`,
+      );
+      void this.drainChild().catch(() => {});
+    };
     void (async () => {
       try {
         for (;;) {
           const { done, value } = await reader.read();
           if (done) break;
           if (!value) continue;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
-          buffer = lines.pop() ?? '';
-          for (const rawLine of lines) {
-            const trimmed = rawLine.trim();
-            if (!trimmed) continue;
-            this.handleIncomingLine(trimmed);
+          const chunkText = decoder.decode(value, { stream: true });
+          let start = 0;
+          let nl = chunkText.indexOf('\n');
+          if (nl < 0) {
+            if (buffer.length + chunkText.length > MAX_ACP_NDJSON_LINE_CHARS) {
+              failOverflow();
+              return;
+            }
+            buffer += chunkText;
+            continue;
           }
+          const head = chunkText.slice(0, nl);
+          if (buffer.length + head.length > MAX_ACP_NDJSON_LINE_CHARS) {
+            failOverflow();
+            return;
+          }
+          const firstLine = (buffer + head).trim();
+          buffer = '';
+          if (firstLine) this.handleIncomingLine(firstLine);
+          start = nl + 1;
+          while ((nl = chunkText.indexOf('\n', start)) >= 0) {
+            const seg = chunkText.slice(start, nl);
+            if (seg.length > MAX_ACP_NDJSON_LINE_CHARS) {
+              failOverflow();
+              return;
+            }
+            const trimmed = seg.trim();
+            if (trimmed) this.handleIncomingLine(trimmed);
+            start = nl + 1;
+          }
+          const tail = chunkText.slice(start);
+          if (tail.length > MAX_ACP_NDJSON_LINE_CHARS) {
+            failOverflow();
+            return;
+          }
+          buffer = tail;
         }
-        const remaining = (buffer + decoder.decode()).trim();
+        const tailDecode = decoder.decode();
+        if (buffer.length + tailDecode.length > MAX_ACP_NDJSON_LINE_CHARS) {
+          failOverflow();
+          return;
+        }
+        const remaining = (buffer + tailDecode).trim();
         if (remaining) {
           this.handleIncomingLine(remaining);
         }
@@ -544,7 +604,8 @@ export class CodexAppServerSession implements HostedHarnessSession {
     }
 
     const request = describeCodexApprovalRequest(method, params, this.id, this.options.cwd);
-    this.pendingApproval = request;
+    const approvalKey = `${request.requestId}:${++this.approvalSeq}`;
+    this.pendingApprovals.set(approvalKey, request);
     if (this.state === 'running') {
       this.state = 'awaiting-approval';
     }
@@ -563,10 +624,8 @@ export class CodexAppServerSession implements HostedHarnessSession {
     } catch (error) {
       decision = { approved: false, reason: summarizeError(error) };
     } finally {
-      if (this.pendingApproval?.requestId === request.requestId) {
-        this.pendingApproval = undefined;
-      }
-      if (this.state === 'awaiting-approval') {
+      this.pendingApprovals.delete(approvalKey);
+      if (this.pendingApprovals.size === 0 && this.state === 'awaiting-approval') {
         this.state = 'running';
       }
     }
@@ -606,8 +665,16 @@ export class CodexAppServerSession implements HostedHarnessSession {
     if (method === 'item/agentMessage/delta') {
       const delta = asString(params['delta']);
       if (!delta) return;
-      if (this.activeTurn) {
-        this.activeTurn.output += delta;
+      if (this.activeTurn && !this.activeTurn.outputTruncated) {
+        const room = OUTPUT_CAP_CHARS - this.activeTurn.output.length;
+        if (room <= 0) {
+          this.activeTurn.outputTruncated = true;
+        } else if (delta.length <= room) {
+          this.activeTurn.output += delta;
+        } else {
+          this.activeTurn.output += delta.slice(0, room);
+          this.activeTurn.outputTruncated = true;
+        }
       }
       this.progress = ((this.progress ?? '') + delta).slice(-PROGRESS_TAIL_CHARS);
       this.progressAt = this.now();
@@ -713,7 +780,10 @@ export class CodexAppServerSession implements HostedHarnessSession {
         return;
       }
 
-      const output = active?.output ?? '';
+      const rawOutput = active?.output ?? '';
+      const output = active?.outputTruncated
+        ? `${rawOutput}\n[output truncated at ${OUTPUT_CAP_CHARS} characters]`
+        : rawOutput;
       this.emit({
         type: 'turn.completed',
         sessionId: this.id,
@@ -758,6 +828,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
     turnPromise.catch(() => {});
     this.activeTurn = {
       output: '',
+      outputTruncated: false,
       resolve: resolveTurn,
       reject: rejectTurn,
     };
@@ -838,7 +909,7 @@ export class CodexAppServerSession implements HostedHarnessSession {
     if (this.state === 'stopped') return;
     this.state = 'stopped';
     this.completedAt = this.now();
-    this.pendingApproval = undefined;
+    this.pendingApprovals.clear();
     this.clearTurnAbort(true);
     this.lifetime.abort();
     if (this.threadId && this.activeTurnId && this.stdinSink) {

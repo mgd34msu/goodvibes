@@ -470,20 +470,41 @@ export interface ChunkSink {
   write(chunk: string): unknown;
 }
 
+/** Default upper bound on one inbound JSON-RPC stdio line to fail closed before OOM. */
+export const DEFAULT_MAX_MCP_LINE_CHARS = 16 * 1024 * 1024;
+
 /** Turn a byte/string chunk stream into an async iterable of newline-delimited lines. */
-export async function* readLines(source: ChunkSource): AsyncIterable<string> {
+export async function* readLines(
+  source: ChunkSource,
+  maxLineChars: number = DEFAULT_MAX_MCP_LINE_CHARS,
+): AsyncIterable<string> {
+  if (!Number.isSafeInteger(maxLineChars) || maxLineChars <= 0) {
+    throw new RangeError('MCP readLines maxLineChars must be a positive safe integer');
+  }
   const decoder = new TextDecoder();
   let buffer = '';
   for await (const chunk of source) {
     buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
     let newlineIndex = buffer.indexOf('\n');
     while (newlineIndex !== -1) {
+      if (newlineIndex > maxLineChars) {
+        buffer = '';
+        throw new Error(`MCP stdio line exceeded ${maxLineChars} characters`);
+      }
       yield buffer.slice(0, newlineIndex);
       buffer = buffer.slice(newlineIndex + 1);
       newlineIndex = buffer.indexOf('\n');
     }
+    if (buffer.length > maxLineChars) {
+      buffer = '';
+      throw new Error(`MCP stdio line buffer exceeded ${maxLineChars} characters`);
+    }
   }
   buffer += decoder.decode();
+  if (buffer.length > maxLineChars) {
+    buffer = '';
+    throw new Error(`MCP stdio line exceeded ${maxLineChars} characters`);
+  }
   if (buffer.trim().length > 0) yield buffer;
 }
 

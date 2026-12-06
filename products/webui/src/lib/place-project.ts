@@ -17,7 +17,8 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useSyncExternalStore } from 'react';
 import { subscribeEvents, useEventStreamState } from './event-stream';
 import { chatCallProject, invokeThroughMethod, setCallProject } from './goodvibes';
-import { accountKey } from './account-storage';
+import { accountKey, accountStorage } from './account-storage';
+import { subscribeActiveRoute } from './active-route';
 import { subscribeClientLifetime } from './client-lifetime';
 
 const STORAGE_KEY = 'goodvibes.places.project' as const;
@@ -59,7 +60,7 @@ export function useNewChatHasNoProject(): boolean {
 
 /** The choice kept for the person signed in now (account-storage.ts): never another person's. */
 function stored(): string | undefined {
-  try { return window.localStorage.getItem(accountKey(STORAGE_KEY)) ?? undefined; } catch { return undefined; }
+  try { return accountStorage()?.getItem(accountKey(STORAGE_KEY)) ?? undefined; } catch { return undefined; }
 }
 
 let chosen: string | undefined = typeof window === 'undefined' ? undefined : stored();
@@ -67,16 +68,18 @@ let chosen: string | undefined = typeof window === 'undefined' ? undefined : sto
 setCallProject(chosen);
 const listeners = new Set<() => void>();
 
-// Another person signed in (or nobody is): the project in use and a new chat's "No project" are read again for them,
-// so no call of theirs names the previous person's project.
+// Another person signed in (or nobody is), or the active route switched between direct and relay:
+// the project in use and a new chat's "No project" are read again for them, so no call names another account's or route's project.
 if (typeof window !== 'undefined') {
-  subscribeClientLifetime(() => {
+  const refreshChosen = (): void => {
     chosen = stored();
     setCallProject(chosen);
     newChatWithoutProject = false;
     for (const listener of [...listeners]) listener();
     for (const listener of [...newChatListeners]) listener();
-  });
+  };
+  subscribeClientLifetime(refreshChosen);
+  subscribeActiveRoute(refreshChosen);
 }
 
 function subscribe(listener: () => void): () => void {
@@ -88,7 +91,7 @@ function subscribe(listener: () => void): () => void {
 export function chooseProject(project: string): void {
   chosen = project;
   setCallProject(project);
-  try { window.localStorage.setItem(accountKey(STORAGE_KEY), project); } catch { /* this browser keeps nothing: the choice lasts this visit */ }
+  try { accountStorage()?.setItem(accountKey(STORAGE_KEY), project); } catch { /* this browser keeps nothing: the choice lasts this visit */ }
   for (const listener of [...listeners]) listener();
 }
 

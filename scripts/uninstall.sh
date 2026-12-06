@@ -81,7 +81,9 @@ ref=main
 repo=mgd34msu/goodvibes
 if [ -n "${GOODVIBES_VERSION:-}" ]; then
   case "$GOODVIBES_VERSION" in
-    v[0-9]*.[0-9]*.[0-9]*) ref=$GOODVIBES_VERSION ;;
+    v*[!0123456789.]*|*..*|v.*|*.|*.*.*.*)
+      echo "GOODVIBES_VERSION must look like v3.2.0, not '$GOODVIBES_VERSION'." >&2; exit 1 ;;
+    v[0123456789]*.[0123456789]*.[0123456789]*) ref=$GOODVIBES_VERSION ;;
     *) echo "GOODVIBES_VERSION must look like v3.2.0, not '$GOODVIBES_VERSION'." >&2; exit 1 ;;
   esac
 else
@@ -97,7 +99,37 @@ else
     echo "Could not read the installed goodvibes-daemon's version; using the current release installer to remove it." >&2
   fi
 fi
-curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
-  --connect-timeout 15 --max-time 120 --retry 2 \
-  "https://raw.githubusercontent.com/$repo/$ref/scripts/install.sh" -o "$work/install.sh"
+url="https://raw.githubusercontent.com/$repo/$ref/scripts/install.sh"
+if command -v curl >/dev/null 2>&1; then
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --connect-timeout 15 --max-time 120 --retry 2 \
+    "$url" -o "$work/install.sh"
+elif command -v wget >/dev/null 2>&1; then
+  _wget_url="$url"
+  _wget_hops=0
+  while :; do
+    case "$_wget_url" in
+      https://*) : ;;
+      *) echo "Refusing non-HTTPS redirect to $_wget_url while downloading the uninstaller." >&2; exit 1 ;;
+    esac
+    _wget_location=$(wget -q -S --spider --max-redirect=0 --timeout=30 --tries=3 "$_wget_url" 2>&1 |
+      awk 'tolower($1) == "location:" { print $2 }' | tr -d '\r' | tail -n 1)
+    [ -n "$_wget_location" ] || break
+    _wget_hops=$((_wget_hops + 1))
+    if [ "$_wget_hops" -gt 10 ]; then
+      echo "Too many redirects while downloading the uninstaller." >&2
+      exit 1
+    fi
+    case "$_wget_location" in
+      *://*) _wget_url=$_wget_location ;;
+      //*) _wget_url="https:$_wget_location" ;;
+      /*) _wget_url="$(printf '%s' "$_wget_url" | sed 's#^\(https://[^/]*\).*#\1#')$_wget_location" ;;
+      *) _wget_url="${_wget_url%/*}/$_wget_location" ;;
+    esac
+  done
+  wget -q --max-redirect=0 --timeout=30 --tries=3 -O "$work/install.sh" "$_wget_url"
+else
+  echo "Need curl or wget to download the release uninstaller." >&2
+  exit 1
+fi
 env GOODVIBES_UNINSTALL=1 sh "$work/install.sh"

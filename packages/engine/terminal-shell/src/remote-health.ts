@@ -3,6 +3,7 @@
  * daemon's runners (runtime/remote/daemon-runners.ts), read once through `remote.list`, never the program's own
  * registry. A daemon that cannot be asked, or a runner file it cannot read, is said as such, never as "none".
  */
+import { stripAllAnsi } from './ansi-sanitize.js';
 import { runDaemonCapability, type DaemonCapabilityBinding } from './command-actions/capability-actions.js';
 import type { CommandActionContext } from './command-actions/types.js';
 import { collectRemoteRecoveryIssues } from './health-findings.js';
@@ -22,7 +23,7 @@ export interface RemoteRunnersHealth {
 
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const rows = (value: unknown): readonly Record<string, unknown>[] => Array.isArray(value) ? value.map(record) : [];
-const text = (value: unknown): string => typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim() : '';
+const text = (value: unknown): string => typeof value === 'string' ? stripAllAnsi(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim() : '';
 
 const NOTHING = { runners: [], supervised: 0, connections: 0, degraded: 0, pools: 0, artifacts: 0, issues: [] } as const;
 

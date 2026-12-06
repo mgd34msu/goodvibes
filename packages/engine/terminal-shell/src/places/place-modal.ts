@@ -536,7 +536,7 @@ export class PlaceModal implements SurfaceModal {
         enter: ['choose', '⏎'], tab: ['next-field', 'tab'], escape: ['back', 'esc'],
         up: ['move-up', 'up'], down: ['move-down', 'down'], left: ['move-left', 'left'], right: ['move-right', 'right'],
       };
-      const [name, fallback] = navigation[action.key] ?? [action.key, action.key];
+      const [name, fallback] = Object.hasOwn(navigation, action.key) ? navigation[action.key]! : [action.key, action.key];
       return this.keyLabel(name, fallback, every);
     }
     return keycapOf(this.host.keys, `${this.context}.${placeActionName(action)}`, action.key, every);
@@ -614,7 +614,7 @@ export class PlaceModal implements SurfaceModal {
     // A value filled from the item that the action names in words of its own (a group by what it does), never an id.
     const words = action !== undefined && action.kind !== 'program' ? action.shownAs : undefined;
     const items = this.visible(this.lists[tab]!);
-    return Object.fromEntries(Object.entries(values).map(([id, value]) => [id, words?.[id] ? words[id]!(item, items) : value === item.id ? `"${title}"` : value]));
+    return Object.fromEntries(Object.entries(values).map(([id, value]) => [id, words && Object.hasOwn(words, id) ? words[id]!(item, items) : value === item.id ? `"${title}"` : value]));
   }
 
   private async press(bound: BoundAction): Promise<void> {

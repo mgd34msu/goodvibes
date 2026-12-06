@@ -53,7 +53,7 @@ function unconfiguredReason(provider: Provider, context: Parameters<DaemonInboxF
   }
   if (!switchedOn && stored.length === 0) return undefined;
   const what = stored.length === 0 ? 'it is switched on' : `${stored.join(', ')} ${stored.length === 1 ? 'is' : 'are'} stored`;
-  return `${name} is not set up: ${what}, but the account is not complete or not switched on, so no messages are read. Finish it in Settings, Notifications, or remove what is stored.`;
+  return `${name} is not set up: ${what}, but the account is not complete or not switched on, so no messages are read. Finish it in Settings, Channels & Mail, or remove what is stored.`;
 }
 
 /**

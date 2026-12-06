@@ -1,6 +1,13 @@
 import { parseSshTarget } from '@goodvibes/engine/platform/platform/runtime/remote';
 import { inferProviderFromModel } from '@goodvibes/engine/terminal-shell/cli-command-catalog';
-import type { CliCatalog, CommandFlagSpec, CommandOptionSpec, CommandSpec } from '@goodvibes/engine/terminal-shell';
+import {
+  PS_COMMAND_OPTIONS,
+  PS_SUBCOMMANDS,
+  type CliCatalog,
+  type CommandFlagSpec,
+  type CommandOptionSpec,
+  type CommandSpec,
+} from '@goodvibes/engine/terminal-shell';
 import type { GoodVibesCliCommand, GoodVibesCliFlags } from './types.ts';
 import { MEMORY_FLAG_OPTIONS, MEMORY_VALUE_OPTIONS } from './memory-command.ts';
 export const COMMAND_ALIASES: Readonly<Record<string, GoodVibesCliCommand>> = {
@@ -64,6 +71,7 @@ export const COMMAND_ALIASES: Readonly<Record<string, GoodVibesCliCommand>> = {
   session: 'sessions',
   tasks: 'tasks',
   task: 'tasks',
+  ps: 'ps',
   pair: 'pair',
   qrcode: 'pair',
   qr: 'pair',
@@ -281,13 +289,13 @@ const GLOBAL_FLAGS: readonly CommandFlagSpec<FlagField>[] = [
     field: 'port',
     tokens: ['--port'],
     kind: 'port',
-    summary: 'pair: port to print in the pairing endpoint',
+    summary: 'pair, ps: port for the pairing endpoint or target daemon',
   },
   {
     field: 'hostname',
     tokens: ['--hostname', '--host'],
     kind: 'string',
-    summary: 'pair: host to print in the pairing endpoint',
+    summary: 'pair, ps: host for the pairing endpoint or target daemon',
   },
   {
     field: 'resume',
@@ -330,30 +338,36 @@ const options = (...names: readonly string[]): readonly CommandOptionSpec[] =>
 const valued = (...names: readonly string[]): readonly CommandOptionSpec[] =>
   names.map((name) => ({ tokens: [`--${name}`], takesValue: true }));
 const KNOWLEDGE_OPTIONS = [
-  ...options('allow-private-hosts', 'connector', 'content', 'folder', 'home', 'input', 'kind', 'limit', 'mode', 'path', 'review', 'tags', 'title', 'wrfc', 'yes',
+  ...valued('connector', 'content', 'folder', 'home', 'input', 'kind', 'limit', 'mode', 'path', 'tags', 'title',
     'browser', 'browsers', 'since-days', 'source-kind', 'source-kinds', 'sources'),
+  ...options('allow-private-hosts', 'yes'),
   // Scope options the handler refuses with its own explanation (Agent Knowledge is isolated).
   ...options('space', 'knowledge-space', 'knowledge-space-id', 'knowledgeSpaceId', 'include-all-spaces', 'includeAllSpaces', 'homegraph', 'home-graph'),
 ];
 const COMMAND_OPTIONS: Partial<Record<GoodVibesCliCommand, readonly CommandOptionSpec[]>> = {
   doctor: options('strict'),
   onboarding: [...options('with-code'), ...valued('name')],
-  profiles: options('description', 'include-vibe', 'name', 'persona', 'profile-name', 'replace', 'routines', 'skills', 'starter', 'starter-id', 'template', 'template-id', 'yes'),
-  skills: options('description', 'enabled', 'name', 'procedure', 'provenance', 'requires-command', 'requires-commands', 'requires-env', 'skills', 'tags', 'triggers', 'yes'),
+  profiles: [
+    ...valued('description', 'name', 'persona', 'profile-name', 'routines', 'skills', 'starter', 'starter-id', 'template', 'template-id'),
+    ...options('include-vibe', 'replace', 'yes'),
+  ],
+  skills: [
+    ...valued('description', 'name', 'procedure', 'provenance', 'requires-command', 'requires-commands', 'requires-env', 'skills', 'tags', 'triggers'),
+    ...options('enabled', 'yes'),
+  ],
   memory: [...valued(...MEMORY_VALUE_OPTIONS), ...options(...MEMORY_FLAG_OPTIONS)],
-  ci: options('delivery-channel', 'pr', 'ref', 'trigger-fix-session', 'yes'),
-  principals: options('channel', 'clear-identities', 'identity', 'kind', 'name', 'value', 'yes'),
-  'owner-profile': options('said', 'section', 'text', 'yes'),
-  'channel-profiles': options('channel-id', 'model', 'permission-mode', 'provider', 'yes'),
-  workspaces: options('label', 'yes'),
-  browser: [...options('arg', 'repair', 'visible'), { tokens: ['--help', '-h'], takesValue: false }],
+  ci: [...valued('delivery-channel', 'pr', 'ref'), ...options('trigger-fix-session', 'yes')],
+  principals: [...valued('channel', 'identity', 'kind', 'name', 'value'), ...options('clear-identities', 'yes')],
+  'owner-profile': [...valued('said', 'section', 'text'), ...options('yes')],
+  'channel-profiles': [...valued('channel-id', 'model', 'permission-mode', 'provider'), ...options('yes')],
+  workspaces: [...valued('label'), ...options('yes')],
+  browser: [...valued('arg'), ...options('repair', 'visible'), { tokens: ['--help', '-h'], takesValue: false }],
   plugin: [{ tokens: ['--sha256'], takesValue: true }, { tokens: ['--ref'], takesValue: true }, { tokens: ['--yes', '-y'], takesValue: false }],
-  fleet: options('workstream', 'yes'),
+  fleet: [...valued('workstream'), ...options('yes')],
   knowledge: KNOWLEDGE_OPTIONS,
-  compat: KNOWLEDGE_OPTIONS,
   ask: KNOWLEDGE_OPTIONS,
   search: KNOWLEDGE_OPTIONS,
-  delegate: KNOWLEDGE_OPTIONS,
+  delegate: options('review', 'wrfc'),
   secrets: options('user', 'project', 'secure', 'plaintext', 'stdin'),
   subscription: [
     { tokens: ['--open'], takesValue: false },
@@ -362,6 +376,7 @@ const COMMAND_OPTIONS: Partial<Record<GoodVibesCliCommand, readonly CommandOptio
   ],
   pair: valued('name'),
   do: [{ tokens: ['--input', '-i'], takesValue: true }],
+  ps: PS_COMMAND_OPTIONS,
   import: options('apply', 'apply-permissions'),
   // `bundle import <path> --yes [--include-security]` (the shared support-bundle command).
   bundle: options('yes', 'include-security'),
@@ -383,7 +398,7 @@ const COMMANDS: readonly CommandSpec<GoodVibesCliCommand, FlagField>[] = [
     flags: [],
     passthrough: false,
     options: COMMAND_OPTIONS[name] ?? [],
-    subcommands: [],
+    subcommands: name === 'ps' ? [...PS_SUBCOMMANDS] : [],
   })),
 ];
 export const AGENT_CLI_CATALOG: CliCatalog<GoodVibesCliCommand, FlagField, GoodVibesCliFlags> = {
@@ -416,7 +431,7 @@ export const AGENT_CLI_CATALOG: CliCatalog<GoodVibesCliCommand, FlagField, GoodV
     }
     const isInteractiveSshCommand = command === 'tui'
       || (command === 'sessions' && result.commandArgs[0] === 'resume')
-      || (command === 'onboarding' && result.commandArgs[0] !== 'status' && result.commandArgs[0] !== 'preflight' && result.commandArgs[0] !== 'pair' && result.commandArgs[0] !== 'unpair');
+      || (command === 'onboarding' && result.commandArgs.length === 0);
     if (flags.ssh !== undefined) {
       if (flags.ssh.trim().length === 0) {
         errors.push('--ssh requires a target.');
@@ -435,9 +450,9 @@ export const AGENT_CLI_CATALOG: CliCatalog<GoodVibesCliCommand, FlagField, GoodV
     if (selectors.length > 1) {
       errors.push(`Conflicting session lifecycle flags: ${selectors.join(' and ')}. Use only one of --continue, --resume or --session.`);
     }
-    if ((flags.port !== undefined || flags.hostname !== undefined) && command !== 'pair' && command !== 'unknown') {
+    if ((flags.port !== undefined || flags.hostname !== undefined) && command !== 'pair' && command !== 'ps' && command !== 'unknown') {
       const given = [flags.port !== undefined ? '--port' : '', flags.hostname !== undefined ? '--hostname' : ''].filter(Boolean).join(' and ');
-      errors.push(`${given} only ${given.includes(' and ') ? 'apply' : 'applies'} to the pair command; nothing else reads ${given.includes(' and ') ? 'them' : 'it'}. Remove ${given.includes(' and ') ? 'them' : 'it'}, or run pair with ${given.includes(' and ') ? 'them' : 'it'}.`);
+      errors.push(`${given} only ${given.includes(' and ') ? 'apply' : 'applies'} to the pair and ps commands; nothing else reads ${given.includes(' and ') ? 'them' : 'it'}. Remove ${given.includes(' and ') ? 'them' : 'it'}, or run pair or ps with ${given.includes(' and ') ? 'them' : 'it'}.`);
     }
     if (command === 'unknown' && result.rawCommand !== undefined) {
       const key = result.rawCommand.toLowerCase();

@@ -14,7 +14,8 @@
  * Cost: one sessionStorage write per change of the text, one IndexedDB write per
  * change of the attached files; no request.
  */
-import { currentIdentityKey } from './client-lifetime';
+import { getActiveRoute } from './active-route';
+import { currentIdentityKey, getClientLifetime, isRouteAndLifetimeCurrent } from './client-lifetime';
 import { currentHeldInputScope } from './held-input';
 
 /** The draft key of a chat that has no session yet. */
@@ -25,7 +26,8 @@ const DB_NAME = 'goodvibes-chat-drafts';
 const FILE_STORE = 'files';
 
 function scopeKey(): string {
-  const scope = currentHeldInputScope(currentIdentityKey());
+  const route = getActiveRoute();
+  const scope = currentHeldInputScope(currentIdentityKey(route), route);
   return `${scope.daemon}:${scope.account}`;
 }
 
@@ -117,10 +119,13 @@ export function writeDraftFiles(chat: string, files: readonly File[]): void {
  * [] when none were kept or the store cannot be read. Read ones are held in memory from then on.
  */
 export async function restoreDraftFiles(chat: string): Promise<File[]> {
+  const startLifetime = getClientLifetime();
+  const startRoute = getActiveRoute();
   const key = `${scopeKey()}:${chat}`;
   const kept = filesInMemory.get(key);
   if (kept) return [...kept];
   const stored = await withFileStore<unknown>('readonly', (store) => store.get(key));
+  if (!isRouteAndLifetimeCurrent(startLifetime, startRoute)) return [];
   const files = Array.isArray(stored) ? stored.filter((entry): entry is File => entry instanceof File) : [];
   if (files.length > 0 && !filesInMemory.has(key)) filesInMemory.set(key, files);
   return files;

@@ -228,6 +228,7 @@ export const OPERATOR_METHOD_IDS = [
   "fleet.attempts.judge",
   "fleet.attempts.list",
   "fleet.attempts.pick",
+  "fleet.clean",
   "fleet.conflicts.list",
   "fleet.conflicts.resolve",
   "fleet.conflicts.retry",

@@ -8,7 +8,7 @@
  * CLI, a TUI's `/cluster`, and a web UI render the same answers each in their
  * own way.
  */
-import { stripDangerousAnsi } from './ansi-sanitize.js';
+import { stripAllAnsi } from './ansi-sanitize.js';
 import { generateQrMatrix, renderQrToString } from '@goodvibes/engine/platform/platform/pairing/qr-generator';
 import type {
   RotateKeyResult,
@@ -28,7 +28,7 @@ import type {
  * (cluster-commands.ts), so the renderers below receive printable text.
  */
 export function printableText(value: string): string {
-  return stripDangerousAnsi(value).replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+  return stripAllAnsi(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '');
 }
 
 /** A name made printable and bounded, so a long name cannot blow up the table width. */

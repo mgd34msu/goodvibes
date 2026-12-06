@@ -199,6 +199,37 @@ Scoped browser platform entry for the Agent-owned knowledge environment. It rout
 provider, session, account, control, and SSE helpers. Exports
 `createBrowserAgentPlatform` and the `BrowserAgentPlatform` type.
 
+### `./platform/browser/decision-router`: `@goodvibes/engine/platform/browser/decision-router`
+
+**Status:** stable
+
+Runtime-neutral Decision Router and judgment fallback configuration helpers shared
+by browser and product settings surfaces (`DEFAULT_DECISION_ROUTER_SETTINGS`,
+`captureDecisionRouterSettings`, `captureJudgmentFallbackSettings`, and their types).
+
+### `./platform/browser/decision-policy`: `@goodvibes/engine/platform/browser/decision-policy`
+
+**Status:** stable
+
+Browser-safe decision-policy observation and presentation helpers with no model-port
+imports (`BrowserDecisionPolicy`, `DecisionModelsDisabledError`, `decisionModelUse`,
+`classicCommandIndices`, `classicSpeechEndOffsets`, and their types).
+
+### `./platform/browser/reasoning-effort`: `@goodvibes/engine/platform/browser/reasoning-effort`
+
+**Status:** stable
+
+Runtime-neutral canonical reasoning-effort vocabulary (`REASONING_EFFORT_SEVERITY`)
+used by companion chat wire contracts.
+
+### `./platform/browser/device-capabilities`: `@goodvibes/engine/platform/browser/device-capabilities`
+
+**Status:** stable
+
+Runtime-neutral device capability contract (`DEVICE_CAPABILITY_CATALOG`,
+`DEVICE_CAPABILITY_CONTRACT_VERSION`, `DEVICE_CAPABILITY_IDS`, `getDeviceCapability`,
+`isDeviceCapabilityId`, and their types) shared across device nodes and browser surfaces.
+
 ### `./web`: `@goodvibes/engine/platform/web`
 
 **Status:** stable
@@ -239,9 +270,9 @@ Types-only ambient declaration for the optional `sql.js` dependency, which ships
 
 Granular platform modules exposed through explicit public subpaths. Each path is listed intentionally rather than exposed by a wildcard.
 
-The `platform/...` surface is the canonical way for downstream consumers (e.g., the goodvibes-tui) to access platform subsystems. The package does not export a wildcard `./platform/*` pattern; every public platform path is listed intentionally in `package.json`. Paths absent from `package.json` are unsupported.
+The `platform/...` surface is the canonical way for downstream consumers (e.g., the GoodVibes terminal app, `goodvibes`) to access platform subsystems. The package does not export a wildcard `./platform/*` pattern; every public platform path is listed intentionally in `package.json`. Paths absent from `package.json` are unsupported.
 
-**Stability contract:** exported names and their TypeScript signatures are the current package contract. Pre-1.0 releases may make breaking changes; current behavior is recorded in `CHANGELOG.md`.
+**Stability contract:** exported names and their TypeScript signatures are the current package contract. Breaking changes to beta subpaths are documented in `CHANGELOG.md`.
 
 There is no root `@goodvibes/engine/platform/platform` entry. Runtime-boundary helpers live at
 `@goodvibes/engine/platform/platform/node/runtime-boundary`; runtime capability metadata lives at
@@ -253,7 +284,7 @@ that base through `@goodvibes/engine/platform/platform/knowledge/home-graph`.
 
 The following table lists the notable platform subpaths. The `exports` map in `packages/engine/package.json` is the complete and authoritative list: it also holds further `platform/...` paths and the `daemon-api`, `operator-client`, `peer-client`, `terminal-shell`, `toolchain` and `transport-*` families. Importing a path that is in neither this table nor `exports` produces an `ERR_PACKAGE_PATH_NOT_EXPORTED` error.
 
-> **Note:** `etc/goodvibes-platform.api.md` is an API Extractor report for the root `.` entry point only; it does not enumerate these subpath surfaces. `packages/engine/package.json` is the authoritative subpath list.
+> **Note:** `etc/goodvibes-platform.api.md` is an API Extractor report for the `@goodvibes/engine/platform` (`./platform`) entry point only (alongside `etc/goodvibes-platform-embed.api.md` for `./platform/embed` and `etc/goodvibes-terminal-shell.api.md` for `./terminal-shell`); it does not enumerate these subpath surfaces. `packages/engine/package.json` is the authoritative subpath list.
 
 | Subpath | Description | Status |
 |---|---|---|
@@ -316,7 +347,7 @@ The following table lists the notable platform subpaths. The `exports` map in `p
 | `platform/presentation` | The shared presentation contract used by both the TUI and the agent renderer: glyphs, tone tokens, thinking phrases, and waiting-state wording | beta |
 | `platform/profiles` | Profile manager and profile shape helpers | beta |
 | `platform/providers` | LLM provider registry, catalog, capabilities; includes `inferFallbackContextWindow` and `FALLBACK_CONTEXT_WINDOW` (added in 0.35.0), plus the shared bare-model-id resolver (`resolveModelReference`, `findClosestModelIds`, `ModelIdCandidate`, `ModelIdResolutionOptions`) so consumers stop vendoring it | beta |
-| `platform/relay` | Daemon-side relay surface: the reachability controller and the WebAuthn step-up policy hook. Node-only; the daemon never mints its own certificates | beta |
+| `platform/relay` | Daemon-side relay surface: the reachability controller and the WebAuthn step-up policy hook. Node-only; carries no certificate machinery itself (LAN HTTPS and the four `Settings → Network & Devices → Secure address` options—`lets-encrypt`, `own-files`, `tailscale`, and `local-authority` via `/lan-https`—live under `daemon/lan-https`) | beta |
 | `platform/rewind` | Unified message-anchored rewind service (`UnifiedRewindService`) over the existing workspace-checkpoint / conversation / file-undo stores, plus its ports and plan/receipt IO types, so a consumer can construct it and thread the workspace + conversation ports | beta |
 | `platform/runtime` | Curated runtime surface exposing bootstrap, observability, operations, security, shell, state, transport, and UI as namespaces | beta |
 | `platform/runtime/bootstrap` | Background provider and MCP discovery task scheduling used during runtime startup, and `composeRuntimeServices`, the one runtime graph a product builds from its choices (roots, memory store location, workspace trust, how asks are raised, host seams, `extras`) | beta |

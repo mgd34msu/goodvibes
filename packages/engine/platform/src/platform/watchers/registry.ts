@@ -133,12 +133,40 @@ const DEFAULT_RUN_TIMEOUT_MS = 30_000;
 /** The shipped `watchers.recoveryWindowMinutes` default, for hosts that pass none. */
 const DEFAULT_RECOVERY_WINDOW_MINUTES = 10;
 
-/**
- * How long a successful run that changed no state may wait to be saved.
+/** How long a successful run that changed no state may wait to be saved.
  * Every such run in the window shares one snapshot write; a run that changed
  * the state or cleared an error is saved at once.
  */
 const HEARTBEAT_SAVE_DELAY_MS = 30_000;
+
+/** Maximum response bytes read per URL poll (only a 120-char prefix is retained). */
+const WATCHER_POLL_BODY_PREFIX_BYTES = 4096;
+
+async function readBoundedTextPrefix(response: Response, maxBytes: number): Promise<string> {
+  const body = response.body;
+  if (!body) return '';
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  let received = 0;
+  try {
+    while (received < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - received;
+      const chunk = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      received += chunk.byteLength;
+      text += decoder.decode(chunk, { stream: true });
+      if (received >= maxBytes) break;
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
 
 type WatcherRun = (signal: AbortSignal) => Promise<string | void> | string | void;
 
@@ -317,6 +345,7 @@ export class WatcherRegistry {
   private readonly featureFlags: FeatureFlagReader;
   private readonly readRecoveryWindowMinutes: () => number;
   private loaded = false;
+  private disposed = false;
   /**
    * Restored watchers whose work lives in a closure only their owner can
    * supply, with the time they were restored. They are not armed, and do not
@@ -753,8 +782,10 @@ export class WatcherRegistry {
    * Idempotent.
    */
   dispose(): void {
+    this.disposed = true;
     for (const timer of this.timers.values()) clearInterval(timer);
     this.timers.clear();
+    for (const id of [...this.generations.keys()]) this.endGeneration(id);
     if (this.pendingSave !== null) this.persistNow();
   }
 
@@ -948,7 +979,7 @@ export class WatcherRegistry {
   }
 
   private async runWatcher(id: string): Promise<void> {
-    if (!this.isEnabled()) return;
+    if (this.disposed || !this.isEnabled()) return;
     if (this.runningNow(id)) return;
     // No timer is armed for such a watcher, but a pending interval or a stale caller must not run the stand-in either.
     if (this.awaitingRegistration.has(id)) return;
@@ -1116,7 +1147,7 @@ export class WatcherRegistry {
         // The status travels on the error so whether a retry can clear it is a table lookup.
         throw new GoodVibesError(`Watched url answered HTTP ${response.status}`, { status: response.status });
       }
-      const text = await response.text();
+      const text = await readBoundedTextPrefix(response, WATCHER_POLL_BODY_PREFIX_BYTES);
       return `${response.status}:${text.slice(0, 120)}`;
     } catch (error) {
       if (error instanceof Error && error.name === 'TimeoutError') {
@@ -1153,7 +1184,7 @@ export class WatcherRegistry {
 
   /** One snapshot write for every heartbeat that lands within the delay. */
   private persistSoon(): void {
-    if (this.pendingSave !== null) return;
+    if (this.disposed || this.pendingSave !== null) return;
     // The write and the group's copy it sends are the daemon's own, whoever's heartbeat asked for it.
     const timer = outsideEveryCall(() => setTimeout(() => {
       this.pendingSave = null;

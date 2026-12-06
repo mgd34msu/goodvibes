@@ -30,7 +30,7 @@ export interface HostModeWatcherOptions {
    * will be invoked again. The caller must either guard against overlapping
    * cycles or queue the second cycle via its own dirty-flag mechanism.
    */
-  onRestart: () => void;
+  onRestart: (key: ConfigKey) => void;
   /** Returns true when the server/listener is currently running. */
   getIsRunning: () => boolean;
   /**
@@ -87,7 +87,7 @@ export function createHostModeRestartWatcher(opts: HostModeWatcherOptions): Host
   const unsubs = keys.map((key) => onEffectiveChange(configManager, key, (unchanged) => {
     if (!getIsRunning()) return;
     if (unchanged && isBound?.() === true) return;
-    onRestart();
+    onRestart(key);
   }));
 
   return {

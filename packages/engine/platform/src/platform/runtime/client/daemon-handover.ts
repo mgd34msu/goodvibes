@@ -12,6 +12,7 @@
  * native cohort; a legacy binary alone is never described as that cohort.
  */
 import { spawnSync } from 'node:child_process';
+import { inheritedEnvWithoutCredentials } from '../../tools/exec/credential-env.js';
 import {
   applyVerifiedUpdate,
   captureUpdateFileIo,
@@ -61,6 +62,7 @@ const defaultRunCommand: RunCommandLike = (command, args) => {
       stdio: 'pipe',
       encoding: 'utf-8',
       timeout: DAEMON_VERSION_PROBE_TIMEOUT_MS,
+      env: inheritedEnvWithoutCredentials(),
     });
     return { status: result.status, stdout: result.stdout ?? '' };
   } catch {

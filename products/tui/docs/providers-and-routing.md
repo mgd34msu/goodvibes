@@ -212,7 +212,7 @@ The model picker has six targets, each writing its own config keys, so a choice 
 
 | Target | Label | Config keys | Notes |
 | --- | --- | --- | --- |
-| `main` | Main chat | `provider.provider` + `provider.model` | Default provider and model for normal chat turns. |
+| `main` | Main chat | `provider.model` | Default provider and model (`provider:model`) for normal chat turns. |
 | `helper` | Side work | `helper.globalProvider` + `helper.globalModel` (+ `helper.enabled`) | Summaries that keep long sessions going and session titles; empty values use the tool-work model when it is on, else Main chat. |
 | `tool` | Tool work | `tools.llmProvider` + `tools.llmModel` (+ `tools.llmEnabled`) | GoodVibes's own background work (commit messages, repairing a failed edit, summarizing changes); selecting a model enables it. |
 | `tts` | Spoken replies | `tts.llmProvider` + `tts.llmModel` | Optional override for the spoken answers' response generation; empty values use the current chat model. |
@@ -220,6 +220,26 @@ The model picker has six targets, each writing its own config keys, so a choice 
 | `embeddings` | Search index | `provider.embeddingProvider` | Not an LLM route: an embedding provider id only, no model concept, used for memory search and the code index. |
 
 The search index and decision model targets have no catalog model to pick, so each opens its own short list instead of the model list the other four targets share. Those four list only models the model catalog says read and write text (its published type and input and output modalities); a model the catalog does not describe is listed after the described ones, marked `not in the catalog`.
+
+## Native CLI harness hosting (`provider.harness`)
+
+Interactive sessions run on GoodVibes's built-in orchestrator (`native`, the default), or can delegate turns to a locally installed coding-agent CLI using your own existing sign-in via `provider.harness` (**Settings → Models & Routing → Session harness**, or WebUI's Chat `HarnessPicker`, backed by `harnesses.list` and `harnesses.select`):
+
+| `provider.harness` | Hosted CLI |
+| --- | --- |
+| `native` (default) | GoodVibes's own built-in turn orchestrator |
+| `claude-code` | Claude Code (`@anthropic-ai/claude-agent-sdk`) |
+| `codex` | OpenAI Codex (`codex app-server`) |
+| `opencode` | OpenCode (managed local `opencode serve` on `127.0.0.1` with automatic `opencode acp` fallback) |
+| `antigravity` | Antigravity (`agy` over ACP) |
+| `acp` | Generic Agent Client Protocol CLI (Cursor, Kiro, Pi, Claude ACP, and compatible agents) |
+
+GoodVibes never harvests vendor credentials, never proxies or MITMs vendor traffic, and bridges tool approvals back into GoodVibes's `PermissionManager` / `ApprovalBroker` (honoring `never-run` and `MODEL_NEVER` rules in every permission mode).
+
+## Subagent model pool cost caps and prompt-cache warming
+
+- **Subagent model pool (`agents.modelPool`):** configure a pool of allowed subagent models with optional input (`maxCostUsdPerMTok`) and output (`maxOutputCostUsdPerMTok`) ceilings in USD per 1M tokens—either at the pool level or per entry. Both caps fail closed when a metered model's pricing is unknown or non-finite; configure explicit rates in `pricing.modelPrices` or raise/remove the cap to admit unpriced models.
+- **Idle prompt-cache warming (`provider.promptCacheWarming.*`):** opt-in (`provider.promptCacheWarming.enabled`, default `false`) expected-value-gated keepalive pings that keep warm prompt caches alive during brief pauses. Bounded by `provider.promptCacheWarming.intervalMinutes` (default `4`, 1–15 min), `provider.promptCacheWarming.maxIdleWindowMinutes` (default `15`, hard ceiling `30` min), and `behavior.budgetAlertUsd`, with automatic miss-streak disable (`miss-streak-disabled`) and Anthropic `budget_tokens` replayability protection.
 
 ## Custom providers
 

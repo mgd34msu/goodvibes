@@ -82,6 +82,8 @@ export interface ContractUnitSettlement {
   autonomousPort?(item: WorkItem): import('../tools/agent/contract-binding.js').ContractActionPort | undefined;
   /** Source ownership is borrowed only by this real native member, never reconstructed from its brief. */
   autonomousSource?(item: WorkItem): (() => import('../permissions/autonomous.js').AutonomousToolSource) | undefined;
+  /** Originating client provenance propagated from the owning contract. */
+  clientOrigin?(item: WorkItem): import('../runtime/fleet/types.js').ProcessOrigin | undefined;
   /** Wrap the actual executor invocation after all AgentManager spawning hooks. */
   withCurrentExecution?(item: WorkItem, execute: () => Promise<void>): Promise<void>;
   settle(item: WorkItem, agentId: string, signal: AbortSignal): Promise<ContractUnitOutcome>;
@@ -574,7 +576,8 @@ async function runPhaseWithSignal(
     // The engine owns the item: the unit's next agent runs on the runner's route.
     if (decided.route !== undefined) Object.assign(item, { route: decided.route });
   }
-  const unitSpawn = contractUnitSpawn(item);
+  const clientOrigin = deps.contractUnitSettlement?.clientOrigin?.(item);
+  const unitSpawn = contractUnitSpawn(item, clientOrigin);
   const autonomousSource = deps.contractUnitSettlement?.autonomousSource?.(item);
   const autonomousPort = deps.contractUnitSettlement?.autonomousPort?.(item);
   const inputReadAuthority = deps.prepareInputAuthority && deps.itemWorktree

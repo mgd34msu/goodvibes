@@ -763,7 +763,7 @@ Host sleeping-mac
       let childPidResolve!: (pid: number) => void;
       const childPidPromise = new Promise<number>((resolve) => { childPidResolve = resolve; });
       let childBuf = '';
-      const longExec = termTransport.sendRequest(
+      const longExecOutcome = termTransport.sendRequest(
         'exec',
         { command: 'python3 -u -c "import os,signal; print(f\'CHILD:{os.getpid()}\', flush=True); signal.pause()"' },
         {
@@ -773,6 +773,9 @@ Host sleeping-mac
             if (m && m[1]) childPidResolve(Number(m[1]));
           },
         },
+      ).then(
+        (reply) => ({ settled: 'resolved' as const, cancelled: reply.result?.cancelled === true }),
+        () => ({ settled: 'rejected' as const, cancelled: true }),
       );
       const childPid = await childPidPromise;
       expect(isPidAlive(childPid)).toBe(true);
@@ -783,10 +786,7 @@ Host sleeping-mac
       expect(shimExitCode).toBe(0);
       expect(isPidAlive(childPid)).toBe(false);
       // Either the shim emitted a cancelled response before exiting or failAll rejected on EOF.
-      const execOutcome = await longExec.then(
-        (reply) => ({ settled: 'resolved' as const, cancelled: reply.result?.cancelled === true }),
-        () => ({ settled: 'rejected' as const, cancelled: true }),
-      );
+      const execOutcome = await longExecOutcome;
       expect(execOutcome.cancelled).toBe(true);
     } finally {
       termTransport.close();

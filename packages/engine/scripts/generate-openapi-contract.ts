@@ -18,8 +18,8 @@
  *   - docs/openapi-contract.md                   (the counts paragraph only)
  *
  * Usage:
- *   bun scripts/generate-openapi-contract.ts          # regenerate
- *   bun scripts/generate-openapi-contract.ts --check  # exit 1 on drift
+ *   bun packages/engine/scripts/generate-openapi-contract.ts          # regenerate
+ *   bun packages/engine/scripts/generate-openapi-contract.ts --check  # exit 1 on drift
  */
 
 import { readFileSync, writeFileSync } from 'node:fs';

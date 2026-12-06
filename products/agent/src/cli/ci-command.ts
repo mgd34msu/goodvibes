@@ -196,9 +196,38 @@ async function handleCiWatchesRun(runtime: CliCommandRuntime, args: readonly str
   };
 }
 
+const CI_VALUED_FLAGS: ReadonlySet<string> = new Set(['--delivery-channel', '--pr', '--ref']);
+
+function extractCiSubcommand(args: readonly string[]): {
+  readonly sub: string | undefined;
+  readonly rest: readonly string[];
+  readonly hasLiteralAfterMissingSub: boolean;
+} {
+  let ddIndex = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === '--') {
+      ddIndex = i;
+      break;
+    }
+    if (!token.startsWith('--')) {
+      return { sub: token, rest: [...args.slice(0, i), ...args.slice(i + 1)], hasLiteralAfterMissingSub: false };
+    }
+    if (token.includes('=')) continue;
+    if (CI_VALUED_FLAGS.has(token)) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('--')) i += 1;
+    }
+  }
+  return { sub: undefined, rest: args, hasLiteralAfterMissingSub: ddIndex >= 0 && ddIndex + 1 < args.length };
+}
+
 async function handleCiWatchesCommand(runtime: CliCommandRuntime, args: readonly string[]): Promise<CliCommandOutput> {
-  const [sub = 'list', ...rest] = args;
-  switch (sub.toLowerCase()) {
+  const { sub, rest, hasLiteralAfterMissingSub } = extractCiSubcommand(args);
+  if (hasLiteralAfterMissingSub || (sub === undefined && rest.length > 0)) {
+    return usageFailure(runtime, CI_USAGE);
+  }
+  switch ((sub ?? 'list').toLowerCase()) {
     case 'list':
       return handleCiWatchesList(runtime);
     case 'create':
@@ -214,8 +243,11 @@ async function handleCiWatchesCommand(runtime: CliCommandRuntime, args: readonly
 }
 
 export async function handleCiCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
-  const [sub, ...rest] = commandArgsWithLiteralMarker(runtime.cli);
-  switch ((sub ?? '').toLowerCase()) {
+  const { sub, rest, hasLiteralAfterMissingSub } = extractCiSubcommand(commandArgsWithLiteralMarker(runtime.cli));
+  if (hasLiteralAfterMissingSub || !sub) {
+    return usageFailure(runtime, CI_USAGE);
+  }
+  switch (sub.toLowerCase()) {
     case 'status':
       return handleCiStatus(runtime, rest);
     case 'watches':

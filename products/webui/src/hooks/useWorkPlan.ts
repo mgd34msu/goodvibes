@@ -71,8 +71,9 @@ export function useWorkPlan(lifetime: ClientLifetime, enabled: boolean, project:
         const revision = workPlanFrameRevision(payload, shown?.projectId, shown?.workPlanId);
         if (revision !== null && revision !== shown?.revision) reread();
       },
-      // Frames may have been missed while the lane was down.
+      // Frames may have been missed while the lane was down or dropped on a gap.
       onReady: (resumed) => { if (resumed) reread(); },
+      onGap: () => { reread(); },
     });
   }, [enabled, reread]);
 

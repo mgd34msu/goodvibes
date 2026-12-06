@@ -54,7 +54,7 @@ const NEXT_STEP: Record<NativeWorkExecutionErrorCode, string> = {
   'pending-intent': 'An admission is still in flight for this work; read its status and wait for it to finish, or cancel it.',
   'prevented-before-admission': 'This work was cancelled before it was admitted and cannot start; submit new work to run it.',
   'decision-model-failed': 'The decision model failed before it decided whether to start this work, so nothing was started; check the decision model, then start the work again.',
-  'plan-waiting': 'Its plan waits for you (Show me the plan before it runs is on): open it in Work, change it if you like, and approve it to start the work.',
+  'plan-waiting': 'Its plan waits for you (Preview plan first is on): open it in Work, change it if you like, and approve it to start the work.',
 };
 export class NativeWorkExecutionError extends Error {
   /** `detail` is fixed text naming the current state and the moves that remain; never an owner's raw failure message. */

@@ -9,22 +9,22 @@
  * can check. Fetched evidence is recorded by the fetch runtime that read it.
  */
 
-import { getProcessUntrustedContentLedger, originOf } from '../security/untrusted-content.js';
+import { createUntrustedContentPort, originOf } from '../security/untrusted-content.js';
 import type { WebSearchResponse } from './types.js';
 
 /** The text of each result and of the instant answer, recorded as untrusted. Empty text records nothing. */
 export function recordSearchResultsAsUntrusted(response: Pick<WebSearchResponse, 'providerLabel' | 'results' | 'instantAnswer'>): void {
-  const ledger = getProcessUntrustedContentLedger();
+  const port = createUntrustedContentPort({ surface: 'web-page', toolName: 'web_search' });
   const at = new Date().toISOString();
   for (const result of response.results) {
     const content = [result.title, result.snippet].filter((part): part is string => typeof part === 'string' && part.trim().length > 0).join('\n');
     if (!content) continue;
-    ledger.record({ surface: 'web-page', origin: originOf(result.url), at, content });
+    port.recordIngest({ origin: originOf(result.url), at, content });
   }
   const answer = response.instantAnswer;
   if (answer) {
     const content = [answer.heading, answer.answer, answer.abstract, ...answer.related.map((topic) => topic.text)]
       .filter((part): part is string => typeof part === 'string' && part.trim().length > 0).join('\n');
-    if (content) ledger.record({ surface: 'web-page', origin: answer.url ? originOf(answer.url) : `the ${response.providerLabel} instant answer`, at, content });
+    if (content) port.recordIngest({ origin: answer.url ? originOf(answer.url) : `the ${response.providerLabel} instant answer`, at, content });
   }
 }

@@ -35,9 +35,10 @@ export async function run(
   const execution = createHookExecution(options, hookTimeoutSeconds(hook, 'agent'), 'agent');
   try {
     execution.signal.throwIfAborted();
+    const serializedEvent = JSON.stringify(event);
     const owned = manager.spawnOwned({
       mode: 'spawn',
-      task: hook.prompt.replaceAll('$ARGUMENTS', JSON.stringify(event)),
+      task: hook.prompt.replaceAll('$ARGUMENTS', () => serializedEvent),
       template: 'general',
       model: hook.model,
       sessionId: event.sessionId,

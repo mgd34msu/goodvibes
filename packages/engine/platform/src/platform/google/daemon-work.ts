@@ -24,6 +24,7 @@ import { BrowserEngine, BrowserSessionManager, browserProfileRoot, browserScreen
 import { createUntrustedContentPort } from '../security/untrusted-content.js';
 import { revealOrNull, type Secret } from '../security/secret.js';
 import { postToPublicWebhook } from '../utils/url-safety.js';
+import { cancelResponseBody, readBoundedResponseText } from '../utils/bounded-response.js';
 import { PRIVATE_DELIVERY_HOSTS_SETTING, parseApprovedHosts } from '../runtime/network/destination.js';
 import { parseIcs } from '../calendar/ics-parser.js';
 import { googleGrantIsCalendarOnly } from '../calendar/oauth-token-store.js';
@@ -120,6 +121,7 @@ export interface DaemonGoogleWorkSources {
 const DAEMON_SURFACE_ROOT = 'goodvibes';
 const FEED_MAX_BYTES = 5 * 1024 * 1024;
 const FEED_MAX_REDIRECTS = 5;
+const FEED_TIMEOUT_MS = 30_000;
 const NOTES_KEPT = 12;
 
 function asText(value: unknown): string | null {
@@ -380,22 +382,36 @@ export class DaemonGoogleWork {
       return { ok: false, detail: 'That is not an address.' };
     }
     try {
+      const signal = AbortSignal.timeout(FEED_TIMEOUT_MS);
       let response: Response | undefined;
       for (let hop = 0; hop <= FEED_MAX_REDIRECTS; hop += 1) {
-        response = await postToPublicWebhook(target, { method: 'GET', headers: { Accept: 'text/calendar, text/plain, */*' }, redirect: 'manual' },
-          { approvedPrivateHosts: approved });
+        response = await postToPublicWebhook(
+          target,
+          { method: 'GET', headers: { Accept: 'text/calendar, text/plain, */*' }, redirect: 'manual', signal },
+          { approvedPrivateHosts: hop === 0 ? approved : [] },
+        );
         const location = response.status >= 300 && response.status < 400 ? response.headers.get('location') : null;
         if (location === null) break;
-        await response.body?.cancel();
+        await cancelResponseBody(response);
         const next = new URL(location, target);
         if (next.protocol !== 'https:') return { ok: false, detail: 'The calendar address sent the request on to an address that is not https.' };
         target = next.toString();
         response = undefined;
       }
       if (!response) return { ok: false, detail: `The calendar address redirected more than ${FEED_MAX_REDIRECTS} times.` };
-      if (!response.ok) return { ok: false, detail: `Google answered ${response.status}${response.statusText ? ` ${response.statusText}` : ''}: check that the whole "Secret address in iCal format" was copied.` };
-      const body = await response.text();
-      if (body.length > FEED_MAX_BYTES) return { ok: false, detail: 'The calendar is larger than 5 MiB.' };
+      if (!response.ok) {
+        await cancelResponseBody(response);
+        return { ok: false, detail: `Google answered ${response.status}${response.statusText ? ` ${response.statusText}` : ''}: check that the whole "Secret address in iCal format" was copied.` };
+      }
+      let body: string;
+      try {
+        body = await readBoundedResponseText(response, FEED_MAX_BYTES, 'Google calendar feed');
+      } catch (error) {
+        if (error instanceof Error && error.message.includes(`exceeds ${FEED_MAX_BYTES} bytes`)) {
+          return { ok: false, detail: 'The calendar is larger than 5 MiB.' };
+        }
+        throw error;
+      }
       if (!/BEGIN:VCALENDAR/i.test(body)) return { ok: false, detail: 'The address answered with something that is not a calendar.' };
       const parsed = parseIcs(body, { source: 'google-ics' });
       return { ok: true, events: parsed.events.length, ...(parsed.calendarName ? { name: parsed.calendarName } : {}) };

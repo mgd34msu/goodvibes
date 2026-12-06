@@ -91,7 +91,10 @@ type InterviewState = NonNullable<PendingResult['interviews']>[number];
 type OccasionKind = 'gift-giving' | 'neither' | 'remember-only';
 type Recurrence = 'annual' | 'once';
 
-type Selection = { kind: 'occasion' | 'plan' | 'interview'; id: string } | null;
+type Selection =
+  | { kind: 'occasion' | 'interview'; id: string }
+  | { kind: 'plan'; id: string; from: string; lineIndex: number }
+  | null;
 type RemovalTarget =
   | { readonly kind: 'occasion'; readonly id: string; readonly title: string; readonly line: string }
   | { readonly kind: 'plan'; readonly id: string; readonly from: string; readonly title: string };
@@ -427,9 +430,10 @@ export function DatesView({ tabs }: DatesViewProps = {}) {
         return;
       }
       setInterviewDrafts((current) => {
-        const draft = current[input.interviewId];
-        if (draft?.[input.stepId]?.trim() !== input.text) return current;
-        const { [input.stepId]: _submitted, ...remaining } = draft;
+        const draft = Object.hasOwn(current, input.interviewId) ? current[input.interviewId] : undefined;
+        const stepValue = draft && Object.hasOwn(draft, input.stepId) ? draft[input.stepId] : undefined;
+        if (stepValue?.trim() !== input.text) return current;
+        const { [input.stepId]: _submitted, ...remaining } = draft!;
         return { ...current, [input.interviewId]: remaining };
       });
     },
@@ -714,7 +718,7 @@ export function DatesView({ tabs }: DatesViewProps = {}) {
       .map((conflict) => ({
         occasionId: conflict.occasionId,
         title: conflict.message,
-        dates: conflictDates[conflict.occasionId] ?? [],
+        dates: (Object.hasOwn(conflictDates, conflict.occasionId) ? conflictDates[conflict.occasionId] : undefined) ?? [],
       })),
   ];
 
@@ -723,7 +727,9 @@ export function DatesView({ tabs }: DatesViewProps = {}) {
   const selectedOccasion = selection?.kind === 'occasion'
     ? occasionEntries.find((entry) => entry.occasion.id === selection.id)
     : undefined;
-  const selectedPlan = selection?.kind === 'plan' ? planEntries.find((entry) => entry.id === selection.id) : undefined;
+  const selectedPlan = selection?.kind === 'plan'
+    ? planEntries.find((entry) => entry.id === selection.id && entry.from === selection.from && entry.lineIndex === selection.lineIndex)
+    : undefined;
   const selectedInterview = selection?.kind === 'interview'
     ? interviews.find((entry) => entry.interviewId === selection.id)
     : undefined;
@@ -837,7 +843,10 @@ export function DatesView({ tabs }: DatesViewProps = {}) {
     if (selectedInterview) {
       const interview = selectedInterview;
       const step = interview.nextStep;
-      const landedOn = (landedOnDrafts[interview.interviewId] ?? '').trim();
+      const landedOnDraft = (Object.hasOwn(landedOnDrafts, interview.interviewId) ? landedOnDrafts[interview.interviewId] : undefined) ?? '';
+      const landedOn = landedOnDraft.trim();
+      const interviewStepDrafts = Object.hasOwn(interviewDrafts, interview.interviewId) ? interviewDrafts[interview.interviewId] : undefined;
+      const stepDraft = step && interviewStepDrafts && Object.hasOwn(interviewStepDrafts, step.id) ? (interviewStepDrafts[step.id] ?? '') : '';
       return (
         <DetailPane
           title="Gift interview"
@@ -857,7 +866,7 @@ export function DatesView({ tabs }: DatesViewProps = {}) {
             >
               <Field label="What did you land on?">
                 <Input
-                  value={landedOnDrafts[interview.interviewId] ?? ''}
+                  value={landedOnDraft}
                   onChange={(event) => setLandedOnDrafts((current) => ({ ...current, [interview.interviewId]: event.target.value }))}
                 />
               </Field>
@@ -870,18 +879,21 @@ export function DatesView({ tabs }: DatesViewProps = {}) {
               className="dates-interview"
               onSubmit={(event) => {
                 event.preventDefault();
-                const text = (interviewDrafts[interview.interviewId]?.[step.id] ?? '').trim();
+                const text = stepDraft.trim();
                 if (text) answerInterview.mutate({ interviewId: interview.interviewId, stepId: step.id, text });
               }}
             >
               <Field label={step.prompt}>
                 <Input
-                  value={interviewDrafts[interview.interviewId]?.[step.id] ?? ''}
+                  value={stepDraft}
                   onChange={(event) => {
                     const text = event.target.value;
                     setInterviewDrafts((current) => ({
                       ...current,
-                      [interview.interviewId]: { ...current[interview.interviewId], [step.id]: text },
+                      [interview.interviewId]: {
+                        ...(Object.hasOwn(current, interview.interviewId) ? current[interview.interviewId] : undefined),
+                        [step.id]: text,
+                      },
                     }));
                   }}
                 />
@@ -890,7 +902,7 @@ export function DatesView({ tabs }: DatesViewProps = {}) {
                 <Button
                   variant="primary"
                   type="submit"
-                  disabled={answerInterview.isPending || !(interviewDrafts[interview.interviewId]?.[step.id] ?? '').trim()}
+                  disabled={answerInterview.isPending || !stepDraft.trim()}
                 >
                   Answer
                 </Button>
@@ -1040,13 +1052,13 @@ export function DatesView({ tabs }: DatesViewProps = {}) {
           <RowGroup label="Plans" count={planEntries.length}>
             {planEntries.map((item) => (
               <Row
-                key={item.id}
+                key={`${item.id}:${item.from}:${item.lineIndex}`}
                 className="dates-plan-row"
                 title={item.title}
                 meta={joinMeta([`${formatDateOnly(item.from)} to ${formatDateOnly(item.to)}`, item.destination])}
                 trailing={item.away ? <Chip size="sm" tone="warn">Away</Chip> : undefined}
-                selected={selection?.kind === 'plan' && selection.id === item.id}
-                onSelect={() => setSelection({ kind: 'plan', id: item.id })}
+                selected={selection?.kind === 'plan' && selection.id === item.id && selection.from === item.from && selection.lineIndex === item.lineIndex}
+                onSelect={() => setSelection({ kind: 'plan', id: item.id, from: item.from, lineIndex: item.lineIndex })}
               />
             ))}
           </RowGroup>

@@ -9,8 +9,8 @@
  * under which two different registrants (or two tenants of one host) compare
  * equal.
  *
- * Run:  bun scripts/generate-public-suffix-data.ts
- * Then: bun scripts/check-public-suffix-drift.ts   (should print OK)
+ * Run:  bun packages/engine/scripts/generate-public-suffix-data.ts
+ * Then: bun packages/engine/scripts/check-public-suffix-drift.ts   (should print OK)
  */
 
 import { renameSync, writeFileSync } from 'node:fs';
@@ -49,7 +49,7 @@ export function renderPublicSuffixData(text: string, snapshotDate: string): {
   }
   const source = `// GENERATED FILE — do not edit by hand.
 //
-// Regenerate with:  bun scripts/generate-public-suffix-data.ts
+// Regenerate with:  bun packages/engine/scripts/generate-public-suffix-data.ts
 // Drift is caught by the weekly Public Suffix Drift workflow, which FAILS
 // rather than warns. See security/public-suffix.ts for what the data is for
 // and why it is bundled rather than fetched at runtime.

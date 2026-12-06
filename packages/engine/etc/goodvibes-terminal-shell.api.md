@@ -357,6 +357,7 @@ export const DAEMON_FAILURE_CODES: readonly ["token-missing", "invalid-port", "i
 export interface DaemonCallInit {
     // (undocumented)
     readonly body?: unknown;
+    readonly clientProgram?: string | undefined;
     // (undocumented)
     readonly method: 'GET' | 'POST';
     readonly readOnly?: boolean;
@@ -535,6 +536,11 @@ export function foldedToolResult(input: {
 // @public
 export function foldPreviewText(raw: string, availableCols: number): string | null;
 
+// Warning: (ae-forgotten-export) The symbol "ProcessOrigin" needs to be exported by the entry point index.d.ts
+//
+// @public
+export function formatProcessOrigin(origin: ProcessOrigin | undefined, _daemonHost?: string): string;
+
 // @public
 export function formatRuntimeEndpointBinding(binding: RuntimeEndpointBinding): string;
 
@@ -564,6 +570,8 @@ export interface GatewayVerbGroupDeps extends FleetCheckpointsSearchGatewayDeps,
     readonly acpDiscover?: (() => ReturnType<typeof discoverAcpAgents>) | undefined;
     // Warning: (ae-forgotten-export) The symbol "AcpHostService" needs to be exported by the entry point index.d.ts
     readonly acpHost?: Pick<AcpHostService, 'spawnAgent' | 'list'> | undefined;
+    // Warning: (ae-forgotten-export) The symbol "WorktreeSetupCommandAdmission" needs to be exported by the entry point index.d.ts
+    readonly admitWorktreeSetupCommand?: WorktreeSetupCommandAdmission | undefined;
     // Warning: (ae-forgotten-export) The symbol "ApprovalSource" needs to be exported by the entry point index.d.ts
     readonly approvalBroker: ApprovalSource;
     readonly approvalList?: {
@@ -745,7 +753,7 @@ export function getVisibleWindow(total: number, selectedIndex: number, visibleCo
 export const GOODVIBES_CLI_CATALOG: CliCatalog<GoodVibesCliCommand, GoodVibesCliFlagField, GoodVibesCliFlags>;
 
 // @public (undocumented)
-export type GoodVibesCliCommand = 'tui' | 'open' | 'run' | 'do' | 'find' | 'serve' | 'web' | 'service' | 'status' | 'doctor' | 'setup' | 'models' | 'providers' | 'auth' | 'subscription' | 'secrets' | 'sessions' | 'tasks' | 'pair' | 'surfaces' | 'listener' | 'control-plane' | 'support-bundle' | 'remote' | 'bridge' | 'hooks' | 'plugin' | 'completion' | 'help' | 'version' | 'unknown';
+export type GoodVibesCliCommand = 'tui' | 'open' | 'run' | 'do' | 'find' | 'serve' | 'web' | 'service' | 'status' | 'doctor' | 'setup' | 'models' | 'providers' | 'auth' | 'subscription' | 'secrets' | 'sessions' | 'tasks' | 'ps' | 'pair' | 'surfaces' | 'listener' | 'control-plane' | 'support-bundle' | 'remote' | 'bridge' | 'hooks' | 'plugin' | 'completion' | 'help' | 'version' | 'unknown';
 
 // @public
 export type GoodVibesCliFlagField = keyof GoodVibesCliFlags;
@@ -1036,17 +1044,29 @@ export function isFeatureDefaultEnabled(featureId: string): boolean;
 // @public
 export function isFeatureValueEnabled(feature: FeatureSetting, value: unknown): boolean;
 
+// Warning: (ae-forgotten-export) The symbol "ProcessNode" needs to be exported by the entry point index.d.ts
+// Warning: (ae-forgotten-export) The symbol "PsProcessTreeInput" needs to be exported by the entry point index.d.ts
+//
+// @public
+export function isHungProcessNode(node: ProcessNode, allNodes?: PsProcessTreeInput): boolean;
+
 // @public
 export function isLoopbackHost(host: string | undefined): boolean;
 
 // @public (undocumented)
 export function isNetworkFacing(enabled: unknown, binding: Pick<RuntimeEndpointBinding, 'hostMode' | 'host'>): boolean;
 
+// @public
+export function isOrphanedProcessNode(node: ProcessNode, daemonHost?: string, allNodes?: PsProcessTreeInput): boolean;
+
 // @public (undocumented)
 export function isRedactedValue(value: unknown): boolean;
 
 // @public
 export function isSensitiveConfigPath(path: string, options?: JudgmentReadingOptions): Promise<boolean>;
+
+// @public
+export function isTerminalProcessState(state: string): boolean;
 
 // @public
 export function isTextBackspace(key: string): boolean;
@@ -1231,6 +1251,9 @@ export interface ParsedClusterCommand {
     readonly yes: boolean;
 }
 
+// @public
+export function parseDurationMs(raw: string): number | undefined;
+
 // @public (undocumented)
 export function parseGoodVibesCli(argv: readonly string[], binary?: string): GoodVibesCliParseResult;
 
@@ -1388,6 +1411,129 @@ export interface ProcessRegistryDeps {
 }
 
 // @public
+export const PS_COMMAND_OPTIONS: readonly CommandOptionSpec[];
+
+// @public (undocumented)
+export const PS_SUBCOMMANDS: readonly ["list", "inspect", "stop", "clean", "wait"];
+
+// @public (undocumented)
+export interface PsArchivedListResponse {
+    // (undocumented)
+    readonly nodes: readonly ProcessNode[];
+}
+
+// @public (undocumented)
+export interface PsCleanMatchedItem {
+    // (undocumented)
+    readonly detail: string;
+    // (undocumented)
+    readonly id: string;
+    // (undocumented)
+    readonly kind: string;
+    // (undocumented)
+    readonly label: string;
+    // (undocumented)
+    readonly origin?: ProcessOrigin | undefined;
+    // (undocumented)
+    readonly projectRoot?: string | undefined;
+    // (undocumented)
+    readonly reason: 'orphaned' | 'hung';
+    // (undocumented)
+    readonly state: string;
+    // (undocumented)
+    readonly stopped: boolean;
+}
+
+// @public (undocumented)
+export interface PsCleanResponse {
+    // (undocumented)
+    readonly affected: readonly string[];
+    // (undocumented)
+    readonly daemonHost: string;
+    // (undocumented)
+    readonly dryRun: boolean;
+    // (undocumented)
+    readonly inspected: number;
+    // (undocumented)
+    readonly matched: readonly PsCleanMatchedItem[];
+    // (undocumented)
+    readonly skipped: number;
+    // (undocumented)
+    readonly stopped: number;
+}
+
+// @public (undocumented)
+export interface PsCliInput {
+    // (undocumented)
+    readonly args: readonly string[];
+    // (undocumented)
+    readonly cwd?: string | undefined;
+    // (undocumented)
+    readonly invoke: PsDaemonInvoke;
+    // (undocumented)
+    readonly isTty?: boolean | undefined;
+    // (undocumented)
+    readonly json: boolean;
+    // (undocumented)
+    readonly maxWatchIterations?: number | undefined;
+    // (undocumented)
+    readonly now?: (() => number) | undefined;
+    // (undocumented)
+    readonly pollIntervalMs?: number | undefined;
+    // (undocumented)
+    readonly program: string;
+    // (undocumented)
+    readonly signal?: AbortSignal | undefined;
+    // (undocumented)
+    readonly sleep?: ((ms: number, signal?: AbortSignal) => Promise<void>) | undefined;
+    // (undocumented)
+    readonly stderr: (text: string) => void;
+    // (undocumented)
+    readonly stdout: (text: string) => void;
+    // (undocumented)
+    readonly targetUrl?: string | undefined;
+}
+
+// @public (undocumented)
+export type PsDaemonInvoke = <T = unknown>(methodId: string, input: Record<string, unknown>, options: {
+    readonly readOnly?: boolean;
+    readonly explicitUserRequest?: boolean;
+}) => Promise<{
+    readonly ok: true;
+    readonly data: T;
+} | {
+    readonly ok: false;
+    readonly code: string;
+    readonly error: string;
+    readonly fix?: string | undefined;
+}>;
+
+// @public (undocumented)
+export interface PsSnapshotResponse {
+    // (undocumented)
+    readonly capturedAt: number;
+    // Warning: (ae-forgotten-export) The symbol "FleetDaemonInfo" needs to be exported by the entry point index.d.ts
+    //
+    // (undocumented)
+    readonly daemon?: FleetDaemonInfo | undefined;
+    // (undocumented)
+    readonly nodes: readonly ProcessNode[];
+    // (undocumented)
+    readonly totalCount?: number | undefined;
+    // (undocumented)
+    readonly truncated?: boolean | undefined;
+}
+
+// @public (undocumented)
+export interface PsStopResponse {
+    // (undocumented)
+    readonly affected?: readonly string[] | undefined;
+}
+
+// @public (undocumented)
+export type PsSubcommand = (typeof PS_SUBCOMMANDS)[number];
+
+// @public
 export function rawReplyReader(target: RemoteDaemonTarget, fetchImpl?: DaemonFetch): DaemonFetch;
 
 // @public (undocumented)
@@ -1527,6 +1673,22 @@ export function resolveCatalogCommand<TCommand extends string, TField extends st
 export function resolveEditorCommand(env: NodeJS.ProcessEnv, purpose?: string): EditorCommand;
 
 // @public
+export function resolveJobIdPrefix(nodes: readonly ProcessNode[], query: string): ResolveJobIdResult;
+
+// @public (undocumented)
+export type ResolveJobIdResult = {
+    readonly ok: true;
+    readonly node: ProcessNode;
+} | {
+    readonly ok: false;
+    readonly reason: 'not-found';
+} | {
+    readonly ok: false;
+    readonly reason: 'ambiguous';
+    readonly matches: readonly ProcessNode[];
+};
+
+// @public
 export function resolveLocalDaemonTarget(input: ResolveLocalTargetInput): RemoteTargetResolution;
 
 // @public
@@ -1603,6 +1765,9 @@ export interface RunClusterCommandInput {
 
 // @public
 export function runLanguageServerInstall(target: string | undefined, deps: LanguageServerInstallDeps): Promise<void>;
+
+// @public
+export function runPsCli(input: PsCliInput): Promise<number>;
 
 // @public (undocumented)
 export const RUNTIME_ENDPOINT_CONFIG_KEYS: {
@@ -1955,11 +2120,11 @@ export function writeTreeStatusMarker(line: Line, glyph: string | null, fg: stri
 // Warnings were encountered during analysis:
 //
 // platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:310:30 - (ae-forgotten-export) The symbol "CheckinSessionView" needs to be exported by the entry point index.d.ts
-// platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:392:5 - (ae-forgotten-export) The symbol "CredentialWriteConfig" needs to be exported by the entry point index.d.ts
-// platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:393:5 - (ae-forgotten-export) The symbol "CredentialWriteSecrets" needs to be exported by the entry point index.d.ts
-// platform/src/platform/runtime/fleet/registry.ts:154:5 - (ae-forgotten-export) The symbol "WorkflowManager" needs to be exported by the entry point index.d.ts
-// platform/src/platform/runtime/fleet/registry.ts:156:5 - (ae-forgotten-export) The symbol "HookActionManager" needs to be exported by the entry point index.d.ts
-// platform/src/platform/runtime/fleet/registry.ts:157:5 - (ae-forgotten-export) The symbol "ScheduleManager" needs to be exported by the entry point index.d.ts
+// platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:394:5 - (ae-forgotten-export) The symbol "CredentialWriteConfig" needs to be exported by the entry point index.d.ts
+// platform/src/platform/control-plane/routes/register-gateway-verb-groups.ts:395:5 - (ae-forgotten-export) The symbol "CredentialWriteSecrets" needs to be exported by the entry point index.d.ts
+// platform/src/platform/runtime/fleet/registry.ts:155:5 - (ae-forgotten-export) The symbol "WorkflowManager" needs to be exported by the entry point index.d.ts
+// platform/src/platform/runtime/fleet/registry.ts:157:5 - (ae-forgotten-export) The symbol "HookActionManager" needs to be exported by the entry point index.d.ts
+// platform/src/platform/runtime/fleet/registry.ts:158:5 - (ae-forgotten-export) The symbol "ScheduleManager" needs to be exported by the entry point index.d.ts
 // platform/src/platform/support/service-posture.ts:482:103 - (ae-forgotten-export) The symbol "GoodVibesConfig" needs to be exported by the entry point index.d.ts
 // terminal-shell/src/language-server-install.ts:18:30 - (ae-forgotten-export) The symbol "LanguageServerInstallOutcome" needs to be exported by the entry point index.d.ts
 // terminal-shell/src/login-command.ts:18:5 - (ae-forgotten-export) The symbol "SecretsManager" needs to be exported by the entry point index.d.ts

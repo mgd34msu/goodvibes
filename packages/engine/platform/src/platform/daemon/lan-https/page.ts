@@ -50,7 +50,10 @@ export function lanAuthorityFingerprint(certPem: string): string {
  * its fragment (`#fp=`: the browser never sends it), which the page checks the certificate against before offering it.
  */
 export function lanHttpsInstallLink(httpsAddress: string, fingerprint: string): string {
-  return `${httpsAddress.replace(/\/+$/, '')}${LAN_HTTPS_PAGE_PATH}#fp=${encodeURIComponent(fingerprint)}`;
+  let end = httpsAddress.length;
+  while (end > 0 && httpsAddress.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  const base = end === httpsAddress.length ? httpsAddress : httpsAddress.slice(0, end);
+  return `${base}${LAN_HTTPS_PAGE_PATH}#fp=${encodeURIComponent(fingerprint)}`;
 }
 
 /** What the plain page says, and what the certificate's address answers over plain http: where the real link is. */

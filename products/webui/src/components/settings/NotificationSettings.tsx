@@ -30,6 +30,7 @@ import {
 import { detectPushSupport, readNotificationPermission } from '../../lib/push/push-support';
 import type { PushSupport, NotificationPermissionState } from '../../lib/push/push-support';
 import { useInstallPrompt } from '../../lib/pwa/install-prompt';
+import { getClientLifetime, isClientLifetimeCurrent } from '../../lib/client-lifetime';
 import { client as platformClient, type PushSubscriptionRemoval } from '../../lib/goodvibes';
 import { capabilityReason, useOriginPosture } from '../../hooks/useOriginPosture';
 import { useToast } from '../../lib/toast';
@@ -50,7 +51,7 @@ const REMOVAL_REASONS: Record<string, string> = {
 /** The last device the daemon removed, in words: when, from which push service, and the daemon's evidence. */
 function removalSentence(removal: PushSubscriptionRemoval): string {
   const when = new Date(removal.removedAt).toLocaleString();
-  const why = REMOVAL_REASONS[removal.reason] ?? removal.reason;
+  const why = (Object.hasOwn(REMOVAL_REASONS, removal.reason) ? REMOVAL_REASONS[removal.reason] : undefined) ?? removal.reason;
   const evidence = removal.evidence.trim().replace(/([^.!?])$/, '$1.');
   return `A device was removed on ${when} (${removal.endpointOrigin}): ${why}. ${evidence} Turn notifications on again on that device to receive pushes there.`;
 }
@@ -97,37 +98,57 @@ export function NotificationSettings() {
 
   const subscribe = useMutation({
     mutationFn: subscribeToPush,
-    onSuccess: async () => {
+    onMutate: () => getClientLifetime(),
+    onSuccess: async (_data, _variables, lifetime) => {
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
       setPermission(readNotificationPermission());
       await queryClient.invalidateQueries({ queryKey: ['push'] });
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
       toast({ title: 'Notifications on', description: 'This device will receive approval and completion pushes.', tone: 'success' });
     },
-    onError: async (error) => {
+    onError: async (error, _variables, lifetime) => {
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
       setPermission(readNotificationPermission());
       await queryClient.invalidateQueries({ queryKey: ['push'] });
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
       toast({ title: 'Could not enable notifications', description: pushErrorMessage(error), tone: 'danger' });
     },
   });
 
   const unsubscribe = useMutation({
     mutationFn: unsubscribeFromPush,
-    onSuccess: async () => {
+    onMutate: () => getClientLifetime(),
+    onSuccess: async (_data, _variables, lifetime) => {
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
       await queryClient.invalidateQueries({ queryKey: ['push'] });
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
       toast({ title: 'Notifications off', description: 'This device will no longer receive pushes.', tone: 'success' });
     },
-    onError: async (error) => {
+    onError: async (error, _variables, lifetime) => {
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
       await queryClient.invalidateQueries({ queryKey: ['push'] });
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
       toast({ title: 'Could not disable notifications', description: pushErrorMessage(error), tone: 'danger' });
     },
   });
 
   const test = useMutation({
     mutationFn: sendTestPush,
-    onSuccess: () => toast({ title: 'Test push sent', description: 'Watch for a notification on this device.', tone: 'success' }),
-    onError: (error) => toast({ title: 'Test push failed', description: pushErrorMessage(error), tone: 'danger' }),
+    onMutate: () => getClientLifetime(),
+    onSuccess: (_data, _variables, lifetime) => {
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
+      toast({ title: 'Test push sent', description: 'Watch for a notification on this device.', tone: 'success' });
+    },
+    onError: (error, _variables, lifetime) => {
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
+      toast({ title: 'Test push failed', description: pushErrorMessage(error), tone: 'danger' });
+    },
     // A test the push service answered as gone removed this device on the daemon: re-read
     // the registration so the switch turns off and the removal note says why.
-    onSettled: () => queryClient.invalidateQueries({ queryKey: ['push'] }),
+    onSettled: (_data, _error, _variables, lifetime) => {
+      if (lifetime && !isClientLifetimeCurrent(lifetime)) return;
+      return queryClient.invalidateQueries({ queryKey: ['push'] });
+    },
   });
 
   const state = registration.data;

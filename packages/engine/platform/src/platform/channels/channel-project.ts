@@ -12,9 +12,9 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpathSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { isAbsolute, resolve } from 'node:path';
 import { isChannelSurfaceKind } from '../../events/surfaces.js';
+import { resolveGoodVibesHome } from '../config/goodvibes-home.js';
 import { projectOfDecision } from '../permissions/call-project.js';
 import { currentTurn } from '../security/turn-boundary.js';
 import type { ToolResult } from '../types/tools.js';
@@ -41,7 +41,7 @@ const real = (path: string): string => { try { return realpathSync(path); } catc
  */
 export function channelProjectRefusal(folder: string, homeDirectory?: string | undefined): string | undefined {
   if (!isAbsolute(folder)) return `${folder} is not the full path of a project folder`;
-  const roots = registeredWorkspaceRoots(homeDirectory ?? homedir());
+  const roots = registeredWorkspaceRoots(homeDirectory ?? resolveGoodVibesHome());
   if (!roots.includes(real(folder))) {
     return `${folder} is not a registered project (register it in System, on the Workspaces tab, or start a program in it first)`;
   }

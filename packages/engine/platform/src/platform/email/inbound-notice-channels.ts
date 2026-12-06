@@ -146,7 +146,7 @@ function escapeTelegramMarkdownV2(text: string): string {
  */
 function defangUrlForms(text: string): string {
   return text
-    .replace(/(\w+:\/\/)/gi, (scheme) => `${scheme}​`)
+    .replace(/(?<!\w)(\w+:\/\/)/gi, (scheme) => `${scheme}​`)
     .replace(/\b(www\.)/gi, (prefix) => `${prefix}​`)
     // A URL needs no scheme and no `www.` to be tappable. Telegram, Slack and
     // Discord all linkify a bare `evil.example/verify?t=1`, and the two rules
@@ -160,7 +160,7 @@ function defangUrlForms(text: string): string {
     // the domain half of an email address, and mangling ordinary text is how a
     // defanger gets turned off. The residual is a link with no path, which
     // carries no token.
-    .replace(/\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+)(?=[/?]|:\d+[/?])/gi,
+    .replace(/(?<![a-z0-9.-])([a-z0-9][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+)(?=[/?]|:\d+[/?])/gi,
       (host) => `${host}​`);
 }
 

@@ -1,3 +1,13 @@
+import { hostname } from 'node:os';
+import {
+  CALL_CLIENT_HOST_HEADER,
+  CALL_CLIENT_PID_HEADER,
+  CALL_CLIENT_PROGRAM_HEADER,
+  CALL_CLIENT_STARTED_AT_HEADER,
+  readClientOriginHeaders,
+  type RawClientOriginHeaders,
+} from '@goodvibes/engine/daemon-api';
+import { intersectScopes } from '@goodvibes/engine/daemon-api/route-helpers';
 import { WebSocketOutbox } from './websocket-outbox.js';
 import { WebSocketMessageAssembler } from '@goodvibes/engine/transport-core';
 import { isPrincipalCurrent } from './request-context.js';
@@ -93,6 +103,7 @@ export class ControlPlaneWebSocketHelper {
   private readonly socketLifetimes = new WeakMap<object, AbortController>();
   private readonly messageAssemblers = new WeakMap<object, WebSocketMessageAssembler>();
   private readonly outboxes = new WeakMap<object, WebSocketOutbox>();
+  private readonly socketClientOrigins = new WeakMap<ControlPlaneWebSocketData, RawClientOriginHeaders>();
 
   constructor(
     private readonly context: DaemonControlPlaneContext,
@@ -155,29 +166,56 @@ export class ControlPlaneWebSocketHelper {
       || requestedKind === 'webhook'
       ? requestedKind
       : 'web';
-    const upgraded = server.upgrade(req, {
-      data: {
-        channel: 'control-plane',
-        authToken: token,
-        principalId: principal.principalId,
-        principalKind: principal.principalKind,
-        credentialKind: principal.credentialKind,
-        ...(principal.ownerDevice === true ? { ownerDevice: true as const } : {}),
-        actor: principal.actor,
-        principal,
-        scopes: principal.scopes,
-        admin: principal.admin,
-        domains,
-        ...(unrecognised.length > 0 ? { unrecognisedDomains: unrecognised } : {}),
-        ...(lastEventId ? { lastEventId } : {}),
-        clientKind,
-        remoteAddress: this.auth.clientAddress(req),
-        localOrigin: isLocalOrigin(req),
-        authenticated: true,
-        authRevision: principal.authRevision,
-        expiresAt: principal.expiresAt,
-      } satisfies ControlPlaneWebSocketData,
-    });
+    const localOrigin = isLocalOrigin(req);
+    const transport: NonNullable<ControlPlaneWebSocketData['transport']> = principal.transport
+      ?? (localOrigin ? 'loopback' : (req.url.startsWith('https:') ? 'tls' : 'plain-network'));
+    const principalWithTransport = principal.transport === transport
+      ? principal
+      : Object.freeze({ ...principal, transport });
+    const rawClientOrigin = readClientOriginHeaders(req);
+    const isNonLocal = !localOrigin || transport !== 'loopback';
+    const localHost = isNonLocal ? hostname() : undefined;
+    const clientOrigin: RawClientOriginHeaders | undefined = rawClientOrigin
+      ? (isNonLocal
+          ? (() => {
+              const safeHost = rawClientOrigin.host !== undefined && rawClientOrigin.host !== localHost
+                ? rawClientOrigin.host
+                : undefined;
+              const filtered: RawClientOriginHeaders = {
+                ...(rawClientOrigin.program !== undefined ? { program: rawClientOrigin.program } : {}),
+                ...(safeHost !== undefined ? { host: safeHost } : {}),
+                ...(rawClientOrigin.startedAt !== undefined ? { startedAt: rawClientOrigin.startedAt } : {}),
+              };
+              return Object.keys(filtered).length > 0 ? filtered : undefined;
+            })()
+          : rawClientOrigin)
+      : undefined;
+    const wsData: ControlPlaneWebSocketData = {
+      channel: 'control-plane',
+      authToken: token,
+      principalId: principalWithTransport.principalId,
+      principalKind: principalWithTransport.principalKind,
+      credentialKind: principalWithTransport.credentialKind,
+      ...(principalWithTransport.ownerDevice === true ? { ownerDevice: true as const } : {}),
+      actor: principalWithTransport.actor,
+      principal: principalWithTransport,
+      scopes: principalWithTransport.scopes,
+      admin: principalWithTransport.admin,
+      domains,
+      ...(unrecognised.length > 0 ? { unrecognisedDomains: unrecognised } : {}),
+      ...(lastEventId ? { lastEventId } : {}),
+      clientKind,
+      remoteAddress: this.auth.clientAddress(req),
+      localOrigin,
+      transport,
+      authenticated: true,
+      authRevision: principalWithTransport.authRevision,
+      expiresAt: principalWithTransport.expiresAt,
+    };
+    if (clientOrigin) {
+      this.socketClientOrigins.set(wsData, clientOrigin);
+    }
+    const upgraded = server.upgrade(req, { data: wsData });
     return upgraded ? 'upgraded' : Response.json({ error: 'WebSocket upgrade failed' }, { status: 400 });
   }
 
@@ -235,19 +273,24 @@ export class ControlPlaneWebSocketHelper {
     if (data.authRevision !== undefined && isPrincipalCurrent({ authRevision: data.authRevision, ...(data.expiresAt === undefined ? {} : { expiresAt: data.expiresAt }) }, this.auth.authRevision())) return true;
     const fresh = this.auth.describeRequestPrincipal(data.authToken, data.localOrigin === true);
     if (!fresh || fresh.principalId !== data.principalId || fresh.principalKind !== data.principalKind) return false;
-    const held = new Set(data.scopes);
+    const transport = data.transport ?? data.principal?.transport ?? (data.localOrigin === true ? 'loopback' : 'plain-network');
+    const freshWithTransport = Object.freeze({ ...fresh, ...(transport !== undefined ? { transport } : {}) });
+    const prevScopes = data.scopes;
     const wasAdmin = data.admin;
-    const heldCount = data.scopes.length;
-    data.scopes = held.has('*') ? fresh.scopes : fresh.scopeSet.has('*') ? [...held] : fresh.scopes.filter(scope => held.has(scope));
-    data.admin = data.admin && fresh.admin;
-    data.authRevision = fresh.authRevision;
-    data.expiresAt = fresh.expiresAt;
+    data.scopes = intersectScopes(prevScopes, freshWithTransport.scopes);
+    data.admin = data.admin && freshWithTransport.admin;
+    data.authRevision = freshWithTransport.authRevision;
+    data.expiresAt = freshWithTransport.expiresAt;
     // The socket keeps the fresh principal, and its actor unless the socket's own rights are narrower.
-    data.principal = fresh;
-    data.actor = data.admin === fresh.admin && data.scopes.length === fresh.scopes.length
-      ? fresh.actor : actorFromPrincipal({ ...fresh, admin: data.admin, scopes: data.scopes }, this.auth.ownerIdentity());
+    data.principal = freshWithTransport;
+    const sameScopesAsFresh = data.scopes.length === freshWithTransport.scopes.length
+      && data.scopes.every((scope, index) => scope === freshWithTransport.scopes[index]);
+    data.actor = data.admin === freshWithTransport.admin && sameScopesAsFresh
+      ? freshWithTransport.actor : actorFromPrincipal({ ...freshWithTransport, admin: data.admin, scopes: data.scopes }, this.auth.ownerIdentity());
     // Narrower rights narrow what the socket is sent from now on.
-    if (data.clientId && (data.admin !== wasAdmin || data.scopes.length !== heldCount)) {
+    const scopesChanged = data.scopes.length !== prevScopes.length
+      || data.scopes.some((scope, index) => scope !== prevScopes[index]);
+    if (data.clientId && (data.admin !== wasAdmin || scopesChanged)) {
       this.context.controlPlaneGateway.regrantClient(data.clientId, { admin: data.admin, scopes: data.scopes });
     }
     return true;
@@ -325,8 +368,8 @@ export class ControlPlaneWebSocketHelper {
 
     if (frame.type === 'auth') {
       const token = typeof frame.token === 'string' ? frame.token : ws.data.authToken;
-      const principal = this.auth.describeRequestPrincipal(token, ws.data.localOrigin === true);
-      if (!principal) {
+      const described = this.auth.describeRequestPrincipal(token, ws.data.localOrigin === true);
+      if (!described) {
         this.auth.recordAuthFailure(ws.data.remoteAddress ?? 'unknown');
         // The same refusal an HTTP route gives, as a frame.
         this.sendFrame(ws, JSON.stringify({
@@ -336,6 +379,8 @@ export class ControlPlaneWebSocketHelper {
         this.closeRefusedAuth(ws, 'Authentication required');
         return;
       }
+      const transport = ws.data.transport ?? ws.data.principal?.transport ?? (ws.data.localOrigin === true ? 'loopback' : 'plain-network');
+      const principal = Object.freeze({ ...described, ...(transport !== undefined ? { transport } : {}) });
       // The upgrade already subscribed its `?domains=`; names here are added. Known names are
       // subscribed and the others named back; only a list with no known name is refused.
       const asked = readFrameDomains(frame.domains);
@@ -427,6 +472,21 @@ export class ControlPlaneWebSocketHelper {
         return;
       }
       const methodId = typeof frame.methodId === 'string' ? frame.methodId : undefined;
+      const clientOrigin = this.socketClientOrigins.get(ws.data);
+      const clientOriginHeaders = clientOrigin
+        ? {
+            ...(clientOrigin.program !== undefined ? { [CALL_CLIENT_PROGRAM_HEADER]: clientOrigin.program } : {}),
+            ...(clientOrigin.pid !== undefined ? { [CALL_CLIENT_PID_HEADER]: String(clientOrigin.pid) } : {}),
+            ...(clientOrigin.host !== undefined ? { [CALL_CLIENT_HOST_HEADER]: clientOrigin.host } : {}),
+            ...(clientOrigin.startedAt !== undefined ? { [CALL_CLIENT_STARTED_AT_HEADER]: String(clientOrigin.startedAt) } : {}),
+          }
+        : undefined;
+      const wsCallHeaders = clientOriginHeaders || frame.explicitUserRequest === true
+        ? {
+            ...(clientOriginHeaders ?? {}),
+            ...(frame.explicitUserRequest === true ? { 'x-goodvibes-explicit-user-request': 'true' } : {}),
+          }
+        : undefined;
       let response: { readonly status: number; readonly ok: boolean; readonly body: unknown };
       // Every call frame is answered by its id: a call that throws gets a 500
       // answer rather than leaving the client waiting.
@@ -447,6 +507,7 @@ export class ControlPlaneWebSocketHelper {
                 scopes: ws.data.scopes,
                 clientKind: ws.data.clientKind,
                 ...(ws.data.clientId === undefined ? {} : { connectionId: ws.data.clientId }),
+                ...(clientOrigin !== undefined ? { call: { clientOrigin } } : {}),
                 // The client says whether a person asked for this right now. Only
                 // a literal `true` counts: an absent or malformed field means
                 // "cannot claim it", which is the honest default for scheduled
@@ -468,6 +529,7 @@ export class ControlPlaneWebSocketHelper {
                 actor: ws.data.actor,
               },
               ...(ws.data.principal ? { principal: ws.data.principal } : {}),
+              ...(wsCallHeaders ? { headers: wsCallHeaders } : {}),
               caller: callerKey(ws.data.clientId, ws.data.principalId ?? undefined),
             });
       } catch (error: unknown) {

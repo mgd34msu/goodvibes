@@ -158,7 +158,7 @@ export function PlacesView({ tab, list: listParam, onOpenPlace, onOpenList, onNa
           <ul className="places-rail__list">
             {PLACE_GROUPS.map((row) => {
               const target = row.place?.id ?? row.group;
-              const count: PlaceCount | undefined = row.place ? lists.counts[row.place.id]?.count : undefined;
+              const count: PlaceCount | undefined = row.place && Object.hasOwn(lists.counts, row.place.id) ? lists.counts[row.place.id]?.count : undefined;
               const current = target === tab;
               return (
                 <li key={row.group}>
@@ -284,7 +284,7 @@ function PlaceScreen({ place, listParam, lists, projects, onOpenList, onBack, on
     setDetailOpen(true);
     setAfterAct(undefined);
   }, [afterAct, items, list?.id]);
-  const selectedId = list ? selected[list.id] : undefined;
+  const selectedId = list && Object.hasOwn(selected, list.id) ? selected[list.id] : undefined;
   // The selection stays on the same item across reads; a desktop opens on the first one, a phone on the list.
   const item = items.find((candidate) => candidate.id === selectedId) ?? (phone ? undefined : items[0]);
   const open = phone ? detailOpen && item !== undefined : item !== undefined;
@@ -410,7 +410,7 @@ function PlaceScreen({ place, listParam, lists, projects, onOpenList, onBack, on
   const whole = list ? buttonsFor(wholeActions(place, list.id), undefined) : [];
   const forItem = list && item ? buttonsFor(itemActions(place, list.id, item), item) : [];
   const pane = list ? paneOf(list) : undefined;
-  const Twin = pane ? PLACE_PANES[pane] : undefined;
+  const Twin = pane && Object.hasOwn(PLACE_PANES, pane) ? PLACE_PANES[pane] : undefined;
 
   const tabs = shown.length > 1 ? (
     phone || shown.length > 6 ? (
@@ -505,7 +505,7 @@ function PlaceScreen({ place, listParam, lists, projects, onOpenList, onBack, on
           <>
             {phone ? <ProjectChooser projects={projects} /> : null}
             {tabs}
-            <RicherLinks views={RICHER_VIEWS[place.id] ?? []} onNavigate={onNavigate} onOpenSettings={onOpenSettings} />
+            <RicherLinks views={Object.hasOwn(RICHER_VIEWS, place.id) ? RICHER_VIEWS[place.id]! : []} onNavigate={onNavigate} onOpenSettings={onOpenSettings} />
           </>
         )}
       >

@@ -127,6 +127,7 @@ export function subscribeDaemonEventFrames(
   let closed = false;
   let close: (() => void) | null = null;
   let lost = false;
+  const controller = new AbortController();
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   if (typeof fetchImpl !== 'function') return () => { closed = true; };
   const events = new Set(interest.events);
@@ -176,7 +177,7 @@ export function subscribeDaemonEventFrames(
           },
         },
         // The transport's own reconnect (as the power chip's stream): a lost stream comes back by itself.
-        { reconnect: { enabled: true }, ...(options.getAuthToken ? { getAuthToken: options.getAuthToken } : {}) },
+        { signal: controller.signal, reconnect: { enabled: true }, ...(options.getAuthToken ? { getAuthToken: options.getAuthToken } : {}) },
       );
       if (closed) { opened(); return; }
       close = opened;
@@ -187,6 +188,7 @@ export function subscribeDaemonEventFrames(
   })();
   return () => {
     closed = true;
+    controller.abort();
     close?.();
     close = null;
   };
@@ -203,6 +205,7 @@ export function subscribeDaemonListChanges(
 ): () => void {
   let closed = false;
   let close: (() => void) | null = null;
+  const controller = new AbortController();
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   if (typeof fetchImpl !== 'function') return () => { closed = true; };
   const wanted = new Set(lists);
@@ -230,7 +233,7 @@ export function subscribeDaemonListChanges(
           onGap: () => { close?.(); close = null; },
           onEnd: () => {},
         },
-        options.getAuthToken ? { getAuthToken: options.getAuthToken } : {},
+        { signal: controller.signal, ...(options.getAuthToken ? { getAuthToken: options.getAuthToken } : {}) },
       );
       if (closed) { opened(); return; }
       close = opened;
@@ -240,6 +243,7 @@ export function subscribeDaemonListChanges(
   })();
   return () => {
     closed = true;
+    controller.abort();
     close?.();
     close = null;
   };

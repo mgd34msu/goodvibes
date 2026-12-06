@@ -3,6 +3,7 @@ import type {
   ProcessActivity,
   ProcessAttention,
   ProcessNode,
+  ProcessOrigin,
   ProcessState,
   ProcessUsage,
 } from '../types.js';
@@ -63,6 +64,10 @@ export interface AgentAdapterContext {
   readonly messageBusPresent: boolean;
   /** Optional per-agent message-bus availability (for attached per-project native fleet sources). */
   readonly messageBusForAgent?: ((agentId: string) => boolean) | undefined;
+  /** Optional per-agent project root (for attached per-project native fleet sources). */
+  readonly projectRootForAgent?: ((agentId: string) => string | undefined) | undefined;
+  /** Optional contract origin lookup so contract agents inherit their contract's client origin. */
+  readonly contractOriginFor?: ((contractId: string) => ProcessOrigin | undefined) | undefined;
 }
 
 /** AgentRecord.usage + toolCallCount → ProcessUsage. */
@@ -236,7 +241,7 @@ function endedCallActivity(seen: ProcessActivity): ProcessActivity {
 /** AgentRecord → ProcessNode. */
 export function adaptAgent(record: AgentRecord, ctx: AgentAdapterContext): ProcessNode {
   const entry = ctx.activity.get(record.id);
-  const sessionId = ctx.sessionIdByAgentId.get(record.id);
+  const sessionId = ctx.sessionIdByAgentId.get(record.id) ?? record.sessionId;
   const state = deriveAgentState(record, entry, sessionId, ctx);
   const usage = usageFromAgentRecord(record);
   const active = record.status === 'pending' || record.status === 'running';
@@ -291,6 +296,9 @@ export function adaptAgent(record: AgentRecord, ctx: AgentAdapterContext): Proce
     : seen?.kind === 'tool' ? endedCallActivity(seen) : seen;
   const filesRead = record.filesRead ?? 0;
   const filesChanged = record.filesChanged ?? 0;
+  const effectiveContractId = record.contractId ?? plannerContractId;
+  const origin = record.clientOrigin ?? (effectiveContractId !== undefined ? ctx.contractOriginFor?.(effectiveContractId) : undefined);
+  const projectRoot = record.workingDirectory ?? ctx.projectRootForAgent?.(record.id) ?? origin?.projectRoot;
 
   return {
     id: record.id,
@@ -315,6 +323,8 @@ export function adaptAgent(record: AgentRecord, ctx: AgentAdapterContext): Proce
     capabilities: { interruptible: active, killable: active, pausable: false, resumable: false, steerable: active && (ctx.messageBusForAgent ? ctx.messageBusForAgent(record.id) : ctx.messageBusPresent) },
     ...(deriveNeedsAttention(state) ? { needsAttention: deriveNeedsAttention(state) } : {}),
     sessionRef: { sessionId, agentId: record.id },
+    ...(origin !== undefined ? { origin } : {}),
+    ...(projectRoot !== undefined ? { projectRoot } : {}),
     raw: effectiveRaw,
   };
 }

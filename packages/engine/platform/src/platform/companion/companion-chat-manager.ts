@@ -437,6 +437,12 @@ export class CompanionChatManager {
     const updated: CompanionChatSession = { ...rest, ...(resolved ? { project: resolved } : {}), updatedAt: Date.now() };
     this.store.saveForRequest(session, [], updated);
     session.meta = updated;
+    if (session.harnessSession && !this.isTurnInFlight(sessionId)) {
+      const harness = session.harnessSession;
+      session.harnessSession = null;
+      session.harnessSessionId = null;
+      void harness.stop().catch(() => {});
+    }
     this._brokerSync.track(updated.id, () => this._brokerSync.registerSession(updated));
     return updated;
   }

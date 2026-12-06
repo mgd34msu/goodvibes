@@ -18,6 +18,7 @@
  * when it has not chosen its own (the model picker chooses for the
  * conversation it was opened in).
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { definePlace, type PlaceItem } from './place-types.js';
 
 const text = (value: unknown): string => typeof value === 'string' ? value : '';
@@ -27,7 +28,7 @@ const list = (value: unknown): readonly Record<string, unknown>[] => Array.isArr
 const strings = (value: unknown): readonly string[] => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 /** Names a provider, a server or a services file chose, without control characters. */
-const plain = (value: unknown): string => text(value).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ' ').trim();
+const plain = (value: unknown): string => stripAllAnsi(text(value)).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, ' ').trim();
 const when = (at: number | undefined): string => at ? new Date(at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : 'no end';
 /** A capability's answer, as `capabilities.run` gives it: its `data`. */
 const dataOf = (output: unknown): Record<string, unknown> => record(record(output).data);
@@ -329,8 +330,8 @@ export const MODELS_PLACE = definePlace<Item>({
           { label: 'State', text: SIGN_IN_WORDS[provider.state] },
           ...(provider.expiresAt ? [{ label: 'Sign-in ends', text: when(provider.expiresAt) }] : []),
           { label: 'Models', text: String(provider.models) },
-          ...(provider.route ? [{ label: 'Reached by', text: ROUTE_WORDS[provider.route] ?? provider.route }] : []),
-          ...(provider.freshness ? [{ label: 'Sign-in', text: FRESHNESS_WORDS[provider.freshness] ?? provider.freshness }] : []),
+          ...(provider.route ? [{ label: 'Reached by', text: Object.hasOwn(ROUTE_WORDS, provider.route) ? ROUTE_WORDS[provider.route]! : provider.route }] : []),
+          ...(provider.freshness ? [{ label: 'Sign-in', text: Object.hasOwn(FRESHNESS_WORDS, provider.freshness) ? FRESHNESS_WORDS[provider.freshness]! : provider.freshness }] : []),
           ...(provider.keyName ? [{ label: 'Its key', text: `${provider.keyName} (stored as a secret; never shown)` }] : []),
           ...(provider.inUse ? [{ label: 'Default', text: 'the default model is one of its models' }] : []),
           ...provider.issues.map((issue) => ({ label: 'Needs a look', text: issue, tone: 'warning' as const })),
@@ -435,7 +436,7 @@ export const MODELS_PLACE = definePlace<Item>({
         const provider = item as MediaItem;
         const words: Readonly<Record<string, string>> = { unconfigured: 'not set up yet: it needs its key or address', configured: 'set up', ready: 'set up', available: 'set up', degraded: 'set up, but not answering as it should', unavailable: 'not reachable now' };
         return [
-          { label: 'Provider', text: provider.label }, { label: 'State', text: words[provider.about] ?? (provider.about || (provider.state === 'ready' || provider.state === 'key-set' ? 'set up' : 'setup needed')) },
+          { label: 'Provider', text: provider.label }, { label: 'State', text: Object.hasOwn(words, provider.about) ? words[provider.about]! : (provider.about || (provider.state === 'ready' || provider.state === 'key-set' ? 'set up' : 'setup needed')) },
           ...(provider.keyName ? [{ label: 'Its key', text: `${provider.keyName} (stored as a secret; never shown)` }] : []),
         ];
       },

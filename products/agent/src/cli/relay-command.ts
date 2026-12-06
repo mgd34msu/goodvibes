@@ -1,4 +1,5 @@
 import { commandJsonOrText as jsonOrText } from '@goodvibes/engine/terminal-shell/cli-output';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { createAgentDaemonVerbCaller } from '../runtime/client/daemon-verbs.ts';
 import {
   formatRelayStatus, listRelayCodes, mintRelayPairing, readRelayStatus, relayHostFailure, relayPairingOutcome, revokeRelayCode,
@@ -128,11 +129,33 @@ async function handleRelayRevoke(runtime: CliCommandRuntime, id: string | undefi
 }
 
 export async function handleRelayCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
-  const [sub = 'status', ...rest] = runtime.cli.commandArgs;
-  if (sub === 'status') return handleRelayStatus(runtime);
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  if (optionArgs.length === 0 && literalArgs.length > 0) {
+    return { output: jsonOrText(runtime, { ok: false, error: RELAY_USAGE }, RELAY_USAGE), exitCode: 2 };
+  }
+  const [sub = 'status', ...optionRest] = optionArgs;
+  const rest = [...optionRest, ...literalArgs];
+  if (sub === 'status') {
+    if (rest.length > 0) {
+      return { output: jsonOrText(runtime, { ok: false, error: RELAY_USAGE }, RELAY_USAGE), exitCode: 2 };
+    }
+    return handleRelayStatus(runtime);
+  }
   if (sub === 'pair' || sub === 'pairing' || sub === 'qr' || sub === 'qrcode') return handleRelayPair(runtime, rest.join(' ').trim() || undefined);
-  if (sub === 'codes') return handleRelayCodes(runtime);
-  if (sub === 'revoke') return handleRelayRevoke(runtime, rest[0]);
+  if (sub === 'codes') {
+    if (rest.length > 0) {
+      return { output: jsonOrText(runtime, { ok: false, error: RELAY_USAGE }, RELAY_USAGE), exitCode: 2 };
+    }
+    return handleRelayCodes(runtime);
+  }
+  if (sub === 'revoke') {
+    if (rest.length === 0) return handleRelayRevoke(runtime, undefined);
+    if (rest.length !== 1) {
+      return { output: jsonOrText(runtime, { ok: false, error: RELAY_USAGE }, RELAY_USAGE), exitCode: 2 };
+    }
+    return handleRelayRevoke(runtime, rest[0]);
+  }
   const message = `Unknown relay subcommand: ${sub}\n${RELAY_USAGE}`;
   return { output: jsonOrText(runtime, { ok: false, error: message }, message), exitCode: 2 };
 }

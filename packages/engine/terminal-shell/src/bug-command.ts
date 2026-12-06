@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -29,9 +29,12 @@ export interface BugCommandContext {
  */
 export async function createRedactedBugArchive(
   payload: BugBundleDiagnosticPayload,
-  outputDir = tmpdir(),
+  outputDir?: string,
 ): Promise<{ readonly path: string; readonly format: 'zip' | 'json'; readonly redactedCount: number }> {
-  mkdirSync(outputDir, { recursive: true });
+  const targetDir = outputDir === undefined
+    ? mkdtempSync(join(tmpdir(), 'goodvibes-bug-'))
+    : outputDir;
+  if (outputDir !== undefined) mkdirSync(targetDir, { recursive: true, mode: 0o700 });
   const rawSummary = JSON.stringify(
     {
       generatedAt: new Date().toISOString(),
@@ -53,8 +56,9 @@ export async function createRedactedBugArchive(
   const scrubbed = redactDiagnosticText(rawSummary);
   const redactedCount = scrubbed === rawSummary ? 0 : 1;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const slug = randomUUID().slice(0, 6);
+  const slug = randomUUID();
 
+  let zipBytes: Uint8Array | null = null;
   try {
     const jszipMod = await import('jszip');
     const JSZipCtor = jszipMod.default ?? (jszipMod as unknown as new () => { file: (n: string, d: string) => void; generateAsync: (o: { type: 'uint8array' }) => Promise<Uint8Array> });
@@ -68,15 +72,19 @@ export async function createRedactedBugArchive(
         'Review diagnostics.json before attaching to a public issue.',
       ].join('\n'),
     );
-    const bytes = await zip.generateAsync({ type: 'uint8array' });
-    const zipPath = join(outputDir, `goodvibes-bug-${stamp}-${slug}.zip`);
-    writeFileSync(zipPath, bytes, { mode: 0o600 });
-    return { path: zipPath, format: 'zip', redactedCount };
+    zipBytes = await zip.generateAsync({ type: 'uint8array' });
   } catch {
-    const jsonPath = join(outputDir, `goodvibes-bug-${stamp}-${slug}.json`);
-    writeFileSync(jsonPath, scrubbed, { encoding: 'utf-8', mode: 0o600 });
-    return { path: jsonPath, format: 'json', redactedCount };
+    zipBytes = null;
   }
+
+  if (zipBytes !== null) {
+    const zipPath = join(targetDir, `goodvibes-bug-${stamp}-${slug}.zip`);
+    writeFileSync(zipPath, zipBytes, { mode: 0o600, flag: 'wx' });
+    return { path: zipPath, format: 'zip', redactedCount };
+  }
+  const jsonPath = join(targetDir, `goodvibes-bug-${stamp}-${slug}.json`);
+  writeFileSync(jsonPath, scrubbed, { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
+  return { path: jsonPath, format: 'json', redactedCount };
 }
 
 const BUG_TERMINAL_ONLY = 'Diagnostic bug bundles capture the active terminal session.';
@@ -108,8 +116,8 @@ export function createBugCommand<Ctx extends BugCommandContext>(product: 'goodvi
             typed: { tail: true },
           },
         ],
-        sentence: 'Create a secret-scrubbed diagnostic bug bundle {lasts}.',
-        done: 'Created a secret-scrubbed diagnostic bug bundle {lasts}.',
+        sentence: 'Create a secret-scrubbed diagnostic bug bundle.',
+        done: 'Created a secret-scrubbed diagnostic bug bundle.',
         touches: 'this-machine',
         lasts: 'kept',
         risk: 'none',

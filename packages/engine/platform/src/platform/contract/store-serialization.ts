@@ -3,6 +3,7 @@
  */
 import { refusal, type Refusal } from '@goodvibes/engine/errors';
 import { CONTRACT_STATUSES } from '../../events/contract.js';
+import { isValidProcessOrigin } from '../control-plane/origin-liveness.js';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
 import type { ContractProgressTracker } from './checkpoint-progress.js';
@@ -124,6 +125,7 @@ function isContractShape(value: unknown): value is Contract {
     && typeof value['status'] === 'string' && (CONTRACT_STATUSES as readonly string[]).includes(value['status'])
     && typeof value['sessionId'] === 'string'
     && (value['ownerPrincipalId'] === undefined || typeof value['ownerPrincipalId'] === 'string')
+    && (value['clientOrigin'] === undefined || isValidProcessOrigin(value['clientOrigin']))
     && typeof value['ownerAgentId'] === 'string'
     && typeof value['ask'] === 'string'
     && typeof value['projectRoot'] === 'string'

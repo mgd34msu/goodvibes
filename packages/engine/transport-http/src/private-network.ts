@@ -30,8 +30,18 @@
  * Accepts the hostname as URL.hostname yields it (IPv6 still in brackets).
  */
 
+function stripZone(address: string): string {
+  const zone = address.indexOf('%');
+  return zone === -1 ? address : address.slice(0, zone);
+}
+
 function bareHost(hostname: string): string {
-  return hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith('[')) host = host.slice(1);
+  if (host.endsWith(']')) host = host.slice(0, -1);
+  let end = host.length;
+  while (end > 0 && host.charCodeAt(end - 1) === 46 /* '.' */) end -= 1;
+  return end === host.length ? host : host.slice(0, end);
 }
 
 function ipv4Octets(host: string): readonly [number, number, number, number] | null {
@@ -41,15 +51,33 @@ function ipv4Octets(host: string): readonly [number, number, number, number] | n
   return octets.every((octet) => octet <= 255) ? octets : null;
 }
 
-/** An IPv4-mapped IPv6 address (`::ffff:c0a8:101`, as URL.hostname writes it) as dotted IPv4. */
+/** An IPv4-mapped IPv6 address (`::ffff:c0a8:101`, `0:0:0:0:0:ffff:192.168.1.1`, etc.) as dotted IPv4. */
 function mappedIpv4(host: string): string | null {
-  const dotted = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(host);
-  if (dotted) return dotted[1] ?? null;
-  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(host);
-  if (!hex) return null;
-  const high = Number.parseInt(hex[1] ?? '', 16);
-  const low = Number.parseInt(hex[2] ?? '', 16);
+  const groups = ipv6Groups(host);
+  if (groups === null) return null;
+  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
+    return ipv4StringFromWords(groups[6]!, groups[7]!);
+  }
+  return null;
+}
+
+function ipv4StringFromWords(high: number, low: number): string {
   return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+}
+
+function embeddedIpv4FromGroups(groups: readonly number[]): string | null {
+  const zeroPrefix5 = groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0;
+  // ::ffff:0:0/96 (IPv4-mapped)
+  if (zeroPrefix5 && groups[5] === 0xffff) return ipv4StringFromWords(groups[6]!, groups[7]!);
+  // ::/96 (IPv4-compatible)
+  if (zeroPrefix5 && groups[5] === 0) return ipv4StringFromWords(groups[6]!, groups[7]!);
+  // 64:ff9b::/96 (NAT64)
+  if (groups[0] === 0x64 && groups[1] === 0xff9b && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0) {
+    return ipv4StringFromWords(groups[6]!, groups[7]!);
+  }
+  // 2002::/16 (6to4)
+  if (groups[0] === 0x2002) return ipv4StringFromWords(groups[1]!, groups[2]!);
+  return null;
 }
 
 function isPrivateIpv4(host: string): boolean {
@@ -107,7 +135,22 @@ type ExecFileSync = (file: string, args: readonly string[], options: {
   readonly timeout: number;
   readonly stdio: readonly ['ignore', 'pipe', 'ignore'];
   readonly windowsHide: boolean;
+  readonly env: Record<string, string>;
 }) => string;
+
+// Mirrors packages/engine/platform/src/platform/tools/exec/credential-env.ts without adding imports to this browser-safe module.
+const CREDENTIAL_ENV_NAME = /(?:^|_)(?:TOKEN|SECRET|KEY|API_KEY|ACCESS_KEY(?:_ID)?|PRIVATE_KEY|PASSWORD|PASSWD|PASS|PASSPHRASE|CREDENTIALS|AUTH|AUTH_TOKEN|SK|PAT|DSN|COOKIE)$|_PWD$|^(?:PGPASSWORD|PGPASSFILE|NETRC|SSH_AUTH_SOCK|DATABASE_URL|OPENAI_KEY|REDIS_URL|MONGODB_URI|MONGO_URL|AMQP_URL|BROKER_URL)$/i;
+const CREDENTIAL_URL_WITH_PASSWORD = /^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i;
+
+function scrubbedInheritedEnv(env: Record<string, string | undefined> | undefined): Record<string, string> {
+  const kept: Record<string, string> = {};
+  if (!env) return kept;
+  for (const [name, value] of Object.entries(env)) {
+    if (value === undefined || CREDENTIAL_ENV_NAME.test(name) || CREDENTIAL_URL_WITH_PASSWORD.test(value)) continue;
+    kept[name] = value;
+  }
+  return kept;
+}
 
 /** The `TailscaleIPs` of this machine and its peers from a running Tailscale's `status --json`. */
 function runningTailscaleAddresses(json: string): Set<string> {
@@ -130,11 +173,20 @@ function runningTailscaleAddresses(json: string): Set<string> {
 
 /** `tailscale status --json` from a running Tailscale, or null where no program can be run. Throws when it does not answer. */
 function askRunningTailscale(): string | null {
-  const runtimeProcess = (globalThis as { readonly process?: { readonly getBuiltinModule?: (id: string) => unknown } }).process;
+  const runtimeProcess = (globalThis as {
+    readonly process?: {
+      readonly env?: Record<string, string | undefined>;
+      readonly getBuiltinModule?: (id: string) => unknown;
+    };
+  }).process;
   const childProcess = runtimeProcess?.getBuiltinModule?.('node:child_process') as { readonly execFileSync?: ExecFileSync } | undefined;
   if (!childProcess?.execFileSync) return null;
   return childProcess.execFileSync('tailscale', ['status', '--json'], {
-    encoding: 'utf8', timeout: TAILSCALE_PROBE_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+    encoding: 'utf8',
+    timeout: TAILSCALE_PROBE_TIMEOUT_MS,
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+    env: scrubbedInheritedEnv(runtimeProcess?.env),
   });
 }
 let tailscaleStatus: () => string | null = askRunningTailscale;
@@ -171,7 +223,7 @@ function tailscaleReports(ipv4: string): boolean {
 }
 
 function isStatedTailnetAddress(host: string): boolean {
-  const ipv4 = mappedIpv4(host.replace(/%.*$/, '')) ?? host;
+  const ipv4 = mappedIpv4(stripZone(host)) ?? host;
   if (!isSharedAddressSpace(ipv4)) return false;
   if (statedTailnetAddresses.has(ipv4)) return true;
   const setting = settingTailnetAddresses();
@@ -181,13 +233,14 @@ function isStatedTailnetAddress(host: string): boolean {
 
 function isPrivateIpv6(host: string): boolean {
   if (!host.includes(':')) return false;
-  const withoutZone = host.replace(/%.*$/, '');
-  if (withoutZone === '::1' || withoutZone === '::' || withoutZone === '0:0:0:0:0:0:0:0') return true;
-  const mapped = mappedIpv4(withoutZone);
-  if (mapped) return isPrivateIpv4(mapped);
-  const first = withoutZone.split(':')[0] ?? '';
-  if (!/^[0-9a-f]{1,4}$/.test(first)) return false;
-  const word = Number.parseInt(first, 16);
+  const withoutZone = stripZone(host);
+  const groups = ipv6Groups(withoutZone);
+  if (groups === null) return false;
+  if (groups.every((group) => group === 0)) return true; // unspecified ::
+  if (groups.every((group, index) => group === (index === 7 ? 1 : 0))) return true; // loopback ::1
+  const embedded = embeddedIpv4FromGroups(groups);
+  if (embedded !== null) return isPrivateIpv4(embedded) || embedded === '0.0.0.0';
+  const word = groups[0]!;
   if ((word & 0xfe00) === 0xfc00) return true; // unique-local fc00::/7
   if ((word & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
   return false;
@@ -195,13 +248,13 @@ function isPrivateIpv6(host: string): boolean {
 
 /** The eight 16-bit groups of an IPv6 address (zone removed), or null when it is not one. */
 function ipv6Groups(address: string): number[] | null {
-  let text = address.replace(/%.*$/, '');
+  let text = stripZone(address);
   if (!text.includes(':')) return null;
-  const tail = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(text);
+  const tail = /^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(text);
   if (tail) {
-    const octets = ipv4Octets(tail[1] ?? '');
+    const octets = ipv4Octets(tail[2] ?? '');
     if (!octets) return null;
-    text = `${text.slice(0, tail.index)}${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`;
+    text = `${tail[1]}${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`;
   }
   const halves = text.split('::');
   if (halves.length > 2) return null;

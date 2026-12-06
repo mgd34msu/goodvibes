@@ -47,9 +47,9 @@ The other modes:
 - `yolo` runs every action without approval prompts, except a change asked for from a channel, a tool server's call outside the limits you set it, and a call your own hook asks about; the questions every mode asks still come to you (a folder's trust, a purchase past a limit, Work's questions, a new sender) (authentication, containment, secret storage and payment limits still apply, and an act only you perform is refused to the model)
 - `plan` allows read-only tools and refuses every mutating or exec call
 
-Waiting for you, Decisions lists what Jev decided for you, with undo, never, always and ask. An explicit `permissions.tools.<name>` set to `deny` blocks that tool. Older saved values still load: `safe-owner`, `prompt`, `normal`, `accept-edits` and `custom` as `ask-me`, `safe-jev` and `auto` as `jev-decides`, `allow-all` as `yolo`. How the mode combines with the decision model setting is in [decision-model policies](../../docs/decision-model-policy.md#how-much-you-are-asked).
+Waiting for you, Decisions lists what Jev decided for you, with keep, never, always and ask. An explicit `permissions.tools.<name>` set to `deny` blocks that tool. Older saved values still load: `safe-owner`, `prompt`, `normal`, `accept-edits` and `custom` as `ask-me`, `safe-jev` and `auto` as `jev-decides`, `allow-all` as `yolo`. How the mode combines with the decision model setting is in [decision-model policies](../../docs/decision-model-policy.md#how-much-you-are-asked).
 
-`Shift+Tab` cycles the mode for the current session only, and asks before switching to `yolo`; the saved default is set in `/settings` (When GoodVibes asks), and `--just-vibes` or `--yolo` picks one for a single launch. The Plan mode row of This conversation in Permissions and safety toggles plan mode directly.
+`Shift+Tab` cycles the mode for the current session only, and asks before switching to `yolo`; the saved default is set in `/settings` (Approval mode), and `--just-vibes` or `--yolo` picks one for a single launch. The Plan mode row of This conversation in Permissions and safety toggles plan mode directly.
 
 ### Models and providers
 
@@ -85,7 +85,7 @@ Press `?` on an empty prompt, `Ctrl+P` or `/help` for one searchable list of eve
 | `F2` / `Ctrl+O` | Open or close Your agents |
 | `Ctrl+N` | Open the notices the status bar counts |
 | `Ctrl+G` | The leader: the next key completes a two-key shortcut, and the screen lists every key that can follow |
-| `Ctrl+G` `m` | The menu of every place (Waiting for you, Automation, Keys, ...) |
+| `Ctrl+G` `m` | The menu of every place (Waiting for you, Automation, System, ...) |
 | `Ctrl+G` `r` / `o` / `i` | On a failed turn: try again, use another model, show the details |
 | `Shift+Tab` | Cycle this session's permission mode (asks before `yolo`; the saved default is unchanged) |
 | `Ctrl+G` `n` / `Ctrl+G` `p` | With the session chips showing: the next / previous agent or process |
@@ -93,7 +93,7 @@ Press `?` on an empty prompt, `Ctrl+P` or `/help` for one searchable list of eve
 | `Ctrl+X` | Inside an agent or process view: stop it (press twice to confirm) |
 | `Ctrl+C` | Clear input, cancel a running turn. Press twice to quit |
 
-Every key the program acts on can be changed, in the System place's Keys tab (`Ctrl+G` `m`, then System) or in `~/.goodvibes/tui/keybindings.json`, `Tab`, `Enter`, `Esc` and the arrows included; `/help keys` shows what is currently bound. Each place's own letters are keys of the table too, listed in the Keys place under the place's name. Two keys are fixed: `?` (help) and `@` (file picker). The permission-mode cycle (`Shift+Tab`) is the rebindable `cycle-permission-mode`. The full reference is in [docs/tools-and-commands.md](docs/tools-and-commands.md).
+Every key the program acts on can be changed, in the System place's Keys tab (`Ctrl+G` `m`, then System) or in `~/.goodvibes/tui/keybindings.json`, `Tab`, `Enter`, `Esc` and the arrows included; `/help keys` shows what is currently bound. Each place's own letters are keys of the table too, listed in the System place's Keys tab under the place's name. Two keys are fixed: `?` (help) and `@` (file picker). The permission-mode cycle (`Shift+Tab`) is the rebindable `cycle-permission-mode`. The full reference is in [docs/tools-and-commands.md](docs/tools-and-commands.md).
 
 ---
 
@@ -105,7 +105,7 @@ Each row links to the page that documents it. The product's own `?` list (`/help
 | --- | --- | --- |
 | Models and routing | Native, OpenAI-compatible, and gateway providers; local inference-server discovery; synthetic failover groups; per-role model targets; custom provider JSON | [providers-and-routing.md](docs/providers-and-routing.md) |
 | Tools | File read/write/edit/find, shell exec, fetch, web search, code analysis and inspection, agents, workflows, bounded REPL/query runtimes | [tools-and-commands.md](docs/tools-and-commands.md) |
-| Slash commands | The full generated command reference, by category | [commands-reference.md](docs/commands-reference.md) |
+| Slash commands | The full generated reference for all 25 slash commands and the 14 Places menu | [commands-reference.md](docs/commands-reference.md) |
 | Keyboard | The complete binding reference, and how to rebind | [tools-and-commands.md](docs/tools-and-commands.md) |
 | Agents and workflows | Built-in and custom archetypes, spawning, git worktree isolation, automation and scheduled jobs | [tools-and-commands.md](docs/tools-and-commands.md) |
 | Extending it | Hooks and hook chains, the plugin manifest and API, MCP servers, the curated marketplace | [tools-and-commands.md](docs/tools-and-commands.md) |
@@ -113,7 +113,7 @@ Each row links to the page that documents it. The product's own `?` list (`/help
 | CLI flags | Session lifecycle (`--continue`, `--resume`, `--fork`), non-interactive mode, output formats, host selection | [cli-flags.md](docs/cli-flags.md) |
 | Knowledge and memory | Session and durable memory, a structured knowledge store with connectors and extractors, embeddings and retrieval, artifacts, multimodal analysis | [knowledge-artifacts-and-multimodal.md](docs/knowledge-artifacts-and-multimodal.md) |
 | Session durability | Saved session after every turn plus a crash snapshot at each turn moment, offered at the next start | [session-durability.md](docs/session-durability.md) |
-| Planning | Conversational planning loop, project-scoped knowledge spaces, readiness evaluation, the Planning modal | [project-planning.md](docs/project-planning.md) |
+| Plans and checklist | Work plans in the Work place, read-only Plan mode, the shared `~/.goodvibes/work-plans.sqlite` checklist, and read-only retired planning history in Work's History tab | [project-planning.md](docs/project-planning.md) |
 | Sharing and export | "Save this session as a file" (This conversation) and "upload for a link" (Sessions) to HTML, JSON, or Markdown with redaction, a Gist link, and clipboard options | [share-command.md](docs/share-command.md) |
 | Daemon and services | Connecting to the standalone GoodVibes daemon, browser operator surface, background service and autostart, inbound TLS, outbound trust | [deployment-and-services.md](docs/deployment-and-services.md) |
 | Remote access | A worked home-server setup: always-on daemon, browser access, TUI over SSH, reachability and TLS | [remote-access.md](docs/remote-access.md) |
@@ -131,7 +131,7 @@ Settings are layered. Later layers win:
 
 1. built-in defaults
 2. global settings: `~/.goodvibes/tui/settings.json`
-3. project overrides: `.goodvibes/tui/settings.json`
+3. project overrides: `.goodvibes/settings.json`
 4. CLI and runtime overrides
 
 Edit them live with `/settings` rather than by hand. A few of the most-reached-for keys:
@@ -147,7 +147,7 @@ Edit them live with `/settings` rather than by hand. A few of the most-reached-f
 | `display.showThinking` | `false` | Show model thinking traces |
 | `behavior.autoCompactThreshold` | `80` | Context percentage before auto-compact runs |
 | `helper.enabled` | `false` | Route grunt work to a cheaper helper model |
-| `daemon.enabled` | `true` | Adopt a local session daemon on loopback; off makes no adoption attempt |
+| `daemon.enabled` | `true` | Retired no-op kept only for 3.5.0 rollback compatibility (every program uses the daemon); use `daemon.connectedHost.enabled: false` to stop dialing any daemon and `service.autostart: false` to stop starting the daemon service at login |
 
 The wider key table, the permission modes, and the hand-edited TUI namespaces (checkpoint root guard, scriptable statusline, session behavior, launch-time self-update) are in [docs/configuration.md](docs/configuration.md).
 
@@ -158,12 +158,12 @@ Everything lives in plain files, split between the per-user `~/.goodvibes/tui/` 
 | Path | What lives there |
 | --- | --- |
 | `~/.goodvibes/tui/settings.json` | Global settings |
-| `.goodvibes/tui/settings.json` | Project settings overriding the global layer |
+| `.goodvibes/settings.json` | Project settings overriding the global layer |
 | `~/.goodvibes/tui/secrets.enc` or `.goodvibes/tui/secrets.enc` | Encrypted secrets, global or per project |
 | `~/.goodvibes/tui/providers/*.json` | Custom provider definitions, hot-reloaded |
 | `~/.goodvibes/tui/keybindings.json` | Keybinding overrides |
 | `~/.goodvibes/tui/services.json` | The service registry (a project's `.goodvibes/tui/services.json` adds only services whose credentials are keys in your secret store) |
-| `.goodvibes/tui/automation-*.json` | Scheduled jobs and the rest of the automation store |
+| `~/.goodvibes/tui/automation-*.json` | Scheduled jobs and the rest of the automation store (daemon-owned in the home tree) |
 | `.goodvibes/agents/*.md` | Agent archetypes |
 | `.goodvibes/mcp.json` | MCP server definitions (a project's start only once the workspace is trusted) |
 | `hooks.json` (project root) | Hooks and hook chains (loaded only once the workspace is trusted) |

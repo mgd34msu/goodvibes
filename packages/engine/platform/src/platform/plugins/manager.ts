@@ -978,20 +978,24 @@ export class PluginManager {
    * busy at the timeout keeps its current instance until the next reload.
    */
   private restartAfterTrustChange(name: string): Promise<{ ok: boolean; error?: string }> | undefined {
-    if (!this.plugins.has(name)) return undefined;
+    if (!this.plugins.has(name) && !(this.deps && this.isEnabled(name) && !this.isQuarantined(name))) return undefined;
     return this.ownOperation(async () => {
       const loaded = this.plugins.get(name);
       const deps = this.deps;
-      if (!loaded || !deps) return { ok: true };
-      const drain = await this.inFlight.quiesce(name, DEFAULT_PLUGIN_QUIESCE_TIMEOUT_MS);
-      if (!drain.drained) {
-        this.inFlight.resume(name);
-        return { ok: false, error: `'${name}' still had ${drain.inFlight} call(s) running, so it keeps its current registrations until the plugins are loaded again (R on the Plugins tab of Tools and extensions)` };
+      if (!deps) return { ok: true };
+      if (loaded) {
+        const drain = await this.inFlight.quiesce(name, DEFAULT_PLUGIN_QUIESCE_TIMEOUT_MS);
+        if (!drain.drained) {
+          this.inFlight.resume(name);
+          return { ok: false, error: `'${name}' still had ${drain.inFlight} call(s) running, so it keeps its current registrations until the plugins are loaded again (R on the Plugins tab of Tools and extensions)` };
+        }
       }
       try {
-        try { await this.unload(loaded, 'trust changed'); }
-        catch (error) { if (!(error instanceof PluginCleanupError)) throw error; this.cleanupErrors.add(error); }
-        finally { this.plugins.delete(name); }
+        if (loaded) {
+          try { await this.unload(loaded, 'trust changed'); }
+          catch (error) { if (!(error instanceof PluginCleanupError)) throw error; this.cleanupErrors.add(error); }
+          finally { this.plugins.delete(name); }
+        }
         // Only the copy the owner enabled starts again, at the tier given to that copy and its content.
         const discovered = this.copyOf(name);
         if (!discovered || !this.isEnabled(name) || this.isQuarantined(name)) return { ok: true };
@@ -999,7 +1003,7 @@ export class PluginManager {
         if (next) { this.plugins.set(name, next); return { ok: true }; }
         return { ok: false, error: `'${name}' did not start again at its new trust tier: ${failure ?? 'see the log for the reason'}` };
       } finally {
-        this.inFlight.resume(name);
+        if (loaded) this.inFlight.resume(name);
         this.notifySubscribers();
       }
     });

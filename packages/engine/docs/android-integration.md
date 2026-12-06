@@ -16,7 +16,7 @@ The source of truth for Android companion integrations in this repo is:
 
 ## Installation
 
-Native Android apps consume the JSON contracts rather than the npm package. See the [entry point guide](./packages.md) for the install matrix. If you bundle the contracts from npm, install `@goodvibes/engine` (the canonical install command and version live in [Getting started](./getting-started.md#install)) and read them from the `@goodvibes/engine/platform/contracts/*.json` subpaths. Pin to the platform release whose contracts you target.
+Native Android apps consume the JSON contracts directly from a release-tag checkout of this repository (`packages/engine/contracts/artifacts/*.json`, or via a `"@goodvibes/engine": "workspace:*"` dependency inside the workspace) rather than from npm (npm publishing is opt-in via `PUBLISH_NPM=true`). See [Getting started](./getting-started.md#install) and the [entry point guide](./packages.md) for the install matrix. Pin to the platform release tag whose contracts you target.
 
 ## Connecting
 

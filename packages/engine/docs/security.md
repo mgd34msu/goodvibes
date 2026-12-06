@@ -44,7 +44,8 @@ the new value the daemon writes to its own home (read by the apps on its machine
 tokens and user sessions authenticate.
 
 A paired device (per-device token or legacy shared token) carries the same operator
-authority as the shared token: `isOperatorAdmin()` returns true for either.
+authority as the shared token: `isOperatorAdmin()` returns true for either, except a
+per-device pairing token minted with a narrowing `scopes` list that does not include `'*'`.
 
 ### Shared bearer token
 
@@ -92,7 +93,7 @@ The session cookie is set on login and cleared on logout by the daemon's interna
 
 **Role model:**
 - Users may have any combination of string roles
-- `isOperatorAdmin()` returns true for shared-token requests, per-device pairing-token requests, OR for session users with the `admin` role
+- `isOperatorAdmin()` returns true for shared-token requests, OR for per-device pairing-token requests and session users with the `admin` role when they have no narrowing `scopes` list (or hold `'*'`)
 - Admin-gated routes call `requireElevatedAccess` before proceeding
 
 ---
@@ -209,7 +210,7 @@ platform hosts can expose a user-facing explanation of security-relevant setting
 
 Each report entry includes the setting key, its configured value (`value`, also as text in `currentState`) next to the schema default (`defaultValue`, `defaultState`), `insecure` (true when the configured value is the one `insecureWhen` describes, for example `fetch.sanitizeMode` set to `none`), what the setting does, what enabling it changes, and any operational requirements. This is intended for TUI/onboarding flows so users see exactly which security-relevant settings are on, off, and why.
 
-The current report covers ten security-sensitive settings, each guarding one
+The current report covers nine security-sensitive settings, each guarding one
 enforcement mechanism. Their enablement shapes and defaults are in the
 [feature settings catalog](./feature-settings.md); the security angle of each
 is what it guards.
@@ -291,12 +292,14 @@ The `fetch` tool sanitizes responses by default (`fetch.sanitizeMode`, default `
 
 Encrypted stores use AES-256-GCM with a key derived at runtime. Plaintext stores are JSON files, useful for development but not suitable for production.
 
-The read order follows a precedence hierarchy:
+The read order follows a precedence hierarchy (a project checkout never shadows daemon or user credentials):
 1. Environment variables (highest precedence, always checked first)
-2. Project-scoped secure store
-3. Project-scoped plaintext store
-4. User-scoped secure store
-5. User-scoped plaintext store (lowest precedence)
+2. Daemon-scoped secure store (`secrets.enc`)
+3. Daemon-scoped plaintext store (`secrets.json`, when allowed by policy)
+4. User-scoped secure store (`secrets.enc`)
+5. User-scoped plaintext store (`secrets.json`, when allowed by policy)
+6. Project-scoped secure store (only after explicit owner confirmation)
+7. Project-scoped plaintext store (lowest precedence, when allowed by policy and only after explicit owner confirmation)
 
 Use `inspect()` to audit the current storage state: it reports the active policy, whether secure storage is available, how many keys are in each store, and any warnings about plaintext storage of sensitive keys.
 
@@ -405,7 +408,7 @@ Background agents follow the same gate, under the mode of the session that start
 
 ### Sandbox escalations
 
-What host access a sandboxed command needs (the network, host privileges) is Jev's reading, `engine.gate.sandbox-needs`, replacing the shell classifier's fixed binary and subcommand sets and the package-install table. The exec tool opens the network inside the sandbox only for a command that Jev reads as needing it and whose every command the owner's egress allowlist names; a listed command that needs no network, or a `*` allowlist, does not get it, and when Jev's reading is unavailable the network stays closed. Approving an ask never opens the network for an unlisted command: the ask names the unlisted commands, and the owner adds them to `sandbox.egressAllowlist`. Who decides a sandboxed command's host access follows `permissions.mode`: in `ask-me` (or `jev-decides` with no working decision model) the owner is asked through the same approval broker, once, inside the call that runs it, and in the other modes the call's own admission decides; the terminal app's approval card leaves that question to the exec tool, so the owner is not asked it twice and no answer carries over to another call. Host privilege is never granted inside the boundary: approving a command that wants it only lets it run without root. With `sandbox.judgment` set to annotate or auto-approve, the `engine.gate.sandbox-advisory` battery reads whether the command shows a risk the owner should see; the reading annotates the ask, and only in the opt-in auto-approve mode does a confident looks-safe reading approve it. It never denies and never touches the catastrophic list.
+What host access a sandboxed command needs (the network, host privileges) is Jev's reading, `engine.gate.sandbox-needs`, replacing the shell classifier's fixed binary and subcommand sets and the package-install table. With an active decision model, the exec tool opens direct network access inside the sandbox only for a command that Jev reads as needing it and whose every command the owner's egress allowlist names (`["*"]` counts every command as listed when the decision model reads a network need); a listed command that needs no network, or an unavailable, failed, or timed-out decision-model reading, stays offline. In intentional Classic mode (no decision model configured), the sandbox falls back to explicitly named commands on `sandbox.egressAllowlist` (never bare `'*'`); everything else stays offline. Approving an ask never opens the network for an unlisted command: the ask names the unlisted commands, and the owner adds them to `sandbox.egressAllowlist`. Who decides a sandboxed command's host access follows `permissions.mode`: in `ask-me` (or `jev-decides` with no working decision model) the owner is asked through the same approval broker, once, inside the call that runs it, and in the other modes the call's own admission decides; the terminal app's approval card leaves that question to the exec tool, so the owner is not asked it twice and no answer carries over to another call. Host privilege is never granted inside the boundary: approving a command that wants it only lets it run without root. With `sandbox.judgment` set to annotate or auto-approve, the `engine.gate.sandbox-advisory` battery reads whether the command shows a risk the owner should see; the reading annotates the ask, and only in the opt-in auto-approve mode does a confident looks-safe reading approve it. It never denies and never touches the catastrophic list.
 
 ### MCP tool calls
 
@@ -433,11 +436,11 @@ By default, the daemon binds to `localhost` only. If you need network access, bi
 
 ### Authentication requirement
 
-Always configure either a shared token or session auth before exposing the daemon to any network beyond localhost. A daemon with no auth configured accepts all requests.
+Daemon authentication fails closed: any request to an authenticated route that does not match a valid shared operator token, per-device pairing token, or user session is refused with `401` `AUTH_REQUIRED`. On first boot, `goodvibes-daemon` auto-mints a shared operator token (stored in `<daemon home>/operator-tokens.json`, mode `0600`). Before exposing the daemon to any network beyond localhost, configure TLS together with per-device pairing tokens or local user accounts rather than distributing the shared operator token.
 
 ### Admin vs user roles
 
-- **Admin principals** (shared-token requests, or session users with the `admin` role): full access to all routes including control plane, user management, and config mutation
+- **Admin principals** (shared-token requests, or per-device pairing-token requests and session users with the `admin` role that have no narrowing `scopes` list or hold `'*'`): full access to all routes including control plane, user management, and config mutation
 - **Non-admin principals**: access to conversational and operational routes only; admin-gated routes return 403
 
 When creating user accounts with `UserAuthManager.addUser()`, the default role is `['admin']`. For least-privilege companion or integration accounts, pass a custom role array that excludes `admin`.

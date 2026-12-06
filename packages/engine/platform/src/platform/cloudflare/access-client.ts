@@ -40,11 +40,45 @@ export async function resolveAccessCredentials(
   return parseAccessCredentials(revealOrNull(await secretsManager?.get(CLOUDFLARE_ACCESS_SERVICE_TOKEN_KEY), 'dispatch'));
 }
 
+const MAX_ACCESS_REDIRECT_HOPS = 5;
+const ACCESS_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+/** Public request metadata headers allowed to follow a redirect off the protected HTTPS origin; all other caller headers are stripped. */
+const CROSS_ORIGIN_SAFE_HEADERS: ReadonlySet<string> = new Set([
+  'accept',
+  'accept-encoding',
+  'accept-language',
+  'cache-control',
+  'content-length',
+  'content-type',
+  'if-modified-since',
+  'if-none-match',
+  'pragma',
+  'range',
+  'user-agent',
+]);
+
+function parseProtectedHttpsUrl(
+  input: Parameters<typeof fetch>[0],
+  host: string,
+): URL | null {
+  if (!host) return null;
+  const rawUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== host) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * A fetch that presents the Access service token to the protected daemon
- * hostname and to nothing else. Clients that reach the daemon through its
- * Cloudflare hostname pass this as their transport's fetch (JSON calls and
- * event streams share it). Cost: two headers on requests to that one host.
+ * hostname (over HTTPS only) and to nothing else. Clients that reach the daemon
+ * through its Cloudflare hostname pass this as their transport's fetch (JSON
+ * calls and event streams share it). Redirects are followed manually while
+ * Access credentials are attached so a cross-origin or HTTP-downgrade redirect
+ * can never forward `CF-Access-Client-Id` / `CF-Access-Client-Secret`.
  */
 export function withCloudflareAccess(
   base: typeof fetch,
@@ -52,30 +86,92 @@ export function withCloudflareAccess(
   credentials: CloudflareAccessCredentials,
 ): typeof fetch {
   const host = normalizeHostname(protectedHostname);
-  const wrapped = (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): ReturnType<typeof fetch> => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    let target = '';
-    try {
-      target = new URL(url).hostname.toLowerCase();
-    } catch {
-      return base(input, init);
-    }
-    if (!host || target !== host) return base(input, init);
+  const wrapped = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
+    const initialUrl = parseProtectedHttpsUrl(input, host);
+    if (!initialUrl) return base(input, init);
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     headers.set('CF-Access-Client-Id', credentials.clientId);
     headers.set('CF-Access-Client-Secret', credentials.clientSecret);
-    return base(input, { ...init, headers });
+    const callerRedirect = init?.redirect ?? (input instanceof Request ? input.redirect : undefined);
+    if (callerRedirect === 'manual' || callerRedirect === 'error') {
+      return base(input, { ...init, headers });
+    }
+    const {
+      body: initBody,
+      headers: _ignoredHeaders,
+      method: initMethod,
+      redirect: _ignoredRedirect,
+      signal: initSignal,
+      ...restInit
+    } = init ?? {};
+    void _ignoredHeaders;
+    void _ignoredRedirect;
+    const signal = initSignal ?? (input instanceof Request ? input.signal : undefined);
+    let currentUrl = initialUrl;
+    let currentMethod = (initMethod ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    let currentBody = initBody ?? (input instanceof Request ? input.body : undefined);
+    let currentHeaders = headers;
+
+    let response = await base(input, { ...init, headers: currentHeaders, redirect: 'manual' });
+    for (let hop = 0; hop < MAX_ACCESS_REDIRECT_HOPS; hop += 1) {
+      if (!ACCESS_REDIRECT_STATUSES.has(response.status)) return response;
+      const location = response.headers.get('location');
+      if (!location) return response;
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        return response;
+      }
+      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+        await response.body?.cancel().catch(() => undefined);
+        throw new TypeError(`Cloudflare Access refused redirect to unsupported protocol: ${nextUrl.protocol}`);
+      }
+      await response.body?.cancel().catch(() => undefined);
+      const nextHeaders = new Headers(currentHeaders);
+      const downgradeToGet = (response.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
+        || ((response.status === 301 || response.status === 302) && currentMethod === 'POST');
+      if (downgradeToGet) {
+        currentMethod = 'GET';
+        currentBody = undefined;
+        nextHeaders.delete('content-type');
+        nextHeaders.delete('content-length');
+      }
+      const sameProtectedHttpsOrigin = nextUrl.protocol === 'https:'
+        && nextUrl.hostname.toLowerCase() === host
+        && nextUrl.origin === initialUrl.origin;
+      if (!sameProtectedHttpsOrigin) {
+        const safeHeaders = new Headers();
+        nextHeaders.forEach((value, name) => {
+          if (CROSS_ORIGIN_SAFE_HEADERS.has(name.toLowerCase())) safeHeaders.set(name, value);
+        });
+        return base(nextUrl.href, {
+          ...restInit,
+          method: currentMethod,
+          headers: safeHeaders,
+          redirect: callerRedirect ?? 'follow',
+          ...(signal ? { signal } : {}),
+          ...(currentBody !== undefined && currentBody !== null ? { body: currentBody } : {}),
+        });
+      }
+      currentUrl = nextUrl;
+      currentHeaders = nextHeaders;
+      response = await base(nextUrl.href, {
+        ...restInit,
+        method: currentMethod,
+        headers: currentHeaders,
+        redirect: 'manual',
+        ...(signal ? { signal } : {}),
+        ...(currentBody !== undefined && currentBody !== null ? { body: currentBody } : {}),
+      });
+    }
+    if (ACCESS_REDIRECT_STATUSES.has(response.status) && response.headers.get('location')) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new TypeError('Cloudflare Access redirect limit exceeded');
+    }
+    return response;
   };
   return Object.assign(wrapped, base) as typeof fetch;
-}
-
-function requestHostname(input: Parameters<typeof fetch>[0]): string {
-  const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-  try {
-    return new URL(url).hostname.toLowerCase();
-  } catch {
-    return '';
-  }
 }
 
 /**
@@ -107,7 +203,7 @@ export function createCloudflareAccessFetch(
   const wrapped = async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
     const appId = configManager.get('cloudflare.accessAppId');
     const hostname = appId ? normalizeHostname(configManager.get('cloudflare.daemonHostname')) : '';
-    if (!hostname || requestHostname(input) !== hostname) return base(input, init);
+    if (!hostname || !parseProtectedHttpsUrl(input, hostname)) return base(input, init);
     const entry = entryFor([
       hostname,
       appId,
@@ -159,13 +255,13 @@ export async function cloudflareAccessFetchFor(
 ): Promise<typeof fetch> {
   const hostname = normalizeHostname(configManager.get('cloudflare.daemonHostname'));
   if (!hostname || !configManager.get('cloudflare.accessAppId')) return base;
-  let target = '';
+  let parsed: URL;
   try {
-    target = new URL(baseUrl).hostname.toLowerCase();
+    parsed = new URL(baseUrl);
   } catch {
     return base;
   }
-  if (target !== hostname) return base;
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== hostname) return base;
   const credentials = await resolveAccessCredentials(configManager, secretsManager);
   return credentials ? withCloudflareAccess(base, hostname, credentials) : base;
 }

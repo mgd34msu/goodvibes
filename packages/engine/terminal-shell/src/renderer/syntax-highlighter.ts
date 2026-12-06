@@ -274,13 +274,13 @@ function collectSpans(root: Node, code: string): Span[] {
 
   function getStyle(node: Node): SyntaxRole | null {
     // Named nodes (keywords, identifiers, etc.)
-    const namedStyle = NODE_TYPE_COLORS[node.type];
+    const namedStyle = Object.hasOwn(NODE_TYPE_COLORS, node.type) ? NODE_TYPE_COLORS[node.type] : undefined;
     if (namedStyle) return namedStyle;
 
     // Anonymous nodes (punctuation, operators, keywords stored as literals)
     if (!node.isNamed) {
       const text = node.text.trim();
-      const literalStyle = NODE_TYPE_COLORS[text];
+      const literalStyle = Object.hasOwn(NODE_TYPE_COLORS, text) ? NODE_TYPE_COLORS[text] : undefined;
       if (literalStyle) return literalStyle;
     }
 
@@ -464,7 +464,8 @@ export class SyntaxHighlighter {
    * Returns null if the language is not supported by tree-sitter.
    */
   fenceToLangId(fenceTag: string): string | null {
-    return FENCE_TO_LANG_ID[fenceTag.toLowerCase()] ?? null;
+    const key = fenceTag.toLowerCase();
+    return Object.hasOwn(FENCE_TO_LANG_ID, key) ? FENCE_TO_LANG_ID[key]! : null;
   }
 
   /**

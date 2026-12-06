@@ -420,11 +420,11 @@ function projectAcceptances(fields: Readonly<Record<string, unknown>>): Record<s
   return out;
 }
 
-/** The project a skill file of a project's skill folder belongs to, named for the owner (`<project>/.goodvibes/skills/x.md`). */
+/** The project a skill file of a project's skill folder belongs to, named for the owner (`<project>/.goodvibes/skills/x.md` or `<project>/.agents/skills/x/SKILL.md`). */
 function projectOfSkillFile(path: string): string {
-  const marker = '/.goodvibes/';
-  const at = path.indexOf(marker);
-  return at > 0 ? path.slice(0, at) : dirname(path);
+  const at = Math.max(path.lastIndexOf('/.goodvibes/'), path.lastIndexOf('/.agents/'));
+  if (at > 0) return path.slice(0, at);
+  return dirname(path);
 }
 
 /**

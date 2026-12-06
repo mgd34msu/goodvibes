@@ -28,6 +28,7 @@ import { toOpenAITools } from './tool-formats.js';
 import { isOtherApiFailure, normalizeProviderError } from './provider-error.js';
 import { OLLAMA_DONE_REASON_MAP } from './stop-reason-maps.js';
 import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, readBoundedResponseJson, readBoundedResponseText } from '../utils/bounded-response.js';
 
 type NativeFetch = (
   input: RequestInfo | URL,
@@ -53,6 +54,8 @@ type OllamaChatChunk = {
   prompt_eval_count?: number | undefined;
   eval_count?: number | undefined;
 };
+
+const OLLAMA_EMBED_TIMEOUT_MS = 60_000;
 
 export interface OllamaProviderOptions extends OpenAICompatOptions {
   nativeFetch?: NativeFetch | undefined;
@@ -132,8 +135,11 @@ export class OllamaProvider implements LLMProvider {
 
   async embed(request: ProviderEmbeddingRequest): Promise<ProviderEmbeddingResult> {
     try {
+      const timeout = AbortSignal.timeout(OLLAMA_EMBED_TIMEOUT_MS);
+      const signal = request.signal !== undefined ? AbortSignal.any([request.signal, timeout]) : timeout;
       const response = await this.nativeFetch(this.nativeEmbedUrl, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           accept: 'application/json',
           'content-type': 'application/json',
@@ -144,14 +150,14 @@ export class OllamaProvider implements LLMProvider {
           input: request.text,
           ...(request.dimensions ? { dimensions: request.dimensions } : {}),
         }),
-        ...(request.signal !== undefined ? { signal: request.signal } : {}),
+        signal,
       } as RequestInit);
 
       if (!response.ok) {
         throw await buildHttpError('Ollama native embeddings', response, this.name, 'embed', 'request');
       }
 
-      const body = await response.json() as { embeddings?: number[][]; embedding?: number[]; model?: string };
+      const body = await readBoundedResponseJson<{ embeddings?: number[][]; embedding?: number[]; model?: string }>(response, 16 * 1024 * 1024, 'Ollama native embeddings');
       const vector = body.embedding ?? body.embeddings?.[0] ?? [];
       return {
         vector: Float32Array.from(vector),
@@ -239,6 +245,7 @@ export class OllamaProvider implements LLMProvider {
     try {
       response = await this.nativeFetch(this.nativeChatUrl, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           accept: 'application/x-ndjson, application/json',
           'content-type': 'application/json',
@@ -352,13 +359,13 @@ export class OllamaProvider implements LLMProvider {
 }
 
 function deriveOllamaChatUrl(baseURL: string): string {
-  const trimmed = baseURL.replace(/\/+$/, '');
+  const trimmed = baseURL.replace(/(?<!\/)\/+$/, '');
   const origin = trimmed.endsWith('/v1') ? trimmed.slice(0, -3) : trimmed;
   return `${origin}/api/chat`;
 }
 
 function deriveOllamaEmbedUrl(baseURL: string): string {
-  const trimmed = baseURL.replace(/\/+$/, '');
+  const trimmed = baseURL.replace(/(?<!\/)\/+$/, '');
   const origin = trimmed.endsWith('/v1') ? trimmed.slice(0, -3) : trimmed;
   return `${origin}/api/embed`;
 }
@@ -451,10 +458,16 @@ function mapOllamaThinking(
   }
 }
 
-async function consumeNDJSON(
+const DEFAULT_MAX_NDJSON_LINE_CHARS = 16 * 1024 * 1024;
+
+export async function consumeNDJSON(
   body: ReadableStream<Uint8Array>,
   onChunk: (chunk: OllamaChatChunk) => void,
+  maxLineChars: number = DEFAULT_MAX_NDJSON_LINE_CHARS,
 ): Promise<void> {
+  if (!Number.isSafeInteger(maxLineChars) || maxLineChars <= 0) {
+    throw new RangeError('Ollama NDJSON maxLineChars must be a positive safe integer');
+  }
   const decoder = new TextDecoder();
   let buffer = '';
 
@@ -467,7 +480,13 @@ async function consumeNDJSON(
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? '';
+      if (buffer.length > maxLineChars) {
+        throw new Error(`Ollama NDJSON line buffer exceeded ${maxLineChars} characters`);
+      }
       for (const line of lines) {
+        if (line.length > maxLineChars) {
+          throw new Error(`Ollama NDJSON line exceeded ${maxLineChars} characters`);
+        }
         const trimmed = line.trim();
         if (!trimmed) continue;
         onChunk(JSON.parse(trimmed) as OllamaChatChunk);
@@ -475,6 +494,9 @@ async function consumeNDJSON(
     }
 
     buffer += decoder.decode();
+    if (buffer.length > maxLineChars) {
+      throw new Error(`Ollama NDJSON line exceeded ${maxLineChars} characters`);
+    }
     const trailing = buffer.trim();
     if (trailing) {
       onChunk(JSON.parse(trailing) as OllamaChatChunk);
@@ -482,6 +504,7 @@ async function consumeNDJSON(
   } finally {
     // Release the socket when a chunk handler throws or the line is not JSON.
     await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
   }
 }
 
@@ -492,7 +515,10 @@ async function buildHttpError(
   operation: string,
   phase: string,
 ): Promise<ProviderError> {
-  const text = await response.text();
+  const text = await readBoundedResponseText(response, 64 * 1024, prefix).catch(async () => {
+    await cancelResponseBody(response);
+    return '';
+  });
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>;
     const error = toRecord(parsed['error']);

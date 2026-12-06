@@ -98,12 +98,18 @@ async function lintRule(rule: PolicyRule): Promise<PolicyLintFinding[]> {
   }
 
   // `*` is the evaluator's own wildcard for every tool (rules/prefix.ts), so
-  // an allow on it with no command prefix allows everything: code.
-  if (rule.type === 'prefix' && rule.effect === 'allow' && toArray(rule.toolPattern).includes('*') && !rule.commandPrefixes?.length) {
+  // an allow on it with no command prefix or exact command constraint allows everything: code.
+  if (
+    rule.type === 'prefix'
+    && rule.effect === 'allow'
+    && toArray(rule.toolPattern).includes('*')
+    && !rule.commandPrefixes?.length
+    && !rule.exactCommands?.length
+  ) {
     findings.push({
       severity: 'error',
       ruleId: rule.id,
-      message: `Prefix rule '${rule.id}' allows every tool without a command prefix constraint.`,
+      message: `Prefix rule '${rule.id}' allows every tool without a command prefix or exact command constraint.`,
     });
   }
 

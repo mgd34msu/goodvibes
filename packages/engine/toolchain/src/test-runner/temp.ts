@@ -1,7 +1,7 @@
 /**
  * Per-run temp directories for tests.
  *
- * `scripts/test.ts` creates one directory per run under os.tmpdir(), exports it
+ * `packages/engine/scripts/test.ts` creates one directory per run under os.tmpdir(), exports it
  * as TMPDIR and as GOODVIBES_TEST_TMP_ROOT, and removes it when the run ends,
  * so a run that fails or is interrupted leaves one directory behind at worst
  * (reclaimed by the one-hour sweep) instead of thousands of loose ones. Plain

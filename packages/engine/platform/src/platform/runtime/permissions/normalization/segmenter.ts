@@ -8,6 +8,7 @@
 
 import type { CommandSegment, CommandToken } from './types.js';
 import { canonicalize, isEnvAssignmentToken } from './canonicalizer.js';
+import { isStandaloneRedirectOperator } from './tokenizer.js';
 
 /** Operator token types that act as segment boundaries. */
 type SegmentBoundary = '&&' | '||' | ';' | '|';
@@ -44,8 +45,18 @@ function buildSegment(
 ): CommandSegment {
   let commandIndex = -1;
   let rawCommand = '';
+  let skipNextRedirectTarget = false;
   for (let i = 0; i < tokens.length; i++) {
-    const word = commandWordOf(tokens[i]!);
+    const token = tokens[i]!;
+    if (skipNextRedirectTarget) {
+      skipNextRedirectTarget = false;
+      if (token.type !== 'redirect') continue;
+    }
+    if (token.type === 'redirect') {
+      skipNextRedirectTarget = isStandaloneRedirectOperator(token.value);
+      continue;
+    }
+    const word = commandWordOf(token);
     if (word !== undefined) {
       commandIndex = i;
       rawCommand = word;

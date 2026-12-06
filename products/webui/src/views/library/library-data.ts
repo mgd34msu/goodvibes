@@ -3,7 +3,7 @@
  * while the Review tab needs the rows themselves, so both read the same query
  * keys (react-query dedupes them into one request).
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   invokeMethod,
@@ -44,11 +44,59 @@ export function useConsolidationReceipts() {
   });
 }
 
-export function useKnowledgeCandidates() {
+/** Pending consolidation candidates (full page + exact pending `total` for the review badge and undecided list). */
+export function usePendingKnowledgeCandidates() {
   return useQuery({
-    queryKey: queryKeys.knowledgeCandidates,
+    queryKey: [...queryKeys.knowledgeCandidates, 'pending'] as const,
+    queryFn: () => invokeMethod('knowledge.candidates.list', { status: 'pending', limit: REVIEW_PAGE_LIMIT }),
+  });
+}
+
+/** Recent candidates across statuses, used for the collapsed decided-candidates disclosure. */
+function useRecentKnowledgeCandidates() {
+  return useQuery({
+    queryKey: [...queryKeys.knowledgeCandidates, 'recent'] as const,
     queryFn: () => invokeMethod('knowledge.candidates.list', { limit: REVIEW_PAGE_LIMIT }),
   });
+}
+
+/**
+ * Combined candidate view: guarantees up to `REVIEW_PAGE_LIMIT` pending candidates are always
+ * present (never crowded out by historical decided candidates), while also exposing recent
+ * decided candidates for the collapsed disclosure.
+ */
+export function useKnowledgeCandidates() {
+  const pending = usePendingKnowledgeCandidates();
+  const recent = useRecentKnowledgeCandidates();
+  const data = useMemo(() => {
+    if (pending.data === undefined && recent.data === undefined) return undefined;
+    const seen = new Set<string>();
+    const merged: unknown[] = [];
+    for (const item of candidateItems(pending.data)) {
+      const id = firstString(item, ['id']);
+      if (id) seen.add(id);
+      merged.push(item);
+    }
+    for (const item of candidateItems(recent.data)) {
+      const id = firstString(item, ['id']);
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      merged.push(item);
+    }
+    const pendingTotal = readTotalField(pending.data);
+    return {
+      candidates: merged,
+      ...(pendingTotal !== undefined ? { total: pendingTotal } : {}),
+    };
+  }, [pending.data, recent.data]);
+  return {
+    data,
+    isPending: pending.isPending,
+    error: pending.error,
+    refetch: async () => {
+      await Promise.all([pending.refetch(), recent.refetch()]);
+    },
+  };
 }
 
 /** Candidates that still wait for a decision (anything not yet decided). */
@@ -109,23 +157,21 @@ function readTotalField(data: unknown): number | undefined {
 export function useReviewTally(): { count: number; capped: boolean; queueTotal?: number; candidateTotal?: number } {
   const queue = useReviewQueue();
   const receipts = useConsolidationReceipts();
-  const candidates = useKnowledgeCandidates();
+  const pendingCandidates = usePendingKnowledgeCandidates();
   const queueTotal = readTotalField(queue.data);
-  const candidateTotal = readTotalField(candidates.data);
+  const pendingTotal = readTotalField(pendingCandidates.data);
   const queued = queueTotal ?? queue.data?.records.length ?? 0;
   const proposals = receipts.data?.pendingProposals.length ?? 0;
-  const candidateRows = candidateItems(candidates.data);
-  const undecidedPage = candidateRows
+  const pendingRows = candidateItems(pendingCandidates.data);
+  const undecidedPage = pendingRows
     .filter((c) => isUndecidedCandidate(firstString(c, ['status']) || 'unknown')).length;
-  const undecided = candidateTotal !== undefined && candidateRows.length >= REVIEW_PAGE_LIMIT
-    ? candidateTotal
-    : undecidedPage;
+  const undecided = pendingTotal ?? undecidedPage;
   const queueCapped = queueTotal === undefined && (queue.data?.records.length ?? 0) >= REVIEW_PAGE_LIMIT;
-  const candidateCapped = candidateTotal === undefined && candidateRows.length >= REVIEW_PAGE_LIMIT;
+  const candidateCapped = pendingTotal === undefined && pendingRows.length >= REVIEW_PAGE_LIMIT;
   return {
     count: queued + proposals + undecided,
     capped: queueCapped || candidateCapped,
     ...(queueTotal !== undefined ? { queueTotal } : {}),
-    ...(candidateTotal !== undefined ? { candidateTotal } : {}),
+    ...(pendingTotal !== undefined ? { candidateTotal: pendingTotal } : {}),
   };
 }

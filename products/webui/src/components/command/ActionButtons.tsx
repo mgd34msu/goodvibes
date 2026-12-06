@@ -42,7 +42,7 @@ export function ActionButtons({ command, actions, menu = [], menuLabel, prefill 
   const [open, setOpen] = useState<string | null>(null);
   // What each action is and where it runs is read from the daemon (lib/place-capabilities.ts); the row draws again then.
   useCapabilityIndex();
-  const needsMore = (action: ActionData) => action.inputs.some((input) => input.required === true && prefill[input.id] === undefined);
+  const needsMore = (action: ActionData) => action.inputs.some((input) => input.required === true && (!Object.hasOwn(prefill, input.id) || prefill[input.id] === undefined));
   const inMenu = menu.flatMap((id) => findCommandAction(command, id)?.action ?? []).filter((action) => terminalOnly(action) === undefined);
   return (
     <span className="gv-action-buttons">

@@ -12,6 +12,7 @@
 import { networkInterfaces } from 'node:os';
 import { readControlPlaneBinding } from '../../config/control-plane-base-url.js';
 import { activeTailscaleServeOrigin } from '../../remote-access/tailscale.js';
+import { isLoopbackHost } from '../../utils/reachable-base-url.js';
 import { jsonErrorResponse } from './error-response.js';
 import { lanHttpsPort } from '../../pairing/web-origin.js';
 import { lanServerNames } from '../lan-https/authority.js';
@@ -62,7 +63,7 @@ export function ownBrowserOrigins(config: { get(key: string): unknown }, listene
     for (const entries of Object.values(networkInterfaces())) {
       for (const entry of entries ?? []) add(hostOrigin(scheme, entry.address.split('%')[0]!, port));
     }
-  } else if (LOOPBACK_NAMES.includes(host) || host.startsWith('127.')) {
+  } else if (isLoopbackHost(host)) {
     for (const name of LOOPBACK_NAMES) add(hostOrigin(scheme, name, port));
     add(hostOrigin(scheme, host, port));
   } else {
@@ -72,7 +73,7 @@ export function ownBrowserOrigins(config: { get(key: string): unknown }, listene
   // as served now (a wildcard stands for this machine's own name under it); from the settings in a process that serves none.
   const serving = servedHttps();
   const lanPort = serving?.port ?? lanHttpsPort(config);
-  if (lanPort !== undefined && !(LOOPBACK_NAMES.includes(host) || host.startsWith('127.'))) {
+  if (lanPort !== undefined && !isLoopbackHost(host)) {
     const names = lanServerNames();
     const served = serving ? serving.names.filter((name) => !name.startsWith('*.')) : [...names.dnsNames, ...names.addresses];
     if (serving?.hostName) served.push(serving.hostName);
@@ -114,8 +115,22 @@ export function refuseCookieWriteFromOtherOrigin(req: Request, allowed: () => re
   if (/^Bearer\s+\S+/i.test(req.headers.get('authorization') ?? '')) return null;
   const origin = req.headers.get('origin');
   if (READ_METHODS.has(req.method.toUpperCase())) {
-    if (origin === null || browserOriginAllowed(origin, allowed())) return null;
-    return originNotAllowedResponse(origin, 'read with the sign-in cookie');
+    if (origin !== null) {
+      if (browserOriginAllowed(origin, allowed())) return null;
+      return originNotAllowedResponse(origin, 'read with the sign-in cookie');
+    }
+    const fetchSite = req.headers.get('sec-fetch-site')?.trim().toLowerCase();
+    if (fetchSite !== undefined && fetchSite.length > 0 && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+      return originNotAllowedResponse(req.headers.get('referer') ?? `sec-fetch-site:${fetchSite}`, 'read with the sign-in cookie');
+    }
+    const referer = req.headers.get('referer');
+    if (referer !== null && referer.trim().length > 0) {
+      const refererOrigin = originOf(referer);
+      if (refererOrigin === null || !browserOriginAllowed(refererOrigin, allowed())) {
+        return originNotAllowedResponse(refererOrigin ?? referer, 'read with the sign-in cookie');
+      }
+    }
+    return null;
   }
   if (origin !== null && browserOriginAllowed(origin, allowed())) return null;
   return originNotAllowedResponse(origin, 'change anything with the sign-in cookie');

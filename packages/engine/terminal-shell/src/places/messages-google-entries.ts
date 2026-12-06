@@ -18,9 +18,10 @@
  * where it applies. This file holds no terminal code: the web UI draws these
  * entries too.
  */
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import type { PlaceAction, PlaceDetailLine, PlaceItem, PlaceList } from './place-types.js';
 
-const plain = (value: string): string => value.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f؜‎‏‪-‮⁦-⁩]/g, ' ');
+const plain = (value: string): string => stripAllAnsi(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, ' ');
 const text = (value: unknown): string => typeof value === 'string' ? plain(value) : '';
 const isRecord = (value: unknown): value is Readonly<Record<string, unknown>> => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const strings = (value: unknown): readonly string[] => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string').map(plain) : [];

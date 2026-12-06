@@ -52,8 +52,8 @@
  * `bun packages/engine/scripts/generate-public-suffix-data.ts`.
  *
  * Usage:
- *   bun scripts/check-public-suffix-drift.ts            # fails on drift
- *   bun scripts/check-public-suffix-drift.ts --report   # prints, exits 0
+ *   bun packages/engine/scripts/check-public-suffix-drift.ts            # fails on drift
+ *   bun packages/engine/scripts/check-public-suffix-drift.ts --report   # prints, exits 0
  */
 
 import {

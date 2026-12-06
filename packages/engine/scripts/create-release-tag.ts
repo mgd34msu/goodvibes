@@ -2,7 +2,7 @@
  * create-release-tag.ts
  *
  * Creates an annotated git tag for the current engine version.
- * Usage: bun scripts/create-release-tag.ts [--push]
+ * Usage: bun packages/engine/scripts/create-release-tag.ts [--push]
  *
  * See packages/engine/docs/release-and-publishing.md for the full release procedure.
  */
@@ -89,7 +89,7 @@ function main(): void {
       run('git', ['push', 'origin', tag]);
     } catch (e) {
       console.error(`[release:tag] ERROR: Push of ${tag} failed; the local tag ${created ? 'was created and ' : ''}is kept. (${e instanceof Error ? e.message : String(e)})`);
-      console.error(`[release:tag] Re-run to resume at the push: bun scripts/create-release-tag.ts --push`);
+      console.error(`[release:tag] Re-run to resume at the push: bun packages/engine/scripts/create-release-tag.ts --push`);
       process.exit(1);
     }
     console.log(`[release:tag] Pushed. This will trigger the Release workflow.`);

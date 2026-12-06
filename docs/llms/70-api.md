@@ -6,7 +6,7 @@ Every GoodVibes client (the terminal app, Agent, the web UI, `goodvibes-daemon` 
 
 | Term | Meaning |
 | --- | --- |
-| method | One operation of the operator API, named by an id such as `sessions.create`. There are 681 in 3.6.0. |
+| method | One operation of the operator API, named by an id such as `sessions.create`. There are 689 in {{release}}. |
 | REST route | The HTTP method and path a method is bound to, such as `POST /api/sessions`. |
 | invoke-only method | A method with no REST route. It is called through `POST /api/control-plane/methods/<id>/invoke` or a WebSocket `call` frame. |
 | access | Each method is `public` (no credential), `authenticated` (any valid credential holding its scopes) or `admin` (an admin credential). |
@@ -202,21 +202,23 @@ Every method has one of three access levels, and an event has one of two:
 
 What a method may do is decided from the effects it declares (`effects` on its descriptor, for example `["approval.answer"]` or `["sessions.write", "record.destroy"]`); its access, scopes and owner-only mark are computed from them, so the contract says what the daemon enforces. A refusal body names the effect that refused (`effect`) and what is missing (`missing`: a scope such as `read:transcripts`, or `admin`, `owner`, `peer`).
 
-Each method's access is in the Access column of "Operator API methods" in the reference (`authenticated` there is "scope" here). A client can also ask the daemon: `GET /api/control-plane/methods/{methodId}` answers `{"method":{...}}`, the method's descriptor wrapped in `method`, with the fields `id`, `title`, `description`, `category`, `access`, `scopes`, `effects` (the effects it causes, from which access and scopes are computed), `effect` (`read`, `write` or `outward`), `http` (its REST route, when it has one), `invokable`, `transport`, `source`, `inputSchema`, `outputSchema`, `repeat` (`safe`, `keyed` or `unsafe`: what sending it twice does, see "Idempotency and safe retries"), and, when the method declares them, `replay` (its retry key) and `errorCodes` (`[{code, status, meaning}]`). `GET /api/control-plane/methods` lists them all. By family (the method id's first part, as the contract groups them), the access of the methods that only read and of those that change something:
+Each method's access is in the Access column of "Operator API methods" in the reference (`authenticated` there is "scope" here). A client can also ask the daemon: `GET /api/control-plane/methods/{methodId}` answers `{"method":{...}}`, the method's descriptor wrapped in `method`, with the fields `id`, `title`, `description`, `category`, `access`, `scopes`, `effects` (the effects it causes, from which access and scopes are computed), `effect` (`read`, `write` or `outward`), `http` (its REST route, when it has one), `invokable`, `transport`, `source`, `inputSchema`, `outputSchema`, `repeat` (`safe`, `keyed` or `unsafe`: what sending it twice does, see "Idempotency and safe retries"), and, when the method declares them, `replay` (its retry key) and `errorCodes` (`[{code, status, meaning}]`). `GET /api/control-plane/methods` lists them all. By family (each method's `category` field in the contract), the access of the methods that only read and of those that change something:
 
 | Family | Reads | Writes |
 | --- | --- | --- |
 | accounts | scope | (none) |
 | acp | scope | scope |
-| approvals | scope | scope, except admin: `approvals.approve`, `approvals.cancel`, `approvals.claim`, `approvals.deny`, `inbox.answer`; the Agent's own credential claims none and cancels only an ask it raised itself (`OWNER_ONLY`, nothing changed), on this node or relayed |
-| artifacts | admin | admin |
+| approvals | scope | admin, except scope: `approvals.raise`, `inbox.delivery`, `inbox.post`, `inbox.withdraw` (the Agent's own credential claims none and cancels only an ask it raised itself) |
+| artifacts | scope | scope |
 | auth | admin | admin |
-| automation | scope | admin |
+| authority | admin | (none) |
+| automation | scope | scope, except admin: `automation.heartbeat.run` |
 | batch | scope | admin |
 | browser | scope | scope |
 | calendar | scope | admin |
-| channels | scope | scope, except admin: `channels.accounts.action.default`, `channels.accounts.action.named`, `channels.actions.invoke`, `channels.allowlist.edit`, `channels.allowlist.resolve`, `channels.authorize`, `channels.drafts.delete`, `channels.drafts.save`, `channels.inbox.applyLabels`, `channels.inbox.triage`, `channels.policies.update`, `channels.profiles.delete`, `channels.profiles.set`, `channels.routing.assign`, `channels.routing.delete`, `channels.targets.resolve`, `channels.tools.invoke` |
-| checkin | scope | scope, except admin: `checkin.config.set` |
+| capabilities | scope | scope |
+| channels | scope | admin, except scope: `channels.test.send`, `homeassistant.conversation.cancel`, `homeassistant.conversation.stream`, `homeassistant.conversation.submit` |
+| checkin | scope | admin, except scope: `checkin.run` |
 | checkpoints | scope | scope |
 | ci | scope | scope |
 | cloudflare | admin | admin |
@@ -224,32 +226,33 @@ Each method's access is in the Access column of "Operator API methods" in the re
 | config | admin | admin |
 | continuity | scope | (none) |
 | contracts | scope | scope |
-| control-plane | scope | scope, except public: `control.auth.current`, `control.auth.login`, `control.auth.logout`; admin: `relay.pairing.mint`, `relay.codes.list`, `relay.codes.revoke`, `update.check` |
+| control-plane | scope, except admin: `relay.codes.list` | public (`control.auth.current`, `control.auth.login`, `control.auth.logout`), except admin: `relay.codes.revoke`, `relay.pairing.mint`, `update.check` |
 | cost | scope | (none) |
 | deliveries | scope | scope |
-| email | scope, except admin: `email.attachment.get`, `email.drafts.list`, `email.expectation.wait`, `email.inbox.read` | admin |
+| email | admin, except scope: `email.expectation.list`, `email.inbound.status`, `email.inbox.list` | admin |
 | flags | scope, except admin: `flags.status` | (none) |
-| fleet | scope | scope, except admin: `fleet.interrupt`, `fleet.resume`, `fleet.stop` |
+| fleet | scope | scope (including `fleet.steer`, `fleet.clean`, `fleet.stop`, `fleet.interrupt`, `fleet.resume`, `fleet.observed.steer`), except admin: `fleet.archiveFinished`, `fleet.attempts.judge`, `fleet.attempts.pick`, `fleet.conflicts.resolve`, `fleet.conflicts.retry` |
 | health | scope, except admin: `runtime.state.get` | scope, except admin: `voice.local.install`, `voice.setup` |
-| inbound | admin | admin |
+| hooks | (none) | scope |
+| inbound | (none) | admin |
 | intelligence | scope | (none) |
 | judgment | (none) | scope |
-| knowledge | scope | scope, except admin: `homeassistant.homeGraph.generateHomeGraphPacket`, `homeassistant.homeGraph.generateRoomPage`, `homeassistant.homeGraph.import`, `homeassistant.homeGraph.ingestHomeGraphArtifact`, `homeassistant.homeGraph.ingestHomeGraphNote`, `homeassistant.homeGraph.ingestHomeGraphUrl`, `homeassistant.homeGraph.linkHomeGraphKnowledge`, `homeassistant.homeGraph.refinement.run`, `homeassistant.homeGraph.refinement.task.cancel`, `homeassistant.homeGraph.refreshDevicePassport`, `homeassistant.homeGraph.reindex`, `homeassistant.homeGraph.reset`, `homeassistant.homeGraph.reviewHomeGraphFact`, `homeassistant.homeGraph.syncHomeGraph`, `homeassistant.homeGraph.unlinkHomeGraphKnowledge`, `knowledge.candidate.decide`, `knowledge.ingest.artifact`, `knowledge.ingest.bookmarks`, `knowledge.ingest.browserHistory`, `knowledge.ingest.connector`, `knowledge.ingest.url`, `knowledge.ingest.urls`, `knowledge.issue.review`, `knowledge.job-run.cancel`, `knowledge.job.run`, `knowledge.lint`, `knowledge.projection.materialize`, `knowledge.refinement.run`, `knowledge.refinement.task.cancel`, `knowledge.reindex`, `knowledge.schedule.delete`, `knowledge.schedule.enable`, `knowledge.schedule.save`, `projectPlanning.decisions.record`, `projectPlanning.workPlan.clearCompleted`, `projectPlanning.workPlan.task.create`, `projectPlanning.workPlan.task.delete`, `projectPlanning.workPlan.task.status`, `projectPlanning.workPlan.task.update`, `projectPlanning.workPlan.tasks.reorder` |
-| mcp | scope, except admin: `mcp.servers.reveal` | admin |
+| knowledge | scope | admin, except scope: `homeassistant.homeGraph.askHomeGraph`, `knowledge.ask`, `projectPlanning.decisions.record`, `projectPlanning.workPlan.clearCompleted`, `projectPlanning.workPlan.task.create`, `projectPlanning.workPlan.task.delete`, `projectPlanning.workPlan.task.status`, `projectPlanning.workPlan.task.update`, `projectPlanning.workPlan.tasks.reorder` |
+| mcp | scope, except admin: `mcp.servers.oauth.discovery.get`, `mcp.servers.reveal`, `mcp.tools.drifted.list` | admin |
 | media | scope, except admin: `multimodal.packet` | admin |
-| memory | scope | admin |
-| occasions | scope | scope, except admin: `occasions.acknowledge`, `occasions.answer`, `occasions.confirm`, `occasions.conflict.resolve`, `occasions.interview.answer`, `occasions.interview.record`, `occasions.plans.confirm`, `occasions.plans.remove`, `occasions.plans.update`, `occasions.remove`, `occasions.sweep`, `occasions.update` |
-| pairing | scope | scope |
+| memory | scope | admin, except scope: `memory.records.add`, `memory.records.delete`, `memory.records.links.add`, `memory.records.update`, `memory.records.update-review` |
+| occasions | scope | admin, except scope: `occasions.plans.propose`, `occasions.propose` |
+| pairing | scope | scope, except admin: `pairing.handoff.complete`, `pairing.outsideAgent.issue`, `pairing.serve.network`, `pairing.tokens.revokeShared` |
 | panels | scope | admin |
 | payments | scope | admin |
 | permissions | scope | scope |
 | principals | scope | scope |
 | profile | scope | admin |
-| providers | scope | admin |
+| providers | scope | admin, except scope: `context.windows.learned.post` |
 | push | scope | scope |
 | quota | scope | (none) |
 | relay | scope, except admin: `stepup.credentials.list` | admin |
-| remote | scope, except admin: `remote.backends.list` | admin |
+| remote | scope, except admin: `remote.backends.list` | admin, except scope: `remote.work.cancel` |
 | remote-access | scope | admin |
 | review | scope | (none) |
 | rewind | scope | scope |
@@ -257,15 +260,15 @@ Each method's access is in the Access column of "Operator API methods" in the re
 | runtime | scope | scope |
 | scheduler | admin | (none) |
 | services | admin | admin |
-| sessions | scope | scope, except admin: `sessions.close`, `sessions.create`, `sessions.delete`, `sessions.detach`, `sessions.followUp`, `sessions.inputs.cancel`, `sessions.inputs.deliver`, `sessions.messages.create`, `sessions.permissionMode.set`, `sessions.register`, `sessions.reopen`, `sessions.steer` |
+| sessions | scope | scope, except admin: `sessions.close`, `sessions.create`, `sessions.delete`, `sessions.detach`, `sessions.followUp`, `sessions.inputs.cancel`, `sessions.inputs.deliver`, `sessions.messages.create`, `sessions.permissionMode.set`, `sessions.register`, `sessions.reopen`, `sessions.steer` (runtime handlers enforce `withAdmin` even where the catalog descriptor lists `authenticated`) |
 | settings | admin | (none) |
 | skills | scope | scope |
-| tasks | scope | admin |
+| tasks | scope | admin (runtime handlers enforce `withAdmin` even where the catalog descriptor lists `authenticated`) |
 | telemetry | scope | (none) |
 | voice | scope | admin |
-| watchers | scope, except admin: `watchers.triggers.grant.list`, `watchers.triggers.history`, `watchers.triggers.list`, `watchers.triggers.preview`, `watchers.triggers.status` | admin |
+| watchers | scope, except admin: `watchers.triggers.grant.list`, `watchers.triggers.status` | admin, except scope: `watchers.triggers.cancel`, `watchers.triggers.create`, `watchers.triggers.reset` |
 | web-search | scope | admin |
-| work-ledger | admin | admin |
+| work-ledger | scope | scope, except admin: `work.plan.approve` |
 | workspaces | scope | scope |
 | worktrees | scope | scope |
 
@@ -300,7 +303,7 @@ What a non-admin credential can and cannot do with conversations, for a device t
 | --- | --- | --- |
 | List workspaces, create a hosted session, give it its first turn | Yes | `sessions.hosted.workspaces`, `sessions.hosted.create` with `initialPrompt` (not with `originSurface` `agent`). |
 | Send a further turn (`sessions.followUp`, `sessions.steer`, `sessions.messages.create`) | No | Admin methods. |
-| Stream the turn (text deltas, tool calls), its approvals and its lifecycle | Yes, its own sessions | `read:own-sessions`: `GET /api/control-plane/events?domains=turn,tools,gate,session` delivers the frames of the sessions this principal created or attached to, and the `approval-update` and `hosted-session-update` events for them. Every other session's frames are withheld. |
+| Stream the turn (text deltas, tool calls), its approvals and its lifecycle | Yes, its own sessions | `read:own-sessions`: `GET /api/control-plane/events?domains=turn,tools,gate,session` delivers the frames of the sessions this principal created or was shared (`sessions.hosted.share`), and the `approval-update` and `hosted-session-update` events for them. Every other session's frames are withheld. |
 | Know the turn has ended | Yes | Live: `TURN_COMPLETED` on `turn`, or `hosted-session-update` with `hosted-session-turn-ended`. By polling: `sessions.hosted.list` (`read:transcripts`), where the session's `status` goes `running` then `idle`, and `turnCount` and `lastTurnAt` move. |
 | Read the reply | Yes, also after the session ended | `sessions.hosted.history` (`read:transcripts`) returns `session` and `history` with the `user`, `assistant`, `system` and `tool` messages (a `user` or `assistant` row carries `correlationId` when the turn that wrote it was submitted with one, so the reply to one request is the last `assistant` row with that request's id), for a live or an ended session, also after a daemon restart, for `hostedSessions.terminatedRetentionMs` (24 hours) after it ended. `sessions.hosted.attach` (`write:sessions` and `read:transcripts`) returns the same `history` while the session is live. `GET /api/sessions/{id}/messages` does not have the reply (see "7. Read the transcript"). |
 | Cancel a running turn | Yes | `sessions.turns.cancel` (`write:sessions`). |
@@ -446,7 +449,6 @@ Every code with its HTTP status, meaning and whether to retry is in the referenc
 | A capability's own refusal | `404`, `409`, `422`, `503` | `capabilities.run` answers a capability's refusal with the code of what refused it and the status that code stands for, in its own words: `404` `NOT_FOUND` (or a code ending `_NOT_FOUND`) for what is not held (a card, a pool, a job by that id), `422` `INVALID_ARGUMENT` only for inputs that do not fit, `503` `UNAVAILABLE` for what this daemon was started without, and `409` with the capability's own code (`CAPABILITY_REFUSED`, `NOT_DONE`, `TARGET_EXISTS`, `TURN_RUNNING`, `GOOGLE_NOT_CONNECTED`, ...) for any other refusal of the state it found. A refusal from a method or program the daemon ran keeps that method's status and code. Nothing ran. | Do what `next` says; `do` exits `1` for every one. |
 | `CAPABILITY_CALLER_CONTEXT_MISSING` | `422` | The capability acts in a project folder (a hosted session, a worktree, a runner, this folder's trust) and the call sent no `workingDirectory`: refused at once, before anything was asked of the owner. | Send `workingDirectory`, the project folder. |
 | `FILE_BUSY` | `409` | A capability named a file, or a file beneath a folder it named, that another call is working on right now: `Not done: <label> names <path>, which is being worked on by another call right now; nothing was read or written, so neither call replaces the other.` Nothing ran. A folder a caller names is worked on in place, so two calls on two files of one folder both run. | Send it again when the other call has ended. |
-| `CAPABILITY_OUTCOME_UNKNOWN` | `409` | The owner approved the call and it started (the time is in the words), then the daemon stopped before it said what came of it: whether it took effect is not known, and it is not run again by itself. | Read the current state of what it acts on before asking again. |
 | `CI_SOURCE_REFUSED` | `424` | `ci.status` or `ci.watches.run` (and the `ci.status`, `ci.run` capabilities): gh refused or could not answer (not signed in, GitHub unreachable, gh missing). The error carries gh's own words; nothing was read or changed. Never a `500`. | Sign gh in (`gh auth login`) or reach GitHub, then ask again. |
 | `CI_TARGET_GONE` | `404` | GitHub has no such repository, branch or pull request that this login can read; no verdict will come. | Check what you named and the account gh is signed in to. |
 | `WORKSPACE_RESTRICTED` | `403` | A call reached the daemon's folder-trust check in a folder the owner restricted (or whose trust record cannot be read): nothing ran. `capabilities.run` never meets it: a daemon capability does not work in a project folder, so folder trust is not asked for it. Nor does a method the daemon admits natively for the Agent's credential (schedules and automation jobs, channel routing and drafts, the owner profile and occasions, a settings import): its one decision is the call's own, under the owner's mode, and a terminal program's own folder does not hold such a call either. | Trust the folder from Permissions and safety, or leave the write to a folder that is trusted. |
@@ -684,7 +686,7 @@ How to read it:
 - To tie your input to its turn: `TURN_SUBMITTED` carries `payload.origin.metadata.correlationId` = `session-input:<input.id>`, the `input.id` the follow-up answered with. Take the `turnId` from that frame; every later turn frame carries it.
 - `STREAM_DELTA` carries text as it arrives; `provisional: true` text may still be revised.
 - A turn ends with exactly one of `TURN_COMPLETED` (with the final `response` and `stopReason`), `TURN_ERROR`, `TURN_CANCEL` or `PREFLIGHT_FAIL`. Wait for one of these with your `turnId`. The `hosted-session-turn-ended` update can arrive before `TURN_COMPLETED` (it did in the capture above); no order between them is promised, so do not stop on it.
-- `TURN_ERROR` carries the facts the terminal programs word their failure row from: `status` and `code` when the provider failure had them, `attempts` and `attemptTimes` (requests to the provider that failed last), `provider`, `providerName` and `model`, `changes` (what the turn's successful tool calls changed before it stopped: `files` written, `commands` run, `messages` sent, `unknown` tools of undeclared effect; absent when not recorded), `fallbackOrderSet` and `fallbackNote`, and `refusal` (`no-provider`, `no-model`, or `model-no-longer-free` when the person did not keep using a model that stopped being free, with `stopReason` `preflight_failed`) when the turn was refused before any request. `readTurnFailure` from `@goodvibes/engine/platform/platform/core/turn-failure` (no Node imports) turns them into the same headline, cause, next steps, tip and details, and keeps the facts beside the words (`attempts.count` and `attempts.times`; `changed.known`, `files`, `commands`, `messages`, `unknown`), so `Nothing was changed.` is said only when the record shows it. A failed companion reply stores that reading as its `failureReason`, with the same attempts and changes counted by the companion turn. The web UI draws the same row from it on the failed reply (Try again, Use another model, Details, and the backup-model tip as a link to Settings, Models and providers), so it reads the same after a reload.
+- `TURN_ERROR` carries the facts the terminal programs word their failure row from: `status` and `code` when the provider failure had them, `attempts` and `attemptTimes` (requests to the provider that failed last), `provider`, `providerName` and `model`, `changes` (what the turn's successful tool calls changed before it stopped: `files` written, `commands` run, `messages` sent, `unknown` tools of undeclared effect; absent when not recorded), `fallbackOrderSet` and `fallbackNote`, and `refusal` (`no-provider`, `no-model`, or `model-no-longer-free` when the person did not keep using a model that stopped being free, with `stopReason` `preflight_failed`) when the turn was refused before any request. `readTurnFailure` from `@goodvibes/engine/platform/platform/core/turn-failure` (no Node imports) turns them into the same headline, cause, next steps, tip and details, and keeps the facts beside the words (`attempts.count` and `attempts.times`; `changed.known`, `files`, `commands`, `messages`, `unknown`), so `Nothing was changed.` is said only when the record shows it. A failed companion reply stores that reading as its `failureReason`, with the same attempts and changes counted by the companion turn. The web UI draws the same row from it on the failed reply (Try again, Use another model, Details, and the backup-model tip as a link to Settings, Models & Routing), so it reads the same after a reload.
 - Tool activity arrives on the `tools` domain as `TOOL_RECEIVED`, `TOOL_EXECUTING`, `TOOL_SUCCEEDED` and `TOOL_FAILED`.
 - The input's final state arrives as `session-input-completed` (or failed).
 - Payload fields of every event are in "Events" in the reference.
@@ -730,7 +732,7 @@ After that, sending to it answers `409` `{"error":"Session is closed","code":"SE
 
 When the permission mode needs the owner to decide a tool call, the gate raises an approval and the turn waits.
 
-1. Watch for it. Every approval change arrives as event `approval-update` on domain `gate`, with the whole `approval` record and its `reading` (below). Every record carries `revision` (1 when raised, one more on a claim, a decision or an end; a note on the ask, such as a prompt that could not be delivered, or a surface joining or releasing it, does not move it) and `sequence` (one more on every write): apply a frame only when its `sequence` is higher than the one you hold, so a late or repeated frame never brings back an ask that was decided. Frames are not replayed: after a gap or a reconnect, read `GET /api/approvals` once. A stream opened without `?domains=` carries it; a stream that names its domains carries it only when the list includes `gate` (see "What a stream without `domains` carries"). A non-admin credential cannot receive `gate` (`403` `EVENT_ACCESS_DENIED`).
+1. Watch for it. Every approval change arrives as event `approval-update` on domain `gate`, with the whole `approval` record and its `reading` (below). Every record carries `revision` (1 when raised, one more on a claim, a decision or an end; a note on the ask, such as a prompt that could not be delivered, or a surface joining or releasing it, does not move it) and `sequence` (one more on every write): apply a frame only when its `sequence` is higher than the one you hold, so a late or repeated frame never brings back an ask that was decided. Frames are not replayed: after a gap or a reconnect, read `GET /api/approvals` once. A stream opened without `?domains=` carries it; a stream that names its domains carries it only when the list includes `gate` (see "What a stream without `domains` carries"). A non-admin credential without `read:own-sessions` (or `read:sessions` / `write:sessions`) cannot receive `gate` (`403` `EVENT_ACCESS_DENIED`); with one of those scopes it receives `gate` and `approval-update` frames for its own sessions, and for all approvals if it also holds `read:approvals`.
 2. Or poll `GET /api/approvals` (scope `read:approvals`): it returns `awaitingDecision`, `mode` (the daemon's `permissions.mode` setting, not any one session's mode), counts and the newest 50 `approvals`, plus every approval still open (pending or claimed) however many settled after it. Add `?approvalId=<id>` to read one; an id that matches no approval is not an error: the answer is `200` with `"approvals":[]` (and the counts), so check that the list is not empty. A pending approval does not expire by itself unless the code that raised it set a time limit; then the record carries `expiresAt` and becomes `expired` when it passes.
 
    ```json
@@ -843,12 +845,12 @@ Refusals:
 
 A write that loosens a security, permission, judgment or payment setting (for example `permissions.mode` `yolo`, `sandbox.enabled` `false`, a new `judgment.endpoint` or `judgment.model`, a higher payment limit) is your own act, and it is written at once from any of your credentials: your sign-in under any name, a paired device, the machine's token from any process, a typed `goodvibes do`, in every permission mode. Nothing is put to a card and nothing waits. The same holds for `config.setMany`, `config.reset` (a reset that loosens), the `settingsPrecondition` write lane and `sessions.permissionMode.set` to a looser mode. The only limits are the credential's own: a credential without the admin role, or whose stored scope list lacks `write:config`, cannot make it at all (`ADMIN_REQUIRED`, `MISSING_SCOPE`). A model's write that loosens is decided under your mode as a loosening, with who asks as a fact.
 
-Which tokens are which is recorded on the token when it is minted and never changes; `pairing.tokens.list` shows it as `origin`, and the device lists say which: the Paired tab of Devices and network in the terminal apps and the web UI (Settings, Paired devices):
+Which tokens are which is recorded on the token when it is minted and never changes; `pairing.tokens.list` shows it as `origin`, and the device lists say which: the Paired tab of Devices and network in the terminal apps and the web UI (Settings, Network & Devices, Devices & cluster):
 
 - `owner-pairing` (owner device): a device paired with full authority through `pairing.handoff.create` or the pairing screen, and completed with the code your own screen showed.
 - `automation` (automation token): every other token: one minted through the API by another token (`pairing.tokens.create`, `pairing.tokens.migrate`), one minted with a narrowed scope list or for a named client (the Agent's credential), and every token minted before 3.3.2, which recorded no origin.
 
-Both are your devices. The origin is a label: what a device may do is limited only by its stored scope list, and a device with none does everything you do, whichever origin it carries. The web UI's "This browser" (Settings, Paired devices) mints nothing: signed in with your password, or holding a device you paired yourself, it says there is nothing to migrate; otherwise it takes the sign-in code your own screen showed and signs the browser in with it.
+Both are your devices. The origin is a label: what a device may do is limited only by its stored scope list, and a device with none does everything you do, whichever origin it carries. The web UI's "This browser" (Settings, Network & Devices, Devices & cluster) mints nothing: signed in with your password, or holding a device you paired yourself, it says there is nothing to migrate; otherwise it takes the sign-in code your own screen showed and signs the browser in with it.
 
 A replicated setting written on one cluster node reaches the other nodes; see "Clusters" in "The daemon, the web UI and networking".
 
@@ -1033,7 +1035,7 @@ So an admin client that wants approvals can open the stream without `domains` (i
 Two events on the `workspace` domain tell a client to read a list again instead of polling it:
 
 - `NATIVE_REQUEST_CHANGED` `{ projectId, store }`: a write to a native request in that project committed. `store` is `intake` (its capture, a host decision, admission or cancellation), `work-ledger` (its work or attempts) or `execution` (its run, settlement or CI continuation). Read the requests again.
-- `LIST_CHANGED` `{ list, change, id? }`: `list` is `memory`, `checkpoints` (also what a session's changes are built from), `ci-watches`, `check-ins`, `people`, `mail` (new mail reached the mailbox, or `email.inbox.update` changed a message, `id` its uid), `calendar` (an event created, updated or deleted, or an import), `dates` (an occasions write, or the daemon's own sweep), `paired-devices` (a device paired, an offer minted, renamed or revoked), `telegram-intake` (a delegated chat's message put to review or held, or a configure, decide, revoke, release or cancel), `voice` (a local voice install started or ended, the wake artifacts provisioned) or `tailscale` (`tailscale.serve.run` or `stop` finished); `change` is `created`, `changed` or `deleted`; `id` names the record when there is one. The payload carries no content: read the list with its own method.
+- `LIST_CHANGED` `{ list, change, id? }`: `list` is one of the 46 `ChangedList` values — `memory`, `checkpoints` (also what a session's changes are built from), `ci-watches`, `check-ins`, `people`, `mail` (new mail reached the mailbox, or `email.inbox.update` changed a message, `id` its uid), `calendar` (an event created, updated or deleted, or an import), `dates` (an occasions write, or the daemon's own sweep), `paired-devices` (a device paired, an offer minted, renamed or revoked), `telegram-intake` (a delegated chat's message put to review or held, or a configure, decide, revoke, release or cancel), `voice` (a local voice install started or ended, the wake artifacts provisioned), `tailscale` (`tailscale.serve.run` or `stop` finished), `relay`, `remote-runners`, `workspaces`, `research`, `handed-off`, `work`, `hook-trace`, `tools`, `triggers`, `safety`, `payments`, `spending`, `notes`, `personas`, `routines`, `documents`, `artifacts`, `agent-homes`, `profile`, `templates`, `models`, `services`, `network-scan`, `settings-sync`, `machine-group`, `context-windows`, `code-index`, `worktrees`, `notifications`, `google`, `system-updates`, `setup`, `settings`, or `capabilities` (`id` is the capability id); `change` is `created`, `changed` or `deleted`; `id` names the record when there is one. The payload carries no content: read the list with its own method.
 
 ### Provider sign-in from a client
 
@@ -1049,7 +1051,7 @@ A client signs the daemon in to a subscription provider with `providers.subscrip
 | --- | --- | --- |
 | `POST /login` | 5 per minute per address | `429` `RATE_LIMITED` |
 | `POST /api/remote/pair/request` | 10 per minute per address | `429` `RATE_LIMITED`, `Retry-After: 60` |
-| Companion chat messages | `runtime.companionChatLimiter.perSessionLimit` per 60 seconds per session (0 means `GOODVIBES_CHAT_LIMITER_THRESHOLD`, else 10) | refused |
+| Companion chat messages | Concurrent in-flight waiting (queued or running) messages, with no 60-second clock: `runtime.companionChatLimiter.perSessionLimit` per session (`0` means `GOODVIBES_CHAT_LIMITER_THRESHOLD`, else `10`), plus `30` waiting messages per client across sessions | `429` `COMPANION_CHAT_SESSION_RATE_LIMIT` / `COMPANION_CHAT_CLIENT_RATE_LIMIT` |
 
 These are the request-rate limits the daemon applies to its own routes. Provider rate limits come back as errors on the turn (`RATE_LIMITED` with `retryAfterMs` when the provider gave one).
 
@@ -1183,7 +1185,7 @@ Do not make a tarball of the package by hand from a checkout (`npm pack` or `bun
 
 | Import | Use |
 | --- | --- |
-| `@goodvibes/engine/platform` | `createGoodVibesPlatform({ baseUrl, authToken })` for Bun and Node: `operator` (typed methods), `realtime` (events), `auth`, `peer`. Also `createMemoryTokenStore`. |
+| `@goodvibes/engine/platform` | `createGoodVibesPlatform({ baseUrl, authToken })` for Bun (the full surface; standalone Node.js is not a supported consumer runtime): `operator` (typed methods), `realtime` (events), `auth`, `peer`. Also `createMemoryTokenStore`. |
 | `@goodvibes/engine/platform/browser` | `createBrowserGoodVibesPlatform`, for web pages. |
 | `@goodvibes/engine/platform/react-native`, `@goodvibes/engine/platform/expo` | `createReactNativeGoodVibesPlatform`, `createExpoGoodVibesPlatform`. |
 | `@goodvibes/engine/platform/auth` | `createMemoryTokenStore`, `createBrowserTokenStore`. |

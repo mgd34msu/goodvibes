@@ -75,6 +75,8 @@ import type { DaemonCommandResult, RemoteCommandFlags } from './status-command.j
 export interface PairCommandDeps {
   readonly configManager: Pick<ConfigManager, 'get'>;
   readonly daemonHomeDir: string;
+  /** The user's home directory, whose per-origin store holds credentials for paired remote daemons. */
+  readonly homeDirectory?: string | undefined;
   readonly version: string;
   /**
    * This machine's operator token (`GOODVIBES_DAEMON_TOKEN`, else the token
@@ -134,10 +136,18 @@ async function askLocalDaemon(input: RunPairCommandInput, token: string, named: 
   }
   const fetchImpl = input.fetchImpl;
   let status: number;
+  let response: Response | undefined;
   try {
-    status = (await fetchImpl(`${target.baseUrl}/status`, { headers: { Authorization: `Bearer ${token}` } })).status;
+    response = await fetchImpl(`${target.baseUrl}/status`, {
+      headers: { Authorization: `Bearer ${token}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(10_000),
+    });
+    status = response.status;
   } catch {
     return { kind: 'absent', baseUrl: target.baseUrl };
+  } finally {
+    await response?.body?.cancel().catch(() => undefined);
   }
   if (status === 401 || status === 403) return { kind: 'refused', baseUrl: target.baseUrl };
   if (status < 200 || status >= 300) return { kind: 'unhealthy', baseUrl: target.baseUrl, status };
@@ -656,7 +666,9 @@ export async function runPairCommand(input: RunPairCommandInput): Promise<Daemon
     if (host === undefined || host === '') return runPairForNetwork(input, undefined);
     const resolved = resolveRemoteDaemonTarget({
       flags: { host, ...(flags.port === undefined ? {} : { port: flags.port }), ...(flags.token === undefined ? {} : { token: flags.token }) },
-      configManager: input.configManager, daemonHomeDir: input.daemonHomeDir, readToken: input.readToken,
+      configManager: input.configManager, daemonHomeDir: input.daemonHomeDir,
+      ...(input.homeDirectory ? { homeDirectory: input.homeDirectory } : {}),
+      readToken: input.readToken,
     });
     if (!resolved.ok) return failure(resolved.error, resolved.fix, flags.json, resolved.code);
     if (!resolved.target.isLocal) {
@@ -679,6 +691,7 @@ export async function runPairCommand(input: RunPairCommandInput): Promise<Daemon
       },
       configManager: input.configManager,
       daemonHomeDir: input.daemonHomeDir,
+      ...(input.homeDirectory ? { homeDirectory: input.homeDirectory } : {}),
       readToken: input.readToken,
     });
     if (!resolved.ok) return failure(resolved.error, resolved.fix, flags.json, resolved.code);

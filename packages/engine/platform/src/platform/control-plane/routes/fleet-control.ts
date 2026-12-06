@@ -19,9 +19,11 @@
 import type { GatewayMethodCatalog } from '../method-catalog.js';
 import type { GatewayMethodDescriptor, GatewayMethodHandler } from '../method-catalog-shared.js';
 import { BOOLEAN_SCHEMA, STRING_SCHEMA, arraySchema, methodDescriptor, objectSchema } from '../method-catalog-shared.js';
-import type { ProcessNode, ProcessRegistry } from '../../runtime/fleet/types.js';
+import type { FleetDaemonInfo, ProcessNode, ProcessRegistry } from '../../runtime/fleet/types.js';
 import { GatewayVerbError } from './gateway-verb-error.js';
 import { readInvocationParams } from './invocation-params.js';
+import { createFleetCleanHandler } from './fleet-clean.js';
+import { isDetachedSurviveHostedSession } from '../origin-liveness.js';
 
 export type FleetControlAction = 'stop' | 'interrupt' | 'resume';
 
@@ -72,7 +74,13 @@ export const builtinGatewayFleetControlMethodDescriptors: readonly GatewayMethod
   }),
 ];
 
-export type FleetControlRegistry = Pick<ProcessRegistry, 'getNode' | 'kill' | 'interrupt' | 'resume' | 'steer'>;
+export type FleetControlRegistry = Pick<ProcessRegistry, 'getNode' | 'kill' | 'interrupt' | 'resume' | 'steer'>
+  & Partial<Pick<ProcessRegistry, 'query'>>;
+
+export interface FleetControlGatewayOptions {
+  readonly daemonInfo?: (() => FleetDaemonInfo) | undefined;
+  readonly isDetachedSurviveSession?: ((sessionId: string) => boolean) | undefined;
+}
 
 const CAPABILITY_FOR: Readonly<Record<FleetControlAction, keyof ProcessNode['capabilities']>> = {
   stop: 'killable',
@@ -147,12 +155,31 @@ export function createFleetSteerHandler(registry: Pick<ProcessRegistry, 'getNode
   };
 }
 
-/** Attach the fleet control handlers (`fleet.stop`, `fleet.interrupt`, `fleet.resume`, `fleet.steer`) to descriptors the catalog already lists. */
-export function registerFleetControlGatewayMethods(catalog: GatewayMethodCatalog, registry: FleetControlRegistry): void {
+/** Attach the fleet control handlers (`fleet.stop`, `fleet.interrupt`, `fleet.resume`, `fleet.steer`, `fleet.clean`) to descriptors the catalog already lists. */
+export function registerFleetControlGatewayMethods(
+  catalog: GatewayMethodCatalog,
+  registry: FleetControlRegistry,
+  options?: FleetControlGatewayOptions,
+): void {
   for (const [id, action] of [['fleet.stop', 'stop'], ['fleet.interrupt', 'interrupt'], ['fleet.resume', 'resume']] as const) {
     const descriptor = catalog.get(id);
     if (descriptor) catalog.register(descriptor, createFleetControlHandler(registry, action), { replace: true });
   }
   const steerDescriptor = catalog.get('fleet.steer');
   if (steerDescriptor) catalog.register(steerDescriptor, createFleetSteerHandler(registry), { replace: true });
+  const cleanDescriptor = catalog.get('fleet.clean');
+  if (cleanDescriptor && typeof registry.query === 'function') {
+    const query: NonNullable<FleetControlRegistry['query']> = (filter) => registry.query!(filter);
+    const kill: FleetControlRegistry['kill'] = (id, opts) => registry.kill(id, opts);
+    const isDetachedSurviveSession = (sessionId: string): boolean =>
+      options?.isDetachedSurviveSession?.(sessionId) === true || isDetachedSurviveHostedSession(catalog, sessionId);
+    catalog.register(
+      cleanDescriptor,
+      createFleetCleanHandler({ query, kill }, {
+        ...(options?.daemonInfo ? { daemonInfo: options.daemonInfo } : {}),
+        isDetachedSurviveSession,
+      }),
+      { replace: true },
+    );
+  }
 }

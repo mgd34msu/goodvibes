@@ -41,6 +41,7 @@ import { ledgerArg } from '../batteries/ledger-arg.js';
 import { withheldFieldKind } from '../../utils/field-kind-reading.js';
 import { declaredValues } from '../classify.js';
 import type { ToolArgumentPath, ToolDefinition } from '../../types/tools.js';
+import { isEnvAssignmentToken } from '../../runtime/permissions/normalization/canonicalizer.js';
 
 /** The decision site the ledger's route-kind readings are logged under. */
 export const EXECUTION_LEDGER_SITE = 'engine.gate.execution-ledger';
@@ -201,7 +202,7 @@ function checkWord(word: string): string {
  */
 function runsCheck(command: string): boolean {
   for (const simple of command.split(/&&|\|\||[;|\n]/)) {
-    const words = simple.trim().split(/\s+/).filter((word) => word.length > 0 && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(word));
+    const words = simple.trim().split(/\s+/).filter((word) => word.length > 0 && !isEnvAssignmentToken(word));
     while (words.length > 0 && LAUNCHERS.has(words[0]!)) words.shift();
     const program = (words[0] ?? '').split('/').pop() ?? '';
     if (CHECK_PROGRAMS.has(program)) return true;

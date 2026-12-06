@@ -119,6 +119,105 @@ export interface AcmeClientOptions {
   readonly fetch?: typeof fetch | undefined;
 }
 
+const ACME_REQUEST_TIMEOUT_MS = 30_000;
+const MAX_ACME_RESPONSE_BYTES = 1 * 1024 * 1024;
+
+/**
+ * Validates a server-supplied ACME resource URL (or directory URL) against the
+ * configured ACME directory URL: rejects invalid URLs, non-http(s) schemes,
+ * embedded credentials, HTTPS-to-HTTP protocol downgrades, and cross-origin URLs
+ * (keeping same-origin public HTTPS CAs and local loopback test servers working).
+ */
+export function validateAcmeResourceUrl(rawUrl: string, directoryUrl: string): string {
+  let dir: URL;
+  try {
+    dir = new URL(directoryUrl);
+  } catch {
+    throw new AcmeOrderError('The certificate authority directory address is not a valid URL. Nothing was issued.');
+  }
+  if (dir.protocol !== 'http:' && dir.protocol !== 'https:') {
+    throw new AcmeOrderError(`The certificate authority directory address uses an unsupported protocol (${dir.protocol}). Nothing was issued.`);
+  }
+  if (dir.username !== '' || dir.password !== '') {
+    throw new AcmeOrderError('The certificate authority directory address must not include embedded credentials. Nothing was issued.');
+  }
+
+  let target: URL;
+  try {
+    target = new URL(rawUrl);
+  } catch {
+    throw new AcmeOrderError('The certificate authority returned an invalid resource URL. Nothing was issued.');
+  }
+  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
+    throw new AcmeOrderError(`The certificate authority returned a resource URL with an unsupported protocol (${target.protocol}). Nothing was issued.`);
+  }
+  if (target.username !== '' || target.password !== '') {
+    throw new AcmeOrderError('The certificate authority returned a resource URL with embedded credentials. Nothing was issued.');
+  }
+  if (dir.protocol === 'https:' && target.protocol !== 'https:') {
+    throw new AcmeOrderError('The certificate authority returned an insecure HTTP resource URL for an HTTPS directory. Nothing was issued.');
+  }
+  if (target.origin !== dir.origin) {
+    throw new AcmeOrderError(`The certificate authority returned a cross-origin resource URL (${target.origin}), which is not allowed. Nothing was issued.`);
+  }
+  return target.href;
+}
+
+async function readBoundedAcmeText(response: Response, maxBytes = MAX_ACME_RESPONSE_BYTES): Promise<string> {
+  if (!response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new AcmeOrderError(`The certificate authority returned an oversized response (more than ${maxBytes} bytes). Nothing was issued.`);
+      }
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new AcmeOrderError(`The certificate authority returned an oversized response (more than ${maxBytes} bytes). Nothing was issued.`);
+    }
+    return new TextDecoder().decode(bytes);
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        throw new AcmeOrderError(`The certificate authority returned an oversized response (more than ${maxBytes} bytes). Nothing was issued.`);
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
+
+async function readBoundedAcmeJson<T>(response: Response, maxBytes = MAX_ACME_RESPONSE_BYTES): Promise<T> {
+  const raw = await readBoundedAcmeText(response, maxBytes);
+  return JSON.parse(raw) as T;
+}
+
 /** One conversation with an ACME directory. */
 export class AcmeClient {
   private directory: Directory | null = null;
@@ -129,14 +228,25 @@ export class AcmeClient {
     this.fetchImpl = options.fetch ?? fetch;
   }
 
+  private acmeFetch(url: string, init?: RequestInit): Promise<Response> {
+    const safeUrl = validateAcmeResourceUrl(url, this.options.directoryUrl);
+    const timeout = AbortSignal.timeout(ACME_REQUEST_TIMEOUT_MS);
+    const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    return this.fetchImpl(safeUrl, { ...init, redirect: 'manual', signal });
+  }
+
   private async dir(): Promise<Directory> {
     if (this.directory) return this.directory;
     let response: Response;
-    try { response = await this.fetchImpl(this.options.directoryUrl); } catch (error) {
+    try { response = await this.acmeFetch(this.options.directoryUrl); } catch (error) {
+      if (error instanceof AcmeOrderError) throw error;
       throw new AcmeOrderError(`The certificate authority at ${this.options.directoryUrl} could not be reached (${error instanceof Error ? error.message : String(error)}). Nothing was issued.`);
     }
-    if (!response.ok) throw new AcmeOrderError(`The certificate authority at ${this.options.directoryUrl} answered ${response.status}. Nothing was issued.`);
-    this.directory = await response.json() as Directory;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new AcmeOrderError(`The certificate authority at ${this.options.directoryUrl} answered ${response.status}. Nothing was issued.`);
+    }
+    this.directory = await readBoundedAcmeJson<Directory>(response);
     return this.directory;
   }
 
@@ -147,20 +257,22 @@ export class AcmeClient {
 
   private async freshNonce(): Promise<string> {
     if (this.nonce) { const nonce = this.nonce; this.nonce = null; return nonce; }
-    const response = await this.fetchImpl((await this.dir()).newNonce, { method: 'HEAD' });
+    const response = await this.acmeFetch((await this.dir()).newNonce, { method: 'HEAD' });
     const nonce = response.headers.get('replay-nonce');
+    await response.body?.cancel().catch(() => undefined);
     if (!nonce) throw new AcmeOrderError('The certificate authority gave no request number (Replay-Nonce). Nothing was issued.');
     return nonce;
   }
 
   /** A signed POST; `payload` null is POST-as-GET. One retry on a refused nonce. */
   private async post(url: string, payload: unknown, account: { readonly keyPem: string; readonly kid?: string | undefined }, retried = false): Promise<Response> {
+    const safeUrl = validateAcmeResourceUrl(url, this.options.directoryUrl);
     const key = createPrivateKey(account.keyPem);
-    const header = { alg: 'ES256', nonce: await this.freshNonce(), url, ...(account.kid ? { kid: account.kid } : { jwk: publicJwk(key) }) };
+    const header = { alg: 'ES256', nonce: await this.freshNonce(), url: safeUrl, ...(account.kid ? { kid: account.kid } : { jwk: publicJwk(key) }) };
     const protectedPart = b64u(JSON.stringify(header));
     const payloadPart = payload === null ? '' : b64u(JSON.stringify(payload));
     const signature = sign('sha256', Buffer.from(`${protectedPart}.${payloadPart}`), { key, dsaEncoding: 'ieee-p1363' });
-    const response = await this.fetchImpl(url, {
+    const response = await this.acmeFetch(safeUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/jose+json' },
       body: JSON.stringify({ protected: protectedPart, payload: payloadPart, signature: b64u(signature) }),
@@ -168,8 +280,8 @@ export class AcmeClient {
     const next = response.headers.get('replay-nonce');
     if (next) this.nonce = next;
     if (!response.ok) {
-      const problem = await response.json().catch(() => ({})) as AcmeProblem;
-      if (!retried && problem.type === 'urn:ietf:params:acme:error:badNonce') return this.post(url, payload, account, true);
+      const problem = await readBoundedAcmeJson<AcmeProblem>(response).catch(() => ({} as AcmeProblem));
+      if (!retried && problem.type === 'urn:ietf:params:acme:error:badNonce') return this.post(safeUrl, payload, account, true);
       throw Object.assign(problemWords(problem, []), { problem });
     }
     return response;
@@ -179,8 +291,9 @@ export class AcmeClient {
   async account(keyPem: string): Promise<string> {
     const response = await this.post((await this.dir()).newAccount, { termsOfServiceAgreed: true }, { keyPem });
     const url = response.headers.get('location');
+    await response.body?.cancel().catch(() => undefined);
     if (!url) throw new AcmeOrderError('The certificate authority made the account but gave no address for it. Nothing was issued.');
-    return url;
+    return validateAcmeResourceUrl(url, this.options.directoryUrl);
   }
 
   /**
@@ -199,25 +312,30 @@ export class AcmeClient {
     };
     const directory = await this.dir();
     const created = await wrap(() => this.post(directory.newOrder, { identifiers: names.map((value) => ({ type: 'dns', value })) }, kid));
-    const orderUrl = created.headers.get('location') ?? '';
-    let order = await created.json() as { status: string; authorizations: string[]; finalize: string; certificate?: string; error?: AcmeProblem };
+    const rawOrderUrl = created.headers.get('location') ?? '';
+    const orderUrl = rawOrderUrl ? validateAcmeResourceUrl(rawOrderUrl, this.options.directoryUrl) : '';
+    let order = await readBoundedAcmeJson<{ status: string; authorizations: string[]; finalize: string; certificate?: string; error?: AcmeProblem }>(created);
     const written: DnsProofRecord[] = [];
     try {
       // One proof per name that is not already proved; all are written before the authority is asked to check any.
       const pending: { readonly authz: string; readonly challenge: string }[] = [];
       for (const authzUrl of order.authorizations) {
-        const authz = await wrap(async () => await (await this.post(authzUrl, null, kid)).json() as { status: string; identifier: { value: string }; wildcard?: boolean; challenges: { type: string; url: string; token: string }[] });
+        const authz = await wrap(async () => await readBoundedAcmeJson<{ status: string; identifier: { value: string }; wildcard?: boolean; challenges: { type: string; url: string; token: string }[] }>(await this.post(authzUrl, null, kid)));
         if (authz.status === 'valid') continue;
         const challenge = authz.challenges.find((entry) => entry.type === 'dns-01');
         if (!challenge) throw new AcmeOrderError(`The certificate authority offered no DNS proof for ${authz.identifier.value}. Nothing was issued.`);
+        const safeChallengeUrl = validateAcmeResourceUrl(challenge.url, this.options.directoryUrl);
         written.push(await dns.addProofRecord(proofRecordName(authz.identifier.value), dnsProofValue(challenge.token, account.keyPem)));
-        pending.push({ authz: authzUrl, challenge: challenge.url });
+        pending.push({ authz: authzUrl, challenge: safeChallengeUrl });
       }
-      for (const entry of pending) await wrap(() => this.post(entry.challenge, {}, kid));
+      for (const entry of pending) {
+        const triggered = await wrap(() => this.post(entry.challenge, {}, kid));
+        await triggered.body?.cancel().catch(() => undefined);
+      }
       for (const entry of pending) {
         for (let attempt = 0; ; attempt += 1) {
           const response = await wrap(() => this.post(entry.authz, null, kid));
-          const authz = await response.json() as { status: string; identifier: { value: string }; challenges: { type: string; status: string; error?: AcmeProblem }[] };
+          const authz = await readBoundedAcmeJson<{ status: string; identifier: { value: string }; challenges: { type: string; status: string; error?: AcmeProblem }[] }>(response);
           if (authz.status === 'valid') break;
           if (authz.status !== 'pending' && authz.status !== 'processing') {
             throw problemWords(authz.challenges.find((challenge) => challenge.type === 'dns-01')?.error, [authz.identifier.value]);
@@ -231,18 +349,24 @@ export class AcmeClient {
     }
     const request = createCertificateRequest(names);
     let finalized = await wrap(() => this.post(order.finalize, { csr: b64u(request.der) }, kid));
-    order = await finalized.json() as typeof order;
+    order = await readBoundedAcmeJson<typeof order>(finalized);
     for (let attempt = 0; order.status !== 'valid'; attempt += 1) {
       if (order.status === 'invalid') throw problemWords(order.error, names);
       if (attempt >= 60 || !orderUrl) throw new AcmeOrderError('The certificate authority did not finish issuing the certificate. Nothing was issued; it is tried again later.');
       await wait(retryAfterMs(finalized));
       finalized = await wrap(() => this.post(orderUrl, null, kid));
-      order = await finalized.json() as typeof order;
+      order = await readBoundedAcmeJson<typeof order>(finalized);
     }
     if (!order.certificate) throw new AcmeOrderError('The certificate authority finished the order but gave no certificate. Nothing was issued.');
     const download = await wrap(() => this.post(order.certificate!, null, kid));
-    const certPem = await download.text();
-    const leaf = certPem.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)?.[0];
+    const certPem = await readBoundedAcmeText(download);
+    const beginMarker = '-----BEGIN CERTIFICATE-----';
+    const endMarker = '-----END CERTIFICATE-----';
+    const beginIdx = certPem.indexOf(beginMarker);
+    const endIdx = beginIdx === -1 ? -1 : certPem.indexOf(endMarker, beginIdx + beginMarker.length);
+    const leaf = beginIdx !== -1 && endIdx > beginIdx + beginMarker.length
+      ? certPem.slice(beginIdx, endIdx + endMarker.length)
+      : undefined;
     if (!leaf) throw new AcmeOrderError('The certificate authority sent something that is not a certificate. Nothing was issued.');
     return { certPem, keyPem: request.keyPem, names: [...names], notAfter: Date.parse(new X509Certificate(leaf).validTo) };
   }

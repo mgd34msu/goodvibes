@@ -56,7 +56,7 @@ const AGENT_READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
 
 /** The read modes the Agent declares for a tool, when it declares any. */
 export function agentReadModesFor(toolName: string): ToolReadModes | undefined {
-  return AGENT_READ_MODES[toolName];
+  return Object.hasOwn(AGENT_READ_MODES, toolName) ? AGENT_READ_MODES[toolName] : undefined;
 }
 
 /**
@@ -67,7 +67,7 @@ export function agentReadModesFor(toolName: string): ToolReadModes | undefined {
 export function declareAgentReadModes(registry: ToolRegistry): void {
   for (const tool of registry.list()) {
     const name = tool.definition.name;
-    const readModes = AGENT_READ_MODES[name];
+    const readModes = Object.hasOwn(AGENT_READ_MODES, name) ? AGENT_READ_MODES[name] : undefined;
     if (readModes && tool.definition.readModes !== readModes) {
       tool.definition = { ...tool.definition, readModes };
     } else if (AGENT_READ_ONLY_TOOLS.has(name) && tool.definition.category === undefined
@@ -103,7 +103,7 @@ export function installAgentToolPolicy(registry: ToolRegistry, wrapContext?: (to
   declareAgentReadModes(registry);
   for (const tool of registry.list()) {
     const name = tool.definition.name;
-    if (AGENT_READ_MODES[name]) continue;
+    if (Object.hasOwn(AGENT_READ_MODES, name)) continue;
     if (name === 'read') wrapReadToolForAdmittedAgentPolicy(tool);
     else if (name === 'goodvibes_settings') wrapSettingsToolForAdmittedAgentPolicy(tool);
     else if (name === 'goodvibes_context') {

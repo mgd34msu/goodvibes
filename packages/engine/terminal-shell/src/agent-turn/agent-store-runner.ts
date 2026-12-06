@@ -112,7 +112,7 @@ function changeOf(word: string): 'created' | 'changed' | 'deleted' {
 /** The lists a change shows in: its own, and the one a note made something in. */
 function changedLists(id: string): readonly ChangedList[] {
   const [command = '', word = ''] = id.split('.');
-  const own = LIST_OF[command];
+  const own = Object.hasOwn(LIST_OF, command) ? LIST_OF[command] : undefined;
   const lists: ChangedList[] = own ? [own] : [];
   if (word === 'to-persona') lists.push('personas');
   if (word === 'to-routine') lists.push('routines');
@@ -195,7 +195,7 @@ export function createAgentStoreRunner(deps: AgentStoreRunnerDeps): AgentStoreRu
   };
   return {
     async run(id, given, caller) {
-      const act = acts[id];
+      const act = Object.hasOwn(acts, id) ? acts[id] : undefined;
       if (!act) throw new CapabilityRefusal(`${id} is not an act on the Agent's stores; nothing was done.`);
       // Drafts, a copy into a folder and the files found to import are a project's: the caller names it (a terminal
       // program sends its own; another caller sends one), and the daemon's own folder is never taken in its place.

@@ -6,7 +6,7 @@ GoodVibes Agent is the autonomous TUI harness for a connected GoodVibes daemon. 
 goodvibes-agent
 ```
 
-The installed command is backed by TypeScript-authored source with a Bun shebang. Package install smoke verifies the executable path:
+When installed via the release installer, `goodvibes-agent` is a compiled standalone binary; when run from a source checkout, it runs the TypeScript-authored entrypoint under Bun. Package install smoke verifies the executable path:
 
 - `goodvibes-agent --help`
 - `goodvibes-agent --version`
@@ -15,7 +15,7 @@ The installed command is backed by TypeScript-authored source with a Bun shebang
 
 ## Daemon prerequisite
 
-Connect to a GoodVibes daemon before using daemon-backed features. Agent expects that daemon to expose public operator routes and the isolated Agent Knowledge routes:
+Connect to a GoodVibes daemon before using daemon-backed features. Agent expects that daemon to expose public operator routes and the Agent Knowledge routes (backed by the daemon's single shared `knowledge-wiki.sqlite` store, with any legacy `knowledge-agent.sqlite` carried over once):
 
 ```text
 http://127.0.0.1:3421
@@ -67,13 +67,13 @@ Use the TUI first for those checks:
 
 ## Product boundary
 
-Agent owns the user-facing autonomous harness: terminal renderer, setup, chat, profiles, VIBE.md personality, project context files, local memory/notes/routines/skills/personas, isolated Agent Knowledge calls, companion chat, visible agents, approvals, schedules, automation posture, daemon method access, channel delivery, reminders, and media workflows.
+Agent owns the user-facing autonomous harness: terminal renderer, setup, chat, profiles, VIBE.md personality, project context files, local memory/notes/routines/skills/personas, Agent Knowledge calls (`/api/goodvibes-agent/knowledge/*` against the daemon's shared knowledge store), companion chat, visible agents, approvals, schedules, automation posture, daemon method access, channel delivery, reminders, and media workflows.
 
 The GoodVibes daemon owns the platform capabilities. Agent exposes those capabilities through the easiest safe user path, with simple first-class tools for common tasks, dynamic operator method discovery for exact contract parity, and confirmation gates for write/admin routes.
 
 The model can inspect this boundary with `host action:"capabilities"`. By default the report is compact: configured base URL, token posture, ownership, mode hints, capability counts, and a short `modelRoute` for the next safe Agent-owned route. Use `includeParameters:true` for full route families, allowed capabilities, blocked capabilities, and first-class Agent tool availability; those expanded rows also carry compact `modelRoute` hints.
 
-Allowed capabilities include read-only operator briefing, explicit allowlisted approval/automation/schedule actions, isolated Agent Knowledge read/ingest, confirmed channel or notification delivery, confirmed reminder schedules, and configured media generation. Blocked capabilities include connected-host lifecycle, listener mutation, default or non-Agent knowledge fallback, hidden background Agent jobs, implicit delegated review, and arbitrary connected-host mutations.
+Allowed capabilities include read-only operator briefing, explicit allowlisted approval/automation/schedule actions, Agent Knowledge read/ingest (against the daemon's shared `knowledge-wiki.sqlite` store via `/api/goodvibes-agent/knowledge/*`), confirmed channel or notification delivery, confirmed reminder schedules, and configured media generation. Blocked capabilities include connected-host lifecycle, listener mutation, default or non-Agent knowledge route fallback, hidden background Agent jobs, implicit delegated review, and arbitrary connected-host mutations.
 
 The last of those covers creating routes or accounts *on the daemon*, and is confirmation-gated through `agent_operator_method` rather than refused outright. Signing up for a third-party service is a separate matter and is not blocked: it is authorized, and every account is written to the account register with `accounts action:"record"`.
 
@@ -95,15 +95,15 @@ Start/setup readiness can also satisfy the setup checklist from saved durable ar
 
 For setup or host repair asks, start with `setup action:"repair"`. It is read-only and chooses the next safe route for the current setup blocker or a named target, choosing between connected-host status, a `services.status` receipt, confirmed token repair, user-run bootstrap commands, or no lifecycle action when the host is already reachable. It does not start, install, restart, write tokens, import settings, or open UI by itself.
 
-Separately from these routes, at boot the Agent starts a host that is installed on this machine but stopped: one start through the platform service manager, a bounded wait for it to answer, and an honest receipt. A running host is never restarted, a held port is left alone, and a host that is not installed keeps this guidance. Set `daemon.enabled` to `false` to turn this boot-time start off. When `daemon.enabled` is `false` and the service is also stopped or not installed, the Agent repairs its connection itself, nothing asked: it sets the flag back, installs the service through `goodvibes-daemon install-service` when there is none, then runs the same boot-time start and connects to the host, and says what it did in one line (`[Daemon] Reconnected to the daemon on this computer: turned "Use the background daemon" back on and started the daemon service "<name>"; it answers.`); when it cannot, the line says why and the command to run (`[Daemon] Not reconnected: ... Start the daemon with: goodvibes-daemon start-service`). Each step is in the activity log. Without a person at the keyboard, the repair is the commands themselves: `goodvibes-daemon start-service` (or `install-service`), then `daemon.enabled` set to `true` in the Agent's settings, or `-c daemon.enabled=true` for one run.
+Separately from these routes, at boot the Agent starts a host that is installed on this machine but stopped: one start through the platform service manager, a bounded wait for it to answer, and an honest receipt. A running host is never restarted, a held port is left alone, and a host that is not installed keeps this guidance. `daemon.enabled` is retired (kept only for 3.5.0 rollback compatibility; every program uses the daemon): to stop dialing any daemon, set `daemon.connectedHost.enabled: false`, and to stop starting the daemon service at login, set `service.autostart: false`. Without a person at the keyboard, start or install the daemon directly with `goodvibes-daemon start-service` (or `install-service`).
 
-The model can inspect live connected-host readiness with `host action:"status"`. That report uses the same status probe as the CLI: it checks the connected-host status route, verifies host compatibility, checks isolated Agent Knowledge when token and compatibility posture allow it, reports endpoint bindings and token posture without printing token values, returns actionable findings, and includes a compact `modelRoute` for follow-up diagnostics. `includeParameters:true` adds route family and capability detail. Lower-level `connected_host_status` and `daemon_status` remain compatibility routes.
+The model can inspect live connected-host readiness with `host action:"status"`. That report uses the same status probe as the CLI: it checks the connected-host status route, verifies host compatibility, checks Agent Knowledge (`/api/goodvibes-agent/knowledge/*`) when token and compatibility posture allow it, reports endpoint bindings and token posture without printing token values, returns actionable findings, and includes a compact `modelRoute` for follow-up diagnostics. `includeParameters:true` adds route family and capability detail. Lower-level `connected_host_status` and `daemon_status` remain compatibility routes.
 
 The model can inspect companion pairing posture through `device action:"status"` and inspect one pairing/mobile route with `device action:"capability" capabilityId:"..."`. Lower-level `agent_harness` modes `pairing_posture` and `pairing_route` remain available for detailed compatibility. Those routes report the control-plane endpoint binding with the host another device dials (the stable-host rule the pairing link uses, with its kind: a Tailscale or `.local` name, or an interface address, and the routable address beside a name), pairing surface id, token presence/fingerprint, route catalog, and a companion device capability map for pairing, mobile command routing, browser/PWA, voice/TTS, notifications, browser/desktop control, and camera/screen/location posture without returning raw tokens or QR payloads.
 
 Camera, screen, location and device-command capabilities are read from the daemon's device runtime: a paired phone that serves one makes the row ready, each row names its device and whether a live grant covers it, and its route is `phone action:"run"` (the daemon asks the owner under `permissions.mode` when no grant does). Wake-word capture on a paired phone is not offered; the device catalog has no microphone capability. Device pairing (Pair something in Devices and network, which mints a device token), companion connection, channel delivery, task, approval, provider/model, attachment, capture, permission repair, and device command actions remain visible user flows.
 
-Agent Knowledge is its own product segment. Agent uses `/api/goodvibes-agent/knowledge/*` only and must not fall back to default knowledge or other product-specific knowledge routes. Agent normalizes public Agent-route scope aliases and rejects successful-looking responses that carry known non-Agent payload markers.
+Agent reaches the daemon's single shared knowledge store (`knowledge-wiki.sqlite`, with any legacy `knowledge-agent.sqlite` carried over once) strictly through `/api/goodvibes-agent/knowledge/*` and must not fall back to default knowledge or other product-specific knowledge routes. Agent normalizes public Agent-route scope aliases and rejects successful-looking responses that carry known non-Agent payload markers.
 
 Normal assistant chat can use local tools, visible Agent jobs, daemon automation, shared sessions, delegation, or remote runners. GoodVibes TUI remains the vibecoding harness; Agent should choose it when that UX is best for the user rather than exposing package ownership as friction.
 

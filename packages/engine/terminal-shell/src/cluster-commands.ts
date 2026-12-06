@@ -253,6 +253,15 @@ function failure(code: ClusterFailureCode, error: string, fix: string, json: boo
   };
 }
 
+function cancelled(json: boolean): ClusterCommandResult {
+  return {
+    lines: json
+      ? [JSON.stringify({ ok: false, code: 'cancelled', error: 'cancelled' }, null, 2)]
+      : ['cancelled'],
+    exitCode: 130,
+  };
+}
+
 function refused(outcome: { readonly code: DaemonFailureCode; readonly error: string; readonly fix: string }, json: boolean): ClusterCommandResult {
   return failure(outcome.code, outcome.error, outcome.fix, json);
 }
@@ -505,7 +514,7 @@ async function runJoin(
   }
 
   if (groupId === null || joinKey === null) {
-    const interactive = input.prompt !== undefined || (isTerminal && Boolean(process.stdin.isTTY));
+    const interactive = input.prompt !== undefined || input.promptSecret !== undefined || (isTerminal && Boolean(process.stdin.isTTY));
     if (!interactive) {
       return failure(
         'not-interactive',
@@ -532,7 +541,7 @@ async function runJoin(
       const listing = renderDiscovered(found.data, now);
       for (const line of listing) (parsed.json ? process.stderr : process.stdout).write(`${line}\n`);
       const answer = await ask('\nwhich group? (name or id, blank to cancel): ');
-      if (answer.length === 0) return { lines: ['cancelled'], exitCode: 130 };
+      if (answer.length === 0) return cancelled(parsed.json);
       const chosen = found.data.find((group) => group.groupId === answer)
         ?? uniqueIdPrefix(found.data, answer)
         ?? await readJoinGroup(answer, found.data, now);
@@ -544,7 +553,7 @@ async function runJoin(
 
     if (joinKey === null) {
       joinKey = await askSecret('join key (run `cluster key` on a machine already in the group): ');
-      if (joinKey.length === 0) return { lines: ['cancelled'], exitCode: 130 };
+      if (joinKey.length === 0) return cancelled(parsed.json);
     }
   }
 

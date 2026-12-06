@@ -1,5 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import type { CliCommandOutput, CliCommandRuntime } from '@goodvibes/engine/terminal-shell';
+import { cliCommandRefusal } from '@goodvibes/engine/terminal-shell/cli-output';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import { formatCliServicePosture, probeServiceReadiness } from '@goodvibes/engine/platform/platform/support/service-manager-posture';
 import { buildCliServicePosture, createPlatformServiceManager, resolveGoodVibesDaemonExecutable } from './service-posture.ts';
 
@@ -57,7 +59,13 @@ function runDaemonServiceVerb(verb: keyof typeof DAEMON_SERVICE_VERBS): { exitCo
 }
 
 export async function handleServiceCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
-  const [sub = 'status'] = runtime.cli.commandArgs;
+  const usage = 'Usage: goodvibes service [status|check|install|start|stop|restart|uninstall]';
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  if (optionArgs.length > 1 || literalArgs.length > 0) {
+    return cliCommandRefusal(runtime.cli, 'usage', usage);
+  }
+  const [sub = 'status'] = optionArgs;
   const json = runtime.cli.flags.outputFormat === 'json';
   if (sub === 'status' || sub === 'check') {
     const posture = await buildCliServicePosture(runtime, { probe: sub === 'check' });
@@ -91,8 +99,5 @@ export async function handleServiceCommand(runtime: CliCommandRuntime): Promise<
       exitCode,
     };
   }
-  return {
-    output: 'Usage: goodvibes service [status|check|install|start|stop|restart|uninstall]',
-    exitCode: 2,
-  };
+  return cliCommandRefusal(runtime.cli, 'usage', usage);
 }

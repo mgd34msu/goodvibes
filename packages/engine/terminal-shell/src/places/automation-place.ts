@@ -13,6 +13,7 @@
  * are on the hint row, with the one that makes a new thing of a tab's kind.
  */
 // The schedule words' own module (no store, no scheduler): the web UI draws this declaration too (places/browser.ts).
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import {
   formatScheduleTime as formatScheduleTimeIn,
   formatScheduleTiming as formatScheduleTimingIn,
@@ -117,7 +118,7 @@ const rowsAt = (output: unknown, field: string): readonly Row[] => {
   return Array.isArray(body) ? body.filter(isRow) : [];
 };
 /** Text from another process, with control characters taken out before it is shown. */
-const text = (value: unknown): string => typeof value === 'string' ? value.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '') : '';
+const text = (value: unknown): string => typeof value === 'string' ? stripAllAnsi(value).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '') : '';
 const time = (value: unknown): number | undefined => typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 const isoTime = (value: unknown): number | undefined => {
   const parsed = typeof value === 'string' ? Date.parse(value) : Number.NaN;
@@ -301,7 +302,7 @@ export const AUTOMATION_PLACE = definePlace<Item>({
           { label: 'Last run', text: schedule.lastRunAt ? formatScheduleTime(schedule.lastRunAt) : 'never' },
           { label: 'Runs so far', text: String(schedule.runCount) },
           ...(schedule.trouble ? [{ label: 'Needs a look', text: schedule.trouble, tone: 'warning' as const }] : []),
-          ...(schedule.state === 'paused' && schedule.pausedReason ? [{ label: 'Paused because', text: PAUSED_WORDS[schedule.pausedReason] ?? schedule.pausedReason, tone: 'muted' as const }] : []),
+          ...(schedule.state === 'paused' && schedule.pausedReason ? [{ label: 'Paused because', text: Object.hasOwn(PAUSED_WORDS, schedule.pausedReason) ? PAUSED_WORDS[schedule.pausedReason]! : schedule.pausedReason, tone: 'muted' as const }] : []),
           { text: '' },
           { label: 'What it does', text: schedule.prompt || 'not said' },
         ];
@@ -318,7 +319,7 @@ export const AUTOMATION_PLACE = definePlace<Item>({
         const run = item as RunItem;
         return {
           title: run.schedule,
-          right: AUTOMATION_RUN_STATE_WORDS[run.state] ?? run.state,
+          right: Object.hasOwn(AUTOMATION_RUN_STATE_WORDS, run.state) ? AUTOMATION_RUN_STATE_WORDS[run.state]! : run.state,
           mark: run.state === 'failed' || run.state === 'missed' ? 'attention' : run.state === 'running' || run.state === 'queued' ? 'running' : 'ok',
         };
       },
@@ -326,7 +327,7 @@ export const AUTOMATION_PLACE = definePlace<Item>({
         const run = item as RunItem;
         return [
           { label: 'Schedule', text: run.schedule },
-          { label: 'State', text: AUTOMATION_RUN_STATE_WORDS[run.state] ?? run.state },
+          { label: 'State', text: Object.hasOwn(AUTOMATION_RUN_STATE_WORDS, run.state) ? AUTOMATION_RUN_STATE_WORDS[run.state]! : run.state },
           ...(run.at ? [{ label: 'Started', text: formatScheduleTime(run.at) }] : []),
           ...(run.endedAt ? [{ label: 'Ended', text: formatScheduleTime(run.endedAt) }] : []),
           ...(run.error ? [{ label: 'What went wrong', text: run.error, tone: 'warning' as const }] : []),
@@ -342,7 +343,7 @@ export const AUTOMATION_PLACE = definePlace<Item>({
       empty: 'No triggers yet: nothing is watched.',
       row: (item) => {
         const trigger = item as TriggerItem;
-        const words = TRIGGER_STATE_WORDS[trigger.state] ?? trigger.state;
+        const words = Object.hasOwn(TRIGGER_STATE_WORDS, trigger.state) ? TRIGGER_STATE_WORDS[trigger.state]! : trigger.state;
         return {
           title: trigger.label,
           ...(trigger.state === 'idle' ? {} : { right: words.split(':')[0] }),
@@ -354,7 +355,7 @@ export const AUTOMATION_PLACE = definePlace<Item>({
         const trigger = item as TriggerItem;
         return [
           { label: 'Watches', text: trigger.watching || 'not said' },
-          { label: 'State', text: TRIGGER_STATE_WORDS[trigger.state] ?? trigger.state, ...(TRIGGER_GAVE_UP.includes(trigger.state) ? { tone: 'warning' as const } : {}) },
+          { label: 'State', text: Object.hasOwn(TRIGGER_STATE_WORDS, trigger.state) ? TRIGGER_STATE_WORDS[trigger.state]! : trigger.state, ...(TRIGGER_GAVE_UP.includes(trigger.state) ? { tone: 'warning' as const } : {}) },
           { label: 'Acted', text: trigger.firedCount === 0 ? 'not yet' : trigger.firedCount === 1 ? 'once' : `${trigger.firedCount} times` },
           ...(trigger.lastFiredAt ? [{ label: 'Last acted', text: formatScheduleTime(trigger.lastFiredAt) }] : []),
           ...(trigger.nextCheckAt && TRIGGER_LIVE.includes(trigger.state) ? [{ label: 'Looks again', text: formatScheduleTime(trigger.nextCheckAt) }] : []),
@@ -393,14 +394,14 @@ export const AUTOMATION_PLACE = definePlace<Item>({
         const watch = item as WatchItem;
         return {
           title: watch.target,
-          right: watch.state === 'unchecked' ? 'not checked yet' : CI_VERDICT_WORDS[watch.state] ?? watch.state,
+          right: watch.state === 'unchecked' ? 'not checked yet' : (Object.hasOwn(CI_VERDICT_WORDS, watch.state) ? CI_VERDICT_WORDS[watch.state]! : watch.state),
           mark: watch.state === 'failed' ? 'attention' : watch.state === 'passed' ? 'ok' : 'running',
         };
       },
       detail: (item) => {
         const watch = item as WatchItem;
         return [
-          { label: 'Last checked', text: watch.state === 'unchecked' ? 'not yet' : CI_VERDICT_WORDS[watch.state] ?? watch.state, ...(watch.state === 'failed' ? { tone: 'warning' as const } : {}) },
+          { label: 'Last checked', text: watch.state === 'unchecked' ? 'not yet' : (Object.hasOwn(CI_VERDICT_WORDS, watch.state) ? CI_VERDICT_WORDS[watch.state]! : watch.state), ...(watch.state === 'failed' ? { tone: 'warning' as const } : {}) },
           { label: 'Failures go to', text: watch.channel || 'not said' },
           { label: 'On a failure', text: watch.fixSession ? 'tell you, and start a fix session' : 'tell you' },
           ...(watch.expiresAt ? [{ label: 'Ends by itself', text: formatScheduleTime(watch.expiresAt) }] : []),
@@ -417,7 +418,7 @@ export const AUTOMATION_PLACE = definePlace<Item>({
       empty: 'No check-ins yet. Whether they run, how often and where they go are in Settings.',
       row: (item) => {
         const checkin = item as CheckinItem;
-        const words = CHECKIN_OUTCOME_WORDS[checkin.state] ?? checkin.state;
+        const words = Object.hasOwn(CHECKIN_OUTCOME_WORDS, checkin.state) ? CHECKIN_OUTCOME_WORDS[checkin.state]! : checkin.state;
         return {
           title: checkin.ranAt ? formatScheduleTime(checkin.ranAt) : 'not said when',
           right: words.split(':')[0],
@@ -427,7 +428,7 @@ export const AUTOMATION_PLACE = definePlace<Item>({
       detail: (item) => {
         const checkin = item as CheckinItem;
         return [
-          { label: 'What it did', text: CHECKIN_OUTCOME_WORDS[checkin.state] ?? checkin.state, ...(checkin.state === 'error' ? { tone: 'warning' as const } : {}) },
+          { label: 'What it did', text: Object.hasOwn(CHECKIN_OUTCOME_WORDS, checkin.state) ? CHECKIN_OUTCOME_WORDS[checkin.state]! : checkin.state, ...(checkin.state === 'error' ? { tone: 'warning' as const } : {}) },
           { label: 'Started', text: checkin.manual ? 'on request' : 'on its schedule' },
           ...(checkin.channel ? [{ label: 'Sent to', text: checkin.channel }] : []),
           ...(checkin.reason ? [{ label: 'Why', text: checkin.reason }] : []),

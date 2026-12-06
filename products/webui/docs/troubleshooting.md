@@ -7,7 +7,7 @@ The web UI is served by the GoodVibes daemon. If the address does not answer:
 - check that GoodVibes is running on that computer (`goodvibes-daemon status`);
 - on the same computer, open `http://127.0.0.1:3421/`;
 - from a phone or another computer, the daemon must be serving your network
-  (Settings, General, Network, or "Yes, serve it to my network" when pairing a
+  (Settings, Network & Devices, Network, or "Yes, serve it to my network" when pairing a
   phone), and both must be on the same network; a firewall must allow the
   daemon's port. A plain `http://` address on your network works; the
   camera-based QR scanner, notifications and the browser's own dictation need
@@ -41,7 +41,7 @@ Check daemon status:
 curl -sS http://127.0.0.1:3421/status
 ```
 
-If auth is required, sign in from Settings, Account, or use an authenticated request. Confirm the
+If auth is required, sign in from Settings, Memory & Profile (Owner profile & sign-in), or use an authenticated request. Confirm the
 daemon/control-plane listener:
 
 ```bash
@@ -70,7 +70,7 @@ The browser must not read:
 - `operator-tokens.json`
 
 If token auth works but username/password fails, inspect local auth status from
-Settings, Account after authenticating with a valid token. Check that the daemon reports the
+Settings, Daemon & Telemetry (About & status) or Memory & Profile (Owner profile & sign-in) after authenticating with a valid token. Check that the daemon reports the
 expected user store and username list.
 
 ## The QR scanner will not open
@@ -121,14 +121,24 @@ This usually means browser local storage contains a stale companion chat session
 id. The app should prune stale ids when daemon list/get/message calls return
 `SESSION_NOT_FOUND`.
 
-Manual recovery in browser dev tools:
+Manual recovery in browser dev tools (keys are scoped per account and may be in
+`localStorage` or `sessionStorage`):
 
 ```js
-localStorage.removeItem('goodvibes.webui.activeCompanionSessionId')
-localStorage.removeItem('goodvibes.webui.companionSessions')
+for (const store of [localStorage, sessionStorage]) {
+  for (const key of Object.keys(store)) {
+    if (
+      key.startsWith('goodvibes.webui.activeCompanionSessionId') ||
+      key.startsWith('goodvibes.webui.companionSessions')
+    ) {
+      store.removeItem(key);
+    }
+  }
+}
 ```
 
-Then refresh the page.
+Then refresh the page. Signing out and signing back in also clears these
+account-scoped keys automatically via `clearAccountStorage()`.
 
 ## Provider or model is rejected
 

@@ -134,7 +134,7 @@ export function usePlaceLists(open: AnyPlace | undefined, project: string | unde
       setStates((now) => {
         const next = { ...now };
         for (const { list, slot } of entries) {
-          const held = now[slot] ?? READING;
+          const held = (Object.hasOwn(now, slot) ? now[slot] : undefined) ?? READING;
           if (failure !== undefined) { next[slot] = { status: 'failed', items: held.items, reason: failure, unreachable, read: held.read }; continue; }
           try {
             next[slot] = { status: 'ready', items: list.source.kind === 'daemon' ? list.source.items(output) : [], read: true };
@@ -200,7 +200,7 @@ export function usePlaceLists(open: AnyPlace | undefined, project: string | unde
       // never opened before (the daemon was down when the places opened) reads what could not be read.
       onReady: (resumed) => {
         if (resumed) { void readKeys(openKeys()); void readCounts(); return; }
-        const failed = openKeys().filter((key) => (byKey.get(key) ?? []).some(({ slot }) => statesRef.current[slot]?.status === 'failed'));
+        const failed = openKeys().filter((key) => (byKey.get(key) ?? []).some(({ slot }) => (Object.hasOwn(statesRef.current, slot) ? statesRef.current[slot] : undefined)?.status === 'failed'));
         if (failed.length > 0) void readKeys(failed);
         void readCounts();
       },
@@ -208,7 +208,10 @@ export function usePlaceLists(open: AnyPlace | undefined, project: string | unde
     });
   }, [byKey, keysOfPlace, readCounts, readKeys]);
 
-  const stateOf = useCallback((place: AnyPlace, list: PlaceList<PlaceItem>) => states[slotOf(place, list)] ?? READING, [states]);
+  const stateOf = useCallback((place: AnyPlace, list: PlaceList<PlaceItem>) => {
+    const slot = slotOf(place, list);
+    return (Object.hasOwn(states, slot) ? states[slot] : undefined) ?? READING;
+  }, [states]);
   const readPlace = useCallback((place: AnyPlace) => { void readKeys(keysOfPlace(place)); void readCounts(); }, [keysOfPlace, readCounts, readKeys]);
   return { stateOf, counts, countsFailed, readPlace };
 }

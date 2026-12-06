@@ -27,6 +27,7 @@ import { reasoningRejectionHint } from './reasoning-rejection-hint.js';
 import { ProviderError } from '../types/errors.js';
 import { processSecretStoreUnreadable } from '../config/secret-store-unreadable.js';
 import { withRetry, type RetryConfig } from '../utils/retry.js';
+import { cancelResponseBody, readBoundedResponseText } from '../utils/bounded-response.js';
 import { instrumentedLlmCall } from '../runtime/llm-observability.js';
 import {
   toAnthropicTools,
@@ -435,6 +436,7 @@ export class AnthropicCompatProvider implements LLMProvider {
           method: 'POST',
           headers,
           body: JSON.stringify(body),
+          redirect: 'manual',
           ...(signal !== undefined ? { signal } : {}),
         } as RequestInit);
       } catch (err: unknown) {
@@ -446,7 +448,10 @@ export class AnthropicCompatProvider implements LLMProvider {
       }
 
       if (!res.ok) {
-        const text = await res.text().catch(() => 'unknown error');
+        const text = await readBoundedResponseText(res, 64 * 1024, `AnthropicCompat(${this.name})`).catch(async () => {
+          await cancelResponseBody(res);
+          return 'unknown error';
+        });
         const retryAfterMs = parseRateLimitHeaders(res.headers)?.retryAfterMs;
         throw new ProviderError(
           `AnthropicCompat(${this.name}) API error ${res.status}: ${text}`

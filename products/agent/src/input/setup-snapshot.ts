@@ -58,11 +58,12 @@ export function buildSetupSmokeHistory(context: CommandContext): AgentSetupWizar
   }
   const setupSmokeArtifacts = listed.artifacts;
   if (setupSmokeArtifacts.length === 0) return emptyAgentSetupSmokeHistory();
-  const resultCounts = setupSmokeArtifacts.reduce<Record<string, number>>((counts, artifact) => {
+  const counts = new Map<string, number>();
+  for (const artifact of setupSmokeArtifacts) {
     const result = readArtifactMetadataString(artifact.metadata, 'result') || 'unknown';
-    counts[result] = (counts[result] ?? 0) + 1;
-    return counts;
-  }, {});
+    counts.set(result, (counts.get(result) ?? 0) + 1);
+  }
+  const resultCounts: Record<string, number> = Object.fromEntries(counts);
   const latest = setupSmokeArtifacts[0]!;
   const previous = setupSmokeArtifacts[1] ?? null;
   return {

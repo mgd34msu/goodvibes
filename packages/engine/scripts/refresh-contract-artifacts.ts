@@ -20,8 +20,8 @@
  *     rendered from it, so a hand edit to either output is drift.
  *
  * Usage:
- *   bun run scripts/refresh-contract-artifacts.ts
- *   bun run scripts/refresh-contract-artifacts.ts --check   # exit 1 if any artifact drifted
+ *   bun packages/engine/scripts/refresh-contract-artifacts.ts
+ *   bun packages/engine/scripts/refresh-contract-artifacts.ts --check   # exit 1 if any artifact drifted
  *
  * `bun run refresh:contracts` finishes by regenerating docs/reference-*.md from
  * the new artifacts, and `validate` fails when they are out of sync.

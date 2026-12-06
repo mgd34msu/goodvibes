@@ -18,7 +18,7 @@
  *   (RetentionPolicy + SnapshotPruner deleting real files). A snapshot and
  *   its `-wal`/`-shm` sidecars (written by a file copy) are removed together.
  */
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, readdirSync, renameSync, statSync, unlinkSync, utimesSync } from 'node:fs';
 import { copyFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, join } from 'node:path';
@@ -179,6 +179,11 @@ function foldIntoFile(dbPath: string): boolean {
   return true;
 }
 
+function tightenPrivateFileMode(path: string): void {
+  if (process.platform === 'win32') return;
+  try { chmodSync(path, 0o600); } catch { /* absent or unsupported filesystem */ }
+}
+
 function removeSidecars(snapshotPath: string): void {
   for (const sidecar of SIDECARS) {
     try { unlinkSync(`${snapshotPath}${sidecar}`); } catch { /* absent */ }
@@ -198,7 +203,9 @@ function timestampSlug(at: number): string {
  */
 export function newStoreSnapshotPath(dbPath: string, reason: string, at: number = Date.now()): string {
   const dir = storeSnapshotDir(dbPath);
-  mkdirSync(dir, { recursive: true });
+  const privateStore = existsSync(dbPath) && (statSync(dbPath).mode & 0o077) === 0;
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (privateStore) chmodSync(dir, 0o700);
   let snapshotPath = join(dir, `${timestampSlug(at)}.${reason}${SNAPSHOT_SUFFIX}`);
   for (let counter = 1; existsSync(snapshotPath); counter += 1) {
     snapshotPath = join(dir, `${timestampSlug(at)}-${counter}.${reason}${SNAPSHOT_SUFFIX}`);
@@ -260,8 +267,12 @@ function publishCopiedSnapshot(dbPath: string, snapshotPath: string): void {
   const staged = stagedSnapshotPath(snapshotPath);
   try {
     copyFileSync(dbPath, staged);
+    tightenPrivateFileMode(staged);
     assertCopyComplete(dbPath, staged);
-    if (existsSync(`${dbPath}-wal`)) copyFileSync(`${dbPath}-wal`, `${staged}-wal`);
+    if (existsSync(`${dbPath}-wal`)) {
+      copyFileSync(`${dbPath}-wal`, `${staged}-wal`);
+      tightenPrivateFileMode(`${staged}-wal`);
+    }
     publishStagedSnapshot(staged, snapshotPath);
   } catch (error) {
     discardStagedSnapshot(staged);
@@ -362,26 +373,35 @@ export function restoreStoreSnapshot(dbPath: string, snapshotPath?: string): Res
     const parking = `${keptCurrentAt}.partial`;
     discardStagedSnapshot(parking);
     copyFileSync(dbPath, parking);
+    tightenPrivateFileMode(parking);
     if (!folded) for (const sidecar of SIDECARS) {
-      if (existsSync(`${dbPath}${sidecar}`)) copyFileSync(`${dbPath}${sidecar}`, `${parking}${sidecar}`);
+      if (existsSync(`${dbPath}${sidecar}`)) {
+        copyFileSync(`${dbPath}${sidecar}`, `${parking}${sidecar}`);
+        tightenPrivateFileMode(`${parking}${sidecar}`);
+      }
     }
     removeSidecars(keptCurrentAt);
     for (const sidecar of SIDECARS) if (existsSync(`${parking}${sidecar}`)) renameSync(`${parking}${sidecar}`, `${keptCurrentAt}${sidecar}`);
     renameSync(parking, keptCurrentAt);
   }
-  mkdirSync(dirname(dbPath), { recursive: true });
+  mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   // A restore a killed process left half-copied beside the store can never be finished.
   reapAbandonedStaging(dirname(dbPath), readdirSync(dirname(dbPath)), restoreStagingName(basename(dbPath)));
   // Written beside the target and renamed, so a crash leaves the old file or the whole snapshot, never half of one.
   const pending = `${dbPath}.restore-${process.pid}.tmp`;
   try {
     copyFileSync(source, pending);
+    tightenPrivateFileMode(pending);
     assertCopyComplete(source, pending);
     for (const sidecar of SIDECARS) {
-      if (existsSync(`${source}${sidecar}`)) copyFileSync(`${source}${sidecar}`, `${pending}${sidecar}`);
+      if (existsSync(`${source}${sidecar}`)) {
+        copyFileSync(`${source}${sidecar}`, `${pending}${sidecar}`);
+        tightenPrivateFileMode(`${pending}${sidecar}`);
+      }
     }
     if (!foldIntoFile(pending)) throw new Error(`the snapshot ${source} could not be opened to fold its journal into it, so it was not restored`);
     if (!hasSqliteHeader(pending)) throw new Error(`the restored copy is not a SQLite database: ${pending}`);
+    tightenPrivateFileMode(pending);
     // The live sidecars belong to the file being replaced: left in place they would be replayed onto the snapshot.
     for (const sidecar of SIDECARS) {
       if (existsSync(`${dbPath}${sidecar}`)) unlinkSync(`${dbPath}${sidecar}`);
@@ -490,11 +510,15 @@ export async function snapshotStoreFileAsync(
     const staged = stagedSnapshotPath(snapshotPath);
     try {
       await copyFile(dbPath, staged);
+      tightenPrivateFileMode(staged);
       // Under a held snapshot a checkpoint may still write frames the WAL copy
       // also carries into the file, so its size can move; the header still has to hold.
       if (pinnedWal) { if (!hasSqliteHeader(staged)) throw new Error(`store snapshot copy is not a SQLite database: ${snapshotPath}`); }
       else assertCopyComplete(dbPath, staged);
-      if (existsSync(walPath)) await copyFile(walPath, `${staged}-wal`);
+      if (existsSync(walPath)) {
+        await copyFile(walPath, `${staged}-wal`);
+        tightenPrivateFileMode(`${staged}-wal`);
+      }
       publishStagedSnapshot(staged, snapshotPath);
     } catch (error) {
       discardStagedSnapshot(staged);

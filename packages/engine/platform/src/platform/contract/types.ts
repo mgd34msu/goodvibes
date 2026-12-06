@@ -51,6 +51,7 @@ import type { BudgetCeiling, WorkItemUsage } from '../orchestration/types.js';
 import type { AgentManager, AgentRecord } from '../tools/agent/index.js';
 import type { AgentProviderRoutingPolicy } from '../tools/agent/schema.js';
 import type { QualityGateResult } from './gates.js';
+import type { ProcessOrigin } from '../runtime/fleet/types.js';
 
 export type {
   CheckResult,
@@ -177,6 +178,8 @@ export interface StartContractInput {
   readonly ask: string;
   readonly sessionId: string;
   readonly origin: ContractOrigin;
+  /** Originating client provenance (host, program, PID, principal), when known. */
+  readonly clientOrigin?: ProcessOrigin | undefined;
   readonly projectRoot: string;
   /** The identified principal that started it over the operator surface; recorded as the contract's owner. */
   readonly ownerPrincipalId?: string | undefined;
@@ -554,6 +557,8 @@ export interface Contract {
   readonly schemaVersion: number;
   readonly sessionId: string;
   readonly origin: ContractOrigin;
+  /** Originating client provenance (host, program, PID, principal), when known. */
+  readonly clientOrigin?: ProcessOrigin | undefined;
   /**
    * The identified principal that started it over the operator surface. Only
    * that principal (and the daemon itself) sees and acts on it there, whoever

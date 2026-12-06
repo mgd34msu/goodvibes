@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import type {
   MediaArtifact,
   MediaCollectOptions,
@@ -12,7 +13,17 @@ import { revealOrNull } from '../security/secret.js';
 import { mediaOutputKindOf } from './provider-registry.js';
 import type { ArtifactStore } from '../artifacts/index.js';
 import type { SecretsManager } from '../config/secrets.js';
+import {
+  checkDestination,
+  egress,
+  isCloudMetadataAddress,
+  pinnedFetch,
+  systemResolver,
+  type ResolvedAddress,
+} from '../runtime/network/destination.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../utils/bounded-response.js';
 import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { encodeSafeMultiSegmentPath, encodeSafePathSegment } from '../utils/path-segment.js';
 import { assertDeliveryCurrent, type DeliveryLifetime } from '../utils/delivery-lifetime.js';
 import { isRecord } from '../utils/record-coerce.js';
 import { classifyFailure, RefusalError, refusal } from '@goodvibes/engine/errors';
@@ -131,28 +142,66 @@ async function afterSubmission<T>(
 
 /** Best-effort remote cancel with its own deadline: the caller's signal is already aborted when this runs. */
 async function cancelRemoteTask(url: string, method: 'DELETE' | 'POST' | 'PUT', headers: Record<string, string>): Promise<void> {
-  const response = await instrumentedFetch(url, { method, headers, signal: AbortSignal.timeout(15_000) });
-  try { await response.body?.cancel(); } catch { /* the status is all that is read */ }
+  const response = await instrumentedFetch(url, { method, headers, redirect: 'manual', signal: AbortSignal.timeout(15_000) });
+  await cancelResponseBody(response);
   if (!response.ok) throw new Error(`cancel failed (${response.status})`);
 }
 
-/** The registrable domain, so regional hosts of one vendor are accepted and other hosts are not. */
-function registrableDomain(hostname: string): string {
-  return hostname.split('.').slice(-2).join('.');
+interface VendorHostRule {
+  readonly matches: (hostname: string) => boolean;
+  readonly allowedDescription: string;
+}
+
+const ALIBABA_HOST_RULE: VendorHostRule = {
+  matches: (hostname) => /^dashscope(?:-[a-z0-9-]+)?\.aliyuncs\.com$/i.test(hostname),
+  allowedDescription: 'dashscope.aliyuncs.com or dashscope-<region>.aliyuncs.com',
+};
+
+const FAL_HOST_RULE: VendorHostRule = {
+  matches: (hostname) => {
+    const lower = hostname.toLowerCase();
+    return lower === 'fal.run' || lower === 'queue.fal.run';
+  },
+  allowedDescription: 'fal.run or queue.fal.run',
+};
+
+const BYTEPLUS_HOST_RULE: VendorHostRule = {
+  matches: (hostname) => /^ark\.[a-z0-9-]+\.bytepluses\.com$/i.test(hostname),
+  allowedDescription: 'ark.<region>.bytepluses.com',
+};
+
+const RUNWAY_HOST_RULE: VendorHostRule = {
+  matches: (hostname) => {
+    const lower = hostname.toLowerCase();
+    return lower === 'api.dev.runwayml.com' || lower === 'api.runwayml.com';
+  },
+  allowedDescription: 'api.dev.runwayml.com or api.runwayml.com',
+};
+
+function normalizeBaseUrl(parsed: URL): string {
+  return parsed.origin + parsed.pathname.replace(/(?<!\/)\/+$/, '');
 }
 
 /**
- * A base URL receives the provider's API key, so it must stay on the vendor's
- * own domain over https. A collect request's resume data passes through here too.
+ * A base URL receives the provider's API key, so it must stay on an explicitly
+ * allowed vendor API host over https with no credentials, query, or fragment.
+ * A collect request's resume data passes through here too.
  */
-function vendorBaseUrl(requested: string | undefined, defaultBaseUrl: string, vendor: string): string {
+function vendorBaseUrl(requested: string | undefined, defaultBaseUrl: string, vendor: string, hostRule: VendorHostRule): string {
   if (!requested) return defaultBaseUrl;
   let parsed: URL;
   try { parsed = new URL(requested); } catch { throw new Error(`${vendor} options.baseUrl is not a valid URL.`); }
-  if (parsed.protocol !== 'https:' || registrableDomain(parsed.hostname) !== registrableDomain(new URL(defaultBaseUrl).hostname)) {
-    throw new Error(`${vendor} options.baseUrl must be an https URL on ${registrableDomain(new URL(defaultBaseUrl).hostname)}; the provider key is only sent there.`);
+  if (
+    parsed.protocol !== 'https:'
+    || parsed.username
+    || parsed.password
+    || parsed.search !== ''
+    || parsed.hash !== ''
+    || !hostRule.matches(parsed.hostname)
+  ) {
+    throw new Error(`${vendor} options.baseUrl must be an https URL on ${hostRule.allowedDescription} without credentials, query, or fragment; the provider key is only sent there.`);
   }
-  return requested;
+  return normalizeBaseUrl(parsed);
 }
 
 const COMFY_CLOUD_HOST = 'cloud.comfy.org';
@@ -165,10 +214,33 @@ function comfyBaseUrl(requested: string | undefined): string {
   const configured = trimString(process.env['COMFY_BASE_URL']) ?? 'http://127.0.0.1:8188';
   let allowed: URL;
   try { allowed = new URL(configured); } catch { throw new Error('COMFY_BASE_URL is not a valid URL.'); }
-  if (!requested) return configured;
+  if (
+    (allowed.protocol !== 'http:' && allowed.protocol !== 'https:')
+    || allowed.username
+    || allowed.password
+    || allowed.search !== ''
+    || allowed.hash !== ''
+    || isCloudMetadataAddress(allowed.hostname)
+  ) {
+    throw new Error('COMFY_BASE_URL must use http or https and must not include credentials, query, fragment, or target a cloud metadata address.');
+  }
+  if (!requested) return normalizeBaseUrl(allowed);
   let parsed: URL;
   try { parsed = new URL(requested); } catch { throw new Error('Comfy options.baseUrl is not a valid URL.'); }
-  if (parsed.origin === allowed.origin || (parsed.protocol === 'https:' && parsed.hostname === COMFY_CLOUD_HOST)) return requested;
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    || parsed.username
+    || parsed.password
+    || parsed.search !== ''
+    || parsed.hash !== ''
+    || isCloudMetadataAddress(parsed.hostname)
+  ) {
+    throw new Error('Comfy options.baseUrl must use http or https and must not include credentials, query, fragment, or target a cloud metadata address.');
+  }
+  if (
+    (parsed.protocol === allowed.protocol && parsed.origin === allowed.origin)
+    || (parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === COMFY_CLOUD_HOST)
+  ) return normalizeBaseUrl(parsed);
   throw new Error(`Comfy options.baseUrl must be the configured server (${allowed.origin}) or https://${COMFY_CLOUD_HOST}; the Comfy key is only sent there.`);
 }
 
@@ -189,7 +261,7 @@ function asNumber(value: unknown): number | undefined {
 }
 
 function trimBase(url: string): string {
-  return url.replace(/\/+$/, '');
+  return url.replace(/(?<!\/)\/+$/, '');
 }
 
 interface ResolvedReference {
@@ -242,6 +314,8 @@ function httpFailure(label: string, status: number, retryAfter: string | null): 
 
 /** Request plumbing shared by every provider: the caller's signal and fence on every request. */
 interface Transport {
+  readonly label: string;
+  readonly lifetime: DeliveryLifetime;
   readonly signal: AbortSignal | undefined;
   response(url: string, init: RequestInit, timeoutMs?: number): Promise<Response>;
   json(url: string, init: RequestInit, timeoutMs?: number): Promise<unknown>;
@@ -274,25 +348,33 @@ function transportFor(label: string, lifetime: DeliveryLifetime, phase: 'submit'
     const signal = phase === 'follow' && lifetime.signal ? AbortSignal.any([deadline, lifetime.signal]) : deadline;
     let answered: Response;
     try {
-      answered = await instrumentedFetch(url, { ...init, signal });
+      answered = await instrumentedFetch(url, { ...init, redirect: 'manual', signal });
     } catch (error) {
       if (phase === 'submit' && fetchFailurePhase(error) === 'sent') throw submissionOutcomeUnknown(label, error);
       throw error;
     }
-    if (phase === 'follow') assertDeliveryCurrent(lifetime);
+    if (phase === 'follow') {
+      try { assertDeliveryCurrent(lifetime); } catch (error) {
+        await cancelResponseBody(answered);
+        throw error;
+      }
+    }
     if (!answered.ok) {
-      try { await answered.body?.cancel(); } catch { /* the status is what is reported */ }
+      await cancelResponseBody(answered);
       throw httpFailure(label, answered.status, answered.headers.get('retry-after'));
     }
     return answered;
   };
   return {
+    label,
+    lifetime,
     signal: lifetime.signal,
     response,
     async json(url, init, timeoutMs) {
       const answered = await response(url, init, timeoutMs);
       let result: unknown;
-      try { result = await answered.json(); } catch (error) {
+      try { result = await readBoundedResponseJson(answered, DEFAULT_MAX_RESPONSE_BYTES, label); } catch (error) {
+        await cancelResponseBody(answered);
         if (phase === 'submit') throw submissionOutcomeUnknown(label, error);
         throw error;
       }
@@ -312,11 +394,12 @@ function transportFor(label: string, lifetime: DeliveryLifetime, phase: 'submit'
   };
 }
 
-/** One output a finished job reported. `headers` go only to the URL the provider built from its own base. */
+/** One output a finished job reported. `headers` and `configuredBaseOrigin` are set only for URLs built from the provider's configured base. */
 interface OutputRef {
   readonly url: string;
   readonly kind: MediaOutputKind;
   readonly headers?: Record<string, string> | undefined;
+  readonly configuredBaseOrigin?: string | undefined;
 }
 
 type PollStep =
@@ -375,6 +458,58 @@ const DEFAULT_MIME: Record<MediaOutputKind, { readonly mimeType: string; readonl
   audio: { mimeType: 'audio/mpeg', extension: 'mp3' },
 };
 
+/** Fetch a media output URL with SSRF protection, DNS pinning, and metadata blocking. */
+async function fetchDeliveredOutput(output: OutputRef, transport: Transport): Promise<Response> {
+  assertDeliveryCurrent(transport.lifetime);
+  const deadline = AbortSignal.timeout(OUTPUT_DOWNLOAD_TIMEOUT_MS);
+  const signal = transport.signal ? AbortSignal.any([deadline, transport.signal]) : deadline;
+  const init: RequestInit = {
+    method: 'GET',
+    ...(output.headers ? { headers: output.headers } : {}),
+    signal,
+  };
+  let response: Response;
+  if (output.configuredBaseOrigin !== undefined) {
+    let parsed: URL;
+    try { parsed = new URL(output.url); } catch { throw new Error(`${transport.label} output URL is not a valid URL.`); }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.origin !== output.configuredBaseOrigin) {
+      throw new Error(`${transport.label} output URL does not match configured base origin.`);
+    }
+    if (parsed.username || parsed.password) {
+      throw new Error(`${transport.label} output URL must not include credentials.`);
+    }
+    const host = parsed.hostname.replace(/^\[|\]$/g, '');
+    if (isCloudMetadataAddress(host)) {
+      throw new Error(`${transport.label} output URL targets a blocked cloud metadata address.`);
+    }
+    const ipFamily = isIP(host);
+    const answers: readonly ResolvedAddress[] = ipFamily !== 0
+      ? [{ address: host, family: ipFamily }]
+      : await systemResolver(host);
+    if (answers.length === 0) {
+      throw new Error(`${transport.label} output host "${host}" resolved to no address.`);
+    }
+    for (const answer of answers) {
+      if (isCloudMetadataAddress(answer.address)) {
+        throw new Error(`${transport.label} output host "${host}" resolves to blocked cloud metadata address ${answer.address}.`);
+      }
+    }
+    response = await pinnedFetch(parsed.toString(), { ...init, redirect: 'manual' }, answers);
+  } else {
+    const checked = await checkDestination(output.url, 'artifact-fetch', { signal });
+    response = await egress(checked, init);
+  }
+  try { assertDeliveryCurrent(transport.lifetime); } catch (error) {
+    await cancelResponseBody(response);
+    throw error;
+  }
+  if (!response.ok) {
+    await cancelResponseBody(response);
+    throw httpFailure(transport.label, response.status, response.headers.get('retry-after'));
+  }
+  return response;
+}
+
 /** Streams one output into the artifact store, or, with no store, names the provider's URL. */
 async function deliverOutput(
   providerId: string,
@@ -389,16 +524,22 @@ async function deliverOutput(
   if (!artifactStore) {
     return { uri: output.url, mimeType: fallback.mimeType, filename, metadata: { ...metadata, retrievalMethod: 'remote-reference' } };
   }
-  const response = await transport.response(output.url, { method: 'GET', ...(output.headers ? { headers: output.headers } : {}) }, OUTPUT_DOWNLOAD_TIMEOUT_MS);
+  const response = await fetchDeliveredOutput(output, transport);
   const length = Number.parseInt(response.headers.get('content-length') ?? '', 10);
-  const descriptor = await artifactStore.createFromStream({
-    stream: response.body ?? new ReadableStream<Uint8Array>({ start(controller) { controller.close(); } }),
-    mimeType: response.headers.get('content-type')?.split(';')[0]?.trim() || fallback.mimeType,
-    filename,
-    sourceUri: output.url,
-    ...(Number.isFinite(length) && length >= 0 ? { sizeBytes: length } : {}),
-    metadata,
-  }, { signal: transport.signal });
+  let descriptor;
+  try {
+    descriptor = await artifactStore.createFromStream({
+      stream: response.body ?? new ReadableStream<Uint8Array>({ start(controller) { controller.close(); } }),
+      mimeType: response.headers.get('content-type')?.split(';')[0]?.trim() || fallback.mimeType,
+      filename,
+      sourceUri: output.url,
+      ...(Number.isFinite(length) && length >= 0 ? { sizeBytes: length } : {}),
+      metadata,
+    }, { signal: transport.signal });
+  } catch (error) {
+    await cancelResponseBody(response);
+    throw error;
+  }
   return {
     id: descriptor.id,
     artifactId: descriptor.id,
@@ -587,8 +728,8 @@ function refuseVideoReference(label: string): RefusalError {
 
 function bytePlusSpec(): GenerationSpec {
   const defaultBaseUrl = 'https://ark.ap-southeast.bytepluses.com/api/v3';
-  const base = (requested: string | undefined) => trimBase(vendorBaseUrl(requested, defaultBaseUrl, 'BytePlus'));
-  const taskUrl = (task: MediaProviderTask) => `${base(task.resume?.['baseUrl'])}/contents/generations/tasks/${encodeURIComponent(task.taskId)}`;
+  const base = (requested: string | undefined) => trimBase(vendorBaseUrl(requested, defaultBaseUrl, 'BytePlus', BYTEPLUS_HOST_RULE));
+  const taskUrl = (task: MediaProviderTask) => `${base(task.resume?.['baseUrl'])}/contents/generations/tasks/${encodeSafePathSegment(task.taskId, 'BytePlus task id')}`;
   return {
     id: 'byteplus',
     label: 'BytePlus',
@@ -641,9 +782,9 @@ function bytePlusSpec(): GenerationSpec {
 
 function runwaySpec(): GenerationSpec {
   const defaultBaseUrl = 'https://api.dev.runwayml.com';
-  const base = (requested: string | undefined) => trimBase(vendorBaseUrl(requested, defaultBaseUrl, 'Runway'));
+  const base = (requested: string | undefined) => trimBase(vendorBaseUrl(requested, defaultBaseUrl, 'Runway', RUNWAY_HOST_RULE));
   const headers = (key: string | null) => ({ Authorization: `Bearer ${key}`, 'X-Runway-Version': '2024-11-06' });
-  const taskUrl = (task: MediaProviderTask) => `${base(task.resume?.['baseUrl'])}/v1/tasks/${encodeURIComponent(task.taskId)}`;
+  const taskUrl = (task: MediaProviderTask) => `${base(task.resume?.['baseUrl'])}/v1/tasks/${encodeSafePathSegment(task.taskId, 'Runway task id')}`;
   return {
     id: 'runway',
     label: 'Runway',
@@ -694,8 +835,8 @@ function runwaySpec(): GenerationSpec {
 
 function alibabaSpec(): GenerationSpec {
   const defaultBaseUrl = 'https://dashscope-intl.aliyuncs.com';
-  const base = (requested: string | undefined) => trimBase(vendorBaseUrl(requested, defaultBaseUrl, 'Alibaba'));
-  const taskUrl = (task: MediaProviderTask) => `${base(task.resume?.['baseUrl'])}/api/v1/tasks/${encodeURIComponent(task.taskId)}`;
+  const base = (requested: string | undefined) => trimBase(vendorBaseUrl(requested, defaultBaseUrl, 'Alibaba', ALIBABA_HOST_RULE));
+  const taskUrl = (task: MediaProviderTask) => `${base(task.resume?.['baseUrl'])}/api/v1/tasks/${encodeSafePathSegment(task.taskId, 'Alibaba task id')}`;
   return {
     id: 'alibaba',
     label: 'Alibaba Model Studio',
@@ -750,14 +891,29 @@ const FAL_DEFAULT_MODEL: Record<'image' | 'video', string> = { image: 'fal-ai/fl
 
 function falSpec(): GenerationSpec {
   const defaultBaseUrl = 'https://fal.run';
-  const queueBase = (requested: string | undefined) => trimBase(vendorBaseUrl(requested, defaultBaseUrl, 'fal').replace('://fal.run', '://queue.fal.run'));
-  // The key is sent to these URLs, so they must be on the queue host the job was submitted to.
+  const queueBase = (requested: string | undefined): string => {
+    const parsed = new URL(vendorBaseUrl(requested, defaultBaseUrl, 'fal', FAL_HOST_RULE));
+    if (parsed.hostname.toLowerCase() === 'fal.run') {
+      parsed.hostname = 'queue.fal.run';
+    }
+    return trimBase(parsed.toString());
+  };
+  // The key is sent to these URLs, so they must stay on the exact HTTPS queue origin without credentials.
   const queueUrl = (task: MediaProviderTask, name: 'statusUrl' | 'responseUrl' | 'cancelUrl'): string => {
     const value = task.resume?.[name];
-    const host = new URL(queueBase(task.resume?.['baseUrl'])).host;
-    let actual: string | undefined;
-    try { actual = value ? new URL(value).host : undefined; } catch { /* reported below */ }
-    if (!value || actual !== host) throw new Error(`fal returned a queue URL outside ${host}; it was not followed.`);
+    const expectedOrigin = new URL(queueBase(task.resume?.['baseUrl'])).origin;
+    let parsed: URL | undefined;
+    try { parsed = value ? new URL(value) : undefined; } catch { /* reported below */ }
+    if (
+      !value
+      || !parsed
+      || parsed.protocol !== 'https:'
+      || parsed.origin !== expectedOrigin
+      || parsed.username
+      || parsed.password
+    ) {
+      throw new Error(`fal returned a queue URL outside ${expectedOrigin}; it was not followed.`);
+    }
     return value;
   };
   return {
@@ -776,7 +932,7 @@ function falSpec(): GenerationSpec {
       // The model asked for is the model used; a default applies only when none was named.
       const model = trimString(options['path']) ?? trimString(request.modelId) ?? trimString(options['model']) ?? FAL_DEFAULT_MODEL[kind === 'video' ? 'video' : 'image'];
       const reference = resolveReference(options);
-      const submitted = asRecord(await transport.json(`${queue}/${model.replace(/^\/+/, '')}`, {
+      const submitted = asRecord(await transport.json(`${queue}/${encodeSafeMultiSegmentPath(model.replace(/^\/+/, ''), 'fal model path')}`, {
         method: 'POST',
         headers: { Authorization: `Key ${key}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -894,7 +1050,7 @@ function comfySpec(): GenerationSpec {
       const cloud = new URL(baseUrl).hostname === COMFY_CLOUD_HOST;
       const kind: MediaOutputKind = task.resume?.['output'] === 'video' ? 'video' : 'image';
       const auth = key ? { 'x-api-key': key } : undefined;
-      const id = encodeURIComponent(task.taskId);
+      const id = encodeSafePathSegment(task.taskId, 'Comfy task id');
       const payload = asRecord(await transport.json(`${baseUrl}${cloud ? `/api/history_v2/${id}` : `/history/${id}`}`, {
         method: 'GET', ...(auth ? { headers: auth } : {}),
       }, 60_000)) ?? {};
@@ -923,7 +1079,12 @@ function comfySpec(): GenerationSpec {
         const filename = trimString(entry['filename']);
         if (!filename) continue;
         const query = `filename=${encodeURIComponent(filename)}&subfolder=${encodeURIComponent(trimString(entry['subfolder']) ?? '')}&type=${encodeURIComponent(trimString(entry['type']) ?? 'output')}`;
-        outputs.push({ url: `${baseUrl}${cloud ? '/api/view' : '/view'}?${query}`, kind, ...(auth ? { headers: auth } : {}) });
+        outputs.push({
+          url: `${baseUrl}${cloud ? '/api/view' : '/view'}?${query}`,
+          kind,
+          ...(auth ? { headers: auth } : {}),
+          configuredBaseOrigin: new URL(baseUrl).origin,
+        });
       }
       if (outputs.length === 0) return { state: 'ended', message: 'Comfy generation completed without downloadable artifacts' };
       return { state: 'done', outputs };

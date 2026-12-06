@@ -283,8 +283,8 @@ export function useChatSend({
   // being current, or the view unmounts. One controller per send; every await
   // before the daemon accepts the message ends with it.
   const inFlightRef = useRef<{ lease: SelectionLease; controller: AbortController } | null>(null);
-  /** The held entry of each send, by its controller, so a send given up early drops the entry its text left with. */
-  const heldIdsRef = useRef(new WeakMap<AbortController, string>());
+  /** The held entry and its original store of each send, by its controller, so an abandoned send settles its own store even across a route/lifetime change. */
+  const heldIdsRef = useRef(new WeakMap<AbortController, { readonly held: HeldInputs; readonly id: string }>());
   // The operation key of the next "start a new chat": kept while its outcome is unknown.
   const newChatKeyRef = useRef(new IntentKey());
   const abandonIfStale = () => {
@@ -324,7 +324,7 @@ export function useChatSend({
         flags: steerAsked ? { steer: true } : {},
       });
       const heldId = entry.clientMessageId;
-      heldIdsRef.current.set(controller, heldId);
+      heldIdsRef.current.set(controller, { held, id: heldId });
       // A resend of a failed steer is still a steer.
       const steer = steerAsked === true || entry.flags.steer === true;
       // Checked after every await before the message is posted: the effect above
@@ -541,13 +541,15 @@ export function useChatSend({
       }
       if (error instanceof SendAbandonedError) {
         // Nothing was posted and the text goes back to the composer: the held entry is not kept beside it.
-        const abandonedId = heldIdsRef.current.get(controller);
+        const abandoned = heldIdsRef.current.get(controller);
         // A first send leaves with its text; a resend of a held one stays held as it was (it may have been sent before).
-        if (abandonedId && heldIdOf(retried)) heldInputsForThisPage().unknown(abandonedId, 'not sent again: the chat or sign-in changed');
-        else if (abandonedId) heldInputsForThisPage().accepted(abandonedId);
-        if (mounted.current) onSendAbandoned?.({ body, files });
+        if (abandoned && heldIdOf(retried)) abandoned.held.unknown(abandoned.id, 'not sent again: the chat or sign-in changed');
+        else if (abandoned) abandoned.held.accepted(abandoned.id);
+        // Only restore the abandoned text/files into the composer when still on the same client lifetime/route;
+        // never dump Route A's or Account A's unsent message into Route B's or Account B's composer.
+        if (mounted.current && isClientLifetimeCurrent(lease.client)) onSendAbandoned?.({ body, files });
         // Still on the same chat (only the sign-in changed): say what happened.
-        if (mounted.current && lease.owner.isCurrent(lease.selection)) {
+        if (mounted.current && isClientLifetimeCurrent(lease.client) && lease.owner.isCurrent(lease.selection)) {
           setTurnState('send failed');
           setTurnError(error.message);
         }
@@ -610,7 +612,7 @@ export function useChatSend({
     };
     restore();
     return held.subscribe(restore);
-  }, [activeSessionId, setLocalMessages]);
+  }, [activeSessionId, renderedClient, setLocalMessages]);
 
   const callbackOptions = (
     input: SendInput,

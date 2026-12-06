@@ -9,7 +9,7 @@ import type { QuestionAskerScope, QuestionStore, StoredOwnerItemKind } from './q
 
 /**
  * `decision` is a call Jev decided for the owner at the permission gate: it is
- * open while the owner can still act on it (undo, never, always, ask, keep),
+ * open while the owner can still act on it (never, always, ask, keep),
  * and only a list that names the kind shows it, so it never reads as something
  * waiting on the owner.
  *

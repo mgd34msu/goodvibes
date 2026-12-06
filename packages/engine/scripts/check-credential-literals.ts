@@ -319,7 +319,7 @@ if (import.meta.main) {
     console.error(`credential-literals-check FAILED: ${findings.length} credential-shaped literal(s) in ${files} files.\n`);
     for (const f of findings) console.error(`- ${f.path}:${f.line}: ${f.kind} (fingerprint ${f.fingerprint})`);
     console.error('\nA fixture that needs a credential-shaped value builds it at run time from named parts');
-    console.error('(platform/utils/fixture-credentials.ts); the file must never hold the whole shape.');
+    console.error('(packages/engine/platform/src/platform/utils/fixture-credentials.ts); the file must never hold the whole shape.');
     process.exit(1);
   }
   console.log(`credential-literals-check PASSED: ${files} files.`);

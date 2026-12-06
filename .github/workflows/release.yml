@@ -105,6 +105,9 @@ jobs:
           if [ "$RELEASE_MODE" = candidate ]; then test "$(git rev-parse HEAD)" = "$CANDIDATE_SOURCE"; fi
           GITHUB_REF_NAME="$RELEASE_TAG" bun packages/engine/scripts/verify-release-tag-version.ts
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Verify CHANGELOG.md has a section for this release version
+        if: github.event.inputs.mode != 'candidate'
+        run: bun run changelog:check
       # The release being upgraded from is the highest earlier STABLE version tag in
       # this release's own history that GitHub has a published release for (not a
       # draft, with assets): a tag whose release failed shipped nothing. None for the

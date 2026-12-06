@@ -45,7 +45,7 @@ export const JUDGMENT_FAILURE_REASONS = {
   'invalid-attempt-guard': 'The asynchronous judgment attempt guard returned a value; it must return nothing.',
   'target-capability': 'The complete judgment input exceeds what this decision target accepts; partition the evidence or use a target with a larger limit.',
   'target-configuration': 'The decision target is configured in a way it cannot serve: check its endpoint address, model and server mode.',
-  'no-credential': 'The decision model has no API key. Set "Where the decision model key comes from" and "Decision model key name" in Settings, then retry.',
+  'no-credential': 'The decision model has no API key. Set "Jev key source" and "Decision model key name" in Settings, then retry.',
   'truncated-evidence': 'The decision model read only part of the evidence, so its answer was not used; partition the evidence or use a target with a larger context.',
   'malformed-response': 'The decision model sent an answer this client cannot read; check that the target is a supported decision server.',
   'candidate-too-large': 'Every candidate is larger than one judgment request can carry, so nothing was asked; read the content another way.',

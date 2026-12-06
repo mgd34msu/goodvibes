@@ -44,20 +44,25 @@ export function PlaceForm({ request, onSubmit, onClose }: {
   const [values, setValues] = useState<Record<string, string>>(() => initialValues(action, { ...(request.start ?? {}), ...given }));
   /** The names of things chosen from live lists, by value: the sentence says a schedule's name, not its id. */
   const [labels, setLabels] = useState<Record<string, string>>({});
-  const asked = useMemo(() => action.inputs.filter((input) => given[input.id] === undefined
+  const asked = useMemo(() => action.inputs.filter((input) => (!Object.hasOwn(given, input.id) || given[input.id] === undefined)
     && !('impliedBy' in input.typed && !Array.isArray(input.choices))
     && shownInBrowser(input, values)), [action, given, values]);
   const sent = useMemo(() => ({ ...shownValues(action, values), ...given }), [action, values, given]);
   const shownNames = useMemo(() => ({ ...names, ...labels }), [names, labels]);
-  const missing = asked.filter((input) => (input.required === true || namedByCaller(input)) && !values[input.id]);
+  const missing = asked.filter((input) => (input.required === true || namedByCaller(input)) && !(Object.hasOwn(values, input.id) && values[input.id]));
   const risk = capabilityRisk(capability, sent);
-  const givenFacts = action.inputs.flatMap((input) => (given[input.id] !== undefined
-    ? [{ label: input.label, value: input.kind === 'secret' ? 'given, not shown' : (names[given[input.id]!] ?? given[input.id]!) }]
-    : []));
+  const givenFacts = action.inputs.flatMap((input) => {
+    const raw = Object.hasOwn(given, input.id) ? given[input.id] : undefined;
+    if (raw === undefined) return [];
+    const shown = input.kind === 'secret'
+      ? 'given, not shown'
+      : ((Object.hasOwn(names, raw) ? names[raw] : undefined) ?? raw);
+    return [{ label: input.label, value: shown }];
+  });
   const set = (id: string) => (value: string) => setValues((now) => ({ ...now, [id]: value }));
   const labelFor = (id: string) => (label: string | undefined) => setLabels((now) => {
-    const value = values[id];
-    if (value === undefined || label === undefined || now[value] === label) return now;
+    const value = Object.hasOwn(values, id) ? values[id] : undefined;
+    if (value === undefined || label === undefined || (Object.hasOwn(now, value) ? now[value] : undefined) === label) return now;
     return { ...now, [value]: label };
   });
   const blank = (input: InputData) => <Blank key={input.id} action={action} input={input} values={values} onChange={set(input.id)} onLabel={labelFor(input.id)} />;

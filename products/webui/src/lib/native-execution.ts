@@ -30,11 +30,11 @@ function failure(error: unknown): Error {
   // never the transport's, the access scopes' or the decision model's own names.
   const messages: Record<string, string> = {
     NATIVE_EXECUTION_UNSUPPORTED_AUTHORITY:
-      "The work was not started: this browser's sign-in cannot run work on the daemon. Sign in with your name and password, or pair this browser (Settings, Devices and pairing), then try again.",
+      "The work was not started: this browser's sign-in cannot run work on the daemon. Sign in with your name and password, or pair this browser (Settings, Network & Devices (Devices & cluster)), then try again.",
     PAIRED_OWNER_REQUIRED:
-      "The work was not started: this browser is not signed in as you or paired as your device, so it cannot run work on the daemon. Sign in with your name and password, or pair this browser (Settings, Devices and pairing), then try again.",
+      "The work was not started: this browser is not signed in as you or paired as your device, so it cannot run work on the daemon. Sign in with your name and password, or pair this browser (Settings, Network & Devices (Devices & cluster)), then try again.",
     FORBIDDEN:
-      "The work was not started: this browser's pairing does not allow running work. Pair it again with full access (Settings, Devices and pairing), then try again.",
+      "The work was not started: this browser's pairing does not allow running work. Pair it again with full access (Settings, Network & Devices (Devices & cluster)), then try again.",
     NATIVE_EXECUTION_REFUSED:
       "The decision model refused to start this work, so nothing ran. Nothing was tried again by itself.",
     NATIVE_EXECUTION_DECISION_MODEL_FAILED:
@@ -47,7 +47,7 @@ function failure(error: unknown): Error {
       "This work's run cannot be picked up from here, so nothing was run again. Stop it and ask for the work again.",
   };
   return new Error(
-    messages[code] ??
+    (Object.hasOwn(messages, code) ? messages[code] : undefined) ??
       "Whether the work started is not known. Look at it in Work before trying again; nothing was tried again by itself."
   );
 }

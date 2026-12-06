@@ -223,7 +223,8 @@ export function createNativeWorkExecutionHost(deps: {
     const attempt = current.ledger.attempts.find(item => item.id === execution.target.attemptId && item.workId === execution.target.workId);
     const currentTarget = work && attempt ? boundTargetOf(current.ledger, work, attempt) : null;
     const recovery = execution.state === 'cancelled' ? 'cancelled' : (contract && isTerminalContractStatus(contract.status)) || current.settlement ? 'terminal'
-      : execution.state === 'launch-claimed' && !active.get(execution.target.attemptId)?.claimed ? 'required' : 'available';
+      : (execution.state === 'launch-claimed' && !active.get(execution.target.attemptId)?.claimed)
+        || (execution.state === 'prepared' && !deliveries.has(deliveryIdentity(execution.target))) ? 'required' : 'available';
     const key = durableKeyIdentity(execution.request.key);
     const settlement: NativeWorkExecutionStatus['settlement'] = current.settlement ? { state: 'published', evidenceId: current.settlement.evidenceId, reportSequence: current.settlement.reportSequence, evidenceSequence: current.settlement.evidenceSequence }
       : settlements.has(key) ? { state: 'pending' } : settlementFailures.has(key) ? { state: 'failed' } : { state: 'required' };
@@ -850,14 +851,17 @@ export function createNativeWorkExecutionHost(deps: {
         const existing = latest.record; inspectAuthority(existing, authority);
         if (existing.state === 'cancelled') throw new NativeWorkExecutionError('stale');
         signal.throwIfAborted();
-        if (existing.state === 'prepared') await decide(existing.target, authority, signal, true);
-        const owner = claimOwner(existing, authority);
+        const refreshed = existing.state === 'prepared' ? await decide(existing.target, authority, signal, true) : existing;
+        const owner = claimOwner(refreshed, authority);
         // After a restart nothing in memory says who launched this attempt; the
         // stored owner facts do, and `inspectAuthority` just matched them to
         // the caller. That caller adopts the launch. The runner returns a run
         // it already holds unchanged, so adopting never starts a second one.
-        if (existing.state === 'launch-claimed' && !owner.claimed) { owner.claimed = true; if (existing.receipt) owner.contractId = existing.receipt.contractId; }
-        const launched = await requireRunner().resumeDurable(key);
+        if (refreshed.state === 'launch-claimed' && !owner.claimed) { owner.claimed = true; if (refreshed.receipt) owner.contractId = refreshed.receipt.contractId; }
+        const currentRunner = requireRunner();
+        const launched = refreshed.receipt === null && currentRunner.inspectDurable?.(key) == null
+          ? await currentRunner.startDurable(refreshed.request)
+          : await currentRunner.resumeDurable(key);
         try { const retained = await retainReceipt(launched); settleAfterCompletion(retained, authority); return retained; }
         catch (error) { await cancelAndJoin(launched.admission.contractId, 'Native association could not be retained'); throw error; }
       });

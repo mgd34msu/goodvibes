@@ -223,6 +223,7 @@ export function createVerificationPrimitives(policy: {
       // The one header builder: refuses a URL on any origin but the target's.
       const response = await fetch(url, {
         headers: daemonAuthHeaders(target, url),
+        redirect: 'error',
         signal: AbortSignal.timeout(5000),
       });
       const body = await response.text();
@@ -290,7 +291,11 @@ export function renderVerificationTables(
 export function validateDaemonHealth(status: number, body: string): Pick<LiveVerificationCheck, 'status' | 'summary'> {
   if (status !== 200) return { status: 'fail', summary: `/api/health returned ${status}.` };
   try {
-    const parsed = JSON.parse(body) as {
+    const raw: unknown = JSON.parse(body);
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { status: 'warn', summary: '/api/health returned 200 but was not a JSON object.' };
+    }
+    const parsed = raw as {
       overall?: unknown | undefined;
     };
     return { status: parsed.overall === 'healthy' ? 'pass' : 'warn', summary: `Health overall=${String(parsed.overall ?? 'unknown')}.` };
@@ -373,12 +378,14 @@ export function verificationHostTarget(input: VerificationHostTargetInput): Daem
   const bound = (token: string, source: BoundCredentialSource): DaemonTarget => daemonTarget(origin!, bindCredential(origin!, token, source), thisMachine);
   if (input.explicitToken?.trim()) return bound(input.explicitToken, 'explicit');
   for (const key of input.hostEnvKeys ?? []) {
-    const value = process.env[key]?.trim();
+    const raw = Object.hasOwn(process.env, key) ? process.env[key] : undefined;
+    const value = typeof raw === 'string' ? raw.trim() : '';
     if (value) return bound(value, 'environment');
   }
   if (!thisMachine) return daemonTarget(origin, null, false);
   for (const key of input.localEnvKeys ?? []) {
-    const value = process.env[key]?.trim();
+    const raw = Object.hasOwn(process.env, key) ? process.env[key] : undefined;
+    const value = typeof raw === 'string' ? raw.trim() : '';
     if (value) return bound(value, 'environment');
   }
   const localToken = readLocalOperatorToken(input.tokenPath ?? operatorTokenPath(verificationDaemonHome(input.homeDir)), input.readJson);
@@ -396,7 +403,8 @@ export function resolveVerificationHostUrl(
 ): string {
   if (explicit) return explicit.replace(/\/+$/, '');
   for (const key of envKeys) {
-    const value = process.env[key];
+    const raw = Object.hasOwn(process.env, key) ? process.env[key] : undefined;
+    const value = typeof raw === 'string' ? raw : '';
     if (value) return value.replace(/\/+$/, '');
   }
   return localDaemonOrigin(homeDir).baseUrl;

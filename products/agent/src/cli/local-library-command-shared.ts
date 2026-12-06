@@ -65,10 +65,9 @@ export function failure(runtime: CliCommandRuntime, kind: string, error: string,
 
 export function parseOptions(
   args: readonly string[],
-  valueOptions: readonly string[] = LOCAL_LIBRARY_VALUE_OPTIONS,
+  _valueOptions: readonly string[] = LOCAL_LIBRARY_VALUE_OPTIONS,
   booleanOptions: readonly string[] = LOCAL_LIBRARY_BOOLEAN_OPTIONS,
 ): ParsedOptions {
-  const valued = new Set(valueOptions);
   const boolean = new Set(booleanOptions);
   const values = new Map<string, string>();
   const flags = new Set<string>();
@@ -91,7 +90,7 @@ export function parseOptions(
     }
     const name = raw;
     const next = args[index + 1];
-    if (next !== undefined && !boolean.has(name) && (valued.has(name) || !next.startsWith('--'))) {
+    if (next !== undefined && !boolean.has(name) && !next.startsWith('--')) {
       values.set(name, next);
       index += 1;
       continue;

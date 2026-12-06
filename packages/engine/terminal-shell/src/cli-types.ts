@@ -24,6 +24,7 @@ export type GoodVibesCliCommand =
   | 'secrets'
   | 'sessions'
   | 'tasks'
+  | 'ps'
   | 'pair'
   | 'surfaces'
   | 'listener'

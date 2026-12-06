@@ -2,7 +2,7 @@
 
 Public GoodVibes peer package for distributed-runtime peer APIs and work exchange flows.
 
-Most applications should install `@goodvibes/engine` and import `@goodvibes/engine/platform/peer`. These modules are subpath exports of the engine package.
+Most workspace applications depend on `"@goodvibes/engine": "workspace:*"` from a release-tag checkout (npm publishing is opt-in via `PUBLISH_NPM=true`) and import `@goodvibes/engine/platform/peer`. These modules are subpath exports of the engine package.
 
 ```ts
 import { createPeerApiClient } from '@goodvibes/engine/platform/peer';

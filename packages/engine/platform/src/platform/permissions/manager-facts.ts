@@ -36,6 +36,7 @@ import { assertProjectionCurrent, type ToolOwnedAdmissionEvidence } from '../too
 import { callOnlyTightens, callWritesOwnWorkingState, readModeCategory, toolCategoryOf, type ToolDefinition } from '../types/tools.js';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
+import { canonicalProspectivePath } from '../utils/path-safety.js';
 import { canonicalJson } from '../utils/target-ref.js';
 import { sessionApprovalKey } from './approval-rules.js';
 import type { AutonomousToolSource } from './autonomous.js';
@@ -107,17 +108,13 @@ export function productHomeDirectories(): readonly string[] {
   }
 }
 
-/** Where a path really is: its real path, or its nearest existing folder's real path with the rest after it. */
+/** Where a path really is: its real path, or its nearest existing ancestor's real path (following dangling links) with the rest after it. */
 function realPathOfPath(path: string): string {
-  const rest: string[] = [];
-  let existing = resolve(path);
-  for (;;) {
-    try { return resolve(realpathSync(existing), ...rest.reverse()); } catch {
-      const parent = resolve(existing, '..');
-      if (parent === existing) return resolve(path);
-      rest.push(basenameOf(existing));
-      existing = parent;
-    }
+  const resolved = resolve(path);
+  try {
+    return canonicalProspectivePath(resolved);
+  } catch {
+    return resolved;
   }
 }
 
@@ -602,7 +599,9 @@ export function ownerOnlyFacts(
   const recipients = declared === undefined || read === undefined ? undefined : [...declared, ...read];
   const known = recipients === undefined || recipients.length === 0 ? undefined : knownRecipients(configReader, state);
   // A tool that writes files reaches the GoodVibes homes and the installed product's files too (gate/classify.ts).
-  const reaches = commands.length > 0 || toolName === 'write' || toolName === 'edit' || definition?.sideEffects?.includes('write_fs') === true;
+  const reaches = commands.length > 0 || toolName === 'write' || toolName === 'edit'
+    || definition?.sideEffects?.includes('write_fs') === true
+    || definition?.writesFiles !== undefined;
   return {
     loosensSetting: settingsWriteLoosens(toolName, args, evidence, (key) => configReader.getSetting?.(key)),
     newRecipient: recipients === undefined || (known !== undefined && recipients.some((recipient) => recipientParts(recipient).some((part) => !known.has(part)))),

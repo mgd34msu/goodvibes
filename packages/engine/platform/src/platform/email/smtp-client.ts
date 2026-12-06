@@ -263,6 +263,9 @@ function generateMessageId(fromAddress: string, smtpHostname: string, localPart?
 // SMTP session
 // ---------------------------------------------------------------------------
 
+const MAX_SMTP_RESPONSE_BYTES = 64 * 1024;
+const MAX_SMTP_RESPONSE_LINES = 256;
+
 class SmtpSession {
   private readonly socket: Socket;
   private readonly timeoutMs: number;
@@ -277,6 +280,7 @@ class SmtpSession {
   /** Read lines until a final SMTP response (no continuation dash). */
   async readResponse(): Promise<{ code: number; lines: string[] }> {
     const lines: string[] = [];
+    let responseBytes = 0;
 
     return new Promise<{ code: number; lines: string[] }>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -284,21 +288,41 @@ class SmtpSession {
         reject(new Error('SMTP read timeout'));
       }, this.timeoutMs);
 
+      const failOverflow = (reason: string): void => {
+        cleanup();
+        this.buffer = '';
+        this.socket.destroy();
+        reject(new Error(reason));
+      };
+
       const tryFlush = (): void => {
         let pos: number;
         while ((pos = this.buffer.indexOf('\n')) !== -1) {
-          const line = this.buffer.slice(0, pos).replace(/\r$/, '');
+          const rawLine = this.buffer.slice(0, pos + 1);
+          responseBytes += Buffer.byteLength(rawLine, 'utf8');
           this.buffer = this.buffer.slice(pos + 1);
+          if (responseBytes > MAX_SMTP_RESPONSE_BYTES) {
+            failOverflow(`SMTP response exceeded ${MAX_SMTP_RESPONSE_BYTES} bytes`);
+            return;
+          }
+          const line = rawLine.replace(/\r?\n$/, '');
           lines.push(line);
+          if (lines.length > MAX_SMTP_RESPONSE_LINES) {
+            failOverflow(`SMTP response exceeded ${MAX_SMTP_RESPONSE_LINES} lines`);
+            return;
+          }
 
-          // SMTP responses: XYZ-text (continuation) vs XYZ text (final)
-          const match = /^(\d{3})([- ])/.exec(line);
+          // SMTP responses (RFC 5321): XYZ-text (continuation) vs XYZ text or bare XYZ (final)
+          const match = /^(\d{3})(?:([- ])|$)/.exec(line);
           if (match && match[2] !== '-') {
             cleanup();
             const code = parseInt(match[1] ?? '0', 10);
             resolve({ code, lines });
             return;
           }
+        }
+        if (responseBytes + Buffer.byteLength(this.buffer, 'utf8') > MAX_SMTP_RESPONSE_BYTES) {
+          failOverflow(`SMTP response exceeded ${MAX_SMTP_RESPONSE_BYTES} bytes`);
         }
       };
 
@@ -482,6 +506,9 @@ export class SmtpClient {
     hostname: string,
     lifetime: DeliveryLifetime = {},
   ): Promise<{ capabilities: readonly string[] }> {
+    if (!isValidEhloHostname(hostname)) {
+      throw new Error('Invalid SMTP EHLO hostname: must be non-empty and contain no whitespace or control characters.');
+    }
     // An upgraded STARTTLS socket was greeted before the handshake; its server waits for EHLO now.
     if (!GREETED_SOCKETS.has(this.options.socket)) {
       const greeting = await session.readResponse();
@@ -517,4 +544,13 @@ export class SmtpClient {
       throw new Error('SMTP server does not advertise AUTH PLAIN or AUTH LOGIN');
     }
   }
+}
+
+function isValidEhloHostname(hostname: string): boolean {
+  if (hostname.length === 0) return false;
+  for (let i = 0; i < hostname.length; i += 1) {
+    const code = hostname.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false;
+  }
+  return !/\s/.test(hostname);
 }

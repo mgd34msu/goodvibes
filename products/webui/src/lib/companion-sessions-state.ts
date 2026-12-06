@@ -72,7 +72,9 @@ export type CompanionSessionsAction =
   /** The daemon answered "no such session" for a session this tab was showing. */
   | { readonly type: 'session-reported-missing'; readonly sessionId: string }
   /** A daemon session list came back; these ids are no longer this tab's secret. */
-  | { readonly type: 'server-sessions-synced'; readonly sessionIds: readonly string[] };
+  | { readonly type: 'server-sessions-synced'; readonly sessionIds: readonly string[] }
+  /** Active route changed: replace cached state with the newly active route's stored sessions. */
+  | { readonly type: 'storage-reloaded'; readonly stored: readonly unknown[] };
 
 function hasLocalCopy(entry: CompanionSessionEntry): entry is CompanionSessionCopy {
   return entry.status !== 'removed';
@@ -191,6 +193,9 @@ export function companionSessionsReducer(
         )),
       };
     }
+
+    case 'storage-reloaded':
+      return companionSessionsStateFromStored(action.stored);
   }
 }
 

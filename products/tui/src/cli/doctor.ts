@@ -16,6 +16,7 @@ import { getProviderIdFromModel } from '@goodvibes/engine/platform/platform/prov
 import { describeConfiguredEffort } from '../providers/reasoning-effort-surface.ts';
 import type { CliCommandOutput } from '@goodvibes/engine/terminal-shell';
 import type { GoodVibesCliOutputFormat } from '@goodvibes/engine/terminal-shell';
+import { stripAllAnsi } from '@goodvibes/engine/terminal-shell/ansi-sanitize';
 import { buildHooksValidation } from './hooks-report.ts';
 import { createEditTool, createWriteTool } from '@goodvibes/engine/platform/platform/tools';
 import { FileStateCache, FileUndoManager } from '@goodvibes/engine/platform/platform/state';
@@ -40,6 +41,12 @@ export interface DoctorSubcommandOptions {
   readonly workingDirectory: string;
   readonly homeDirectory: string;
   readonly outputFormat?: GoodVibesCliOutputFormat;
+}
+
+const UNTRUSTED_CLI_CTRL_AND_BIDI_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g;
+
+function sanitizeCliText(raw: string): string {
+  return stripAllAnsi(raw).replace(UNTRUSTED_CLI_CTRL_AND_BIDI_RE, ' ').replace(/\s+/g, ' ').trim();
 }
 
 /** The tool names the platform's PermissionManager recognizes (from its TOOL_CATEGORIES/TOOL_CONFIG_KEYS). */
@@ -121,7 +128,9 @@ function decidedLayerLabel(result: PermissionCheckResult, autoApprove: boolean):
   if (result.sourceLayer === 'config_policy' && result.reasonCode === 'config_allow' && autoApprove) {
     return 'Automatic approval after boundary checks';
   }
-  return DECISION_SOURCE_LABELS[result.sourceLayer] ?? 'Unknown permission source';
+  return Object.hasOwn(DECISION_SOURCE_LABELS, result.sourceLayer)
+    ? DECISION_SOURCE_LABELS[result.sourceLayer]!
+    : 'Unknown permission source';
 }
 
 /** The authoritative ALLOW / ASK / DENY verdict from a PermissionManager result. */
@@ -173,7 +182,7 @@ function toolConfigKey(tool: string): string {
   const map: Record<string, string> = {
     goodvibes_context: 'state', goodvibes_settings: 'write', repo_map: 'read',
   };
-  return map[tool] ?? tool;
+  return Object.hasOwn(map, tool) ? map[tool]! : tool;
 }
 
 /** The tools that read paths and refuse one outside the project root in every mode but yolo (tools/index.ts). */
@@ -202,7 +211,11 @@ async function explain(options: DoctorSubcommandOptions): Promise<CliCommandOutp
   const json = options.outputFormat === 'json';
   const { args } = options;
   if (args.length === 0) {
-    return { output: 'Usage: goodvibes doctor explain <tool-name | shell command>', exitCode: 2 };
+    const usage = 'Usage: goodvibes doctor explain <tool-name | shell command>';
+    return {
+      output: json ? JSON.stringify({ ok: false, kind: 'usage', error: usage }, null, 2) : usage,
+      exitCode: 2,
+    };
   }
   const config = options.configManager;
   const target = resolveExplainTarget(args, options.workingDirectory);
@@ -266,7 +279,7 @@ async function explain(options: DoctorSubcommandOptions): Promise<CliCommandOutp
     } catch (error) {
       // Under Decision Model Only a decision the model could not answer stops the call: say so instead of a stack.
       if (!(error instanceof JudgmentError)) throw error;
-      const stopped = `not consulted: ${error.message} "When the decision model is missing or fails" is Decision Model Only, so the call stops with this reason and nothing is asked.`;
+      const stopped = `not consulted: ${error.message} "Jev fallback policy" is Decision Model Only, so the call stops with this reason and nothing is asked.`;
       if (json) {
         return { output: JSON.stringify({ subject: args.join(' '), tool: target.tool, category, args: target.args, mode: inForce.mode, savedMode,
           ...(inForce.reason !== undefined ? { modeReason: inForce.reason } : {}), decisionModel: stopped, decisionModelConsulted: false,
@@ -441,6 +454,13 @@ function buildRoutingRoles(config: ConfigManager): RoutingRole[] {
 }
 
 function routing(options: DoctorSubcommandOptions): CliCommandOutput {
+  if (options.args.length > 0) {
+    const usage = 'Usage: goodvibes doctor routing';
+    return {
+      output: options.outputFormat === 'json' ? JSON.stringify({ ok: false, kind: 'usage', error: usage }, null, 2) : usage,
+      exitCode: 2,
+    };
+  }
   const config = options.configManager;
   const roles = buildRoutingRoles(config);
   if (options.outputFormat === 'json') {
@@ -463,6 +483,13 @@ function routing(options: DoctorSubcommandOptions): CliCommandOutput {
 }
 
 function hooks(options: DoctorSubcommandOptions): CliCommandOutput {
+  if (options.args.length > 0) {
+    const usage = 'Usage: goodvibes doctor hooks';
+    return {
+      output: options.outputFormat === 'json' ? JSON.stringify({ ok: false, kind: 'usage', error: usage }, null, 2) : usage,
+      exitCode: 2,
+    };
+  }
   const report = buildHooksValidation(options.configManager);
   if (options.outputFormat === 'json') {
     return {
@@ -481,28 +508,28 @@ function hooks(options: DoctorSubcommandOptions): CliCommandOutput {
 
   const lines: string[] = [
     'GoodVibes doctor: registered hooks',
-    `  source file : ${report.path}`,
+    `  source file : ${sanitizeCliText(report.path)}`,
   ];
   if (!report.present) {
     lines.push('  no hooks file present: nothing registered.');
     return { output: lines.join('\n'), exitCode: 0 };
   }
   if (report.reason && report.checks.length === 0 && report.topLevelIssues.length === 0) {
-    lines.push(`  FAIL: ${report.reason}`);
+    lines.push(`  FAIL: ${sanitizeCliText(report.reason)}`);
     return { output: lines.join('\n'), exitCode: 1 };
   }
   lines.push(`  registered  : ${report.checks.length} hook(s), ${report.chains.accepted} chain(s) accepted`);
   lines.push(`  validation  : ${report.passCount} pass, ${report.failCount} problem(s)`);
   lines.push('');
-  for (const issue of report.topLevelIssues) lines.push(`  FAIL (file): ${issue}`);
+  for (const issue of report.topLevelIssues) lines.push(`  FAIL (file): ${sanitizeCliText(issue)}`);
   for (const check of report.checks) {
     const status = check.ok ? 'PASS' : 'FAIL';
-    lines.push(`  [${status}] ${check.pattern} #${check.index} ${check.name} (type: ${check.type})`);
-    lines.push(`         from: ${report.path}`);
+    lines.push(`  [${status}] ${sanitizeCliText(check.pattern)} #${check.index} ${sanitizeCliText(check.name)} (type: ${sanitizeCliText(check.type)})`);
+    lines.push(`         from: ${sanitizeCliText(report.path)}`);
     if (check.ok && check.contract) {
-      lines.push(`         contract: ${check.contract.authority}/${check.contract.executionMode} (deny=${check.contract.canDeny ? 'yes' : 'no'})`);
+      lines.push(`         contract: ${sanitizeCliText(check.contract.authority)}/${sanitizeCliText(check.contract.executionMode)} (deny=${check.contract.canDeny ? 'yes' : 'no'})`);
     } else if (!check.ok) {
-      lines.push(`         reason: ${check.reason}`);
+      lines.push(`         reason: ${sanitizeCliText(check.reason ?? '')}`);
     }
   }
   if (report.chains.declared > 0 || report.chains.accepted > 0) {

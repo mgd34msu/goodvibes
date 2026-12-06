@@ -1,8 +1,9 @@
-import { copyFileSync, realpathSync, renameSync, unlinkSync, rmSync, cpSync, existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
+import { copyFileSync, realpathSync, renameSync, unlinkSync, rmSync, cpSync, lstatSync, readdirSync, statSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
-import { resolve, join, relative, dirname, basename, extname, sep } from 'node:path';
+import { resolve, join, relative, dirname, basename, extname, isAbsolute, sep } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { resolveAndValidatePath, resolveWritablePath } from '../../utils/path-safety.js';
+import { projectWriteRootOf } from '../../workspace/project-identity.js';
 import type { ExecFileOp } from './schema.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { walkDir } from '../../utils/walk-dir.js';
@@ -31,15 +32,29 @@ function resolveFileOpPath(p: string, projectRoot: string): string {
   return resolveWritablePath(p, projectRoot);
 }
 
-/** The root itself and the repository metadata are never deleted by a file operation. */
-function assertDeletable(src: string, projectRoot: string): void {
-  // Paths are built on the canonical root, so compare against it: a symlinked root would otherwise never match.
+/** The root itself, its ancestors, and the repository metadata are never deleted or moved by a file operation. */
+function assertDeletable(src: string, projectRoot: string, opName: 'delete' | 'move' = 'delete'): void {
+  // Paths are built on the canonical root, so compare against both the working folder and the project write root:
+  // a symlinked root or a session opened in a subfolder would otherwise never match.
   // The parent is resolved too, so a link inside the project that aliases the root or a directory above .git cannot skip the check; the final name is left alone so deleting a link only removes the link.
   let parent = dirname(src);
   try { parent = realpathSync(parent); } catch { /* a missing parent has nothing to alias; the operation itself reports it */ }
-  const rel = relative(realpathSync(resolve(projectRoot)), join(parent, basename(src)));
-  if (rel === '') throw new Error(`file_ops delete: refusing to delete the project root '${projectRoot}'. Name the files or directories inside it.`);
-  if (rel === '.git' || rel.startsWith(`.git${sep}`)) throw new Error(`file_ops delete: refusing to delete inside '.git' ('${rel}').`);
+  const target = join(parent, basename(src));
+  const base = realpathSync(resolve(projectRoot));
+  const roots = [...new Set([base, projectWriteRootOf(base)])];
+  for (const root of roots) {
+    const rel = relative(root, target);
+    if (rel === '') {
+      throw new Error(`file_ops ${opName}: refusing to ${opName} the project root '${root}'. Name the files or directories inside it.`);
+    }
+    if (rel === '.git' || rel.startsWith(`.git${sep}`)) {
+      throw new Error(`file_ops ${opName}: refusing to ${opName} inside '.git' ('${rel}').`);
+    }
+    const rootFromTarget = relative(target, root);
+    if (rootFromTarget !== '' && !isAbsolute(rootFromTarget) && rootFromTarget !== '..' && !rootFromTarget.startsWith(`..${sep}`)) {
+      throw new Error(`file_ops ${opName}: refusing to ${opName} an ancestor of the project root '${root}'.`);
+    }
+  }
 }
 
 function collectPaths(p: string, acc: string[] = [], warnings: string[] = []): string[] {
@@ -187,7 +202,7 @@ async function updateImportsAfterMoves(
 
 export function executeFileOp(op: ExecFileOp, projectRoot: string): FileOpResult {
   // The root itself is named as such before the journal check, which would otherwise refuse '.' with a message about something else.
-  if (op.op === 'delete') assertDeletable(resolveAndValidatePath(op.source, projectRoot), projectRoot);
+  if (op.op === 'delete' || op.op === 'move') assertDeletable(resolveAndValidatePath(op.source, projectRoot), projectRoot, op.op);
   const src = resolveFileOpPath(op.source, projectRoot);
   const result: FileOpResult = { op: op.op, source: src };
 
@@ -217,7 +232,7 @@ export function executeFileOp(op: ExecFileOp, projectRoot: string): FileOpResult
   const dst = resolveFileOpPath(op.destination, projectRoot);
   result.destination = dst;
 
-  if (!op.overwrite && existsSync(dst)) {
+  if (!op.overwrite && lexists(dst)) {
     throw new Error(`file_ops ${op.op}: destination already exists: '${op.destination}'. Set overwrite: true to replace it.`);
   }
 

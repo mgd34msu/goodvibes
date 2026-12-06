@@ -21,8 +21,8 @@ const DESCRIPTORS_BY_ID = new Map(BUILTIN_GATEWAY_METHODS.map((d) => [d.id, d]))
  * members include several deeply nested unions (delivery targets, failure
  * policy, session target, each with a 19-member surfaceKind). Intersecting that
  * with a requirement union makes the operator client's method map exceed the
- * compiler's union-complexity ceiling, `operator-client/src/client-core.ts`
- * fails with TS2590, and so does `engine/src/browser-scoped.ts`. Measured
+ * compiler's union-complexity ceiling, `packages/engine/operator-client/src/client-core.ts`
+ * fails with TS2590, and so does `packages/engine/platform/src/browser-scoped.ts`. Measured
  * at two, three and four branches, and with the branch contents reduced to a
  * single property: every one fails, while the same file compiles the moment the
  * intersection is removed. There is no branch count that fits.

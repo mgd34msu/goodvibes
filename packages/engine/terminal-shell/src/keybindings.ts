@@ -169,7 +169,7 @@ export function parseKeyText(text: string, leaderLabel?: string): KeyCombo | und
     }
     // Letters are written as the table shows them (`M`); Shift is written out (`shift+y`).
     const lower = name.toLowerCase();
-    combo.key = KEY_NAME_WORDS[lower] ?? lower;
+    combo.key = Object.hasOwn(KEY_NAME_WORDS, lower) ? KEY_NAME_WORDS[lower]! : lower;
     return combo;
   };
   if (words.length === 1) return one(words[0]!);
@@ -402,7 +402,7 @@ export class KeybindingsManager<Action extends string> {
       const responds = this.lookupMap.get(key)!;
       const label = this.formatCombo(combo);
       const named = actions.map((action) => `"${this.describe(action)}"`);
-      const sentence = `${label} is bound to both ${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}; only "${this.describe(responds)}" responds to it. Change one of them in the Keys place or in ${this.configPath}.`;
+      const sentence = `${label} is bound to both ${named.slice(0, -1).join(', ')} and ${named[named.length - 1]}; only "${this.describe(responds)}" responds to it. Change one of them in the System place (Keys tab) or in ${this.configPath}.`;
       this.conflicts.push({ label, actions, responds, sentence });
     }
     this.conflicts.push(...this.contextConflicts(owners));
@@ -437,7 +437,7 @@ export class KeybindingsManager<Action extends string> {
             const ids = [`${context.id}.${other.name}`, `${context.id}.${action.name}`];
             const label = this.formatCombo(combo);
             conflicts.push({ label, actions: ids, responds: ids[0]!,
-              sentence: `${label} is bound to both "${this.describe(ids[0]!)}" and "${this.describe(ids[1]!)}"; only "${this.describe(ids[0]!)}" responds to it. Change one of them in the Keys place or in ${this.configPath}.` });
+              sentence: `${label} is bound to both "${this.describe(ids[0]!)}" and "${this.describe(ids[1]!)}"; only "${this.describe(ids[0]!)}" responds to it. Change one of them in the System place (Keys tab) or in ${this.configPath}.` });
           }
           seen.set(key, [...sharing, action]);
           // A program key on the same key: the leader and Ctrl+C are read before any screen; another is not read while the screen is open.
@@ -454,7 +454,7 @@ export class KeybindingsManager<Action extends string> {
           const label = this.formatCombo(combo);
           const responds = before ? first : id;
           conflicts.push({ label, actions: [first, id], responds,
-            sentence: `${label} is bound to both "${this.describe(first)}" and "${this.describe(id)}"; ${before ? `only "${this.describe(first)}" responds to it` : `in ${context.title} only "${this.describe(id)}" responds to it`}. Change one of them in the Keys place or in ${this.configPath}.` });
+            sentence: `${label} is bound to both "${this.describe(first)}" and "${this.describe(id)}"; ${before ? `only "${this.describe(first)}" responds to it` : `in ${context.title} only "${this.describe(id)}" responds to it`}. Change one of them in the System place (Keys tab) or in ${this.configPath}.` });
         }
       }
     }
@@ -512,7 +512,7 @@ export class KeybindingsManager<Action extends string> {
     if (token.type !== undefined && token.type !== 'key') return { kind: 'pass' };
     if (translated.has(token as object) || !token.logicalName) return { kind: 'pass' };
     const action = this.lookupMap.get(tokenKey(token)) ?? null;
-    const navigation = action !== null ? NAVIGATION_KEYS[action] : undefined;
+    const navigation = action !== null && Object.hasOwn(NAVIGATION_KEYS, action) ? NAVIGATION_KEYS[action] : undefined;
     const plain = !token.ctrl && !token.shift && !(token.alt ?? token.meta);
     const ownNavigation = plain ? Object.entries(NAVIGATION_KEYS).find(([, combo]) => combo.key === token.logicalName)?.[0] : undefined;
     if (navigation) {

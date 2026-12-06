@@ -57,7 +57,29 @@ export function landingPath(path: string, hops = 0): string {
     return realpathSync(existing, 'utf8');
   } catch (error) {
     if (hops >= MAX_LINK_HOPS) throw error;
-    return landingPath(resolve(dirname(existing), readlinkSync(existing)), hops + 1);
+    const realParent = realpathSync(dirname(existing), 'utf8');
+    const target = resolve(realParent, readlinkSync(existing));
+    return landingPath(target, hops + 1);
+  }
+}
+
+/**
+ * The canonical path where `path` would live once created: resolves its nearest
+ * existing ancestor (following dangling links) and appends the non-existent tail.
+ * Ensures symlinks targeting non-existent subpaths (e.g. `.goodvibes/verification`
+ * or `~/.goodvibes/...` before creation) cannot bypass containment checks.
+ */
+export function canonicalProspectivePath(path: string, hops = 0): string {
+  const existing = nearestExistingPath(path);
+  const tail = relative(existing, path);
+  try {
+    const real = realpathSync(existing, 'utf8');
+    return tail === '' ? real : resolve(real, tail);
+  } catch (error) {
+    if (hops >= MAX_LINK_HOPS) throw error;
+    const realParent = realpathSync(dirname(existing), 'utf8');
+    const target = resolve(realParent, readlinkSync(existing));
+    return canonicalProspectivePath(tail === '' ? target : resolve(target, tail), hops + 1);
   }
 }
 
@@ -85,6 +107,12 @@ export function resolveAndValidatePath(inputPath: string, projectRoot: string, a
     throw pathOutsideRootError(inputPath);
   }
   refuseProductHome(inputPath, root, realExistingPath);
+  const prospectivePath = canonicalProspectivePath(resolved);
+  assertCapturedInputPathContext(prospectivePath);
+  if (!allowOutsideProject && !isInsideRoot(root, prospectivePath)) {
+    throw pathOutsideRootError(inputPath);
+  }
+  refuseProductHome(inputPath, root, prospectivePath);
   if (existsSync(resolved)) {
     const realTargetPath = realpathSync(resolved, 'utf8');
     assertCapturedInputPathContext(realTargetPath);
@@ -104,14 +132,16 @@ export function resolveAndValidatePath(inputPath: string, projectRoot: string, a
  */
 function productHomes(): readonly string[] {
   const tree = resolveGoodVibesHome();
-  return [...new Set([join(tree, '.goodvibes'), resolveGoodVibesDaemonHome(tree), join(homedir(), '.goodvibes')])]
-    .map((home) => { try { return realpathSync(home, 'utf8'); } catch { return resolve(home); } });
+  return [...new Set([join(tree, '.goodvibes'), resolveGoodVibesDaemonHome(tree), join(homedir(), '.goodvibes')]
+    .map((home) => {
+      const resolved = resolve(home);
+      try { return canonicalProspectivePath(resolved); } catch { return resolved; }
+    }))];
 }
 
-/** Refuses `path` (absolute; a real path where it exists) outside `root` that lies in one of the product's homes. */
+/** Refuses `path` (absolute; a real path where it exists) in a product home unless `root` itself is inside that product home and `path` stays inside `root`. */
 function refuseProductHome(inputPath: string, root: string, path: string): void {
-  if (isInsideRoot(root, path)) return;
-  if (!productHomes().some((home) => isInsideRoot(home, path))) return;
+  if (!productHomes().some((home) => isInsideRoot(home, path) && (!isInsideRoot(home, root) || !isInsideRoot(root, path)))) return;
   throw new GoodVibesError(`Path '${inputPath}' is in GoodVibes' own home (its settings, records and credentials), which no tool reads or changes; nothing was opened. What is kept there is reached through the product's own places and capabilities.`, {
     category: 'contract',
     source: 'runtime',
@@ -131,13 +161,22 @@ export function resolveWritablePath(inputPath: string, projectRoot: string): str
   const resolved = resolveAndValidatePath(inputPath, projectRoot);
   const base = realpathSync(resolve(projectRoot), 'utf8');
   // The journals of the working folder and of its project (a program opened in a subfolder writes anywhere in it).
-  const journalDirs = [...new Set([base, projectWriteRootOf(base)])].map((folder) => resolve(folder, '.goodvibes', 'verification'));
-  for (const candidate of [resolved, landingPath(resolved)]) for (const journals of journalDirs) {
+  const journalDirs = [...new Set([base, projectWriteRootOf(base)].flatMap((folder) => {
+    const dir = resolve(folder, '.goodvibes', 'verification');
+    try { return [dir, canonicalProspectivePath(dir)]; } catch { return [dir]; }
+  }))];
+  const prospective = canonicalProspectivePath(resolved);
+  const candidates = [resolved, landingPath(resolved), prospective];
+  for (const candidate of candidates) for (const journals of journalDirs) {
     const insideJournals = !escapesRoot(relative(journals, candidate));
     // The landing path of a path that does not exist is its nearest existing
     // parent, which would wrongly "contain" the journals: only the path itself
-    // (or the real path of an existing one) can.
-    const containsJournals = existsSync(resolved) && [resolved, realpathSync(resolved, 'utf8')].some(path => !escapesRoot(relative(path, journals)));
+    // (or the real/prospective path of an existing entry, including symlinks) can.
+    const containsJournals = lstatExists(resolved) && [
+      resolved,
+      prospective,
+      ...(existsSync(resolved) ? [realpathSync(resolved, 'utf8')] : []),
+    ].some((path) => !escapesRoot(relative(path, journals)));
     if (insideJournals || containsJournals) {
       throw new GoodVibesError(`Path '${inputPath}' ${insideJournals ? 'is inside' : 'contains'} .goodvibes/verification, which holds the daemon's verification journals and cannot be changed by a tool. Nothing was changed.`, {
         category: 'contract',

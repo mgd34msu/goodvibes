@@ -86,8 +86,13 @@ function resolveFloor(
   battery: string,
 ): number | undefined {
   if (!floors) return undefined;
-  if (floors instanceof Map) return floors.get(battery);
-  return (floors as Readonly<Record<string, number>>)[battery];
+  if (floors instanceof Map) {
+    const value = floors.get(battery);
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  }
+  if (!Object.prototype.hasOwnProperty.call(floors, battery)) return undefined;
+  const value: unknown = (floors as Readonly<Record<string, unknown>>)[battery];
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
 /**

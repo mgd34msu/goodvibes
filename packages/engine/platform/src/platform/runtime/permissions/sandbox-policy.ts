@@ -19,6 +19,9 @@
  */
 
 import { normalizeCommand, type CommandNeeds } from './normalization/index.js';
+import { isEnvAssignmentToken } from './normalization/canonicalizer.js';
+import { findArithmeticParenClose, isStandaloneRedirectOperator } from './normalization/tokenizer.js';
+import { commandWalker, scanShellSubstitutions } from '../../gate/command-walk.js';
 // Public clients must obtain the same reading that this policy consumes.
 export { readCommandNeeds, type CommandNeeds } from './normalization/index.js';
 
@@ -67,82 +70,101 @@ export interface SandboxPolicyInput {
 }
 
 /**
- * The text inside every `$(...)` and backtick substitution in one word, wherever it sits: the whole
- * word, in the middle of a word, or inside double quotes. Single quotes keep the text literal. An
- * unclosed substitution reads to the end of the word.
- */
-function embeddedSubstitutions(word: string): string[] {
-  if (word.startsWith("'")) return [];
-  const found: string[] = [];
-  for (let i = 0; i < word.length; i++) {
-    const c = word[i]!;
-    if (c === '\\') { i++; continue; }
-    if (c === '`') {
-      const close = word.indexOf('`', i + 1);
-      found.push(word.slice(i + 1, close < 0 ? word.length : close));
-      if (close < 0) break;
-      i = close;
-    } else if (c === '$' && word[i + 1] === '(') {
-      let depth = 0;
-      let j = i + 1;
-      for (; j < word.length; j++) {
-        if (word[j] === '(') depth++;
-        else if (word[j] === ')' && --depth === 0) break;
-      }
-      found.push(word.slice(i + 2, j));
-      i = j;
-    }
-  }
-  return found;
-}
-
-/**
- * The substitutions inside the bodies of heredocs whose delimiter word is unquoted: the shell
- * expands `$(...)` and backticks there, while the tokenizer skips the body. A quoted or
- * backslashed delimiter keeps the body literal. A `<<` that is not a heredoc only adds names, which
- * errs toward asking.
- */
-function heredocBodySubstitutions(text: string): string[] {
-  const found: string[] = [];
-  const opener = /<<(?!<)-?[ \t]*([^\s;&|<>()]+)/g;
-  for (let m = opener.exec(text); m !== null; m = opener.exec(text)) {
-    const delimiter = m[1]!;
-    if (/['"\\]/.test(delimiter)) continue;
-    const bodyStart = text.indexOf('\n', opener.lastIndex);
-    if (bodyStart < 0) continue;
-    const lines = text.slice(bodyStart + 1).split('\n');
-    const body: string[] = [];
-    for (const line of lines) {
-      if (line.trim() === delimiter) break;
-      body.push(line);
-    }
-    found.push(...embeddedSubstitutions(body.join('\n')));
-  }
-  return found;
-}
-
-/**
  * The base command names of a shell command, for matching the owner's egress allowlist: every
- * segment (a newline separates commands like `;`) and the commands inside `$(...)` / backtick
- * substitutions. Empty when the command could not be read.
+ * segment (a newline separates commands like `;`) and the commands inside `$(...)`, backtick,
+ * process, and parameter-expansion substitutions (including unquoted heredoc bodies, which the
+ * tokenizer emits as substitution tokens). Empty when the command could not be read.
+ * Unclosed substitutions or substitutions nested past depth 4 fail closed with an unlisted sentinel.
  */
 export function commandBaseNames(command: string): string[] {
   const names = new Set<string>();
   const collect = (text: string, depth: number): void => {
     const normalized = normalizeCommand(text);
-    for (const seg of normalized.segments) {
-      if (seg.command.length > 0) names.add(seg.command);
-      if (depth >= 4) continue;
-      for (const token of seg.tokens) {
-        for (const inner of embeddedSubstitutions(token.value)) collect(inner, depth + 1);
-      }
+    if (normalized.truncated === true) {
+      names.add('(rest of a command too long to read)');
     }
-    if (depth < 4) {
-      for (const inner of heredocBodySubstitutions(text)) collect(inner, depth + 1);
+    for (const seg of normalized.segments) {
+      let sawCommandWord = false;
+      let skipNextRedirectTarget = false;
+      let reparsedArith = false;
+      for (const token of seg.tokens) {
+        const raw = token.value;
+        if (skipNextRedirectTarget) {
+          skipNextRedirectTarget = false;
+        } else if (token.type === 'redirect') {
+          skipNextRedirectTarget = isStandaloneRedirectOperator(raw);
+        } else if (!sawCommandWord) {
+          if (raw === 'for') {
+            sawCommandWord = true;
+          } else if (raw.startsWith('((') && raw.endsWith('))') && findArithmeticParenClose(raw, 0) === raw.length - 1) {
+            sawCommandWord = true;
+            reparsedArith = true;
+            if (depth >= 4) {
+              names.add('(nested too deeply)');
+            } else {
+              collect(raw.slice(2, -2), depth + 1);
+            }
+          } else if (
+            raw !== 'if' && raw !== 'then' && raw !== 'elif' && raw !== 'else'
+            && raw !== 'do' && raw !== 'while' && raw !== 'until' && raw !== '{' && raw !== '!'
+            && !isEnvAssignmentToken(raw)
+          ) {
+            sawCommandWord = true;
+          }
+        }
+        const isArithToken = raw.startsWith('((') && raw.endsWith('))') && findArithmeticParenClose(raw, 0) === raw.length - 1;
+        const scanned = isArithToken ? scanShellSubstitutions(raw.slice(2, -2), true) : scanShellSubstitutions(raw);
+        if (scanned.unclosed) {
+          names.add('(unclosed substitution)');
+        }
+        if (scanned.substitutions.length > 0) {
+          if (depth >= 4) {
+            names.add('(nested too deeply)');
+            continue;
+          }
+          for (const inner of scanned.substitutions) collect(inner, depth + 1);
+        }
+      }
+      if (!reparsedArith && seg.command.length > 0) names.add(seg.command);
     }
   };
   try {
     collect(command, 0);
+    // Also walk all executable programs through `commandWalker` so function definitions
+    // (`git () { curl ...; }; git`, `git () ( curl ... ); git`, `function ...`), `coproc`,
+    // compound commands, subshells, wrappers, `eval`, and `sh -c` cannot smuggle unlisted
+    // programs behind an allowlisted segment head.
+    const walker = commandWalker<undefined>(
+      (run) => {
+        if (run.built) {
+          names.add('(built command)');
+        } else if (run.name.length > 0) {
+          names.add(run.name);
+        }
+        return undefined;
+      },
+      {
+        directory: undefined,
+        tooDeep: () => {
+          names.add('(nested too deeply)');
+          return undefined;
+        },
+        onScriptTooLarge: () => {
+          names.add('(unreadable command)');
+          return undefined;
+        },
+        onUnread: () => {
+          names.add('(unreadable command)');
+          return undefined;
+        },
+        onCode: () => {
+          names.add('(unreadable command)');
+          return undefined;
+        },
+        readScripts: false,
+      },
+    );
+    walker.command(command);
   } catch {
     return [];
   }
@@ -161,7 +183,9 @@ export function unlistedBaseNames(command: string, egressAllowlist: readonly str
   // `<(cmd)` and `>(cmd)` run cmd too, and the tokenizer does not read inside them.
   if (/[<>]\(/.test(command)) unlisted.push('(process substitution)');
   try {
-    if (normalizeCommand(command).truncated === true) unlisted.push('(rest of a command too long to read)');
+    if (!unlisted.includes('(rest of a command too long to read)') && normalizeCommand(command).truncated === true) {
+      unlisted.push('(rest of a command too long to read)');
+    }
   } catch { /* unreadable: already named above */ }
   return unlisted;
 }

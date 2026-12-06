@@ -23,6 +23,7 @@ import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
 import { TTL_24H_MS, isTtlCacheStale, validateTtlCacheEnvelope } from './json-ttl-cache.js';
 import { instrumentedFetch, fetchWithTimeout } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, readBoundedResponseJson } from '../utils/bounded-response.js';
 import type { ProviderServedPricing } from './model-pricing.js';
 
 const FETCH_TIMEOUT_MS = 15_000;
@@ -213,11 +214,13 @@ export class GatewayPricingService {
     const adapter = GATEWAY_ADAPTERS[providerId]!;
     const response = await fetchWithTimeout(adapter.url, {
       headers: { Accept: 'application/json' },
+      redirect: 'manual',
     }, FETCH_TIMEOUT_MS, instrumentedFetch);
     if (!response.ok) {
+      await cancelResponseBody(response);
       throw new Error(`${providerId} models endpoint returned ${response.status}`);
     }
-    const models = adapter.parse(await response.json() as unknown);
+    const models = adapter.parse(await readBoundedResponseJson<unknown>(response, 16 * 1024 * 1024, `${providerId} pricing`));
     // A 200 with a changed or empty body parses to no rates; accepting it would
     // overwrite the good cache and leave every model unpriced for a day.
     if (Object.keys(models).length === 0) {

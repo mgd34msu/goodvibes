@@ -3,6 +3,7 @@ import type { ArchetypeLoader } from '../../agents/archetypes.js';
 import type { AgentMessageBus } from '../../agents/message-bus.js';
 import type { ConfigManager } from '../../config/manager.js';
 import { currentExecutionModeOwner, detachedFromInvocation, type ExecutionModeOwner } from '../../gate/execution-context.js';
+import { currentInvocationClientOrigin } from '../../control-plane/origin-liveness.js';
 import type { ProviderRegistry } from '../../providers/registry.js';
 import type { RuntimeEventBus } from '../../runtime/events/index.js';
 import { evaluateOrchestrationSpawn } from '../../runtime/orchestration/spawn-policy.js';
@@ -160,6 +161,7 @@ export function executeAgentSpawn(
     startsContract,
     contractSessionId: deps.contractSessionId,
     contractSpendingSource: deps.contractSpendingSource,
+    clientOrigin: currentInvocationClientOrigin(),
   });
 
   const reserve = () => {

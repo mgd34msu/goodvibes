@@ -255,12 +255,12 @@ export const feedInputTokens = createFeedInputTokens<InputFeedContext>({
     },
     // Over a config screen, the strip lists its own letters first (the ones screenFollow takes), then the table's.
     screenKeys: (context) => (context.configModal.active ? context.configModal.leaderKeys() : []),
-    run: (context, action) => {
+    run: (context, action, { viewportHeight }) => {
       const shortcutState = {
         ...captureShortcutFeedState(context),
         killRing: context.killRing,
       };
-      const handled = runShortcutAction(shortcutState, action);
+      const handled = runShortcutAction(shortcutState, action, viewportHeight);
       return { ...shortcutState, handled };
     },
   },

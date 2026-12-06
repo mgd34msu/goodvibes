@@ -158,7 +158,7 @@ export function normalizeSpaceComponent(value?: string | null): string {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_.:-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+    .replace(/^-+|(?<!-)-+$/g, '');
   return normalized.length > 0 ? normalized : 'default';
 }
 

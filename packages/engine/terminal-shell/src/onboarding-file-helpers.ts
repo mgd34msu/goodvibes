@@ -22,11 +22,14 @@ export function createOnboardingFileHelpers(
   }
   function setNestedValue(root: Record<string, unknown>, key: string, value: unknown): Record<string, unknown> {
     const parts = key.split('.');
+    if (parts.some((part) => part === '__proto__' || part === 'constructor' || part === 'prototype')) {
+      throw new Error(`Invalid nested key segment in "${key}".`);
+    }
     const next = structuredClone(root);
     let cursor: Record<string, unknown> = next;
     for (let index = 0; index < parts.length - 1; index += 1) {
       const part = parts[index]!;
-      const existing = cursor[part];
+      const existing = Object.hasOwn(cursor, part) ? cursor[part] : undefined;
       if (!isPlainObject(existing)) cursor[part] = {};
       cursor = cursor[part] as Record<string, unknown>;
     }

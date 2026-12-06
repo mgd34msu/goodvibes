@@ -32,7 +32,8 @@ import {
 } from '@goodvibes/engine/terminal-shell/agent-turn/knowledge-runtime';
 import { inspectCliExternalRuntime } from './external-runtime.ts';
 import { VERSION } from '../version.ts';
-import { formatJsonOrText, yesNo } from '@goodvibes/engine/terminal-shell/cli-output';
+import { cliCommandRefusal, formatJsonOrText, yesNo } from '@goodvibes/engine/terminal-shell/cli-output';
+import { optionArgsOf } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 
 interface DelegationResult {
   readonly sessionId: string;
@@ -98,13 +99,14 @@ function buildDelegationBody(task: string, reviewRequested: boolean): string {
   ].join('\n');
 }
 
+const KNOWLEDGE_BOOLEAN_FLAGS = new Set(['--allow-private-hosts', '--yes']);
+
 export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
-  const [sub = 'status', ...rawRest] = runtime.cli.commandArgs;
-  const confirmation = stripCommandFlag(rawRest, '--yes');
-  const rest = confirmation.rest;
-  const normalized = sub.toLowerCase();
+  // Options are read only from what was typed before `--`; words after it are literal values, never flags.
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
   const json = runtime.cli.flags.outputFormat === 'json';
-  const disallowedScopeFlag = findDisallowedKnowledgeScopeFlag(rest);
+  const disallowedScopeFlag = findDisallowedKnowledgeScopeFlag(optionArgs);
   if (disallowedScopeFlag) {
     const failure = {
       ok: false,
@@ -117,8 +119,21 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
       exitCode: 2,
     };
   }
+  const usage = (text: string): CliCommandOutput => cliCommandRefusal(runtime.cli, 'usage', text);
+  const confirmation = stripCommandFlag(optionArgs, '--yes');
+  const rest = confirmation.rest;
+  const preLiteralPositionals = commandValues(rest, { booleanFlags: KNOWLEDGE_BOOLEAN_FLAGS });
+  if (preLiteralPositionals.length === 0 && literalArgs.length > 0) {
+    return usage(
+      'Usage: goodvibes-agent knowledge [status|ask <question>|search <query>|list|sources|nodes|issues|get <id>|map|connectors|ingest-url <url> --yes|ingest-file <path> --yes|ingest-artifact <artifactId> --yes|ingest-connector <id> --yes|import-urls <path> --yes|import-bookmarks <path> --yes|import-browser-history --yes|reindex --yes]',
+    );
+  }
+  const [sub = 'status', ...restBeforeLiteral] = preLiteralPositionals;
+  const positionalValues = [...restBeforeLiteral, ...literalArgs];
+  const normalized = sub.toLowerCase();
 
   if (normalized === 'status') {
+    if (positionalValues.length > 0) return usage('Usage: goodvibes-agent knowledge status');
     const result = await runKnowledgeCall(runtime, AGENT_KNOWLEDGE_METHODS.status, async (connection) => (
       await createAgentPlatform(connection).knowledge.status()
     ));
@@ -130,11 +145,11 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'ask') {
-    const query = commandValues(rest).join(' ').trim();
-    if (!query) return { output: 'Usage: goodvibes-agent knowledge ask <question> [--limit <n>] [--mode concise|standard|detailed]', exitCode: 2 };
+    const query = positionalValues.join(' ').trim();
+    if (!query) return usage('Usage: goodvibes-agent knowledge ask <question> [--limit <n>] [--mode concise|standard|detailed]');
     const mode = readOptionValue(rest, '--mode');
     if (mode !== undefined && mode !== 'concise' && mode !== 'standard' && mode !== 'detailed') {
-      return { output: `Unknown --mode ${mode}. Use concise, standard or detailed.\nUsage: goodvibes-agent knowledge ask <question> [--limit <n>] [--mode concise|standard|detailed]`, exitCode: 2 };
+      return usage(`Unknown --mode ${mode}. Use concise, standard or detailed.\nUsage: goodvibes-agent knowledge ask <question> [--limit <n>] [--mode concise|standard|detailed]`);
     }
     const selectedMode = mode ?? 'standard';
     const limit = readPositiveInt(rest, '--limit', 8);
@@ -156,8 +171,8 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'search') {
-    const query = commandValues(rest).join(' ').trim();
-    if (!query) return { output: 'Usage: goodvibes-agent knowledge search <query> [--limit <n>]', exitCode: 2 };
+    const query = positionalValues.join(' ').trim();
+    if (!query) return usage('Usage: goodvibes-agent knowledge search <query> [--limit <n>]');
     const limit = readPositiveInt(rest, '--limit', 10);
     const result = await runKnowledgeCall(runtime, AGENT_KNOWLEDGE_METHODS.search, async (connection) => (
       await createAgentPlatform(connection).knowledge.search({ query, limit })
@@ -170,8 +185,19 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'list' || normalized === 'sources' || normalized === 'nodes' || normalized === 'issues') {
-    const requestedKind = normalized === 'list' ? (readOptionValue(rest, '--kind') ?? 'sources').toLowerCase() : normalized;
-    const kind = requestedKind === 'nodes' || requestedKind === 'issues' ? requestedKind : 'sources';
+    if (positionalValues.length > 0) {
+      return usage(
+        normalized === 'list'
+          ? 'Usage: goodvibes-agent knowledge list [--kind sources|nodes|issues] [--limit <n>]'
+          : `Usage: goodvibes-agent knowledge ${normalized} [--limit <n>]`,
+      );
+    }
+    const rawKind = normalized === 'list' ? readOptionValue(rest, '--kind') : normalized;
+    const requestedKind = (rawKind ?? 'sources').toLowerCase();
+    if (requestedKind !== 'sources' && requestedKind !== 'nodes' && requestedKind !== 'issues') {
+      return usage(`Unknown --kind ${rawKind}. Use sources, nodes or issues.\nUsage: goodvibes-agent knowledge list [--kind sources|nodes|issues] [--limit <n>]`);
+    }
+    const kind: 'sources' | 'nodes' | 'issues' = requestedKind;
     const limit = readPositiveInt(rest, '--limit', 10);
     const method = kind === 'sources'
       ? AGENT_KNOWLEDGE_METHODS.sourcesList
@@ -189,8 +215,8 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'get') {
-    const [id] = commandValues(rest);
-    if (!id) return { output: 'Usage: goodvibes-agent knowledge get <source|node|issue id>', exitCode: 2 };
+    const [id] = positionalValues;
+    if (!id) return usage('Usage: goodvibes-agent knowledge get <source|node|issue id>');
     const route = `/api/goodvibes-agent/knowledge/items/${encodeURIComponent(id)}`;
     const result = await runKnowledgeCall(runtime, { ...AGENT_KNOWLEDGE_METHODS.itemGet, route }, async (connection) => (
       await getAgentKnowledgeJson(connection, route)
@@ -204,7 +230,7 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
 
   if (normalized === 'map') {
     const limit = readPositiveInt(rest, '--limit', 50);
-    const query = commandValues(rest).join(' ').trim();
+    const query = positionalValues.join(' ').trim();
     const result = await runKnowledgeCall(runtime, AGENT_KNOWLEDGE_METHODS.map, async (connection) => (
       await getAgentKnowledgeJson(connection, AGENT_KNOWLEDGE_METHODS.map.route, { limit, query, includeIssues: true })
     ));
@@ -216,10 +242,10 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'connectors') {
-    const values = commandValues(rest);
+    const values = positionalValues;
     if (values[0] === 'doctor') {
       const id = values[1];
-      if (!id) return { output: 'Usage: goodvibes-agent knowledge connectors doctor <connectorId>', exitCode: 2 };
+      if (!id) return usage('Usage: goodvibes-agent knowledge connectors doctor <connectorId>');
       const route = `/api/goodvibes-agent/knowledge/connectors/${encodeURIComponent(id)}/doctor`;
       const result = await runKnowledgeCall(runtime, { ...AGENT_KNOWLEDGE_METHODS.connectorDoctor, route }, async (connection) => (
         await getAgentKnowledgeJson(connection, route)
@@ -253,8 +279,8 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'connector' || normalized === 'connector-get') {
-    const [id] = commandValues(rest);
-    if (!id) return { output: 'Usage: goodvibes-agent knowledge connector <connectorId>', exitCode: 2 };
+    const [id] = positionalValues;
+    if (!id) return usage('Usage: goodvibes-agent knowledge connector <connectorId>');
     const route = `/api/goodvibes-agent/knowledge/connectors/${encodeURIComponent(id)}`;
     const result = await runKnowledgeCall(runtime, { ...AGENT_KNOWLEDGE_METHODS.connectorGet, route }, async (connection) => (
       await getAgentKnowledgeJson(connection, route)
@@ -267,8 +293,8 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'connector-doctor' || normalized === 'doctor-connector') {
-    const [id] = commandValues(rest);
-    if (!id) return { output: 'Usage: goodvibes-agent knowledge connector-doctor <connectorId>', exitCode: 2 };
+    const [id] = positionalValues;
+    if (!id) return usage('Usage: goodvibes-agent knowledge connector-doctor <connectorId>');
     const route = `/api/goodvibes-agent/knowledge/connectors/${encodeURIComponent(id)}/doctor`;
     const result = await runKnowledgeCall(runtime, { ...AGENT_KNOWLEDGE_METHODS.connectorDoctor, route }, async (connection) => (
       await getAgentKnowledgeJson(connection, route)
@@ -281,9 +307,9 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'ingest-url') {
-    const values = commandValues(rest);
+    const values = positionalValues;
     const url = values[0];
-    if (!url) return { output: 'Usage: goodvibes-agent knowledge ingest-url <url> [--title <title>] [--tags a,b] --yes', exitCode: 2 };
+    if (!url) return usage('Usage: goodvibes-agent knowledge ingest-url <url> [--title <title>] [--tags a,b] --yes');
     if (!confirmation.present) {
       const failure = {
         ok: false,
@@ -315,9 +341,9 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'ingest-file') {
-    const values = commandValues(rest);
+    const values = positionalValues;
     const path = values[0];
-    if (!path) return { output: 'Usage: goodvibes-agent knowledge ingest-file <path> [--title <title>] [--tags a,b] [--folder <path>] --yes', exitCode: 2 };
+    if (!path) return usage('Usage: goodvibes-agent knowledge ingest-file <path> [--title <title>] [--tags a,b] [--folder <path>] --yes');
     if (!confirmation.present) {
       const failure = {
         ok: false,
@@ -361,9 +387,9 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'ingest-artifact') {
-    const values = commandValues(rest);
+    const values = positionalValues;
     const artifactId = values[0];
-    if (!artifactId) return { output: 'Usage: goodvibes-agent knowledge ingest-artifact <artifactId> [--title <title>] [--tags a,b] [--folder <path>] --yes', exitCode: 2 };
+    if (!artifactId) return usage('Usage: goodvibes-agent knowledge ingest-artifact <artifactId> [--title <title>] [--tags a,b] [--folder <path>] --yes');
     if (!confirmation.present) {
       const failure = {
         ok: false,
@@ -404,16 +430,13 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'import-urls' || normalized === 'import-bookmarks') {
-    const values = commandValues(rest);
+    const values = positionalValues;
     const path = values[0];
     const method = normalized === 'import-urls'
       ? AGENT_KNOWLEDGE_METHODS.ingestUrls
       : AGENT_KNOWLEDGE_METHODS.ingestBookmarks;
     if (!path) {
-      return {
-        output: `Usage: goodvibes-agent knowledge ${normalized} <path> [--allow-private-hosts] --yes`,
-        exitCode: 2,
-      };
+      return usage(`Usage: goodvibes-agent knowledge ${normalized} <path> [--allow-private-hosts] --yes`);
     }
     if (!confirmation.present) {
       const failure = {
@@ -490,14 +513,14 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
   }
 
   if (normalized === 'ingest-connector') {
-    const values = commandValues(rest);
+    const values = positionalValues;
     const connectorId = values[0];
-    if (!connectorId) return { output: 'Usage: goodvibes-agent knowledge ingest-connector <connectorId> [--input <json-or-text>|--path <path>|--content <text>] --yes', exitCode: 2 };
+    if (!connectorId) return usage('Usage: goodvibes-agent knowledge ingest-connector <connectorId> [--input <json-or-text>|--path <path>|--content <text>] --yes');
     const input = parseConnectorInput(readOptionValue(rest, '--input'));
     const path = readOptionValue(rest, '--path');
     const content = readOptionValue(rest, '--content');
     if (input === undefined && !path && !content) {
-      return { output: 'Usage: goodvibes-agent knowledge ingest-connector <connectorId> [--input <json-or-text>|--path <path>|--content <text>] --yes', exitCode: 2 };
+      return usage('Usage: goodvibes-agent knowledge ingest-connector <connectorId> [--input <json-or-text>|--path <path>|--content <text>] --yes');
     }
     if (!confirmation.present) {
       const failure = {
@@ -547,6 +570,7 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
         exitCode: 2,
       };
     }
+    if (positionalValues.length > 0) return usage('Usage: goodvibes-agent knowledge reindex --yes');
     const result = await runKnowledgeCall(runtime, AGENT_KNOWLEDGE_METHODS.reindex, async (connection) => (
       await postAgentKnowledgeJson(connection, AGENT_KNOWLEDGE_METHODS.reindex.route, {})
     ));
@@ -558,10 +582,9 @@ export async function handleAgentKnowledgeCommand(runtime: CliCommandRuntime): P
     };
   }
 
-  return {
-    output: 'Usage: goodvibes-agent knowledge [status|ask <question>|search <query>|list|sources|nodes|issues|get <id>|map|connectors|ingest-url <url> --yes|ingest-file <path> --yes|ingest-artifact <artifactId> --yes|ingest-connector <id> --yes|import-urls <path> --yes|import-bookmarks <path> --yes|import-browser-history --yes|reindex --yes]',
-    exitCode: 2,
-  };
+  return usage(
+    'Usage: goodvibes-agent knowledge [status|ask <question>|search <query>|list|sources|nodes|issues|get <id>|map|connectors|ingest-url <url> --yes|ingest-file <path> --yes|ingest-artifact <artifactId> --yes|ingest-connector <id> --yes|import-urls <path> --yes|import-bookmarks <path> --yes|import-browser-history --yes|reindex --yes]',
+  );
 }
 
 export async function handleAgentKnowledgeShortcutCommand(
@@ -585,6 +608,11 @@ export async function handleAgentKnowledgeShortcutCommand(
  * two never disagree about one host.
  */
 export async function handleCompatCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  if (optionArgs.length > 0 || literalArgs.length > 0) {
+    return cliCommandRefusal(runtime.cli, 'usage', `Usage: ${runtime.cli.binary} compat [--json]`);
+  }
   const metadata = { version: VERSION };
   const inspected = await inspectCliExternalRuntime({ configManager: runtime.configManager, homeDirectory: runtime.homeDirectory });
   const knowledgeRouteReady = inspected.agentKnowledge.ready;
@@ -634,13 +662,12 @@ export async function handleCompatCommand(runtime: CliCommandRuntime): Promise<C
 }
 
 export async function handleDelegateCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
-  const reviewRequested = hasAnyFlag(runtime.cli.commandArgs, ['--review', '--wrfc']);
-  const task = delegationTaskValues(runtime.cli.commandArgs).join(' ').trim();
+  const optionArgs = optionArgsOf(runtime.cli);
+  const literalArgs = runtime.cli.literalArgs ?? [];
+  const reviewRequested = hasAnyFlag(optionArgs, ['--review', '--wrfc']);
+  const task = [...delegationTaskValues(optionArgs), ...literalArgs].join(' ').trim();
   if (!task) {
-    return {
-      output: 'Usage: goodvibes-agent delegate [--review] <build/fix/review task>',
-      exitCode: 2,
-    };
+    return cliCommandRefusal(runtime.cli, 'usage', 'Usage: goodvibes-agent delegate [--review] <build/fix/review task>');
   }
   let createdSessionId: string | null = null;
   const result = await runKnowledgeCall<DelegationResult>(runtime, DELEGATION_METHOD, async (connection) => {

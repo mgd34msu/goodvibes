@@ -1,4 +1,5 @@
 import { commandJsonOrText as jsonOrText } from '@goodvibes/engine/terminal-shell/cli-output';
+import { commandArgsWithLiteralMarker } from '@goodvibes/engine/terminal-shell/cli-parser-engine';
 import type { OperatorMethodInput, OperatorMethodOutput } from '@goodvibes/engine/platform/contracts';
 import { formatOperatorGatewayFailure, invokeOperatorGatewayMethod } from '../agent/operator-gateway-call.ts';
 import { resolveAgentConnectedHostConnection } from '@goodvibes/engine/terminal-shell/agent-turn/routine-schedules';
@@ -218,9 +219,38 @@ async function handlePrincipalsResolve(runtime: CliCommandRuntime, args: readonl
   return { output: jsonOrText(runtime, result, text), exitCode: 0 };
 }
 
+const PRINCIPALS_VALUED_FLAGS: ReadonlySet<string> = new Set(['--channel', '--identity', '--kind', '--name', '--value']);
+
+function extractPrincipalsSubcommand(args: readonly string[]): {
+  readonly sub: string | undefined;
+  readonly rest: readonly string[];
+  readonly hasLiteralAfterMissingSub: boolean;
+} {
+  let ddIndex = -1;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === '--') {
+      ddIndex = i;
+      break;
+    }
+    if (!token.startsWith('--')) {
+      return { sub: token, rest: [...args.slice(0, i), ...args.slice(i + 1)], hasLiteralAfterMissingSub: false };
+    }
+    if (token.includes('=')) continue;
+    if (PRINCIPALS_VALUED_FLAGS.has(token)) {
+      const next = args[i + 1];
+      if (next !== undefined && !next.startsWith('--')) i += 1;
+    }
+  }
+  return { sub: undefined, rest: args, hasLiteralAfterMissingSub: ddIndex >= 0 && ddIndex + 1 < args.length };
+}
+
 export async function handlePrincipalsCommand(runtime: CliCommandRuntime): Promise<CliCommandOutput> {
-  const [sub = 'list', ...rest] = runtime.cli.commandArgs;
-  switch (sub.toLowerCase()) {
+  const { sub, rest, hasLiteralAfterMissingSub } = extractPrincipalsSubcommand(commandArgsWithLiteralMarker(runtime.cli));
+  if (hasLiteralAfterMissingSub || (sub === undefined && rest.length > 0)) {
+    return usageFailure(runtime, PRINCIPALS_USAGE);
+  }
+  switch ((sub ?? 'list').toLowerCase()) {
     case 'list':
       return handlePrincipalsList(runtime);
     case 'get':

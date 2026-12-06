@@ -42,6 +42,8 @@ import { withProviderStopReason } from './provider-stop-reason.js';
 import type { AnthropicContentBlock } from './tool-formats.js';
 import { summarizeError, toProviderError } from '../utils/error-display.js';
 import { instrumentedFetch } from '../utils/fetch-with-timeout.js';
+import { checkDestination, DestinationRefusedError, pinnedFetch, type CheckedDestination } from '../runtime/network/destination.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 import { isRecord, toRecord } from '../utils/record-coerce.js';
 import { parseRateLimitHeaders } from './rate-limit-headers.js';
 import { trackDeliveredOutput } from './stream-delivery.js';
@@ -57,6 +59,75 @@ function isAnthropicApiUrl(url: string): boolean {
   }
 }
 const ANTHROPIC_API_VERSION = '2023-06-01';
+const MAX_BATCH_RESULTS_REDIRECT_HOPS = 5;
+const BATCH_RESULTS_REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+const MAX_BATCH_RESULTS_BYTES = 64 * 1024 * 1024;
+const MAX_ANTHROPIC_JSON_RESPONSE_BYTES = 16 * 1024 * 1024;
+const MAX_BATCH_ERROR_BYTES = 64 * 1024;
+const ANTHROPIC_BATCH_CONTROL_TIMEOUT_MS = 30_000;
+const ANTHROPIC_BATCH_RESULTS_TIMEOUT_MS = 120_000;
+
+async function readBoundedResponseText(
+  response: Response,
+  maxBytes: number,
+  mode: 'throw' | 'truncate',
+  label: string,
+): Promise<string> {
+  if (mode === 'throw' && !response.headers.has('transfer-encoding')) {
+    const contentLength = response.headers.get('content-length')?.trim();
+    if (contentLength && /^\d+$/.test(contentLength) && Number(contentLength) > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`${label} exceeded the ${maxBytes}-byte limit.`);
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      if (mode === 'throw') throw new Error(`${label} exceeded the ${maxBytes}-byte limit.`);
+      return new TextDecoder().decode(bytes.subarray(0, maxBytes));
+    }
+    return new TextDecoder().decode(bytes);
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      if (totalBytes + value.byteLength > maxBytes) {
+        if (mode === 'throw') {
+          cancelled = true;
+          await reader.cancel(`${label} exceeded limit`).catch(() => undefined);
+          throw new Error(`${label} exceeded the ${maxBytes}-byte limit.`);
+        }
+        const remaining = maxBytes - totalBytes;
+        if (remaining > 0) {
+          text += decoder.decode(value.subarray(0, remaining), { stream: true });
+        }
+        cancelled = true;
+        await reader.cancel(`${label} truncated at limit`).catch(() => undefined);
+        break;
+      }
+      totalBytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
 
 interface AnthropicResponseBody {
   content: AnthropicContentBlock[];
@@ -382,6 +453,7 @@ export class AnthropicProvider implements LLMProvider {
           method: 'POST',
           headers,
           body: JSON.stringify(body),
+          redirect: 'manual',
           ...(signal !== undefined ? { signal } : {}),
         } as RequestInit);
       } catch (err: unknown) {
@@ -393,7 +465,7 @@ export class AnthropicProvider implements LLMProvider {
       }
 
       if (!res.ok) {
-        const text = await res.text().catch(() => 'unknown error');
+        const text = await readBoundedResponseText(res, MAX_BATCH_ERROR_BYTES, 'truncate', 'Anthropic error response').catch(() => 'unknown error');
         const effortHint = reasoningRejectionHint(res.status, text, resolvedEffort.value);
         const retryAfterMs = parseRateLimitHeaders(res.headers)?.retryAfterMs;
         throw new ProviderError(`${formatAnthropicErrorText(res.status, text)}${effortHint}`, {
@@ -571,6 +643,8 @@ export class AnthropicProvider implements LLMProvider {
           params: this.toAnthropicBatchMessageParams(request.params),
         })),
       }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(ANTHROPIC_BATCH_CONTROL_TIMEOUT_MS),
     });
     const body = await this.readJsonResponse(res, 'create batch');
     return {
@@ -581,9 +655,11 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   private async retrieveBatch(providerBatchId: string): Promise<ProviderBatchPollResult> {
-    const res = await instrumentedFetch(`${ANTHROPIC_API_BASE}/messages/batches/${encodeURIComponent(providerBatchId)}`, {
+    const res = await instrumentedFetch(`${ANTHROPIC_API_BASE}/messages/batches/${encodeSafePathSegment(providerBatchId, 'Anthropic batch id')}`, {
       method: 'GET',
       headers: this.batchHeaders(),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(ANTHROPIC_BATCH_CONTROL_TIMEOUT_MS),
     });
     const body = await this.readJsonResponse(res, 'retrieve batch');
     return {
@@ -595,9 +671,11 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   private async cancelBatch(providerBatchId: string): Promise<ProviderBatchPollResult> {
-    const res = await instrumentedFetch(`${ANTHROPIC_API_BASE}/messages/batches/${encodeURIComponent(providerBatchId)}/cancel`, {
+    const res = await instrumentedFetch(`${ANTHROPIC_API_BASE}/messages/batches/${encodeSafePathSegment(providerBatchId, 'Anthropic batch id')}/cancel`, {
       method: 'POST',
       headers: this.batchHeaders(),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(ANTHROPIC_BATCH_CONTROL_TIMEOUT_MS),
     });
     const body = await this.readJsonResponse(res, 'cancel batch');
     return {
@@ -609,9 +687,11 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   private async getBatchResults(providerBatchId: string): Promise<readonly ProviderBatchResult[]> {
-    const retrieveRes = await instrumentedFetch(`${ANTHROPIC_API_BASE}/messages/batches/${encodeURIComponent(providerBatchId)}`, {
+    const retrieveRes = await instrumentedFetch(`${ANTHROPIC_API_BASE}/messages/batches/${encodeSafePathSegment(providerBatchId, 'Anthropic batch id')}`, {
       method: 'GET',
       headers: this.batchHeaders(),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(ANTHROPIC_BATCH_CONTROL_TIMEOUT_MS),
     });
     const batch = await this.readJsonResponse(retrieveRes, 'retrieve batch results');
     const resultsUrl = typeof batch['results_url'] === 'string' ? batch['results_url'] : '';
@@ -626,12 +706,93 @@ export class AnthropicProvider implements LLMProvider {
         phase: 'response',
       });
     }
-    const resultsRes = await instrumentedFetch(resultsUrl, {
-      method: 'GET',
-      headers: this.batchHeaders({ accept: 'application/jsonl' }),
-    });
+    const resultsSignal = AbortSignal.timeout(ANTHROPIC_BATCH_RESULTS_TIMEOUT_MS);
+    let currentUrl = resultsUrl;
+    let sendApiKey = true;
+    let checkedOffOrigin: CheckedDestination | undefined;
+    let resultsRes: Response | undefined;
+    for (let hop = 0; hop <= MAX_BATCH_RESULTS_REDIRECT_HOPS; hop += 1) {
+      const headers: Record<string, string> = sendApiKey && isAnthropicApiUrl(currentUrl)
+        ? this.batchHeaders({ accept: 'application/jsonl' })
+        : { Accept: 'application/jsonl' };
+      const res = checkedOffOrigin
+        ? await pinnedFetch(checkedOffOrigin.url.href, {
+          method: 'GET',
+          headers,
+          redirect: 'manual',
+          signal: resultsSignal,
+        }, checkedOffOrigin.addresses)
+        : await instrumentedFetch(currentUrl, {
+          method: 'GET',
+          headers,
+          redirect: 'manual',
+          signal: resultsSignal,
+        });
+      if (!BATCH_RESULTS_REDIRECT_STATUSES.has(res.status)) {
+        resultsRes = res;
+        break;
+      }
+      const location = res.headers.get('location');
+      if (!location) {
+        resultsRes = res;
+        break;
+      }
+      await res.body?.cancel().catch(() => undefined);
+      if (hop === MAX_BATCH_RESULTS_REDIRECT_HOPS) {
+        throw new ProviderError('Anthropic batch results_url exceeded the redirect limit.', {
+          statusCode: 502,
+          provider: this.name,
+          operation: 'batch.results',
+          phase: 'response',
+        });
+      }
+      let nextParsed: URL;
+      try {
+        nextParsed = new URL(location, currentUrl);
+      } catch {
+        throw new ProviderError('Anthropic batch results_url returned an invalid redirect location.', {
+          statusCode: 502,
+          provider: this.name,
+          operation: 'batch.results',
+          phase: 'response',
+        });
+      }
+      if (nextParsed.protocol !== 'https:') {
+        throw new ProviderError(`Anthropic batch results_url refused non-HTTPS redirect (${nextParsed.protocol}).`, {
+          statusCode: 502,
+          provider: this.name,
+          operation: 'batch.results',
+          phase: 'response',
+        });
+      }
+      if (!isAnthropicApiUrl(nextParsed.href)) {
+        try {
+          checkedOffOrigin = await checkDestination(nextParsed.href, 'artifact-fetch', { signal: resultsSignal });
+        } catch (error: unknown) {
+          const detail = error instanceof DestinationRefusedError ? error.message : summarizeError(error);
+          throw new ProviderError(`Anthropic batch results_url refused redirect destination: ${detail}`, {
+            statusCode: 502,
+            provider: this.name,
+            operation: 'batch.results',
+            phase: 'response',
+          });
+        }
+      } else {
+        checkedOffOrigin = undefined;
+      }
+      sendApiKey = sendApiKey && isAnthropicApiUrl(nextParsed.href);
+      currentUrl = nextParsed.href;
+    }
+    if (!resultsRes) {
+      throw new ProviderError('Anthropic batch results_url did not yield a response.', {
+        statusCode: 502,
+        provider: this.name,
+        operation: 'batch.results',
+        phase: 'response',
+      });
+    }
     if (!resultsRes.ok) {
-      const text = await resultsRes.text().catch(() => 'unknown error');
+      const text = await readBoundedResponseText(resultsRes, MAX_BATCH_ERROR_BYTES, 'truncate', 'Anthropic batch error').catch(() => 'unknown error');
       throw new ProviderError(formatAnthropicErrorText(resultsRes.status, text), {
         statusCode: resultsRes.status,
         provider: this.name,
@@ -639,7 +800,17 @@ export class AnthropicProvider implements LLMProvider {
         phase: 'request',
       });
     }
-    const text = await resultsRes.text();
+    let text: string;
+    try {
+      text = await readBoundedResponseText(resultsRes, MAX_BATCH_RESULTS_BYTES, 'throw', 'Anthropic batch results');
+    } catch (error: unknown) {
+      throw new ProviderError(summarizeError(error), {
+        statusCode: 502,
+        provider: this.name,
+        operation: 'batch.results',
+        phase: 'response',
+      });
+    }
     const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
     const results: ProviderBatchResult[] = [];
     for (const line of lines) {
@@ -704,14 +875,28 @@ export class AnthropicProvider implements LLMProvider {
   }
 
   private async readJsonResponse(res: Response, operation: string): Promise<Record<string, unknown>> {
-    const text = await res.text().catch(() => 'unknown error');
     if (!res.ok) {
+      const text = await readBoundedResponseText(res, MAX_BATCH_ERROR_BYTES, 'truncate', `Anthropic batch ${operation} error`).catch(() => 'unknown error');
       throw new ProviderError(formatAnthropicErrorText(res.status, text), {
         statusCode: res.status,
         provider: this.name,
         operation: `batch.${operation}`,
         phase: 'request',
       });
+    }
+    let text: string;
+    try {
+      text = await readBoundedResponseText(res, MAX_ANTHROPIC_JSON_RESPONSE_BYTES, 'throw', `Anthropic batch ${operation} response`);
+    } catch (err) {
+      throw new ProviderError(
+        err instanceof Error ? err.message : `Anthropic batch ${operation} response exceeded size limit.`,
+        {
+          statusCode: 502,
+          provider: this.name,
+          operation: `batch.${operation}`,
+          phase: 'response',
+        },
+      );
     }
     try {
       return JSON.parse(text) as Record<string, unknown>;

@@ -3,7 +3,8 @@
  * Mirrors the pattern from src/lib/ui-preferences.ts:
  * read/write via localStorage, dispatch custom event for cross-tab sync.
  */
-import { accountKey } from './account-storage';
+import { accountKey, accountStorage } from './account-storage';
+import { subscribeActiveRoute } from './active-route';
 import { subscribeClientLifetime } from './client-lifetime';
 
 /**
@@ -48,13 +49,15 @@ export interface ThemePreferences {
 export const THEME_PREFERENCES_KEY = 'goodvibes.webui.theme' as const;
 export const THEME_PREFERENCES_EVENT = 'goodvibes:webui-theme';
 
-// Another person signed in (or nobody is): their own theme, read and applied again.
+// Another person signed in (or nobody is), or the active route switched: their own theme, read and applied again.
 if (typeof window !== 'undefined') {
-  subscribeClientLifetime(() => {
+  const refresh = (): void => {
     unpersisted = null;
     const next = readThemePreferences();
     window.dispatchEvent(new CustomEvent(THEME_PREFERENCES_EVENT, { detail: next }));
-  });
+  };
+  subscribeClientLifetime(refresh);
+  subscribeActiveRoute(refresh);
 }
 
 export const DEFAULT_THEME_PREFERENCES: ThemePreferences = {
@@ -62,18 +65,14 @@ export const DEFAULT_THEME_PREFERENCES: ThemePreferences = {
   density: 'default',
 };
 
-function storageAvailable(): boolean {
-  return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
-}
-
 /**
  * Determine the initial theme: stored preference (any of the four, never
  * rewritten) > prefers-color-scheme at load > dark.
  */
 export function resolveInitialTheme(): Theme {
-  if (storageAvailable()) {
+  if (typeof window !== 'undefined') {
     try {
-      const stored = window.localStorage.getItem(accountKey(THEME_PREFERENCES_KEY));
+      const stored = accountStorage()?.getItem(accountKey(THEME_PREFERENCES_KEY));
       if (stored) {
         const parsed = JSON.parse(stored) as Partial<ThemePreferences>;
         if (isTheme(parsed.theme)) {
@@ -101,9 +100,10 @@ let unpersisted: ThemePreferences | null = null;
 
 export function readThemePreferences(): ThemePreferences {
   if (unpersisted !== null) return unpersisted;
-  if (!storageAvailable()) return DEFAULT_THEME_PREFERENCES;
+  const storage = accountStorage();
+  if (!storage) return DEFAULT_THEME_PREFERENCES;
   try {
-    const stored = window.localStorage.getItem(accountKey(THEME_PREFERENCES_KEY));
+    const stored = storage.getItem(accountKey(THEME_PREFERENCES_KEY));
     if (!stored) return DEFAULT_THEME_PREFERENCES;
     const parsed = JSON.parse(stored) as Partial<ThemePreferences>;
     return {
@@ -116,12 +116,17 @@ export function readThemePreferences(): ThemePreferences {
 }
 
 export function writeThemePreferences(next: ThemePreferences): ThemePreferences {
-  if (storageAvailable()) {
-    try {
-      window.localStorage.setItem(accountKey(THEME_PREFERENCES_KEY), JSON.stringify(next));
-      unpersisted = null;
-    } catch {
-      // The choice still applies for this session, it just is not remembered.
+  if (typeof window !== 'undefined') {
+    const storage = accountStorage();
+    if (storage) {
+      try {
+        storage.setItem(accountKey(THEME_PREFERENCES_KEY), JSON.stringify(next));
+        unpersisted = null;
+      } catch {
+        // The choice still applies for this session, it just is not remembered.
+        unpersisted = next;
+      }
+    } else {
       unpersisted = next;
     }
     window.dispatchEvent(new CustomEvent(THEME_PREFERENCES_EVENT, { detail: next }));

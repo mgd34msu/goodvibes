@@ -90,17 +90,18 @@ export async function runStandardForeground(input: StandardForegroundInput): Pro
     else signal.addEventListener('abort', onAbort, { once: true });
   }
 
+  const releases: Array<() => void> = [];
+  const readerAbort = new AbortController();
   try {
     type ProcResult = [string, string, number];
     const stdoutSink: CaptureSink = { text: '', dropped: false };
     const stderrSink: CaptureSink = { text: '', dropped: false };
     // Each stream is read up to the shell's end mark: output a process the command left running writes later is not
     // the command's, and waiting for it would wait as long as it lives (command-end.ts).
-    const releases: Array<() => void> = [];
     const readOne = (stream: ReadableStream<Uint8Array>, sink: CaptureSink) => readToEndMark(stream, new EndMarkReader(endMark), (chunk) => {
       appendCapped(sink, chunk);
       onProgress?.();
-    }).then((release) => { releases.push(release); return sink.text; });
+    }, readerAbort.signal).then((release) => { releases.push(release); return sink.text; });
     const procPromise = Promise.all([
       readOne(proc.stdout as ReadableStream<Uint8Array>, stdoutSink),
       readOne(proc.stderr as ReadableStream<Uint8Array>, stderrSink),
@@ -108,8 +109,10 @@ export async function runStandardForeground(input: StandardForegroundInput): Pro
     ]) as Promise<ProcResult>;
 
     let procResult: ProcResult | undefined;
+    const procSettled = procPromise.then((r) => { procResult = r; });
+    procSettled.catch(() => {});
     await Promise.race([
-      procPromise.then((r) => { procResult = r; }),
+      procSettled,
       stopSentinel,
     ]);
 
@@ -119,6 +122,8 @@ export async function runStandardForeground(input: StandardForegroundInput): Pro
       // Bounded drain: the child is already killed; never block past a short
       // grace window on streams an orphaned grandchild may keep open.
       await drainAfterStop(procPromise, POST_STOP_DRAIN_GRACE_MS);
+      for (const release of releases) release();
+      readerAbort.abort();
       // What the command printed before it was stopped is kept; it is often
       // the only clue to why it ran long.
       const partialOut = await truncate(overflowHandler, stdoutSink.text, 'stdout');
@@ -139,6 +144,7 @@ export async function runStandardForeground(input: StandardForegroundInput): Pro
     // Looked for before the streams are let go: a holder is found by the pipe this process still reads.
     const leftRunning = leftRunningNote(proc.pid);
     for (const release of releases) release();
+    readerAbort.abort();
     const stdoutResult = await truncate(overflowHandler, stdoutRaw, 'stdout');
     const stderrResult = await truncate(overflowHandler, stderrRaw, 'stderr');
     const duration = Date.now() - startTime;
@@ -156,10 +162,11 @@ export async function runStandardForeground(input: StandardForegroundInput): Pro
       ...((stderrResult.truncated || stderrSink.dropped) && { stderr_truncated: true }),
     };
     return applyExpectations(result, cmdInput.expect, exitCode);
-  } catch (err) {
+  } finally {
     clearTimeout(killTimer);
     if (signal) signal.removeEventListener('abort', onAbort);
-    throw err;
+    for (const release of releases) release();
+    readerAbort.abort();
   }
 }
 
@@ -222,6 +229,7 @@ export async function runCommandWithProgress(input: ProgressForegroundInput): Pr
 
   const warnings: string[] = [];
   const releases: Array<() => void> = [];
+  const readerAbort = new AbortController();
   // Each stream is read up to the shell's end mark (or its end, when the shell was stopped): output a process the
   // command left running writes later is not the command's, and waiting for it would wait as long as it lives.
   const readStdout = async (): Promise<void> => {
@@ -230,7 +238,7 @@ export async function runCommandWithProgress(input: ProgressForegroundInput): Pr
         appendCapped(stdoutSink, chunk);
         progressFile.append(chunk);
         onProgress?.();
-      }));
+      }, readerAbort.signal));
     } catch (err: unknown) {
       const warning = `stdout stream read failed: ${summarizeError(err)}`;
       warnings.push(warning);
@@ -242,7 +250,7 @@ export async function runCommandWithProgress(input: ProgressForegroundInput): Pr
       releases.push(await readToEndMark(proc.stderr as ReadableStream<Uint8Array>, new EndMarkReader(endMark), (chunk) => {
         appendCapped(stderrSink, chunk);
         onProgress?.();
-      }));
+      }, readerAbort.signal));
     } catch (err: unknown) {
       const warning = `stderr stream read failed: ${summarizeError(err)}`;
       warnings.push(warning);
@@ -250,64 +258,76 @@ export async function runCommandWithProgress(input: ProgressForegroundInput): Pr
     }
   };
 
-  const ioPromise = Promise.all([readStdout(), readStderr(), proc.exited]);
-  await Promise.race([ioPromise, stopSentinel]);
-  clearTimeout(killTimer);
-  if (signal) signal.removeEventListener('abort', onAbort);
+  try {
+    const ioPromise = Promise.all([readStdout(), readStderr(), proc.exited]);
+    ioPromise.catch(() => {});
+    await Promise.race([ioPromise, stopSentinel]);
+    clearTimeout(killTimer);
+    if (signal) signal.removeEventListener('abort', onAbort);
 
-  if (timedOut || cancelled) {
-    // Bounded drain: the child is already killed; never block past a short
-    // grace window on streams an orphaned grandchild may keep open. stdoutBuf/
-    // stderrBuf already hold whatever the background readers captured so far.
-    await drainAfterStop(ioPromise, POST_STOP_DRAIN_GRACE_MS);
-    // A stopped run keeps its progress file (automatic or not) for the caller to read.
-    await progressFile.finish(timedOut ? '# Timed out\n' : '# Cancelled\n', true);
-    // The same overflow cut a finished run gets: a stopped noisy command is the
-    // case where the output is largest.
-    const partialOut = await truncate(overflowHandler, stdoutSink.text, 'stdout');
-    const partialErr = await truncate(overflowHandler, stderrSink.text, 'stderr');
-    return {
-      ...(timedOut
-        ? buildTimedOutResult(cmdStr, cwd, Date.now() - startTime, progressFile.path)
-        : { ...buildCancelledResult(cmdStr, cwd, Date.now() - startTime), ...withProgressFile(progressFile.path) }),
-      stdout: partialOut.text,
-      stderr: partialErr.text,
-      ...((partialOut.truncated || stdoutSink.dropped) && { stdout_truncated: true }),
-      ...((partialErr.truncated || stderrSink.dropped) && { stderr_truncated: true }),
-    };
-  }
+    if (timedOut || cancelled) {
+      // Bounded drain: the child is already killed; never block past a short
+      // grace window on streams an orphaned grandchild may keep open. stdoutBuf/
+      // stderrBuf already hold whatever the background readers captured so far.
+      await drainAfterStop(ioPromise, POST_STOP_DRAIN_GRACE_MS);
+      for (const release of releases) release();
+      readerAbort.abort();
+      // A stopped run keeps its progress file (automatic or not) for the caller to read.
+      await progressFile.finish(timedOut ? '# Timed out\n' : '# Cancelled\n', true);
+      // The same overflow cut a finished run gets: a stopped noisy command is the
+      // case where the output is largest.
+      const partialOut = await truncate(overflowHandler, stdoutSink.text, 'stdout');
+      const partialErr = await truncate(overflowHandler, stderrSink.text, 'stderr');
+      return {
+        ...(timedOut
+          ? buildTimedOutResult(cmdStr, cwd, Date.now() - startTime, progressFile.path)
+          : { ...buildCancelledResult(cmdStr, cwd, Date.now() - startTime), ...withProgressFile(progressFile.path) }),
+        stdout: partialOut.text,
+        stderr: partialErr.text,
+        ...((partialOut.truncated || stdoutSink.dropped) && { stdout_truncated: true }),
+        ...((partialErr.truncated || stderrSink.dropped) && { stderr_truncated: true }),
+      };
+    }
 
-  const ioResult = await ioPromise.catch((error) => {
-    logger.warn('exec progress command IO collection failed', {
-      command: cmdStr,
-      error: summarizeError(error),
+    const ioResult = await ioPromise.catch((error) => {
+      logger.warn('exec progress command IO collection failed', {
+        command: cmdStr,
+        error: summarizeError(error),
+      });
+      warnings.push(`progress command IO collection failed: ${summarizeError(error)}`);
+      return [undefined, undefined, undefined] as [void, void, number | undefined];
     });
-    warnings.push(`progress command IO collection failed: ${summarizeError(error)}`);
-    return [undefined, undefined, undefined] as [void, void, number | undefined];
-  });
-  const actualExitCode = (ioResult[2] as number | undefined) ?? await proc.exited;
-  // Looked for before the streams are let go: a holder is found by the pipe this process still reads.
-  const leftRunning = leftRunningNote(proc.pid);
-  for (const release of releases) release();
-  const stdoutResult = await truncate(overflowHandler, stdoutSink.text, 'stdout');
-  const stderrResult = await truncate(overflowHandler, stderrSink.text, 'stderr');
-  const duration = Date.now() - startTime;
-  await progressFile.finish(`# Completed: exit=${actualExitCode} duration=${duration}ms\n`, progressRequested);
+    const actualExitCode = (ioResult[2] as number | undefined) ?? await proc.exited;
+    // Looked for before the streams are let go: a holder is found by the pipe this process still reads.
+    const leftRunning = leftRunningNote(proc.pid);
+    for (const release of releases) release();
+    readerAbort.abort();
+    const stdoutResult = await truncate(overflowHandler, stdoutSink.text, 'stdout');
+    const stderrResult = await truncate(overflowHandler, stderrSink.text, 'stderr');
+    const duration = Date.now() - startTime;
+    await progressFile.finish(`# Completed: exit=${actualExitCode} duration=${duration}ms\n`, progressRequested);
 
-  const result: ExecCommandResult = {
-    cmd: cmdStr,
-    exit_code: actualExitCode,
-    stdout: stdoutResult.text,
-    stderr: stderrResult.text,
-    success: actualExitCode === 0 && warnings.length === 0,
-    duration_ms: duration,
-    cwd,
-    env: cmdInput.env,
-    ...(leftRunning ? { left_running: leftRunning } : {}),
-    ...withProgressFile(progressFile.path),
-    ...(warnings.length > 0 && { warnings }),
-    ...((stdoutResult.truncated || stdoutSink.dropped) && { stdout_truncated: true }),
-    ...((stderrResult.truncated || stderrSink.dropped) && { stderr_truncated: true }),
-  };
-  return applyExpectations(result, cmdInput.expect, actualExitCode);
+    const result: ExecCommandResult = {
+      cmd: cmdStr,
+      exit_code: actualExitCode,
+      stdout: stdoutResult.text,
+      stderr: stderrResult.text,
+      success: actualExitCode === 0 && warnings.length === 0,
+      duration_ms: duration,
+      cwd,
+      env: cmdInput.env,
+      ...(leftRunning ? { left_running: leftRunning } : {}),
+      ...withProgressFile(progressFile.path),
+      ...(warnings.length > 0 && { warnings }),
+      ...((stdoutResult.truncated || stdoutSink.dropped) && { stdout_truncated: true }),
+      ...((stderrResult.truncated || stderrSink.dropped) && { stderr_truncated: true }),
+    };
+    return applyExpectations(result, cmdInput.expect, actualExitCode);
+  } finally {
+    progressFile.cancel();
+    clearTimeout(killTimer);
+    if (signal) signal.removeEventListener('abort', onAbort);
+    for (const release of releases) release();
+    readerAbort.abort();
+  }
 }

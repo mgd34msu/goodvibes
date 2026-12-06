@@ -1,13 +1,16 @@
 import {
   getClientLifetime,
+  heldBearerSync,
   invalidateClientLifetime,
   readSignedInIdentity,
   tokenStore,
 } from '../client-lifetime';
 import { clearHeldInputs } from '../held-input';
 import { clearChatDrafts } from '../chat-drafts';
-import { accountStorageOwner, clearAccountStorage } from '../account-storage';
-import { getActiveRoute, routedFetch } from '../relay-connection';
+import { clearOwnerApprovals } from '../owner-approval';
+import { accountStorageOwners, clearAccountStorage } from '../account-storage';
+import { getActiveRoute, getRelayClient, routedFetch } from '../relay-connection';
+import { getStoredRelayPairingKey, subscribeRelayPairingChange } from '../relay-pairing';
 import {
   GOODVIBES_BASE_URL,
   asRecord,
@@ -112,6 +115,9 @@ function signInRefusal(response: Response, url: string, body: unknown, label: st
  */
 async function bindBrowserSession(credential: { readonly token: string } | { readonly username: string; readonly password: string; readonly newPassword?: string }, epoch: number): Promise<Record<string, unknown>> {
   const url = `${GOODVIBES_BASE_URL.replace(/\/+$/, '')}/api/browser-session`;
+  const startLifetime = getClientLifetime();
+  const startPairingKey = getStoredRelayPairingKey();
+  const startMarker = readSignedInIdentity()?.generation ?? null;
   const response = await globalThis.fetch(url, {
     method: 'POST',
     credentials: 'include',
@@ -121,11 +127,19 @@ async function bindBrowserSession(credential: { readonly token: string } | { rea
   });
   const body = await readJson(response);
   if (!response.ok) throw signInRefusal(response, url, body, 'token' in credential ? 'Sign-in code refused' : 'Login failed');
-  if (credentialEpoch !== epoch) {
-    // A sign-out or another sign-in was asked for while this one was answered: end what it set.
-    await endDaemonSignIn(null);
+  const markerUnchanged = (readSignedInIdentity()?.generation ?? null) === startMarker;
+  const lifetimeMovedWithoutCookie = markerUnchanged && getClientLifetime() !== startLifetime;
+  if (
+    credentialEpoch !== epoch
+    || getActiveRoute() !== 'direct'
+    || getStoredRelayPairingKey() !== startPairingKey
+    || lifetimeMovedWithoutCookie
+  ) {
+    // A sign-out, another sign-in, route flip, or pairing/lifetime transition happened while this one was answered: end what it set.
+    await endDaemonSignIn({ bearer: null, pairingKey: null });
     throw supersededSignIn(url);
   }
+  completeSignIn();
   invalidateClientLifetime();
   return asRecord(body);
 }
@@ -146,15 +160,18 @@ export function isFirstSignInPasswordNeeded(error: unknown): boolean {
 export function login(username: string, password: string, newPassword?: string): Promise<unknown> {
   // The sign-in this call is: a sign-out, or another sign-in, asked for while it is in flight is newer and wins.
   const epoch = ++credentialEpoch;
+  const startRoute = getActiveRoute();
   const chosen = newPassword ? { newPassword } : {};
   return inCredentialOrder(async () => {
     const url = buildLoginUrl();
-    if (credentialEpoch !== epoch) throw supersededSignIn(url);
-    if (getActiveRoute() !== 'relay') {
+    if (credentialEpoch !== epoch || getActiveRoute() !== startRoute) throw supersededSignIn(url);
+    if (startRoute !== 'relay') {
       const bound = await bindBrowserSession({ username, password, ...chosen }, epoch);
       return { authenticated: true, username: bound.principalId, expiresAt: bound.expiresAt };
     }
     // Relay route: the tunnel builds each request in this page, so the session token is held in memory only.
+    const startLifetime = getClientLifetime();
+    const startPairingKey = getStoredRelayPairingKey();
     const response = await routedFetch(url, {
       method: 'POST',
       credentials: 'omit',
@@ -168,11 +185,20 @@ export function login(username: string, password: string, newPassword?: string):
         status: response.status, url, method: 'POST', body, category: 'contract',
       });
     }
-    if (credentialEpoch !== epoch) {
-      void endDaemonSignIn(body.token);
+    if (
+      credentialEpoch !== epoch
+      || getActiveRoute() !== 'relay'
+      || getClientLifetime() !== startLifetime
+      || getStoredRelayPairingKey() !== startPairingKey
+    ) {
+      // Only revoke on the exact same relay daemon; never transmit Daemon A's token to Daemon B or direct origin.
+      if (startPairingKey !== null && getStoredRelayPairingKey() === startPairingKey) {
+        void endDaemonSignIn({ bearer: body.token, pairingKey: startPairingKey });
+      }
       throw supersededSignIn(url);
     }
     await tokenStore.setTokenEntry(body.token, body.expiresAt);
+    completeSignIn();
     return { authenticated: body.authenticated, username: body.username, expiresAt: body.expiresAt };
   });
 }
@@ -215,19 +241,41 @@ export function setExplicitAuthToken(rawToken: string): Promise<unknown> {
 
 function signInWithCode(token: string): Promise<unknown> {
   const epoch = ++credentialEpoch;
+  const startRoute = getActiveRoute();
   return inCredentialOrder(async () => {
-    if (getActiveRoute() !== 'relay') {
+    if (getActiveRoute() !== startRoute) {
+      throw supersededSignIn(startRoute === 'relay' ? buildLoginUrl() : `${GOODVIBES_BASE_URL}/api/browser-session`);
+    }
+    if (startRoute !== 'relay') {
       if (credentialEpoch !== epoch) throw supersededSignIn(`${GOODVIBES_BASE_URL}/api/browser-session`);
       return await bindBrowserSession({ token }, epoch);
     }
+    const startPairingKey = getStoredRelayPairingKey();
     const previous = await tokenStore.getTokenEntry();
-    if (credentialEpoch !== epoch) throw supersededSignIn(buildLoginUrl());
+    if (credentialEpoch !== epoch || getActiveRoute() !== 'relay' || getStoredRelayPairingKey() !== startPairingKey) {
+      throw supersededSignIn(buildLoginUrl());
+    }
     await tokenStore.setToken(token);
     const validationLifetime = getClientLifetime();
     try {
-      return await getCurrentAuth();
+      if (credentialEpoch !== epoch || getActiveRoute() !== 'relay' || getStoredRelayPairingKey() !== startPairingKey) {
+        throw supersededSignIn(buildLoginUrl());
+      }
+      const auth = await getCurrentAuth();
+      if (
+        credentialEpoch !== epoch
+        || getActiveRoute() !== 'relay'
+        || getClientLifetime() !== validationLifetime
+        || getStoredRelayPairingKey() !== startPairingKey
+      ) {
+        throw supersededSignIn(buildLoginUrl());
+      }
+      completeSignIn();
+      return auth;
     } catch (error) {
-      if (getClientLifetime() === validationLifetime) await tokenStore.setTokenEntry(previous.token, previous.expiresAt);
+      if (credentialEpoch === epoch && getStoredRelayPairingKey() === startPairingKey && heldBearerSync() === token) {
+        await tokenStore.setTokenEntry(previous.token, previous.expiresAt);
+      }
       throw error;
     }
   });
@@ -239,37 +287,86 @@ export interface SignOutOutcome {
   readonly error?: string | undefined;
 }
 
+interface UnendedSignIn {
+  readonly bearer: string | null;
+  readonly pairingKey: string | null;
+}
+
 /**
  * What a sign-out could not end, held in memory only (never stored) so the retry can end
- * it: the relay-route bearer, and `null` for the direct-route sign-in (the browser still
- * holds its cookie, which only the daemon can clear). Gone on reload.
+ * it: the relay-route bearer bound to its exact relay pairing key, and `{ bearer: null, pairingKey: null }`
+ * for the direct-route sign-in (the browser still holds its cookie, which only the daemon can clear).
+ * Gone on reload, and relay entries are retired immediately when the relay pairing changes or clears.
  */
-let unendedSignIns: readonly (string | null)[] = [];
+let unendedSignIns: readonly UnendedSignIn[] = [];
+
+function pruneStaleRelaySignIns(entries: readonly UnendedSignIn[]): readonly UnendedSignIn[] {
+  const currentPairingKey = getStoredRelayPairingKey();
+  return entries.filter((entry) => entry.bearer === null || (entry.pairingKey !== null && entry.pairingKey === currentPairingKey));
+}
+
+subscribeRelayPairingChange(() => {
+  // Supersede any in-flight sign-in for the previous daemon/pairing and drop unended bearers bound to it.
+  ++credentialEpoch;
+  unendedSignIns = pruneStaleRelaySignIns(unendedSignIns);
+});
 
 /** Ends each sign-in in turn; the outcome is ended only when every one was, and names the first failure. */
-async function endDaemonSignIns(held: readonly (string | null)[]): Promise<{ readonly outcome: SignOutOutcome; readonly unended: readonly (string | null)[] }> {
-  const unended: (string | null)[] = [];
+async function endDaemonSignIns(held: readonly UnendedSignIn[]): Promise<{ readonly outcome: SignOutOutcome; readonly unended: readonly UnendedSignIn[] }> {
+  const unended: UnendedSignIn[] = [];
   let error: string | undefined;
-  for (const bearer of held) {
-    const ended = await endDaemonSignIn(bearer);
+  for (const entry of held) {
+    const ended = await endDaemonSignIn(entry);
     if (ended.endedOnDaemon) continue;
-    unended.push(bearer);
+    unended.push(entry);
     error ??= ended.error;
   }
   return { outcome: unended.length === 0 ? { endedOnDaemon: true } : { endedOnDaemon: false, error }, unended };
 }
 
 /**
- * `POST /logout`: ends the daemon session `bearer` names, or (null) the one this browser's
+ * `POST /logout`: ends the daemon session `entry.bearer` names, or (null) the one this browser's
  * HttpOnly cookie holds, and clears that cookie and the identity marker. A credential that
  * is not a sign-in session (a device or operator token) leaves nothing to end.
+ *
+ * A non-null relay bearer is ONLY transmitted through the relay tunnel pinned to `entry.pairingKey`
+ * (never over `globalThis.fetch`, even if `activeRoute` has switched back to `'direct'`). If the
+ * stored relay pairing no longer matches `entry.pairingKey`, the bearer is dropped cleanly so
+ * Daemon A's token is never sent to Daemon B.
  */
-async function endDaemonSignIn(bearer: string | null): Promise<SignOutOutcome> {
+async function endDaemonSignIn(entry: UnendedSignIn): Promise<SignOutOutcome> {
+  if (entry.bearer !== null) {
+    const currentPairingKey = getStoredRelayPairingKey();
+    if (entry.pairingKey === null || currentPairingKey !== entry.pairingKey) {
+      return { endedOnDaemon: true };
+    }
+    const relayClient = getRelayClient();
+    if (!relayClient) {
+      return { endedOnDaemon: false, error: 'Relay connection is unavailable' };
+    }
+    try {
+      const url = `${GOODVIBES_BASE_URL.replace(/\/+$/, '')}/logout`;
+      const response = await relayClient.fetch(url, {
+        method: 'POST',
+        credentials: 'omit',
+        headers: { Authorization: `Bearer ${entry.bearer}` },
+      });
+      if (response.ok) return { endedOnDaemon: true };
+      const body = asRecord(await readJson(response));
+      // A pasted operator or device token is not a sign-in session (and an ended one is already gone): nothing is left to end.
+      if (response.status === 401 && body.code === 'SESSION_UNKNOWN') return { endedOnDaemon: true };
+      const reason = typeof body.error === 'string' ? body.error : response.statusText;
+      return { endedOnDaemon: false, error: `the daemon answered ${response.status}${reason ? ` (${reason})` : ''}` };
+    } catch (error) {
+      return { endedOnDaemon: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      // The bearer went: every reply still in flight for the old sign-in is dropped.
+      invalidateClientLifetime();
+    }
+  }
   try {
     const url = `${GOODVIBES_BASE_URL.replace(/\/+$/, '')}/logout`;
-    const response = bearer
-      ? await routedFetch(url, { method: 'POST', credentials: 'omit', headers: { Authorization: `Bearer ${bearer}` } })
-      : await globalThis.fetch(url, { method: 'POST', credentials: 'include', cache: 'no-store' });
+    const response = await globalThis.fetch(url, { method: 'POST', credentials: 'include', cache: 'no-store' });
     if (response.ok) return { endedOnDaemon: true };
     const body = asRecord(await readJson(response));
     // A pasted operator or device token is not a sign-in session (and an ended one is already gone): nothing is left to end.
@@ -279,7 +376,7 @@ async function endDaemonSignIn(bearer: string | null): Promise<SignOutOutcome> {
   } catch (error) {
     return { endedOnDaemon: false, error: error instanceof Error ? error.message : String(error) };
   } finally {
-    // The marker cookie moved (or the bearer went): every reply still in flight for the old sign-in is dropped.
+    // The marker cookie moved: every reply still in flight for the old sign-in is dropped.
     invalidateClientLifetime();
   }
 }
@@ -305,7 +402,7 @@ export function releaseAtSignOut(release: () => Promise<void>): () => void {
 export async function signOut(): Promise<SignOutOutcome> {
   // What this browser kept for the person signing out (the project chosen, the chats listed, preferences): gone, read
   // while the sign-in marker still names them (account-storage.ts). Nothing of theirs reaches the next sign-in.
-  const leaving = accountStorageOwner();
+  const leaving = accountStorageOwners();
   clearAccountStorage(leaving);
   // What the daemon holds for this browser under the person leaving (its push subscription, push-client.ts) is let go
   // first, while their sign-in still works and its replies are still read; one that cannot be is made harmless by its
@@ -314,18 +411,25 @@ export async function signOut(): Promise<SignOutOutcome> {
     try { await release(); } catch { /* each release makes its own failure harmless */ }
   }
   ++credentialEpoch;
+  // Clear pending/left owner-approval notices before invalidating lifetime so Account A's privileged
+  // change summaries never survive sign-out while <OwnerApprovalNotices /> is unmounted.
+  clearOwnerApprovals();
   // A new identity generation even when nothing was held: a sign-in still in flight is older and is dropped.
   invalidateClientLifetime();
   // What was typed and not yet accepted belongs to this sign-in: it does not outlive it.
   clearHeldInputs();
   clearChatDrafts();
   return inCredentialOrder(async () => {
-    const bearer = await tokenStore.getToken();
+    const bearer = heldBearerSync();
+    const pairingKey = bearer ? getStoredRelayPairingKey() : null;
     await tokenStore.clearToken();
-    // The bearer held for the relay route, and the cookie the marker says this browser holds (both, after a route change).
-    const held = [...(bearer ? [bearer] : []), ...(readSignedInIdentity() !== null || !bearer ? [null] : [])];
+    // The bearer held for the relay route (bound to its exact pairing), and the cookie the marker says this browser holds (both, after a route change).
+    const held: UnendedSignIn[] = [
+      ...(bearer ? [{ bearer, pairingKey }] : []),
+      ...(readSignedInIdentity() !== null || !bearer ? [{ bearer: null, pairingKey: null }] : []),
+    ];
     const { outcome, unended } = await endDaemonSignIns(held);
-    unendedSignIns = unended;
+    unendedSignIns = pruneStaleRelaySignIns(unended);
     // What a screen wrote for the person signing out while the sign-out ran (its last state) goes too.
     clearAccountStorage(leaving);
     return outcome;
@@ -334,14 +438,29 @@ export async function signOut(): Promise<SignOutOutcome> {
 
 /** Try again to end the daemon session a sign-out could not end. */
 export async function retryDaemonSignOut(): Promise<SignOutOutcome> {
-  const held = unendedSignIns;
+  const held = pruneStaleRelaySignIns(unendedSignIns);
+  unendedSignIns = held;
   if (held.length === 0) return { endedOnDaemon: true };
   const { outcome, unended } = await inCredentialOrder(() => endDaemonSignIns(held));
-  if (unendedSignIns === held) unendedSignIns = unended;
+  if (unendedSignIns === held) unendedSignIns = pruneStaleRelaySignIns(unended);
   return outcome;
 }
 
 /** Give up ending the daemon session (it ends by its own expiry); what was held for the retry is forgotten. */
 export function forgetUnendedSignIn(): void {
   unendedSignIns = [];
+}
+
+/** Subscribers notified whenever a sign-in succeeds (direct cookie bind or relay token validation). */
+const signInCompletedListeners = new Set<() => void>();
+
+export function subscribeSignInCompleted(listener: () => void): () => void {
+  signInCompletedListeners.add(listener);
+  return () => { signInCompletedListeners.delete(listener); };
+}
+
+function completeSignIn(): void {
+  forgetUnendedSignIn();
+  clearOwnerApprovals();
+  for (const listener of [...signInCompletedListeners]) listener();
 }

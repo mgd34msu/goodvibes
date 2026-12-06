@@ -42,9 +42,9 @@ function whatAndNext(error: JudgmentError): { readonly what: string; readonly ne
   if (error.kind === 'unrecorded') return { what: 'the decision log could not record its answer, so the answer was not used', nextStep: 'Check free disk space and that no other program holds the decision log.' };
   switch (error.reason) {
     case 'abstained': return { what: 'it abstained from answering', nextStep: `Check the decision model server, ${CHOOSE}` };
-    case 'no-credential': return { what: 'it has no API key', nextStep: `Give it a key in Settings (Where the decision model key comes from, Decision model key name), ${CHOOSE}` };
+    case 'no-credential': return { what: 'it has no API key', nextStep: `Give it a key in Settings (Jev key source, Decision model key name), ${CHOOSE}` };
     case 'unreachable': return { what: 'its endpoint could not be reached', nextStep: `Check that the decision model server is running and its address (Decision model server in Settings) is right, ${CHOOSE}` };
-    case 'endpoint-timeout': return { what: 'its endpoint did not answer in time', nextStep: `Check the decision model server's load, raise "Give up on the decision model after" in Settings, ${CHOOSE}` };
+    case 'endpoint-timeout': return { what: 'its endpoint did not answer in time', nextStep: `Check the decision model server's load, raise "Jev request timeout" in Settings, ${CHOOSE}` };
     case 'deadline-missed': return { what: 'it did not answer within the time allowed', nextStep: `Check the decision model server's load, ${CHOOSE}` };
     case 'targets-slow': return { what: 'it kept not answering in time and is skipped for a minute', nextStep: `Check the decision model server's load, ${CHOOSE}` };
     case 'rate-limited': return { what: 'it is rate limited', nextStep: `Wait for the limit to clear, add one under Backup decision models in Settings, ${CHOOSE}` };
@@ -56,7 +56,7 @@ function whatAndNext(error: JudgmentError): { readonly what: string; readonly ne
     default: break;
   }
   if (error.kind === 'rejected' && (error.status === 401 || error.status === 403)) {
-    return { what: `its endpoint refused the credential (HTTP ${error.status})`, nextStep: `Check its key in Settings (Where the decision model key comes from, Decision model key name), ${CHOOSE}` };
+    return { what: `its endpoint refused the credential (HTTP ${error.status})`, nextStep: `Check its key in Settings (Jev key source, Decision model key name), ${CHOOSE}` };
   }
   if (error.kind === 'rejected') return { what: `its endpoint refused the request${error.status === undefined ? '' : ` (HTTP ${error.status})`}`, nextStep: `Check the decision service and its settings, ${CHOOSE}` };
   if (error.kind === 'invalid-response') return { what: 'it sent an answer that does not match the questions', nextStep: `Check that the Decision model server setting points at a supported decision server, ${CHOOSE}` };

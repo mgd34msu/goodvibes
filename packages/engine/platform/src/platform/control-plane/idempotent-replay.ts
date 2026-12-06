@@ -28,6 +28,7 @@ import type { ContractReplayKey } from '../types/foundation-contract.js';
 import { writeJsonFileAtomic } from '../utils/atomic-json-store.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
+import { DEFAULT_MAX_REQUEST_BODY_BYTES, parseStrictContentLength, readTextBodyWithinLimit } from '../utils/request-body.js';
 
 /** How long a key is remembered. */
 export const IDEMPOTENT_REPLAY_RETENTION_MS = 24 * 60 * 60_000;
@@ -303,13 +304,20 @@ export async function replayKeyedRequest(
       }
       return { status: response.status, body, ...(Object.keys(headers).length > 0 ? { headers } : {}) };
     });
+    const responseHeaders = { ...answer.headers, ...(answer.replayed ? { 'Idempotent-Replayed': 'true' } : {}) };
+    if (answer.status === 204 || answer.status === 205 || answer.status === 304) {
+      return new Response(null, { status: answer.status, headers: responseHeaders });
+    }
     return Response.json(answer.body, {
       status: answer.status,
-      headers: { ...answer.headers, ...(answer.replayed ? { 'Idempotent-Replayed': 'true' } : {}) },
+      headers: responseHeaders,
     });
   };
   if (!input.req.body || !isArtifactUploadRequest(input.req)) {
-    const bodyText = input.req.body ? await input.req.clone().text() : '';
+    const bodyText = input.req.body
+      ? await readReplayBodyWithinLimit(input.req, DEFAULT_MAX_REQUEST_BODY_BYTES)
+      : '';
+    if (bodyText instanceof Response) return bodyText;
     return run({ method: input.req.method, path: url.pathname, query: url.search, body: bodyText }, () => input.req);
   }
   const spool = await store.spoolBody(input.req.body, input.uploadMaxBytes === undefined ? undefined : input.uploadMaxBytes + MAX_UPLOAD_BODY_OVERHEAD_BYTES);
@@ -339,4 +347,56 @@ const MAX_UPLOAD_BODY_OVERHEAD_BYTES = 1024 * 1024;
 
 function readSpool(path: string): ReadableStream<Uint8Array> {
   return Readable.toWeb(createReadStream(path)) as unknown as ReadableStream<Uint8Array>;
+}
+
+async function readReplayBodyWithinLimit(req: Request, maxBytes: number): Promise<string | Response> {
+  if (!req.body) return '';
+  const strictLength = parseStrictContentLength(req);
+  if (strictLength !== null && strictLength > maxBytes) {
+    return readTextBodyWithinLimit(req, maxBytes);
+  }
+  const cloned = req.clone();
+  if (strictLength !== null && strictLength <= maxBytes) {
+    const raw = await readTextBodyWithinLimit(cloned, maxBytes);
+    if (raw instanceof Response) {
+      await req.body?.cancel('Payload exceeds limit').catch(() => undefined);
+    }
+    return raw;
+  }
+  if (!cloned.body) return '';
+  const reader = cloned.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        cancelled = true;
+        await Promise.allSettled([
+          reader.cancel('Payload exceeds limit'),
+          req.body?.cancel('Payload exceeds limit'),
+        ]);
+        return Response.json({ error: `Payload exceeds the ${maxBytes}-byte limit.` }, { status: 413 });
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await Promise.allSettled([
+        reader.cancel('Payload read aborted'),
+        req.body?.cancel('Payload read aborted'),
+      ]);
+    }
+    reader.releaseLock();
+  }
 }

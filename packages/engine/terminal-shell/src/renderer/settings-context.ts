@@ -80,7 +80,7 @@ export function createSettingContext<Modal extends SettingContextModal, Entry ex
     const lines: HelpLine[] = [text(policy.label(entry))];
     const description = firstSentence(entry.setting.description ?? '');
     if (description.first) lines.push(text(description.first));
-    const applies = entry.setting.appliesWhen ? APPLIES_WHEN_WORDS[entry.setting.appliesWhen] : undefined;
+    const applies = entry.setting.appliesWhen && Object.hasOwn(APPLIES_WHEN_WORDS, entry.setting.appliesWhen) ? APPLIES_WHEN_WORDS[entry.setting.appliesWhen] : undefined;
     if (applies) lines.push(text(applies));
     const defaultWords = policy.formatDefault(entry);
     lines.push(text(defaultWords === 'Not set' ? 'By default it is not set.' : `The default is ${defaultWords}.`));

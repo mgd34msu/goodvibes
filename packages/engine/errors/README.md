@@ -2,13 +2,11 @@
 
 Public GoodVibes error module for structured platform, transport, and daemon failures.
 
-Most applications should install `@goodvibes/engine` and import `@goodvibes/engine/platform/errors`. These modules are subpath exports of the engine package.
+Most workspace applications depend on `"@goodvibes/engine": "workspace:*"` from a release-tag checkout and import `@goodvibes/engine/platform/errors`. These modules are subpath exports of the engine package.
 
-## Install
+## Getting it
 
-```sh
-npm install @goodvibes/engine
-```
+`@goodvibes/engine` is consumed as a workspace dependency (`"@goodvibes/engine": "workspace:*"`) from a release-tag checkout of this repository (npm publishing is opt-in via `PUBLISH_NPM=true`); see [Getting started](../docs/getting-started.md#install) and [Getting it](../README.md#getting-it).
 
 ## The error model
 

@@ -22,8 +22,11 @@
  * never contacts a hard-coded external service of its own.
  */
 
+import { isIP } from 'node:net';
 import { encryptPushPayload, PUSH_MAX_PLAINTEXT_BYTES } from './encryption.js';
 import { localPushEndpointsAllowed } from './subscription-validation.js';
+import { isCloudMetadataAddress, pinnedFetch, systemResolver, type ResolvedAddress } from '../runtime/network/destination.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
 import { assertDeliveryCurrent, runDeliveryPublication, type DeliveryLifetime } from '../utils/delivery-lifetime.js';
 import type { VapidManager } from './vapid.js';
 import type { AppliedPushOutcome, PushOutcomeStamp, PushSubscriptionStore } from './subscription-store.js';
@@ -79,9 +82,36 @@ function defaultTransport(): PushTransport {
       body: new Uint8Array(init.body),
       ...(init.signal ? { signal: init.signal } : {}),
     };
-    const res = localPushEndpointsAllowed()
-      ? await fetch(url, { ...request, redirect: 'manual' })
-      : await (await import('../utils/url-safety.js')).postToPublicWebhook(url, request, init.signal ? { signal: init.signal } : {});
+    let res: Response;
+    if (localPushEndpointsAllowed()) {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        throw new Error(`Push endpoint scheme ${parsed.protocol} is not allowed`);
+      }
+      if (parsed.username || parsed.password) {
+        throw new Error('Push endpoint URL must not include credentials');
+      }
+      const host = parsed.hostname.replace(/^\[|\]$/g, '');
+      if (isCloudMetadataAddress(host)) {
+        throw new Error(`Push endpoint host "${host}" is a blocked cloud metadata address`);
+      }
+      const ipFamily = isIP(host);
+      const answers: readonly ResolvedAddress[] = ipFamily !== 0
+        ? [{ address: host, family: ipFamily }]
+        : await systemResolver(host);
+      if (answers.length === 0) {
+        throw new Error(`Push endpoint host "${host}" resolved to no address`);
+      }
+      for (const answer of answers) {
+        if (isCloudMetadataAddress(answer.address)) {
+          throw new Error(`Push endpoint host "${host}" resolves to blocked cloud metadata address ${answer.address}`);
+        }
+      }
+      res = await pinnedFetch(parsed.toString(), { ...request, redirect: 'manual' }, answers, 'opaque-url');
+    } else {
+      res = await (await import('../utils/url-safety.js')).postToPublicWebhook(url, request, init.signal ? { signal: init.signal } : {});
+    }
+    await cancelResponseBody(res);
     return { status: res.status };
   };
 }

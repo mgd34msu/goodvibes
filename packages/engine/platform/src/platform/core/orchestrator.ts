@@ -30,7 +30,7 @@ import { logger } from '../utils/logger.js';
 import type { PermissionManager } from '../permissions/manager.js';
 import { currentTurn, inputOriginIsOwnerDirect, startTurnForOwnerInput, turnSurfaceOf, withTurn } from '../security/turn-boundary.js';
 import { noteExposure, withConversation } from '../security/conversation-exposure.js';
-import { turnInputParty } from '../security/turn-input-party.js';
+import { markedInputParty, turnInputParty } from '../security/turn-input-party.js';
 import {
   isPassiveCodeInjectionEnabled,
   isPassiveKnowledgeInjectionEnabled,
@@ -480,6 +480,7 @@ export class Orchestrator {
     this.submissionOwner.clear();
     this.coreServices.sessionLiveTurnControls?.unbind(this);
     this.abort();
+    this.turnSteers.length = 0;
     disposeOrchestratorMessageQueue(this.messageQueue);
     if (this.animInterval) {
       clearInterval(this.animInterval);
@@ -583,7 +584,7 @@ export class Orchestrator {
     const wasCompacting = this.isCompacting;
     this.phase = phaseWithCompacting(this.phase, value);
     // Compaction was just cleared (wasCompacting && !value), so this is the same question as isTurnOccupied.
-    if (wasCompacting && !value && !this.isTurnOccupied && this.messageQueue.length > 0) {
+    if (wasCompacting && !value && !this.isTurnOccupied && (this.messageQueue.length > 0 || this.turnSteers.length > 0)) {
       void drainOrchestratorMessageQueue(this.queueHost()).catch((err) => logger.error('Orchestrator: queued message drain after compaction failed', {
         error: err instanceof Error ? err.message : String(err),
       }));
@@ -600,7 +601,7 @@ export class Orchestrator {
    */
   public get isTurnActive(): boolean { return this.isTurnOccupied; }
   /** Session replacement must wait for admission, streaming, compaction and queued input. */
-  public get isBusy(): boolean { return this.isTurnOccupied || this.messageQueue.length > 0; }
+  public get isBusy(): boolean { return this.isTurnOccupied || this.messageQueue.length > 0 || this.turnSteers.length > 0; }
   /** The one "a new turn cannot start now" question: execution owned, thinking, or compacting. Queued input is not part of it. */
   private get isTurnOccupied(): boolean { return phaseIsOccupied(this.phase); }
 
@@ -660,6 +661,7 @@ export class Orchestrator {
     const origin = options?.origin;
     // A guest's message is never the owner's request, whatever its origin says.
     const ownerRequest = guest === undefined && (options?.ownerRequest === true || inputOriginIsOwnerDirect(origin));
+    const markedParty = markedInputParty();
     // A recovery turn continues the same request, so work it starts is recovered against that request too.
     recordOrchestratorTurnRequest(this.turnRequests, turnId, {
       text,
@@ -667,6 +669,7 @@ export class Orchestrator {
       origin,
       ownerRequest,
       ...(guest ? { guest } : {}),
+      ...(markedParty !== undefined ? { party: markedParty } : {}),
     });
     // The conversation this turn is a turn of: what it reads stays read for its later turns (security/conversation-exposure.ts).
     return withConversation(this.currentSessionId ? `conversation:${this.currentSessionId}` : undefined, () => withTurn({

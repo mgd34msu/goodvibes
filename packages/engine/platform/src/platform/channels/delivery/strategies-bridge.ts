@@ -4,6 +4,7 @@ import { ServiceRegistry } from '../../config/service-registry.js';
 import type { SecretsManager } from '../../config/secrets.js';
 import type { ChannelDeliveryStrategy } from './types.js';
 import { readSurfaceSecret, requireSurfaceSecret } from '../builtin/surface-secrets.js';
+import { encodeSafePathSegment } from '../../utils/path-segment.js';
 import {
   deliveryFetch,
   extractResponseId,
@@ -139,7 +140,7 @@ export function createWhatsAppDeliveryStrategy(
       if (!phoneNumberId) throw new Error('Missing WhatsApp phone number id');
       if (!accessToken) throw new Error('Missing WhatsApp access token');
       const apiBaseUrl = firstNonEmpty(process.env.WHATSAPP_BASE_URL, 'https://graph.facebook.com/v17.0')!;
-      const response = await deliveryFetch(request, `${normalizeBaseUrl(apiBaseUrl)}/${encodeURIComponent(phoneNumberId)}/messages`, {
+      const response = await deliveryFetch(request, `${normalizeBaseUrl(apiBaseUrl)}/${encodeSafePathSegment(phoneNumberId, 'WhatsApp phone number id')}/messages`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -251,7 +252,7 @@ export function createTelephonyDeliveryStrategy(
             }),
       });
       const endpoint = mode === 'voice' ? 'Calls' : 'Messages';
-      const response = await deliveryFetch(request, `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(accountSid)}/${endpoint}.json`, {
+      const response = await deliveryFetch(request, `https://api.twilio.com/2010-04-01/Accounts/${encodeSafePathSegment(accountSid, 'Twilio account SID')}/${endpoint}.json`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded',

@@ -37,7 +37,9 @@ const GATEWAY_REST_PATH_ALIASES: readonly GatewayRestPathAlias[] = [
 
 /** Split as the method catalog splits a binding (a trailing slash is ignored), so both read a path the same way. */
 function pathSegments(path: string): string[] {
-  return (path.replace(/\/+$/, '') || '/').split('/');
+  let end = path.length;
+  while (end > 0 && path.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  return (end === 0 ? '/' : path.slice(0, end)).split('/');
 }
 
 function isParamSegment(segment: string): boolean {

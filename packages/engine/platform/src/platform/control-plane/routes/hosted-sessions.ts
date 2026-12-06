@@ -12,6 +12,7 @@
  * them into one 400 is how a caller ends up retrying the one thing that will
  * never work.
  */
+import { hostname } from 'node:os';
 import type { GatewayMethodCatalog } from '../method-catalog.js';
 import type { GatewayMethodHandler } from '../method-catalog-shared.js';
 import { GatewayVerbError } from './gateway-verb-error.js';
@@ -32,12 +33,31 @@ import {
 import type { HostedSessionAttachment } from '../../hosted-sessions/manager.js';
 import { ModelReferenceError } from '../../providers/model-id-resolution.js';
 import { makesOwnerOnlyAct } from '../../daemon/method-owner-decision.js';
+import {
+  registerDetachedSurviveSessionLookup,
+  resolveClientOriginFromInvocation,
+  withEvaluatedOriginAlive,
+} from '../origin-liveness.js';
 import type {
   CreateHostedSessionInput,
   HostedDetachPolicy,
   HostedSessionHistoryMessage,
   HostedSessionRecord,
 } from '../../hosted-sessions/types.js';
+
+function withLiveClientOrigin(
+  record: HostedSessionRecord,
+  daemonHost: string,
+  cache?: Map<string, boolean | undefined>,
+): HostedSessionRecord {
+  if (!record.clientOrigin) return record;
+  const evaluated = withEvaluatedOriginAlive(record.clientOrigin, daemonHost, cache);
+  if (evaluated === record.clientOrigin) return record;
+  return {
+    ...record,
+    ...(evaluated ? { clientOrigin: evaluated } : {}),
+  };
+}
 
 /**
  * The engine surface these verbs need. Declared here rather than importing the
@@ -201,10 +221,15 @@ export function createHostedSessionCreateHandler(service: HostedSessionVerbServi
     // line (their signed-in session, their verified program, their typed `do`: method-owner-decision.ts
     // `makesOwnerOnlyAct`, the one test) makes a session that is theirs (types.ts `madeByOwner`).
     const madeByOwner = makesOwnerOnlyAct({ actor: invocation.context.actor, credentialKind: invocation.context.credentialKind ?? undefined, registration: invocation.context.call?.registration });
+    const workspaceRoot = requireString(params, 'workspaceRoot');
+    const clientOrigin = resolveClientOriginFromInvocation(invocation, {
+      projectRoot: workspaceRoot,
+      ...(detachPolicy === 'survive' ? { detached: true } : {}),
+    });
     try {
-      const session = await service.create({
+      const created = await service.create({
         ...(madeByOwner ? { madeByOwner: true as const } : {}),
-        workspaceRoot: requireString(params, 'workspaceRoot'),
+        workspaceRoot,
         ...(title === undefined ? {} : { title }),
         ...(modelId === undefined ? {} : { modelId }),
         ...(initialPrompt === undefined ? {} : { initialPrompt }),
@@ -212,8 +237,9 @@ export function createHostedSessionCreateHandler(service: HostedSessionVerbServi
         ...(clientId === undefined ? {} : { clientId }),
         ...(principalId === undefined ? {} : { principalId }),
         ...(originSurface === undefined ? {} : { originSurface }),
+        clientOrigin,
       });
-      return { session };
+      return { session: withLiveClientOrigin(created, hostname()) };
     } catch (error) {
       return toGatewayVerbError(error);
     }
@@ -239,11 +265,12 @@ export function createHostedSessionAttachHandler(service: HostedSessionVerbServi
       const sessionId = requireString(params, 'sessionId');
       // Joining returns the transcript, so it is both effects, on this session's owners.
       admitOnSession(invocation, ['session.attach', 'session.transcript.read'], service.ownersOf(sessionId));
-      return await service.attach(
+      const attached = await service.attach(
         sessionId,
         requireString(params, 'clientId'),
         { ...(leaseMs === undefined ? {} : { leaseMs }), ...(principalId === undefined ? {} : { principalId }) },
       );
+      return { ...attached, session: withLiveClientOrigin(attached.session, hostname()) };
     } catch (error) {
       return toGatewayVerbError(error);
     }
@@ -264,7 +291,8 @@ export function createHostedSessionShareHandler(service: HostedSessionVerbServic
       admitOnSession(invocation, ['session.share'], service.ownersOf(sessionId));
       // A mistyped id is refused, not reported as added for a principal that can never use it.
       if (options.isKnownPrincipal && !options.isKnownPrincipal(principalId)) throw new HostedSessionUnknownPrincipalError(principalId);
-      return await service.share(sessionId, principalId);
+      const res = await service.share(sessionId, principalId);
+      return { ...res, session: withLiveClientOrigin(res.session, hostname()) };
     } catch (error) {
       return toGatewayVerbError(error);
     }
@@ -282,7 +310,8 @@ export function createHostedSessionUnshareHandler(service: HostedSessionVerbServ
       const sessionId = requireString(params, 'sessionId');
       const principalId = requireString(params, 'principalId');
       admitOnSession(invocation, ['session.share'], service.ownersOf(sessionId));
-      return await service.unshare(sessionId, principalId);
+      const res = await service.unshare(sessionId, principalId);
+      return { ...res, session: withLiveClientOrigin(res.session, hostname()) };
     } catch (error) {
       return toGatewayVerbError(error);
     }
@@ -293,7 +322,7 @@ export function createHostedSessionDetachHandler(service: HostedSessionVerbServi
   return async (invocation) => {
     const params = readInvocationParams(invocation);
     try {
-      return { session: await service.detach(requireString(params, 'sessionId'), requireString(params, 'clientId'), ownerIdOf(invocation)) };
+      return { session: withLiveClientOrigin(await service.detach(requireString(params, 'sessionId'), requireString(params, 'clientId'), ownerIdOf(invocation)), hostname()) };
     } catch (error) {
       return toGatewayVerbError(error);
     }
@@ -306,7 +335,7 @@ export function createHostedSessionKillHandler(service: HostedSessionVerbService
     try {
       const sessionId = requireString(params, 'sessionId');
       admitOnSession(invocation, ['session.end'], service.ownersOf(sessionId));
-      return { session: await service.kill(sessionId) };
+      return { session: withLiveClientOrigin(await service.kill(sessionId), hostname()) };
     } catch (error) {
       return toGatewayVerbError(error);
     }
@@ -318,11 +347,13 @@ export function createHostedSessionListHandler(service: HostedSessionVerbService
   return (invocation) => {
     const params = readInvocationParams(invocation);
     const includeTerminated = params['includeTerminated'] === true;
+    const localHost = hostname();
+    const livenessCache = new Map<string, boolean | undefined>();
     const sessions = service
       .list({ includeTerminated })
       .filter((session) => mayReadSession(invocation, service.ownersOf(session.id)))
       .map((session) => ({
-        ...session,
+        ...withLiveClientOrigin(session, localHost, livenessCache),
         owners: [...service.ownersOf(session.id)],
       }));
     return { sessions };
@@ -347,7 +378,8 @@ export function createHostedSessionHistoryHandler(service: HostedSessionVerbServ
           'sessionId',
         );
       }
-      return await service.readHistory(sessionId);
+      const historyResult = await service.readHistory(sessionId);
+      return { ...historyResult, session: withLiveClientOrigin(historyResult.session, hostname()) };
     } catch (error) {
       return toGatewayVerbError(error);
     }
@@ -375,6 +407,12 @@ export function registerHostedSessionGatewayMethods(
   service: HostedSessionVerbService,
   options: HostedSessionVerbOptions = {},
 ): void {
+  registerDetachedSurviveSessionLookup(
+    catalog,
+    (sessionId) => service.list({ includeTerminated: false }).some(
+      (session) => session.id === sessionId && session.effectiveDetachPolicy === 'survive',
+    ),
+  );
   const attach = (id: string, handler: GatewayMethodHandler): void => {
     const descriptor = catalog.get(id);
     if (!descriptor) return;

@@ -82,7 +82,7 @@ export function startRecoveryAutosave(options: StartRecoveryAutosaveOptions): Re
   // The boot conversation needs no snapshot: it is either empty or what the
   // resume that produced it just read from the store (which recorded it).
   if (conversationChangedSinceDurable(conversation, liveSessionId)) markConversationDurable(conversation, liveSessionId, 'store');
-  return setInterval(() => {
+  const timer = setInterval(() => {
     // A timer callback that throws becomes an uncaught exception and ends the
     // TUI; a failed tick only costs this tick's work, and the next tick retries.
     const sessionId = runtime.sessionId;
@@ -101,4 +101,6 @@ export function startRecoveryAutosave(options: StartRecoveryAutosaveOptions): Re
       logger.warn('[Recovery] Autosave snapshot failed', { error: summarizeError(error) });
     }
   }, intervalMs);
+  timer.unref?.();
+  return timer;
 }

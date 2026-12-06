@@ -2,6 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { dirname } from 'node:path';
 import type { ConfigManager } from '../config/manager.js';
 import {
+  assertValidServiceName,
   commandFailureText,
   definitionPath,
   detectPlatform,
@@ -166,6 +167,7 @@ export function* installFlow(host: ServiceFlowHost, ensureLinger = true): Servic
   const platform = detectPlatform(String(host.configManager.get('service.platform')));
   const serviceName = resolveServiceName(host.configManager, host.defaultServiceName);
   const definition = host.resolveDefinition();
+  assertValidServiceName(definition.name);
   const path = definitionPath(platform, serviceName, host.statePaths());
   const contents = platform === 'systemd'
     ? renderSystemdUnit(definition, yield* systemdMajorVersionFlow())
@@ -175,7 +177,7 @@ export function* installFlow(host: ServiceFlowHost, ensureLinger = true): Servic
         ? renderWindowsCommand(definition)
         : [definition.command, ...definition.args].join(' ');
   host.assertCurrent();
-  mkdirSync(dirname(path), { recursive: true });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   host.assertCurrent();
   // Owner-only: the definition names this user's homes and executable.
   writeFileSync(path, `${contents}\n`, { encoding: 'utf-8', mode: 0o600 });

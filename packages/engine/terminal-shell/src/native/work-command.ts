@@ -20,6 +20,7 @@ import {
   WORK_ANSWERS_LIST, WORK_STEPS_LIST, WORK_FAILED_STEPS_LIST, checklistStateWords,
   type CapabilityDefinition, type ChecklistCapabilityServices, type TasksCapabilityServices, type WorkIntakeCapabilityServices,
 } from '@goodvibes/engine/platform/platform/capabilities';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { tasksServices } from '../tasks-runtime-commands.js';
 import {
   NO_TYPED_MESSAGE_WAITS,
@@ -30,6 +31,7 @@ import {
 import { NO_SENT_WORK_WAITS, nativeWorkSubmissionLines } from './native-work-submission.js';
 import { NATIVE_SUBMISSION_MAX_BYTES, NativeWorkSourceError, validateNativeWorkSource, type NativeWorkSource } from './native-work-submission-source.js';
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { writeFileAtomic } from '@goodvibes/engine/platform/platform/utils';
@@ -68,7 +70,7 @@ function requestsOf() {
   if ('unavailable' in requests) throw commandRefusal(requests.unavailable);
   return requests;
 }
-const clean = (lines: readonly string[]): string => lines.map((line) => line.replace(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g, ' ')).join('\n');
+const clean = (lines: readonly string[]): string => lines.map((line) => stripAllAnsi(line).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ')).join('\n');
 
 /** This program's link to the daemon for work asked for, or why there is none. */
 function sentView(ctx: CommandActionContext): Required<Pick<NativeWorkLedgerView, 'submitFile' | 'submissionStatus' | 'retrySubmission' | 'discardSubmission'>> {
@@ -102,16 +104,20 @@ function unquote(path: string): string {
 async function submitNewWork(ctx: CommandActionContext, goal: string, criteriaText: string): Promise<string> {
   const criteria = criteriaText.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.length > 0);
   let source: NativeWorkSource;
+  let tempDir: string | undefined;
   try {
     source = validateNativeWorkSource({ goal: goal.trim(), criteria });
     const json = `${JSON.stringify(source, null, 2)}\n`;
     if (new TextEncoder().encode(json).byteLength > NATIVE_SUBMISSION_MAX_BYTES) throw new NativeWorkSourceError('The work is longer than 262,144 bytes.');
-    const path = join(tmpdir(), 'goodvibes-new-work', `${randomUUID()}.json`);
-    writeFileAtomic(path, json, { mkdirp: true, mode: 0o600 });
+    tempDir = mkdtempSync(join(tmpdir(), 'goodvibes-new-work-'));
+    const path = join(tempDir, `${randomUUID()}.json`);
+    writeFileAtomic(path, json, { mkdirp: false, mode: 0o600 });
     return await submission(ctx, 'submit', path);
   } catch (error) {
     if (error instanceof NativeWorkSourceError) throw commandRefusal(`Nothing was sent: ${error.message}`);
     throw error;
+  } finally {
+    if (tempDir !== undefined) rmSync(tempDir, { recursive: true, force: true });
   }
 }
 

@@ -5,6 +5,7 @@ import { assertCapturedToolAccessCurrent, assertCapturedToolReadAccess } from '.
 import type { ToolLLM } from '../../config/tool-llm.js';
 import type { AnalyzeInput, JsonObject, SemanticDiffSummary } from './types.js';
 import { summarizeError } from '../../utils/error-display.js';
+import { encodeSafePathSegment } from '../../utils/path-segment.js';
 import {
   isBreakingUpgrade,
   loadDependencyVersions,
@@ -20,6 +21,7 @@ import {
   type AnalyzeRefusal,
 } from './shared.js';
 import { instrumentedFetch } from '../../utils/fetch-with-timeout.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../../utils/bounded-response.js';
 import { judgmentPort } from '@goodvibes/engine/errors';
 import type { YesNoReading } from '@goodvibes/judgment';
 import { semanticDiff, semanticDiffView } from '../batteries/semantic-diff.js';
@@ -526,12 +528,15 @@ export async function runUpgrade(
       return { name, current, latest: NOT_FROM_REGISTRY, breaking: false };
     }
     try {
-      const res = await instrumentedFetch(`https://registry.npmjs.org/${encodeURIComponent(name)}/latest`, {
+      const res = await instrumentedFetch(`https://registry.npmjs.org/${encodeSafePathSegment(name, 'package name')}/latest`, {
         signal: invocationSignal ? AbortSignal.any([invocationSignal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000),
         headers: { Accept: 'application/json' },
       });
-      if (!res.ok) return { name, current, latest: LOOKUP_UNKNOWN, breaking: false };
-      const data = await res.json() as { version?: string };
+      if (!res.ok) {
+        await cancelResponseBody(res);
+        return { name, current, latest: LOOKUP_UNKNOWN, breaking: false };
+      }
+      const data = await readBoundedResponseJson<{ version?: string }>(res, DEFAULT_MAX_RESPONSE_BYTES, `npm registry (${name})`);
       const latest = data.version ?? LOOKUP_UNKNOWN;
       const breaking = hasVersion(current) && latest !== LOOKUP_UNKNOWN ? isBreakingUpgrade(current, latest) : false;
       return { name, current, latest, breaking };

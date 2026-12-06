@@ -49,7 +49,7 @@ export const secureAddressConfigSettings: ConfigSettingDefinition[] = [
     label: 'Certificate the https address uses',
     type: 'enum',
     enumValues: ['local-authority', 'own-files', 'lets-encrypt'],
-    description: `${SECURE_ADDRESS_INTRO} The https address is switched on by controlPlane.lanHttps.enabled ("Serve the web UI over https on your network"); this setting says which certificate it serves. lets-encrypt: ${choice('lets-encrypt')} own-files: ${choice('own-files')} local-authority (the default, as in 3.5.0): ${choice('local-authority')} The fourth way, Tailscale, is not a certificate this daemon serves: ${choice('tailscale')} (Settings, Network, Tailscale). In a machine group, the machine that set this up provides it to every machine that joined; a machine that joined shows what it received and has nothing to set.`,
+    description: `${SECURE_ADDRESS_INTRO} The https address is switched on by controlPlane.lanHttps.enabled ("Serve the web UI over https on your network"); this setting says which certificate it serves. lets-encrypt: ${choice('lets-encrypt')} own-files: ${choice('own-files')} local-authority (the default, as in 3.5.0): ${choice('local-authority')} The fourth way, Tailscale, is not a certificate this daemon serves: ${choice('tailscale')} (Settings, Network & Devices, Tailscale). In a machine group, the machine that set this up provides it to every machine that joined; a machine that joined shows what it received and has nothing to set.`,
   },
   {
     key: 'secureAddress.domain',

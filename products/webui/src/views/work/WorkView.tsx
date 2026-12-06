@@ -241,6 +241,38 @@ function WorkViewContent({ contractScope, tab, subscriptionActive = true, sessio
   // After the person closes a detail, the first waiting row does not reopen by itself.
   const dismissedRef = useRef(Boolean(initialFocus) || Boolean(focusKey) || tab === 'plan');
   const [sessionTab, setSessionTab] = useState<SessionTab>(tab === 'checkpoints' ? 'checkpoints' : 'transcript');
+  const checkpointsHandled = useRef(false);
+
+  // Sync local scope, plan selection and session tab when the URL tab changes on an already-mounted WorkView.
+  const prevTabRef = useRef(tab);
+  useEffect(() => {
+    const prev = prevTabRef.current;
+    if (prev === tab) return;
+    prevTabRef.current = tab;
+    setScope(tab === 'waiting' ? 'waiting' : 'active');
+    if (tab === 'plan') {
+      dismissedRef.current = true;
+      setSelectedKey(WORK_PLAN_KEY);
+    } else if (prev === 'plan') {
+      setSelectedKey((current) => (current === WORK_PLAN_KEY ? '' : current));
+    }
+    if (tab === 'waiting') {
+      dismissedRef.current = false;
+    }
+    if (tab === 'checkpoints') {
+      checkpointsHandled.current = false;
+      setSessionTab('checkpoints');
+    } else {
+      setSessionTab('transcript');
+    }
+  }, [tab]);
+
+  // Apply a newly requested focusKey (e.g. clicking an ask banner while WorkView is already mounted).
+  useEffect(() => {
+    if (!focusKey) return;
+    dismissedRef.current = true;
+    setSelectedKey(workKey(focusKey));
+  }, [focusKey]);
 
   const archived = scope === 'archived';
   const data = useWorkData({
@@ -364,7 +396,6 @@ function WorkViewContent({ contractScope, tab, subscriptionActive = true, sessio
   }, [phone, selectedKey, firstWaiting]);
 
   // The old Checkpoints page: a session's Checkpoints tab, or the workspace checkpoints.
-  const checkpointsHandled = useRef(false);
   useEffect(() => {
     if (tab !== 'checkpoints' || checkpointsHandled.current || !data.sessions.isFetched) return;
     checkpointsHandled.current = true;

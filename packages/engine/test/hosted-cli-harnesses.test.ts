@@ -4,12 +4,16 @@ import { registerHarnessGatewayMethods } from '../platform/src/platform/control-
 import { ConversationManager } from '../platform/src/platform/core/conversation.js';
 import type { GatePresetName } from '../platform/src/platform/gate/presets.js';
 import {
+  AcpBridgeHarnessSession,
   CLAUDE_HOST_SESSION_ENV_VARS,
+  ClaudeHarnessSession,
+  CodexAppServerSession,
   HostedHarnessManager,
   OPENCODE_SERVER_USERNAME,
   createHostedHarnessApprovalHandler,
   createOpenCodeHarnessAdapter,
   type DiscoveredHostedHarness,
+  type HostedHarnessApprovalDecision,
   type HostedHarnessApprovalRequest,
   type HostedHarnessEvent,
   type HostedHarnessSelectionId,
@@ -650,11 +654,11 @@ describe('OpenCode managed local HTTP adapter & daemon/WebUI harness routes', ()
     expect(jevChecks).toContain('exec');
     expect(brokeredPrompts).toHaveLength(1);
 
-    // Mode 3: yolo -> passes through policy without prompting user or Jev.
+    // Mode 3: yolo -> routes through permissionManager.checkDetailed (enforcing YOLO gate invariants) without prompting user.
     currentMode = 'yolo';
     await bridge.runTurn('Third check');
     expect(brokeredPrompts).toHaveLength(1);
-    expect(jevChecks).toHaveLength(1);
+    expect(jevChecks).toHaveLength(2);
 
     // Clearing back to native stops the hosted CLI subprocess cleanly.
     const cleared = await catalog.invoke('harnesses.select', {
@@ -1025,5 +1029,373 @@ describe('OpenCode managed local HTTP adapter & daemon/WebUI harness routes', ()
     expect(reconnectSession.snapshot().state).toBe('failed');
     expect(reconnectEvents.some((e) => e.type === 'session.error' && e.message.includes('reconnect attempts'))).toBe(true);
     await reconnectSession.stop();
+  });
+
+  test('R9 Track A [M9, L11]: concurrent approval requests do not clobber pendingApproval across adapters, and OpenCode fallback fails fast on 401/403', async () => {
+    // 1. L11: OpenCode readiness fallback GET /session returning 401/403 fails fast without polling until deadline.
+    const ocDiscovered: DiscoveredHostedHarness = {
+      id: 'opencode',
+      agentId: 'opencode',
+      title: 'OpenCode',
+      transport: 'opencode-http',
+      binaryPath: '/usr/local/bin/opencode',
+      args: ['serve'],
+      available: true,
+    };
+    let fallbackProbeCount = 0;
+    const authFailProc = createFakeOpenCodeChild();
+    const authFailSession = createOpenCodeHarnessAdapter(
+      ocDiscovered,
+      { harness: ocDiscovered, cwd: '/workspace/app' },
+      {
+        allocatePort: async () => 41251,
+        generatePassword: () => ['authfail', 'fallback', '1234567890'].join('-'),
+        handshakeTimeoutMs: 5_000,
+        readyPollIntervalMs: 5,
+        spawn: () => authFailProc.child,
+        fetch: async (input) => {
+          const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+          if (url.pathname === '/global/health') return new Response('not found', { status: 404 });
+          if (url.pathname === '/session') {
+            fallbackProbeCount += 1;
+            return new Response('unauthorized', { status: 401 });
+          }
+          return new Response('not found', { status: 404 });
+        },
+        acpDeps: {
+          spawn: () => {
+            throw new Error('acp disabled for auth proof');
+          },
+        },
+      },
+    );
+    await expect(authFailSession.initialize()).rejects.toThrow(/rejected Basic authentication \(HTTP 401\)/);
+    expect(fallbackProbeCount).toBe(1);
+
+    // 2. M9: Concurrent approvals in Claude adapter preserve oldest pendingApproval and stay awaiting-approval until all settle.
+    const resolvers = new Map<string, (d: HostedHarnessApprovalDecision) => void>();
+    const gates = new Map<string, Promise<void>>();
+    const started = new Map<string, () => void>();
+    for (const id of ['req-a', 'req-b']) {
+      gates.set(id, new Promise<void>((resolve) => { started.set(id, resolve); }));
+    }
+    const claudeDiscovered: DiscoveredHostedHarness = {
+      id: 'claude-code',
+      agentId: 'claude-code',
+      title: 'Claude Code',
+      transport: 'claude-agent-sdk',
+      binaryPath: '/usr/local/bin/claude',
+      args: [],
+      available: true,
+    };
+    const claudeSession = new ClaudeHarnessSession(
+      claudeDiscovered,
+      {
+        harness: claudeDiscovered,
+        cwd: '/workspace/app',
+        approvalHandler: (req) => {
+          started.get(req.requestId)?.();
+          return new Promise<HostedHarnessApprovalDecision>((resolve) => {
+            resolvers.set(req.requestId, resolve);
+          });
+        },
+      },
+      {
+        loadSdk: async () => ({
+          query: ({ options }) => ({
+            async *[Symbol.asyncIterator]() {
+              const p1 = options.canUseTool!('Bash', { command: 'echo 1' }, { signal: new AbortController().signal, toolUseID: 'req-a' });
+              const p2 = options.canUseTool!('Bash', { command: 'echo 2' }, { signal: new AbortController().signal, toolUseID: 'req-b' });
+              await Promise.all([p1, p2]);
+              yield { type: 'result', subtype: 'end_turn', result: 'done' };
+            },
+          }),
+        }),
+      },
+    );
+    await claudeSession.initialize();
+    const claudeTurn = claudeSession.prompt('run two');
+    await Promise.all([gates.get('req-a'), gates.get('req-b')]);
+    expect(claudeSession.snapshot().state).toBe('awaiting-approval');
+    expect(claudeSession.snapshot().pendingApproval?.requestId).toBe('req-a');
+    // Resolve the first approval while the second is still pending: state stays awaiting-approval and pendingApproval advances to req-b.
+    resolvers.get('req-a')!({ approved: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(claudeSession.snapshot().state).toBe('awaiting-approval');
+    expect(claudeSession.snapshot().pendingApproval?.requestId).toBe('req-b');
+    resolvers.get('req-b')!({ approved: true });
+    const claudeResult = await claudeTurn;
+    expect(claudeResult.output).toBe('done');
+    expect(claudeSession.snapshot().pendingApproval).toBeUndefined();
+    expect(claudeSession.snapshot().state).toBe('idle');
+    await claudeSession.stop();
+
+    // 3. M9: Concurrent approvals in ACP bridge, Codex, and OpenCode adapters also retain awaiting-approval until all settle.
+    const makePairTracker = () => {
+      const resMap = new Map<string, (d: HostedHarnessApprovalDecision) => void>();
+      const startMap = new Map<string, () => void>();
+      const gateMap = new Map<string, Promise<void>>();
+      for (const id of ['p1', 'p2']) {
+        gateMap.set(id, new Promise<void>((resolve) => { startMap.set(id, resolve); }));
+      }
+      return {
+        handler: (req: HostedHarnessApprovalRequest) => {
+          startMap.get(req.requestId)?.();
+          return new Promise<HostedHarnessApprovalDecision>((resolve) => {
+            resMap.set(req.requestId, resolve);
+          });
+        },
+        waitBoth: () => Promise.all([gateMap.get('p1'), gateMap.get('p2')]),
+        resolve: (id: string) => resMap.get(id)!({ approved: true }),
+      };
+    };
+
+    // ACP bridge
+    const acpTracker = makePairTracker();
+    let acpRespondCount = 0;
+    let acpPromptId: number | string = 0;
+    let acpSend!: (payload: Record<string, unknown>) => void;
+    const acpDiscovered: DiscoveredHostedHarness = {
+      id: 'acp',
+      agentId: 'acp',
+      title: 'ACP',
+      transport: 'acp',
+      binaryPath: '/usr/local/bin/acp',
+      args: [],
+      available: true,
+    };
+    const acpSession = new AcpBridgeHarnessSession(
+      acpDiscovered,
+      { harness: acpDiscovered, cwd: '/workspace/app', approvalHandler: acpTracker.handler },
+      {
+        spawn: () => createFakeAcpChild((msg, send) => {
+          acpSend = send;
+          if (msg['method'] === 'initialize') send({ jsonrpc: '2.0', id: msg['id'], result: { protocolVersion: 1 } });
+          else if (msg['method'] === 'session/new') send({ jsonrpc: '2.0', id: msg['id'], result: { sessionId: 'acp-s1' } });
+          else if (msg['method'] === 'session/prompt') {
+            acpPromptId = msg['id'] as number;
+            const opts = [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }];
+            send({ jsonrpc: '2.0', id: 101, method: 'session/request_permission', params: { toolCall: { toolCallId: 'p1', kind: 'execute', title: 'bash' }, options: opts } });
+            send({ jsonrpc: '2.0', id: 102, method: 'session/request_permission', params: { toolCall: { toolCallId: 'p2', kind: 'execute', title: 'bash' }, options: opts } });
+          } else if (msg['id'] === 101 || msg['id'] === 102) {
+            acpRespondCount += 1;
+            if (acpRespondCount === 2) {
+              send({ jsonrpc: '2.0', id: acpPromptId, result: { stopReason: 'end_turn' } });
+            }
+          }
+        }).child,
+      },
+    );
+    await acpSession.initialize();
+    const acpTurn = acpSession.prompt('go');
+    await acpTracker.waitBoth();
+    expect(acpSession.snapshot().state).toBe('awaiting-approval');
+    expect(acpSession.snapshot().pendingApproval?.requestId).toBe('p1');
+    acpTracker.resolve('p1');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(acpSession.snapshot().state).toBe('awaiting-approval');
+    expect(acpSession.snapshot().pendingApproval?.requestId).toBe('p2');
+    acpTracker.resolve('p2');
+    await acpTurn;
+    expect(acpSession.snapshot().pendingApproval).toBeUndefined();
+    expect(acpSession.snapshot().state).toBe('idle');
+    expect(typeof acpSend).toBe('function');
+    await acpSession.stop();
+
+    // Codex
+    const codexTracker = makePairTracker();
+    let codexRespondCount = 0;
+    const codexDiscovered: DiscoveredHostedHarness = {
+      id: 'codex',
+      agentId: 'codex',
+      title: 'Codex',
+      transport: 'codex-app-server',
+      binaryPath: '/usr/local/bin/codex',
+      args: ['app-server'],
+      available: true,
+    };
+    const codexSession = new CodexAppServerSession(
+      codexDiscovered,
+      { harness: codexDiscovered, cwd: '/workspace/app', approvalHandler: codexTracker.handler },
+      {
+        spawn: () => createFakeAcpChild((msg, send) => {
+          if (msg['method'] === 'initialize') send({ jsonrpc: '2.0', id: msg['id'], result: {} });
+          else if (msg['method'] === 'thread/start') send({ jsonrpc: '2.0', id: msg['id'], result: { threadId: 't1' } });
+          else if (msg['method'] === 'turn/start') {
+            send({ jsonrpc: '2.0', id: msg['id'], result: { turnId: 'turn-1' } });
+            send({ jsonrpc: '2.0', id: 201, method: 'item/commandExecution/requestApproval', params: { approvalId: 'p1', command: 'echo 1' } });
+            send({ jsonrpc: '2.0', id: 202, method: 'item/commandExecution/requestApproval', params: { approvalId: 'p2', command: 'echo 2' } });
+          } else if (msg['id'] === 201 || msg['id'] === 202) {
+            codexRespondCount += 1;
+            if (codexRespondCount === 2) {
+              send({ jsonrpc: '2.0', method: 'turn/completed', params: { turnId: 'turn-1', status: 'completed' } });
+            }
+          }
+        }).child,
+      },
+    );
+    await codexSession.initialize();
+    const codexTurn = codexSession.prompt('go');
+    await codexTracker.waitBoth();
+    expect(codexSession.snapshot().state).toBe('awaiting-approval');
+    expect(codexSession.snapshot().pendingApproval?.requestId).toBe('p1');
+    codexTracker.resolve('p1');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(codexSession.snapshot().state).toBe('awaiting-approval');
+    expect(codexSession.snapshot().pendingApproval?.requestId).toBe('p2');
+    codexTracker.resolve('p2');
+    await codexTurn;
+    expect(codexSession.snapshot().pendingApproval).toBeUndefined();
+    expect(codexSession.snapshot().state).toBe('idle');
+    await codexSession.stop();
+
+    // OpenCode
+    const ocTracker = makePairTracker();
+    let ocSseController!: ReadableStreamDefaultController<Uint8Array>;
+    const ocSseStream = new ReadableStream<Uint8Array>({ start(controller) { ocSseController = controller; } });
+    const ocProc = createFakeOpenCodeChild();
+    const ocSession = createOpenCodeHarnessAdapter(
+      ocDiscovered,
+      { harness: ocDiscovered, cwd: '/workspace/app', approvalHandler: ocTracker.handler },
+      {
+        allocatePort: async () => 41252,
+        generatePassword: () => ['concurrent', 'perm', '1234567890'].join('-'),
+        spawn: () => ocProc.child,
+        fetch: async (input, init) => {
+          const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+          if (url.pathname === '/global/health') return Response.json({ healthy: true });
+          if (url.pathname === '/session' && init?.method === 'POST') return Response.json({ id: 'oc-conc-1' });
+          if (url.pathname === '/event') return new Response(ocSseStream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+          if (url.pathname.includes('/permissions/')) return Response.json({ ok: true });
+          return new Response('not found', { status: 404 });
+        },
+      },
+    );
+    await ocSession.initialize();
+    const encoder = new TextEncoder();
+    ocSseController.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'permission.asked', properties: { sessionID: 'oc-conc-1', id: 'p1', tool: 'bash', command: 'echo 1' } })}\n\n`));
+    ocSseController.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'permission.asked', properties: { sessionID: 'oc-conc-1', id: 'p2', tool: 'bash', command: 'echo 2' } })}\n\n`));
+    await ocTracker.waitBoth();
+    expect(ocSession.snapshot().state).toBe('awaiting-approval');
+    expect(ocSession.snapshot().pendingApproval?.requestId).toBe('p1');
+    ocTracker.resolve('p1');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ocSession.snapshot().state).toBe('awaiting-approval');
+    expect(ocSession.snapshot().pendingApproval?.requestId).toBe('p2');
+    ocTracker.resolve('p2');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ocSession.snapshot().pendingApproval).toBeUndefined();
+    expect(ocSession.snapshot().state).toBe('idle');
+    await ocSession.stop();
+  });
+
+  test('R10 [F6, F7]: OpenCode derives post-approval state from activeTurn and refuses dot-segment permission IDs', async () => {
+    const ocDiscovered: DiscoveredHostedHarness = {
+      id: 'opencode',
+      agentId: 'opencode',
+      title: 'OpenCode',
+      transport: 'opencode-http',
+      binaryPath: '/usr/bin/opencode',
+      args: ['serve'],
+      available: true,
+    };
+
+    const resolvers = new Map<string, (decision: HostedHarnessApprovalDecision) => void>();
+    const waiters = new Map<string, () => void>();
+    const waitForRequest = (id: string): Promise<void> =>
+      resolvers.has(id)
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => { waiters.set(id, resolve); });
+
+    const seenPostPaths: string[] = [];
+    let resolveTurnResponse!: () => void;
+    let turnStarted!: () => void;
+    const turnInFlight = new Promise<void>((resolve) => { turnStarted = resolve; });
+
+    let sseController!: ReadableStreamDefaultController<Uint8Array>;
+    const sseStream = new ReadableStream<Uint8Array>({ start(controller) { sseController = controller; } });
+    const ocProc = createFakeOpenCodeChild();
+    const session = createOpenCodeHarnessAdapter(
+      ocDiscovered,
+      {
+        harness: ocDiscovered,
+        cwd: '/workspace/app',
+        approvalHandler: (req) => new Promise<HostedHarnessApprovalDecision>((resolve) => {
+          resolvers.set(req.requestId, resolve);
+          waiters.get(req.requestId)?.();
+          waiters.delete(req.requestId);
+        }),
+      },
+      {
+        allocatePort: async () => 41253,
+        generatePassword: () => ['r10', 'state', 'test', '9876543210'].join('-'),
+        spawn: () => ocProc.child,
+        fetch: async (input, init) => {
+          const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+          if (url.pathname === '/global/health') return Response.json({ healthy: true });
+          if (url.pathname === '/session' && init?.method === 'POST') return Response.json({ id: 'oc-r10-1' });
+          if (url.pathname === '/event') return new Response(sseStream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+          if (init?.method === 'POST') seenPostPaths.push(url.pathname);
+          if (url.pathname === '/session/oc-r10-1/message' && init?.method === 'POST') {
+            turnStarted();
+            await new Promise<void>((resolve) => { resolveTurnResponse = resolve; });
+            return Response.json({ info: { finish: 'stop' }, parts: [{ type: 'text', text: 'done' }] });
+          }
+          if (url.pathname.includes('/permissions/')) return Response.json({ ok: true });
+          return new Response('not found', { status: 404 });
+        },
+      },
+    );
+    await session.initialize();
+    const encoder = new TextEncoder();
+
+    // Case 1: approval arrives while idle, then a turn starts while awaiting approval;
+    // resolving approval must transition to 'running' (activeTurn is live), not stale 'idle'.
+    sseController.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'permission.asked', properties: { sessionID: 'oc-r10-1', id: 'p-pre', tool: 'bash', command: 'echo 1' } })}\n\n`));
+    await waitForRequest('p-pre');
+    expect(session.snapshot().state).toBe('awaiting-approval');
+
+    const turnPromise = session.prompt('work');
+    await turnInFlight;
+    // Simulate a second permission arriving during the running turn while first is still pending.
+    sseController.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'permission.asked', properties: { sessionID: 'oc-r10-1', id: 'p-mid', tool: 'bash', command: 'echo 2' } })}\n\n`));
+    await waitForRequest('p-mid');
+    expect(session.snapshot().state).toBe('awaiting-approval');
+
+    // Resolving both while turn is still active must leave session in 'running'.
+    resolvers.get('p-pre')!({ approved: true });
+    resolvers.get('p-mid')!({ approved: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(session.snapshot().state).toBe('running');
+
+    // Case 2: permission arrives while running, turn completes first while approval is still pending;
+    // resolving the approval afterward must leave session 'idle', not stale 'running'.
+    sseController.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'permission.asked', properties: { sessionID: 'oc-r10-1', id: 'p-late', tool: 'bash', command: 'echo 3' } })}\n\n`));
+    await waitForRequest('p-late');
+    expect(session.snapshot().state).toBe('awaiting-approval');
+    resolveTurnResponse();
+    await turnPromise;
+    expect(session.snapshot().state).toBe('idle');
+    resolvers.get('p-late')!({ approved: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(session.snapshot().state).toBe('idle');
+
+    // Case 3: dot-segment permission ID ('..') is rejected before posting any traversal path.
+    sseController.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'permission.asked', properties: { sessionID: 'oc-r10-1', id: '..', tool: 'bash', command: 'echo 4' } })}\n\n`));
+    await waitForRequest('..');
+    resolvers.get('..')!({ approved: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(seenPostPaths.some((p) => p.includes('/..') || p === '/session/oc-r10-1/permissions')).toBe(false);
+    expect(seenPostPaths).toContain('/session/oc-r10-1/permissions/p-pre');
+
+    await session.stop();
   });
 });

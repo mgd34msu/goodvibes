@@ -23,10 +23,12 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import {
   awaitWorkspaceRegistered,
   inputAreaVisible,
+  isolatedEnv,
   lastUserText,
   launchAgent,
   makeHome,
   closeE2EFixture,
+  resolveBinary,
   screenText,
   startStubModel,
   type AgentSession,
@@ -70,6 +72,33 @@ describe('first turn against a paired host', () => {
     expect(host!.daemon.services.contractRunner?.list({ includeTerminal: true }) ?? []).toHaveLength(0);
     expect(host!.daemon.services.agentManager.list()).toHaveLength(0);
     expect(agent!.alive()).toBe(true);
+    await agent!.stop();
+  });
+
+  test('headless run --output stream-json emits versioned NDJSON frames and missing prompt exits 2', async () => {
+    const streamChild = Bun.spawn([resolveBinary(), 'run', '--output', 'stream-json', PROMPT], {
+      cwd: home!.workspace, env: isolatedEnv(home!, host!.env), stdout: 'pipe', stderr: 'pipe',
+    });
+    try {
+      const [stdout, stderr, exitCode] = await Promise.all([new Response(streamChild.stdout).text(), new Response(streamChild.stderr).text(), streamChild.exited]);
+      expect({ exitCode, stderr: exitCode ? stderr : '' }).toEqual({ exitCode: 0, stderr: '' });
+      const frames = stdout.trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(frames.length).toBeGreaterThanOrEqual(2);
+      for (const frame of frames) expect(frame['schemaVersion']).toBe(1);
+      expect(frames[0]?.['type']).toBe('SESSION');
+      const finalFrame = frames.at(-1);
+      expect(['TURN_RESULT', 'NATIVE_INTAKE_RESULT']).toContain(String(finalFrame?.['type']));
+      expect(finalFrame).toMatchObject({ ok: true, response: REPLY });
+    } finally { if (streamChild.exitCode === null) streamChild.kill('SIGKILL'); await streamChild.exited; }
+
+    const badUsage = Bun.spawn([resolveBinary(), 'run', '--output', 'json'], {
+      cwd: home!.workspace, env: isolatedEnv(home!, host!.env), stdout: 'pipe', stderr: 'pipe',
+    });
+    try {
+      const [stdout, exitCode] = await Promise.all([new Response(badUsage.stdout).text(), badUsage.exited]);
+      expect(exitCode).toBe(2);
+      expect(JSON.parse(stdout.trim())).toMatchObject({ ok: false, stopReason: 'invalid-input' });
+    } finally { if (badUsage.exitCode === null) badUsage.kill('SIGKILL'); await badUsage.exited; }
   });
 });
 

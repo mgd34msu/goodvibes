@@ -54,6 +54,48 @@ import {
 } from './WorkLiveActivity';
 import { approvalTitle, attentionPhrase, fleetKindPhrase, fleetStatePhrase, fleetTone, knownCost, whenLabel } from './work-items';
 
+export interface WebProcessOrigin {
+  readonly host?: string;
+  readonly program?: string;
+  readonly pid?: number;
+  readonly device?: string;
+  readonly principal?: string;
+  readonly projectRoot?: string;
+  readonly detached?: boolean;
+  readonly alive?: boolean;
+}
+
+export function readOriginRecord(value: unknown): WebProcessOrigin | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const candidate = value as Record<string, unknown>;
+  const host = typeof candidate.host === 'string' && candidate.host.trim() ? candidate.host.trim() : undefined;
+  const program = typeof candidate.program === 'string' && candidate.program.trim() ? candidate.program.trim() : undefined;
+  const pid = typeof candidate.pid === 'number' && Number.isSafeInteger(candidate.pid) && candidate.pid > 0 ? candidate.pid : undefined;
+  const device = typeof candidate.device === 'string' && candidate.device.trim() ? candidate.device.trim() : undefined;
+  const principal = typeof candidate.principal === 'string' && candidate.principal.trim() ? candidate.principal.trim() : undefined;
+  const projectRoot = typeof candidate.projectRoot === 'string' && candidate.projectRoot.trim() ? candidate.projectRoot.trim() : undefined;
+  const detached = typeof candidate.detached === 'boolean' ? candidate.detached : undefined;
+  const alive = typeof candidate.alive === 'boolean' ? candidate.alive : undefined;
+  if (!host && !program && pid === undefined && !device && !principal && !projectRoot && detached === undefined && alive === undefined) {
+    return undefined;
+  }
+  return { host, program, pid, device, principal, projectRoot, detached, alive };
+}
+
+export function formatOrigin(origin: WebProcessOrigin | undefined): string {
+  if (!origin) return '';
+  const name = origin.program ?? (origin.device ? `device:${origin.device}` : undefined) ?? origin.principal;
+  let base = '';
+  if (name && origin.pid !== undefined) base = `${name}:${origin.pid}`;
+  else if (name) base = name;
+  else if (origin.pid !== undefined) base = `pid:${origin.pid}`;
+  if (origin.host) base = base ? `${base}@${origin.host}` : origin.host;
+  if (!base) return origin.detached ? '[detached]' : '';
+  if (origin.detached) return `${base} [detached]`;
+  if (origin.alive === false) return `${base} [dead]`;
+  return base;
+}
+
 export interface ProcessDetailProps {
   node: FleetProcessNode;
   childNodes?: readonly FleetProcessNode[];
@@ -161,6 +203,12 @@ export function ProcessDetail({ node, childNodes = [], workRun, workChild, archi
   );
   const sessionId = node.sessionRef?.sessionId;
   const cost = knownCost(node);
+  const nodeRecord = node as Record<string, unknown>;
+  const origin = readOriginRecord(nodeRecord.origin);
+  const originLabel = formatOrigin(origin);
+  const projectRoot = typeof nodeRecord.projectRoot === 'string' && nodeRecord.projectRoot.trim()
+    ? nodeRecord.projectRoot.trim()
+    : (origin?.projectRoot ?? '');
 
   const invalidateFleet = async () => {
     await Promise.all([
@@ -330,6 +378,8 @@ export function ProcessDetail({ node, childNodes = [], workRun, workChild, archi
 
       <Facts
         items={[
+          { label: 'Started from', value: originLabel },
+          { label: 'Project', value: projectRoot },
           { label: 'Elapsed', value: typeof node.elapsedMs === 'number' ? formatDurationMs(node.elapsedMs) : '' },
           { label: 'Model', value: node.model ? `${node.provider ? `${node.provider}/` : ''}${node.model}` : '' },
           {

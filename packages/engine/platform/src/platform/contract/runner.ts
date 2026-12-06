@@ -331,6 +331,7 @@ export function createContractRunner(deps: ContractRunnerDeps): ContractRunner &
     pricing: state.pricing,
     failContract: (run, kind, reason) => lifecycle.fail(run, kind, reason),
     failUnit: (run, unit, kind, reason) => failures.failUnit(run, unit, kind, reason),
+    readOwnerEvidence: deps.readOwnerEvidence,
   });
 
   const failures = createUnitFailureHandling({
@@ -511,7 +512,7 @@ export function createContractRunner(deps: ContractRunnerDeps): ContractRunner &
       // A durable run's stored-run check compares the limit it was admitted with; this one is the owner's from now on.
       Object.assign(run.contract, { budget, ...(run.contract.durableAdmission !== undefined ? { budgetSetByOwner: true as const } : {}) });
       run.decide('owner-replied', run.id, `budget set to ${[budget.maxCostUsd === undefined ? '' : `$${budget.maxCostUsd}`, budget.maxTokens === undefined ? '' : `${budget.maxTokens} tokens`].filter(Boolean).join(' and ') || 'no ceiling'} by the owner`);
-      if (run.contract.statusLine?.includes('its budget is used up') === true) run.contract.statusLine = undefined;
+      if (run.contract.statusLine?.includes('its spending limit is used up') === true || run.contract.statusLine?.includes('its budget is used up') === true) run.contract.statusLine = undefined;
       deps.store.put(run.contract);
       return true;
     },

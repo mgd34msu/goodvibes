@@ -14,6 +14,7 @@
  * is constructed last of the three, so the call site is right after it).
  */
 import type { GatewayMethodCatalog } from '../method-catalog.js';
+import type { FleetDaemonInfo } from '../../runtime/fleet/types.js';
 import { registerFleetGatewayMethods, type FleetQueryOnlyRegistry, type FleetSteerApprovals, type FleetSteerCapableRegistry, type FleetAttemptsController } from './fleet.js';
 import { registerFleetControlGatewayMethods, type FleetControlRegistry } from './fleet-control.js';
 import { registerCheckpointGatewayMethods, registerSessionCheckpointNotice, type CheckpointsGatewayManager, type CheckpointsEventSink, type SessionCheckpointNoticeBroker } from './checkpoints.js';
@@ -55,11 +56,25 @@ export interface FleetCheckpointsSearchGatewayDeps {
    * a steer into a foreign agent is refused unsent.
    */
   readonly approvalRaise?: FleetSteerApprovals | undefined;
+  /** Executing daemon identity attached to `fleet.snapshot`, `fleet.list`, and `fleet.clean`. */
+  readonly daemonInfo?: (() => FleetDaemonInfo) | undefined;
+  /** Whether a session id is a live hosted session with `effectiveDetachPolicy === 'survive'`. */
+  readonly isDetachedSurviveSession?: ((sessionId: string) => boolean) | undefined;
 }
 
 export function registerFleetCheckpointsSearchGatewayMethods(catalog: GatewayMethodCatalog, deps: FleetCheckpointsSearchGatewayDeps): void {
-  registerFleetGatewayMethods(catalog, deps.processRegistry, deps.attemptsController, deps.approvalRaise);
-  registerFleetControlGatewayMethods(catalog, deps.processRegistry);
+  registerFleetGatewayMethods(
+    catalog,
+    deps.processRegistry,
+    deps.attemptsController,
+    deps.approvalRaise,
+    deps.daemonInfo,
+    deps.isDetachedSurviveSession,
+  );
+  registerFleetControlGatewayMethods(catalog, deps.processRegistry, {
+    ...(deps.daemonInfo ? { daemonInfo: deps.daemonInfo } : {}),
+    ...(deps.isDetachedSurviveSession ? { isDetachedSurviveSession: deps.isDetachedSurviveSession } : {}),
+  });
   if (deps.contractOperator) registerContractGatewayMethods(catalog, deps.contractOperator);
   const bus = deps.runtimeBus;
   const checkpointsEmit: CheckpointsEventSink | undefined = bus

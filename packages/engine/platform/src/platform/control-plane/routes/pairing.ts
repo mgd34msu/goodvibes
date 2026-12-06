@@ -20,6 +20,7 @@ import { pairingTokenIdOfCaller } from '../../pairing/principal-ids.js';
 import { GatewayVerbError } from './gateway-verb-error.js';
 import { readInvocationParams, requireStringValue } from './invocation-params.js';
 import { systemActor } from '@goodvibes/engine/daemon-api/http-policy';
+import { missingScopes } from '@goodvibes/engine/daemon-api/route-helpers';
 import { admitEffects } from '../../security/effect-authority.js';
 import type { ApprovalBroker } from '../approval-broker.js';
 import { AGENT_CREDENTIAL_OWNER_ONLY_WORDS, makesOwnerOnlyAct, mintsAgentCredential } from '../../daemon/method-owner-decision.js';
@@ -125,9 +126,8 @@ export function mintedPairingScopes(context: GatewayMethodInvocation['context'],
   }
   // An admin caller that names no list mints full operator authority, as released (`undefined`: no stored list).
   if (context.admin !== false || context.scopes === undefined) return named;
-  const held = new Set(context.scopes);
-  if (named === undefined) return [...held];
-  const missing = named.filter((scope) => !held.has(scope));
+  if (named === undefined) return [...new Set(context.scopes)];
+  const missing = missingScopes(context.scopes, named);
   if (missing.length > 0) {
     throw new GatewayVerbError(`A paired device cannot be given scopes this credential does not hold: ${missing.join(', ')}. Name only scopes you hold, or ask an admin.`, 'MISSING_SCOPE', 403, 'scopes');
   }

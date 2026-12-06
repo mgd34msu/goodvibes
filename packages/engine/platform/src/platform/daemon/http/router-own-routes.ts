@@ -1,4 +1,4 @@
-import { readProgramRegistration } from '@goodvibes/engine/daemon-api/control-routes';
+import { readCallContext, readProgramRegistration } from '@goodvibes/engine/daemon-api/control-routes';
 import { CloudflareControlPlaneManager } from '../../cloudflare/manager.js';
 import { dispatchCompanionChatRoutes, isCompanionChatPath } from '../../companion/companion-chat-routes.js';
 import { CALLER_RULES_ABSENT, callerPathRefusal } from '../../control-plane/caller-paths.js';
@@ -15,6 +15,7 @@ import { httpMethodLabel, mcpHttpRequestsTotal, platformTracer } from '../../run
 import { getActiveTraceContext, withActiveSpan } from '../../runtime/telemetry/trace-context.js';
 import { SpanKind, SpanStatusCode } from '../../runtime/telemetry/types.js';
 import type { JsonRecord } from '../helpers.js';
+import { requestContextOf } from '../request-context.js';
 import { dispatchBatchRoutes } from './batch-routes.js';
 import { ownBrowserOrigins } from './browser-origin.js';
 import { dispatchCloudflareRoutes } from './cloudflare-routes.js';
@@ -188,6 +189,7 @@ export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): Disposab
     (req) => {
       const authToken = context.extractAuthToken(req);
       const principal = admission.principalOf(req);
+      const callContext = readCallContext(req);
       const { workingDirectory, homeDirectory } = context.mcpConfigRoots;
       return new OperatorMcpServer({
         toolSet: CAPABILITY_MCP_TOOL_SET,
@@ -195,22 +197,26 @@ export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): Disposab
         prompts: createWorkspaceMcpPromptProvider({ workingDirectory, homeDirectory }),
         resources: createWorkspaceMcpResourceProvider({ workingDirectory, homeDirectory }),
         invoke: async (methodId, input, callOpts) => {
+          const requestSignal = requestContextOf(req)?.signal ?? req.signal;
           const combinedSignal = callOpts?.signal
-            ? AbortSignal.any([req.signal, callOpts.signal])
-            : req.signal;
+            ? AbortSignal.any([requestSignal, callOpts.signal])
+            : requestSignal;
           const res = await context.invokeGatewayMethodCall({
             authToken,
             methodId,
             body: input,
             signal: combinedSignal,
             ...(principal ? { principal } : {}),
-            ...(principal ? {
+            ...(principal || callContext ? {
               context: {
-                principalId: principal.principalId,
-                principalKind: principal.principalKind,
-                admin: principal.admin,
-                scopes: principal.scopes,
+                ...(principal ? {
+                  principalId: principal.principalId,
+                  principalKind: principal.principalKind,
+                  admin: principal.admin,
+                  scopes: principal.scopes,
+                } : {}),
                 clientKind: 'mcp-http',
+                ...(callContext ? { call: callContext } : {}),
               },
             } : {}),
           });
@@ -227,6 +233,7 @@ export function createOwnRouteDispatcher(deps: OwnRouteDispatcherDeps): Disposab
     {
       allowedOrigins: () => new Set(ownBrowserOrigins(context.configManager, context.listenerBinding)),
       resolveOwnerKey: (req) => admission.principalOf(req)?.principalId,
+      resolveRequestSignal: (req) => requestContextOf(req)?.signal ?? req.signal,
     },
   );
 

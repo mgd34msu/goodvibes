@@ -83,13 +83,19 @@ export function describeWebhookUrlProblem(rawUrl: string): string | null {
  * same bot token may legitimately be driven by another deployment, and
  * deleting its registration would break a system we do not own.
  */
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47 /* '/' */) end -= 1;
+  return end === value.length ? value : value.slice(0, end);
+}
+
 export async function retractOwnWebhook(
   deps: TelegramIngressDeps,
   token: string,
   signal: AbortSignal,
   owned: () => boolean,
 ): Promise<void> {
-  const base = String(deps.configManager.get('web.publicBaseUrl') ?? '').replace(/\/+$/, '');
+  const base = stripTrailingSlashes(String(deps.configManager.get('web.publicBaseUrl') ?? ''));
   if (!base || !owned()) return;
   const api = deps.createApi?.(token) ?? new TelegramBotApi(token);
   try {
@@ -141,7 +147,7 @@ export async function startTelegramWebhook(
   // configured-secret ingress, but cannot lend native payment authority.
   const managed = attachWebhook !== undefined && typeof sourceOwner?.authorizeWebhook === 'function'
     && currentCredentials();
-  const url = `${base.replace(/\/+$/, '')}${TELEGRAM_WEBHOOK_PATH}`;
+  const url = `${stripTrailingSlashes(base)}${TELEGRAM_WEBHOOK_PATH}`;
   const register = async (attempt: number): Promise<TelegramIngressStatus> => {
     // Each acknowledged native registration gets its own private credential.
     // Keep configured shared-secret ingress for embedders, without native proof.

@@ -10,6 +10,7 @@
 import {
   MANAGED_ROLLBACKS_LIST, PRESETS_LIST, SKILL_BUNDLES_LIST, SKILL_CATALOG_LIST, SKILL_FILES_LIST, SKILLS_LIST,
 } from '@goodvibes/engine/platform/platform/capabilities';
+import { stripAllAnsi } from '../ansi-sanitize.js';
 import { defineList, type ListRow } from '../command-actions/lists.js';
 import { runDaemonCapability, type DaemonCapabilityBinding } from '../command-actions/capability-actions.js';
 import type { CommandActionContext } from '../command-actions/types.js';
@@ -20,7 +21,7 @@ import {
 const text = (value: unknown): string => typeof value === 'string' ? value : '';
 const record = (value: unknown): Readonly<Record<string, unknown>> => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const list = (value: unknown): readonly Readonly<Record<string, unknown>>[] => Array.isArray(value) ? value.map(record) : [];
-const plain = (value: unknown): string => text(value).replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+const plain = (value: unknown): string => stripAllAnsi(text(value)).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
 const dataOf = (output: unknown): Readonly<Record<string, unknown>> => record(record(output)['data']);
 const when = (at: number): string => at ? new Date(at).toLocaleString() : 'not said';
 
@@ -59,7 +60,7 @@ defineList<CommandActionContext>({
   name: SKILL_FILES_LIST,
   async read(ctx) {
     const files = list(dataOf(await read('my-skills.discover', ctx))['files']);
-    return files.filter((file) => text(file['name'])).map((file): ListRow => ({ value: text(file['name']), label: plain(file['name']), ...(text(file['path']) ? { detail: plain(file['path']) } : {}), state: ORIGIN_WORDS[text(file['origin'])] ?? plain(file['origin']) }));
+    return files.filter((file) => text(file['name'])).map((file): ListRow => ({ value: text(file['name']), label: plain(file['name']), ...(text(file['path']) ? { detail: plain(file['path']) } : {}), state: Object.hasOwn(ORIGIN_WORDS, text(file['origin'])) ? ORIGIN_WORDS[text(file['origin'])]! : plain(file['origin']) }));
   },
   operator: operator('my-skills.discover', 'files', 'name', 'name', 'origin'),
 });

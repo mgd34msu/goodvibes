@@ -1,4 +1,9 @@
 /** Native debugger discovery and diagnostics; no browser execution authority. */
+import { isCloudMetadataAddress } from '../runtime/network/destination.js';
+import { isLoopbackHost } from '../utils/reachable-base-url.js';
+
+const MAX_CDP_DISCOVERY_BYTES = 64 * 1024;
+
 export function debuggerWebSocket(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   try {
@@ -14,8 +19,10 @@ export function debuggerWebSocket(value: unknown): string | null {
  * model, so they are left out.
  */
 export function cdpEndpointOrigin(endpoint: string): string {
+  const trimmed = endpoint.trim();
+  if (/^\d+$/.test(trimmed)) return `http://127.0.0.1:${trimmed}`;
   try {
-    const parsed = new URL(endpoint.includes('://') ? endpoint : `http://${endpoint}`);
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`);
     return `${parsed.protocol}//${parsed.host}`;
   } catch {
     return '(the given debugger endpoint)';
@@ -34,7 +41,7 @@ export function cdpEndpointCandidates(endpoint: string): readonly string[] {
   const trimmed = endpoint.trim();
   const bare = /^\d+$/.test(trimmed) ? trimmed : null;
   if (bare) return [`http://127.0.0.1:${bare}`, `http://[::1]:${bare}`];
-  if (trimmed.startsWith('ws://') || trimmed.startsWith('wss://')) return [trimmed];
+  if (/^wss?:\/\//i.test(trimmed)) return [trimmed];
   let parsed: URL | null = null;
   try {
     parsed = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`);
@@ -48,7 +55,7 @@ export function cdpEndpointCandidates(endpoint: string): readonly string[] {
   const host = parsed.hostname;
   const alternates = host === '127.0.0.1' || host === 'localhost'
     ? [`http://127.0.0.1:${port}`, `http://[::1]:${port}`]
-    : host === '::1'
+    : host === '[::1]' || host === '::1'
       ? [`http://[::1]:${port}`, `http://127.0.0.1:${port}`]
       : [parsed.origin];
   return [...new Set([parsed.origin, ...alternates])];
@@ -59,31 +66,98 @@ export interface ReachableCdpEndpoint {
   readonly webSocketDebuggerUrl: string | null;
 }
 
+async function readBoundedCdpVersionJson(response: Response): Promise<{ readonly webSocketDebuggerUrl?: unknown } | null> {
+  if (!response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > MAX_CDP_DISCOVERY_BYTES) {
+        await response.body?.cancel().catch(() => undefined);
+        return null;
+      }
+    }
+  }
+  const reader = response.body?.getReader();
+  let text: string;
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > MAX_CDP_DISCOVERY_BYTES) return null;
+    text = new TextDecoder().decode(bytes);
+  } else {
+    const decoder = new TextDecoder();
+    let totalBytes = 0;
+    text = '';
+    let completed = false;
+    let cancelled = false;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) {
+          completed = true;
+          break;
+        }
+        if (!value || value.byteLength === 0) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_CDP_DISCOVERY_BYTES) {
+          cancelled = true;
+          await reader.cancel().catch(() => undefined);
+          return null;
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+    } finally {
+      if (!completed && !cancelled) {
+        await reader.cancel().catch(() => undefined);
+      }
+      reader.releaseLock();
+    }
+  }
+  const parsed: unknown = JSON.parse(text);
+  return typeof parsed === 'object' && parsed !== null
+    ? parsed as { readonly webSocketDebuggerUrl?: unknown }
+    : null;
+}
+
 /** Finds which candidate endpoint actually has a browser behind it. */
 export async function firstReachableCdpEndpoint(candidates: readonly string[], signal?: AbortSignal): Promise<ReachableCdpEndpoint | null> {
   for (const candidate of candidates) {
     signal?.throwIfAborted();
-    if (candidate.startsWith('ws://') || candidate.startsWith('wss://')) {
+    if (/^wss?:\/\//i.test(candidate)) {
       const webSocketDebuggerUrl = debuggerWebSocket(candidate);
       if (webSocketDebuggerUrl) return { endpoint: candidate, webSocketDebuggerUrl };
       continue;
     }
+    let response: Response | undefined;
     try {
       const discovery = new URL(candidate);
       discovery.pathname = `${discovery.pathname.replace(/\/$/, '')}/json/version`;
-      const response = await fetch(discovery, {
+      response = await fetch(discovery, {
+        redirect: 'manual',
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(2_500)]) : AbortSignal.timeout(2_500),
       });
-      if (!response.ok) continue;
-      const payload = await response.json() as { readonly webSocketDebuggerUrl?: unknown };
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        continue;
+      }
+      const payload = await readBoundedCdpVersionJson(response);
       signal?.throwIfAborted();
+      if (!payload) continue;
       const webSocketDebuggerUrl = debuggerWebSocket(payload.webSocketDebuggerUrl);
       if (!webSocketDebuggerUrl) continue;
+      const discoveryHost = discovery.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      const wsHost = new URL(webSocketDebuggerUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      if (isLoopbackHost(discoveryHost)) {
+        if (!isLoopbackHost(wsHost)) continue;
+      } else if (wsHost !== discoveryHost || isLoopbackHost(wsHost) || isCloudMetadataAddress(wsHost)) {
+        continue;
+      }
       return {
         endpoint: candidate,
         webSocketDebuggerUrl,
       };
     } catch {
+      await response?.body?.cancel().catch(() => undefined);
       signal?.throwIfAborted();
       // Try the next candidate.
     }

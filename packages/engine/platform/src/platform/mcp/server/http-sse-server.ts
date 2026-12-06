@@ -192,6 +192,8 @@ export interface LegacyHttpSseMcpHandlerOptions extends LegacyHttpSseSessionMana
   readonly sessionManager?: LegacyHttpSseSessionManager | undefined;
   /** Optional principal/owner binding resolver so sessions are scoped to their creator. */
   readonly resolveOwnerKey?: OwnerKeyResolver | undefined;
+  /** Optional request signal resolver (e.g. composing request abort + principal revocation). Defaults to `req.signal`. */
+  readonly resolveRequestSignal?: ((req: Request) => AbortSignal) | undefined;
 }
 
 export interface LegacyHttpSseMcpHandler {
@@ -227,6 +229,7 @@ export function createLegacyHttpSseMcpHandler(
   const maxBatchSize = options.maxBatchSize ?? MAX_HTTP_MCP_BATCH_SIZE;
   const allowedOrigins = options.allowedOrigins;
   const resolveOwnerKey = options.resolveOwnerKey;
+  const resolveRequestSignal = options.resolveRequestSignal ?? ((req: Request) => req.signal);
   const sessions = options.sessionManager ?? new LegacyHttpSseSessionManager({
     ...(options.maxSessions !== undefined ? { maxSessions: options.maxSessions } : {}),
     ...(options.sseHighWaterMark !== undefined ? { sseHighWaterMark: options.sseHighWaterMark } : {}),
@@ -259,6 +262,7 @@ export function createLegacyHttpSseMcpHandler(
     const sessionId = generateMcpSessionId();
     const messagesPath = deriveMessagesPath(url.pathname, options.messagesPath);
     const createdAt = now();
+    const signal = resolveRequestSignal(req);
 
     let cleanupRef: (() => void) | null = null;
 
@@ -274,7 +278,7 @@ export function createLegacyHttpSseMcpHandler(
             clearInterval(heartbeatTimer);
             heartbeatTimer = null;
           }
-          req.signal.removeEventListener('abort', cleanup);
+          signal.removeEventListener('abort', cleanup);
           sessions.remove(sessionId);
           try {
             controller.close();
@@ -283,6 +287,12 @@ export function createLegacyHttpSseMcpHandler(
           }
         };
         cleanupRef = cleanup;
+
+        if (signal.aborted) {
+          cleanup();
+          return;
+        }
+        signal.addEventListener('abort', cleanup, { once: true });
 
         const enqueue = (frame: string): boolean => {
           if (closed) return false;
@@ -332,12 +342,6 @@ export function createLegacyHttpSseMcpHandler(
             (heartbeatTimer as { unref?: () => void }).unref?.();
           }
         }
-
-        if (req.signal.aborted) {
-          cleanup();
-        } else {
-          req.signal.addEventListener('abort', cleanup, { once: true });
-        }
       },
       cancel() {
         cleanupRef?.();
@@ -383,8 +387,10 @@ export function createLegacyHttpSseMcpHandler(
     const parsed = await readAndParseJsonRpcBody(req, maxBodyBytes);
     if (parsed instanceof Response) return parsed;
 
+    const signal = resolveRequestSignal(req);
     const mcpServer = resolveMcpServer(server, req);
     const notify: OperatorMcpNotificationEmitter = (method, params) => {
+      if (signal.aborted || session.isClosed()) return;
       const payload = buildNotificationPayload(method, params);
       session.enqueue(formatSseFrame({ event: 'message', data: JSON.stringify(payload) }));
     };
@@ -395,7 +401,7 @@ export function createLegacyHttpSseMcpHandler(
       }
       const responses: JsonRpcResponse[] = [];
       for (const item of parsed) {
-        if (req.signal.aborted || session.isClosed()) break;
+        if (signal.aborted || session.isClosed()) break;
         if (!isJsonRpcObject(item)) {
           responses.push({
             jsonrpc: '2.0',
@@ -405,9 +411,9 @@ export function createLegacyHttpSseMcpHandler(
           continue;
         }
         const reply = await safeHandleMcpRequest(mcpServer, item, notify);
-        if (reply !== null) responses.push(reply);
+        if (reply !== null && !signal.aborted) responses.push(reply);
       }
-      if (responses.length > 0 && !session.isClosed()) {
+      if (responses.length > 0 && !signal.aborted && !session.isClosed()) {
         session.enqueue(formatSseFrame({ event: 'message', data: JSON.stringify(responses) }));
       }
       return new Response(null, { status: 202 });
@@ -417,8 +423,11 @@ export function createLegacyHttpSseMcpHandler(
       return jsonRpcErrorResponse(400, -32600, 'Invalid JSON-RPC 2.0 request object.');
     }
 
+    if (signal.aborted || session.isClosed()) {
+      return new Response(null, { status: 202 });
+    }
     const reply = await safeHandleMcpRequest(mcpServer, parsed, notify);
-    if (reply !== null && !session.isClosed()) {
+    if (reply !== null && !signal.aborted && !session.isClosed()) {
       session.enqueue(formatSseFrame({ event: 'message', data: JSON.stringify(reply) }));
     }
     return new Response(null, { status: 202 });

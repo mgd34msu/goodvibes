@@ -9,6 +9,7 @@
  */
 
 import { authedRequest, authedWrite, CalendarApiError } from './calendar-api-shared.js';
+import { encodeSafePathSegment } from '../utils/path-segment.js';
 import { normalizeGraphEvent } from './merged-calendar-model.js';
 import { resolveNewEventTimes } from './new-event-times.js';
 import type { CalendarCreateResult, CalendarRequestOptions, HttpFetch, MergedCalendarEvent, NewCalendarEvent, ProviderCalendar } from './oauth-types.js';
@@ -24,19 +25,27 @@ const MAX_PAGES = 100;
  * goes to whatever URL this returns, so it must stay on Graph, and the page
  * count is bounded so a self-referencing link cannot loop forever.
  */
-function nextGraphPage(link: unknown, pagesFetched: number): string | undefined {
+function nextGraphPage(link: unknown, pagesFetched: number, seenLinks: Set<string>): string | undefined {
   if (typeof link !== 'string' || link.length === 0) return undefined;
-  let origin: string | undefined;
+  let parsed: URL | undefined;
   try {
-    origin = new URL(link).origin;
+    parsed = new URL(link);
   } catch {
-    origin = undefined;
+    parsed = undefined;
   }
-  if (origin !== GRAPH_ORIGIN) {
+  if (!parsed || parsed.origin !== GRAPH_ORIGIN || parsed.username.length > 0 || parsed.password.length > 0) {
     throw new CalendarApiError({
       kind: 'provider-error',
       status: 200,
       detail: 'Microsoft Graph returned a next-page link that is not on graph.microsoft.com; it was not followed.',
+    });
+  }
+  const canonical = parsed.href;
+  if (seenLinks.has(canonical)) {
+    throw new CalendarApiError({
+      kind: 'provider-error',
+      status: 200,
+      detail: 'Microsoft Graph returned a duplicate next-page link; stopped.',
     });
   }
   if (pagesFetched >= MAX_PAGES) {
@@ -46,13 +55,16 @@ function nextGraphPage(link: unknown, pagesFetched: number): string | undefined 
       detail: `Microsoft Graph kept returning next-page links after ${String(MAX_PAGES)} pages; stopped.`,
     });
   }
-  return link;
+  seenLinks.add(canonical);
+  return canonical;
 }
 
 /** List the user's calendars; write access comes from canEdit. */
 export async function listGraphCalendars(fetchImpl: HttpFetch, token: string, options: CalendarRequestOptions = {}): Promise<ProviderCalendar[]> {
   const out: ProviderCalendar[] = [];
-  let next: string | undefined = `${BASE}/me/calendars?$select=id,name,canEdit,isDefaultCalendar&$top=100`;
+  const initialUrl = `${BASE}/me/calendars?$select=id,name,canEdit,isDefaultCalendar&$top=100`;
+  const seenLinks = new Set<string>([new URL(initialUrl).href]);
+  let next: string | undefined = initialUrl;
   let pages = 0;
   while (next) {
     pages += 1;
@@ -71,7 +83,7 @@ export async function listGraphCalendars(fetchImpl: HttpFetch, token: string, op
         canWrite: item.canEdit === true,
       });
     }
-    next = nextGraphPage(body['@odata.nextLink'], pages);
+    next = nextGraphPage(body['@odata.nextLink'], pages, seenLinks);
   }
   return out;
 }
@@ -95,14 +107,17 @@ export async function listGraphEvents(
   options: CalendarRequestOptions = {},
 ): Promise<MergedCalendarEvent[]> {
   const out: MergedCalendarEvent[] = [];
-  const calendarPath = query.calendarId ? `me/calendars/${encodeURIComponent(query.calendarId)}` : 'me/calendar';
+  const calendarPath = query.calendarId
+    ? `me/calendars/${encodeSafePathSegment(query.calendarId, 'Microsoft Graph calendar id')}`
+    : 'me/calendar';
   const first = new URL(`${BASE}/${calendarPath}/calendarView`);
   first.searchParams.set('startDateTime', query.start);
   first.searchParams.set('endDateTime', query.end);
   first.searchParams.set('$select', 'id,iCalUId,subject,bodyPreview,location,start,end,isAllDay,organizer,isOrganizer,isCancelled');
   first.searchParams.set('$orderby', 'start/dateTime');
   first.searchParams.set('$top', String(query.pageSize ?? 100));
-  let next: string | undefined = first.toString();
+  const seenLinks = new Set<string>([first.href]);
+  let next: string | undefined = first.href;
   let pages = 0;
   while (next) {
     pages += 1;
@@ -117,7 +132,7 @@ export async function listGraphEvents(
       const event = normalizeGraphEvent(raw, query.calendarId, query.calendarLabel);
       if (event) out.push(event);
     }
-    next = nextGraphPage(body['@odata.nextLink'], pages);
+    next = nextGraphPage(body['@odata.nextLink'], pages, seenLinks);
   }
   return out;
 }
@@ -150,7 +165,9 @@ export async function createGraphEvent(
     ...(guests.length > 0 ? { attendees: graphAttendees(guests) } : {}),
   };
   // An empty calendar id is the account's default calendar.
-  const url = calendarId ? `${BASE}/me/calendars/${encodeURIComponent(calendarId)}/events` : `${BASE}/me/calendar/events`;
+  const url = calendarId
+    ? `${BASE}/me/calendars/${encodeSafePathSegment(calendarId, 'Microsoft Graph calendar id')}/events`
+    : `${BASE}/me/calendar/events`;
   const created = await authedWrite(fetchImpl, 'microsoft', {
     url,
     method: 'POST',
@@ -197,7 +214,7 @@ export async function getGraphEvent(
   calendarLabel: string,
   options: CalendarRequestOptions = {},
 ): Promise<GraphEventRead> {
-  const url = new URL(`${BASE}/me/events/${encodeURIComponent(eventId)}`);
+  const url = new URL(`${BASE}/me/events/${encodeSafePathSegment(eventId, 'Microsoft Graph event id')}`);
   url.searchParams.set('$select', 'id,iCalUId,subject,bodyPreview,location,start,end,isAllDay,organizer,isOrganizer,isCancelled,attendees,changeKey,type,calendar');
   const raw = (await authedRequest(fetchImpl, 'microsoft', {
     url: url.toString(),
@@ -258,7 +275,7 @@ export async function updateGraphEvent(
     ...(change.attendees === undefined ? {} : { attendees: graphAttendees(change.attendees) }),
   };
   await authedWrite(fetchImpl, 'microsoft', {
-    url: `${BASE}/me/events/${encodeURIComponent(eventId)}`,
+    url: `${BASE}/me/events/${encodeSafePathSegment(eventId, 'Microsoft Graph event id')}`,
     method: 'PATCH',
     token,
     operation: 'create-event',
@@ -276,7 +293,7 @@ export async function deleteGraphEvent(
   options: CalendarRequestOptions = {},
 ): Promise<void> {
   await authedWrite(fetchImpl, 'microsoft', {
-    url: `${BASE}/me/events/${encodeURIComponent(eventId)}`,
+    url: `${BASE}/me/events/${encodeSafePathSegment(eventId, 'Microsoft Graph event id')}`,
     method: 'DELETE',
     token,
     operation: 'create-event',

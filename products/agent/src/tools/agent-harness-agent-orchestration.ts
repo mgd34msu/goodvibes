@@ -214,19 +214,19 @@ function agentSearchText(record: AgentRecordView): string {
 }
 
 function statusCounts(records: readonly AgentRecordView[]): Record<string, number> {
-  const counts: Record<string, number> = {
-    pending: 0,
-    running: 0,
-    completed: 0,
-    failed: 0,
-    cancelled: 0,
-    unknown: 0,
-  };
+  const counts = new Map<string, number>([
+    ['pending', 0],
+    ['running', 0],
+    ['completed', 0],
+    ['failed', 0],
+    ['cancelled', 0],
+    ['unknown', 0],
+  ]);
   for (const record of records) {
     const status = agentStatus(record);
-    counts[status] = (counts[status] ?? 0) + 1;
+    counts.set(status, (counts.get(status) ?? 0) + 1);
   }
-  return counts;
+  return Object.fromEntries(counts);
 }
 
 function routeForAgent(mode: string, id: string): string {

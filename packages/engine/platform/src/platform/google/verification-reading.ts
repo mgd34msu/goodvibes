@@ -57,8 +57,11 @@ export async function readVerificationArtifact(email: CandidateEmail, expectatio
     // Beyond MAX_CANDIDATES a long marketing mail drowns the real code, so the
     // second pass offers only tokens that sit next to verification wording.
     let nearWordingOnly = false;
+    const trailingLinkPunct = new Set(['.', ',', ';', ':', '!', '?', ')', ']', '}', '>', "'", '"']);
     const project = (text: string) => text.replace(/https?:\/\/[^\s<>"'`\])]+/gi, raw => {
-      const cleaned = raw.replace(/[.,;:!?)\]}>'"]+$/, '');
+      let end = raw.length;
+      while (end > 0 && trailingLinkPunct.has(raw[end - 1]!)) end -= 1;
+      const cleaned = end === raw.length ? raw : raw.slice(0, end);
       try {
         const url = new URL(cleaned), host = normalizeDomain(url.hostname);
         const allowed = captured.expectation.kind === 'login' ? host === normalizeDomain(captured.expectation.serviceDomain)

@@ -31,7 +31,11 @@ function normalized(uri: UriInput, referralPositions: ReadonlySet<number>): stri
     && !(key === 'ref' && referralPositions.has(position))).sort(([a], [b]) => a.localeCompare(b, 'en'));
   url.search = '';
   for (const [key, value] of parameters) url.searchParams.append(key, value);
-  if (url.pathname !== '/' && url.pathname.endsWith('/')) url.pathname = url.pathname.replace(/\/+$/, '');
+  if (url.pathname !== '/' && url.pathname.endsWith('/')) {
+    let end = url.pathname.length;
+    while (end > 0 && url.pathname[end - 1] === '/') end -= 1;
+    url.pathname = url.pathname.slice(0, end);
+  }
   return url.toString();
 }
 /** Only exact ref occurrences need a reading. A URL that cannot be read keeps its ref occurrences; it never stops the batch. */

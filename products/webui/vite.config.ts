@@ -177,6 +177,10 @@ return {
         target: daemonTarget,
         changeOrigin: true,
       },
+      '/logout': {
+        target: daemonTarget,
+        changeOrigin: true,
+      },
       '/status': {
         target: daemonTarget,
         changeOrigin: true,

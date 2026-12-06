@@ -51,7 +51,7 @@
 import { CONFIG_SNAPSHOT_PART, CONFIG_BODY_LIMIT, ConfigSnapshotTransfers, prepareConfigSnapshotTransfer } from './config-snapshot-transfer.js';
 import { GroupConfigChangeRetiredError } from './group-config-changes.js';
 import { canonicalReplicatedSecretRef, ConfigReplicationPrivacyError, isSecretBearingConfigKey, localCredentialLiteral, publicCredentialPointer } from './config-replication-privacy.js';
-import { openSealedEnvelope, sealForMember, type NodeKeyMaterial } from './group-crypto.js';
+import { isWrappedKeyEnvelope, openSealedEnvelope, sealForMember, type NodeKeyMaterial } from './group-crypto.js';
 import {
   isReplicatedConfigPath,
   isReplicatedSecretKey,
@@ -949,10 +949,10 @@ export class ConfigReplicationService {
     const sealed = envelope.body['sealed'];
     if (!keys || typeof sealed !== 'object' || sealed === null) return null;
     const forThisNode = (sealed as Record<string, unknown>)[this.host.nodeId];
-    if (!forThisNode) return null;
+    if (!isWrappedKeyEnvelope(forThisNode)) return null;
     return openSealedEnvelope(
       keys.agreement,
-      forThisNode as Parameters<typeof openSealedEnvelope>[1],
+      forThisNode,
       SECRET_SEAL_CONTEXT,
     );
   }

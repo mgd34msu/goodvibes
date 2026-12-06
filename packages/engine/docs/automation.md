@@ -125,9 +125,10 @@ runs at once, and how long its history is kept:
 > `automation.jobs.disable` / `automation.jobs.enable` (same `{id, enabled}`
 > output, same semantics, pause==disable, resume==enable). A caller-facing
 > "pause"/"resume" verb should now invoke `automation.jobs.disable` /
-> `automation.jobs.enable`. `patch`, `pause`, and `resume` are permanently
-> banned verb tails (`packages/engine/contracts/src/core-verbs.ts`) and cannot
-> reappear under any automation method id. See
+> `automation.jobs.enable`. `patch` is permanently banned (`BANNED_VERBS` in
+> `packages/engine/contracts/src/core-verbs.ts`); `pause` and `resume` remain
+> retired on `automation.jobs.*` and are scoped exclusively to
+> `automation.schedules.pause` and `automation.schedules.resume`. See
 > [`packages/engine/contracts/src/core-verbs.ts`](../contracts/src/core-verbs.ts).
 
 ## Schedules
@@ -236,12 +237,13 @@ Every transport retries a failed notification with the same policy, then
 keeps it in a failed-notification list. The daemon stores its list on disk,
 so it survives a restart; list and resend it with the operator methods
 `notifications.deadLetters.list` and `notifications.deadLetters.replay`, or on
-the Failed notifications tab of Mail, calendar and channels. A notification a
-terminal program sent on its own events and could not deliver stays in that
-program's own failed list on disk. A
-resent notification is delivered, queued again for retry, or back in the
-list; a webhook notification is not sent to a URL that was removed since it
-failed.
+the Failed notifications tab of Mail, calendar and channels. Terminal program
+event notices go through the daemon (`notifications.send`), so failed
+deliveries land in that same daemon failed-notification list
+(`notifications.deadLetters.list` / Mail, calendar and channels → Failed
+notifications). A resent notification is delivered, queued again for retry, or
+back in the list; a webhook notification is not sent to a URL that was removed
+since it failed.
 
 ## Watchers
 
@@ -300,10 +302,11 @@ A separate, unrelated subsystem, the stream/condition/on-exit trigger family
 under `platform/triggers/`, shares a confusingly similar config prefix
 (`watchers.triggers.*`) but is a different feature. It supervises long-lived
 child processes and fires on log patterns, declarative condition checks, or
-process exit, rather than polling an external source. It has no operator
-methods of its own today, so it is configuration-only; see the config keys
-under `watchers.triggers.*` if you are looking for that feature rather than
-the polling watchers documented above.
+process exit, rather than polling an external source. See
+[Triggers: creating them, where they live, and who runs them](#triggers-creating-them-where-they-live-and-who-runs-them)
+below for the `watchers.triggers.*` config keys and its 9 operator methods
+(`watchers.triggers.status`, `.list`, `.history`, `.create`, `.preview`,
+`.cancel`, `.reset`, `.grant.list`, and the owner-only `.grant.register`).
 
 ## Services
 
@@ -341,8 +344,8 @@ Automation's Triggers tab (the `triggers.list`, `triggers.watch`,
 `triggers.history`, `triggers.stop` and `triggers.restart` capabilities), and
 lets triggers run a command from its Commands tab (`triggers.allow-command`;
 `triggers.commands` lists them). Operators call
-`watchers.triggers.list`, `.history`, `.create`, `.cancel`, `.reset`,
-`.grant.list` and the owner-only `.grant.register`.
+`watchers.triggers.status`, `.list`, `.history`, `.create`, `.preview`,
+`.cancel`, `.reset`, `.grant.list`, and the owner-only `.grant.register`.
 
 Triggers are saved in `triggers.db` under the selected surface directory, one
 row per trigger: a check writes that one trigger's row, whatever the number of

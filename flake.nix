@@ -89,6 +89,16 @@
         #     installPhase = ''
         #       mkdir -p "$out"
         #       cp -a node_modules "$out/node_modules"
+        #       for ws_root in packages products; do
+        #         if [ -d "$ws_root" ]; then
+        #           for dir in "$ws_root"/*/node_modules; do
+        #             if [ -d "$dir" ]; then
+        #               mkdir -p "$out/$(dirname "$dir")"
+        #               cp -a "$dir" "$out/$dir"
+        #             fi
+        #           done
+        #         fi
+        #       done
         #     '';
         #   };
         #
@@ -120,10 +130,21 @@
 
               # Attach offline dependencies deterministically when supplied via FOD
               # (`bunDeps`). Preserve symlinks (`cp -a`) so Bun workspace links under
-              # `node_modules/.bun` stay intact.
+              # `node_modules/.bun` and per-workspace `node_modules` stay intact.
               ${lib.optionalString (bunDeps != null) ''
                 if [ -d "${bunDeps}/node_modules" ]; then
                   cp -a "${bunDeps}/node_modules" $out/share/goodvibes/node_modules
+                  for ws_root in packages products; do
+                    if [ -d "${bunDeps}/$ws_root" ]; then
+                      for dir in "${bunDeps}/$ws_root"/*/node_modules; do
+                        if [ -d "$dir" ]; then
+                          ws_name="$(basename "$(dirname "$dir")")"
+                          mkdir -p "$out/share/goodvibes/$ws_root/$ws_name"
+                          cp -a "$dir" "$out/share/goodvibes/$ws_root/$ws_name/node_modules"
+                        fi
+                      done
+                    fi
+                  done
                 else
                   cp -a "${bunDeps}" $out/share/goodvibes/node_modules
                 fi
@@ -138,12 +159,16 @@ SRC_ROOT="@OUT@/share/goodvibes"
 
 # 1. Fast path: dependencies were bundled at Nix build time (FOD or vendored).
 if [ -d "$SRC_ROOT/node_modules" ]; then
-  exec "@BUN@/bin/bun" run "$SRC_ROOT/$ENTRY" "$@"
+  exec "@BUN@/bin/bun" --no-env-file --config=/dev/null run "$SRC_ROOT/$ENTRY" "$@"
 fi
 
 # 2. Offline-safe cache hydration from a vendored Bun cache or explicit local
-#    cache directory (`--offline`, zero network fetches).
+#    cache directory (pinned `--cache-dir` with fail-closed loopback registry/proxy).
 OFFLINE_CACHE="''${GOODVIBES_OFFLINE_CACHE:-}"
+if [ -n "$OFFLINE_CACHE" ] && [ ! -d "$OFFLINE_CACHE" ]; then
+  echo "GOODVIBES_OFFLINE_CACHE does not exist or is not a directory: $OFFLINE_CACHE" >&2
+  exit 1
+fi
 if [ -z "$OFFLINE_CACHE" ] && [ -d "$SRC_ROOT/vendor/bun-cache" ]; then
   OFFLINE_CACHE="$SRC_ROOT/vendor/bun-cache"
 fi
@@ -249,12 +274,16 @@ if [ ! -f "$READY_FILE" ]; then
       (
         cd "$TMP_DIR"
         BUN_INSTALL_CACHE_DIR="$OFFLINE_CACHE" \
-          "@BUN@/bin/bun" install --frozen-lockfile --offline --ignore-scripts --backend=copyfile
+          HTTP_PROXY="http://127.0.0.1:1" \
+          HTTPS_PROXY="http://127.0.0.1:1" \
+          ALL_PROXY="http://127.0.0.1:1" \
+          NO_PROXY="" \
+          "@BUN@/bin/bun" install --config=/dev/null --frozen-lockfile --cache-dir="$OFFLINE_CACHE" --registry=http://127.0.0.1:1 --ignore-scripts --backend=copyfile
       )
     else
       (
         cd "$TMP_DIR"
-        "@BUN@/bin/bun" install --frozen-lockfile --ignore-scripts --backend=copyfile
+        "@BUN@/bin/bun" install --config=/dev/null --frozen-lockfile --ignore-scripts --backend=copyfile
       )
     fi
     touch "$TMP_DIR/.ready"
@@ -265,7 +294,7 @@ if [ ! -f "$READY_FILE" ]; then
   trap - EXIT
 fi
 
-exec "@BUN@/bin/bun" run "$CACHE_ROOT/$ENTRY" "$@"
+exec "@BUN@/bin/bun" --no-env-file --config=/dev/null run "$CACHE_ROOT/$ENTRY" "$@"
 LAUNCHER
               substituteInPlace $out/libexec/goodvibes/launch.sh \
                 --replace-fail "@OUT@" "$out" \

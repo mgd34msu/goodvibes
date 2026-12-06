@@ -343,7 +343,7 @@ export function createPlaceHost(options: PlaceHostOptions): PlaceHost {
       return () => { stopped = true; stop?.(); stop = null; };
     },
     onDaemonBack: options.onDaemonBack,
-    source: (name) => options.sources?.[name],
+    source: (name) => (options.sources && Object.hasOwn(options.sources, name) ? options.sources[name] : undefined),
     capability: resolve,
     async runCapability(id, values): Promise<PlaceRunOutcome> {
       const resolved = resolve(id);
@@ -403,7 +403,7 @@ export function createPlaceHost(options: PlaceHostOptions): PlaceHost {
       if (!ask) return false;
       return ask({ ...question, tone: 'danger' });
     },
-    programAction: (name) => options.programActions?.[name],
+    programAction: (name) => (options.programActions && Object.hasOwn(options.programActions, name) ? options.programActions[name] : undefined),
     push: (modal) => options.modals.push(modal),
     close: (modal) => options.modals.close(modal),
     requestRender: options.requestRender,

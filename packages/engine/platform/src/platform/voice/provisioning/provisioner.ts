@@ -4,6 +4,7 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { logger } from '../../utils/logger.js';
+import { inheritedEnvWithoutCredentials } from '../../tools/exec/credential-env.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { withProcessLock } from '../../utils/process-lock.js';
 import { writeJsonFileAtomic } from '../../utils/atomic-json-store.js';
@@ -195,33 +196,193 @@ export interface VoiceProvisionResult {
   readonly components: readonly VoiceComponentOutcome[];
 }
 
-export type ArchiveExtractor = (archivePath: string, destDir: string) => Promise<void>;
+export type ArchiveExtractor = (archivePath: string, destDir: string, signal?: AbortSignal) => Promise<void>;
 
-const defaultExtractor: ArchiveExtractor = async (archivePath, destDir) => {
-  mkdirSync(destDir, { recursive: true });
-  const listProc = Bun.spawn(['tar', '-tzf', archivePath], { stdout: 'pipe', stderr: 'pipe' });
-  const [listCode, listStdout, listStderr] = await Promise.all([
-    listProc.exited,
-    new Response(listProc.stdout).text(),
-    new Response(listProc.stderr).text(),
-  ]);
-  if (listCode !== 0) {
-    throw new Error(`tar list failed (exit ${listCode}): ${listStderr.slice(0, 500)}`);
+const TAR_EXTRACT_TIMEOUT_MS = 120_000;
+const TAR_KILL_GRACE_MS = 2_000;
+const MAX_TAR_LIST_STDOUT_BYTES = 16 * 1024 * 1024;
+const MAX_TAR_STDERR_BYTES = 256 * 1024;
+
+async function readBoundedStreamText(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  mode: 'fail' | 'truncate',
+  label: string,
+  onOverflow?: () => void,
+): Promise<string> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let keptBytes = 0;
+  let totalBytes = 0;
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (mode === 'fail') {
+        if (totalBytes > maxBytes) {
+          cancelled = true;
+          onOverflow?.();
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`${label} output exceeded ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+        keptBytes += value.byteLength;
+      } else if (keptBytes < maxBytes) {
+        const remaining = maxBytes - keptBytes;
+        const slice = value.byteLength <= remaining ? value : value.subarray(0, remaining);
+        chunks.push(slice);
+        keptBytes += slice.byteLength;
+      }
+    }
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
   }
-  for (const entry of listStdout.split(/\r?\n/)) {
+  return Buffer.concat(chunks, keptBytes).toString('utf8');
+}
+
+async function runTarSubprocess(
+  args: readonly string[],
+  options: {
+    readonly env: Record<string, string>;
+    readonly stdout: 'pipe' | 'ignore';
+    readonly maxStdoutBytes?: number;
+    readonly maxStderrBytes: number;
+    readonly timeoutMs: number;
+    readonly signal?: AbortSignal | undefined;
+    readonly label: string;
+  },
+): Promise<{ readonly exitCode: number; readonly stdout: string; readonly stderr: string }> {
+  options.signal?.throwIfAborted();
+  const proc = Bun.spawn(['tar', ...args], {
+    stdin: 'ignore',
+    stdout: options.stdout,
+    stderr: 'pipe',
+    env: options.env,
+  });
+  let exited = false;
+  let timedOut = false;
+  let aborted = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearTimers = (): void => {
+    if (timeoutTimer !== undefined) {
+      clearTimeout(timeoutTimer);
+      timeoutTimer = undefined;
+    }
+    if (killTimer !== undefined) {
+      clearTimeout(killTimer);
+      killTimer = undefined;
+    }
+  };
+  const terminate = (): void => {
+    if (exited) return;
+    try { proc.kill('SIGTERM'); } catch { /* already exited */ }
+    if (killTimer === undefined) {
+      killTimer = setTimeout(() => {
+        if (exited) return;
+        try { proc.kill('SIGKILL'); } catch { /* already exited */ }
+      }, TAR_KILL_GRACE_MS);
+      killTimer.unref?.();
+    }
+  };
+  const onAbort = (): void => {
+    aborted = true;
+    terminate();
+  };
+  timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    terminate();
+  }, options.timeoutMs);
+  timeoutTimer.unref?.();
+  options.signal?.addEventListener('abort', onAbort, { once: true });
+  if (options.signal?.aborted) onAbort();
+
+  const exitedPromise = proc.exited.then((code) => {
+    exited = true;
+    if (killTimer !== undefined) {
+      clearTimeout(killTimer);
+      killTimer = undefined;
+    }
+    return code;
+  });
+
+  try {
+    const stdoutPromise = options.stdout === 'pipe' && proc.stdout && typeof proc.stdout !== 'number'
+      ? readBoundedStreamText(
+          proc.stdout,
+          options.maxStdoutBytes ?? MAX_TAR_LIST_STDOUT_BYTES,
+          'fail',
+          options.label,
+          terminate,
+        )
+      : Promise.resolve('');
+    const stderrPromise = proc.stderr && typeof proc.stderr !== 'number'
+      ? readBoundedStreamText(proc.stderr, options.maxStderrBytes, 'truncate', `${options.label} stderr`)
+      : Promise.resolve('');
+    const [exitCode, stdout, stderr] = await Promise.all([exitedPromise, stdoutPromise, stderrPromise]);
+    if (timedOut) {
+      throw new Error(`${options.label} timed out after ${options.timeoutMs}ms`);
+    }
+    if (aborted) {
+      throw options.signal?.reason instanceof Error
+        ? options.signal.reason
+        : new Error(`${options.label} aborted`);
+    }
+    return { exitCode, stdout, stderr };
+  } catch (error) {
+    terminate();
+    await exitedPromise.catch(() => undefined);
+    throw error;
+  } finally {
+    clearTimers();
+    options.signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+const defaultExtractor: ArchiveExtractor = async (archivePath, destDir, signal) => {
+  signal?.throwIfAborted();
+  mkdirSync(destDir, { recursive: true });
+  const env = inheritedEnvWithoutCredentials();
+  delete env['TAR_OPTIONS'];
+  const listed = await runTarSubprocess(['-tzf', archivePath], {
+    env,
+    stdout: 'pipe',
+    maxStdoutBytes: MAX_TAR_LIST_STDOUT_BYTES,
+    maxStderrBytes: MAX_TAR_STDERR_BYTES,
+    timeoutMs: TAR_EXTRACT_TIMEOUT_MS,
+    signal,
+    label: 'tar list',
+  });
+  if (listed.exitCode !== 0) {
+    throw new Error(`tar list failed (exit ${listed.exitCode}): ${listed.stderr.slice(0, 500)}`);
+  }
+  for (const entry of listed.stdout.split(/\r?\n/)) {
     if (entry.length === 0) continue;
     const normalized = entry.replace(/\\/g, '/');
     if (entry.includes('\0') || normalized.startsWith('/') || normalized.split('/').includes('..')) {
       throw new Error(`tar archive contains unsafe path entry: ${entry}`);
     }
   }
-  const proc = Bun.spawn(['tar', '--no-same-owner', '-xzf', archivePath, '-C', destDir], { stdout: 'pipe', stderr: 'pipe' });
-  const [code, stderr] = await Promise.all([
-    proc.exited,
-    new Response(proc.stderr).text(),
-  ]);
-  if (code !== 0) {
-    throw new Error(`tar extract failed (exit ${code}): ${stderr.slice(0, 500)}`);
+  const extracted = await runTarSubprocess(['--no-same-owner', '-xzf', archivePath, '-C', destDir], {
+    env,
+    stdout: 'ignore',
+    maxStderrBytes: MAX_TAR_STDERR_BYTES,
+    timeoutMs: TAR_EXTRACT_TIMEOUT_MS,
+    signal,
+    label: 'tar extract',
+  });
+  if (extracted.exitCode !== 0) {
+    throw new Error(`tar extract failed (exit ${extracted.exitCode}): ${extracted.stderr.slice(0, 500)}`);
   }
 };
 
@@ -373,6 +534,7 @@ async function provisionPiperTts(ctx: ProvisionHalfContext & { readonly platform
       await extractEngineAtomically(paths.enginesDir, paths.piperArchive, engine.binaryRelPath, extractArchive, {
         ...(engine.helperBinaryRelPaths !== undefined ? { helperBinaryRelPaths: engine.helperBinaryRelPaths } : {}),
         platform,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
       });
     } catch (error) {
       const message = summarizeError(error);
@@ -443,6 +605,7 @@ async function provisionWhisperStt(ctx: ProvisionHalfContext & { readonly platfo
       await extractEngineAtomically(paths.enginesDir, paths.whisperArchive, whisper.binaryRelPath, extractArchive, {
         ...(whisper.helperBinaryRelPaths !== undefined ? { helperBinaryRelPaths: whisper.helperBinaryRelPaths } : {}),
         platform,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
       });
     } catch (error) {
       const message = summarizeError(error);
@@ -479,6 +642,8 @@ export interface ExtractEngineOptions {
   readonly helperBinaryRelPaths?: readonly string[] | undefined;
   /** Target platform (for platform-specific shared library normalization). */
   readonly platform?: VoicePlatform | null | undefined;
+  /** Optional cancellation signal forwarded to the archive extractor. */
+  readonly signal?: AbortSignal | undefined;
 }
 
 function isSharedLibraryName(name: string): boolean {
@@ -635,11 +800,12 @@ export async function extractEngineAtomically(
   if (!topDir || topDir === '.' || topDir === '..' || isAbsolute(normalizedRelPath) || normalizedRelPath.split('/').includes('..')) {
     throw new Error(`unsafe binaryRelPath: ${binaryRelPath}`);
   }
+  options?.signal?.throwIfAborted();
   const finalTree = join(enginesDir, topDir);
   const tmpDir = join(enginesDir, `.extract-${Date.now().toString(36)}`);
   try {
     mkdirSync(tmpDir, { recursive: true });
-    await extractArchive(archivePath, tmpDir);
+    await extractArchive(archivePath, tmpDir, options?.signal);
     const extractedTopDir = join(tmpDir, topDir);
     validateExtractedTree(extractedTopDir);
     normalizeExtractedPermissions(tmpDir, topDir, binaryRelPath, options?.helperBinaryRelPaths);

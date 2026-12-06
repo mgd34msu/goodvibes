@@ -18,7 +18,7 @@ Voice has no slash command. In the System place (Ctrl+G then m, System), on This
 
 "Stop speaking" cancels queued spoken output and active playback without cancelling the text transcript.
 
-`ui.voiceEnabled` (shown in settings as "Always speak replies", switched with `a` on the "Speak answers aloud" row; turning it on needs live TTS in this runtime) makes every submitted turn spoken aloud through live TTS. It does not open a microphone; listening is the wake-word capture described below. The setting is saved to Agent configuration, so it stays on across restarts until you turn it off. On the Voice tab, `e` writes the voice settings you changed (always-speak, `tts.*`, `voice.wake.*`) to a file, `o` lists a file's settings, and `m` applies them as one update.
+`ui.voiceEnabled` (labeled **Voice control** under **Settings → Look & Feel** via `/settings open ui.voiceEnabled`, or switched with `a` on System → This session → "Speak answers aloud"; turning it on needs live TTS in this runtime) makes every submitted turn spoken aloud through live TTS. It does not open a microphone; listening is the wake-word capture described below. The setting is saved to Agent configuration, so it stays on across restarts until you turn it off. On the Voice tab, `e` writes the voice settings you changed (always-speak, `tts.*`, `voice.wake.*`) to a file, `o` lists a file's settings, and `m` applies them as one update.
 
 `/settings open tts` opens the fullscreen configuration workspace for streaming provider, voice, and spoken-turn model routing.
 
@@ -189,7 +189,7 @@ independently-maintained ones, and a regression test fails if Agent ever reads a
 `tts.*` key outside the shared schema or stops reading it through the shared
 `ConfigManager`.
 
-Sharing covers the stored values too. These five keys are the shared settings tier:
+Sharing covers the stored values too. These five speech keys share the shared settings tier (alongside `provider.decisionRouter`, making six keys in total):
 every surface reads them from, and writes them to, one file,
 `<tree-root>/.goodvibes/shared/settings.json`, not to its own surface settings file.
 Resolution order is schema defaults, then the global surface file, then the project

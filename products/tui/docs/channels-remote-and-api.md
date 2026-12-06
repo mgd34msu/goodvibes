@@ -39,7 +39,7 @@ the daemon restarts is started after the restart.
 
 ## Home Assistant
 
-The Home Assistant surface is configured from "Chat apps and services" on the Setup tab of System, or Settings > Surfaces. The TUI stores the platform config keys and controls auto-start; the platform daemon owns the actual Home Assistant API/tool surface, callback verification, account metadata, and channel actions.
+The Home Assistant surface is configured from "Chat apps and services" on the Setup tab of System, or Settings → Channels & Mail. The TUI stores the platform config keys and controls auto-start; the platform daemon owns the actual Home Assistant API/tool surface, callback verification, account metadata, and channel actions.
 
 Relevant settings:
 
@@ -47,15 +47,15 @@ Relevant settings:
 | --- | --- | --- |
 | `surfaces.homeassistant.enabled` | `false` | Enable the Home Assistant daemon surface |
 | `surfaces.homeassistant.instanceUrl` | *(empty)* | Home Assistant base URL, for example `http://homeassistant.local:8123` |
-| `surfaces.homeassistant.accessToken` | *(empty)* | Long-lived access token or `goodvibes://` secret URI |
-| `surfaces.homeassistant.webhookSecret` | *(empty)* | Shared secret used to verify inbound Home Assistant callbacks |
+| `surfaces.homeassistant.accessToken` | *(empty)* | `goodvibes://secrets/...` reference to the long-lived access token (literal tokens in direct settings writes are refused with `CONFIG_SECRET_LITERAL`; store via `credentials.set`, the settings UI, or `goodvibes-daemon config set`) |
+| `surfaces.homeassistant.webhookSecret` | *(empty)* | `goodvibes://secrets/...` reference to the shared secret used to verify inbound Home Assistant callbacks (literal values in direct settings writes are refused with `CONFIG_SECRET_LITERAL`; store via `credentials.set`, the settings UI, or `goodvibes-daemon config set`) |
 | `surfaces.homeassistant.defaultConversationId` | `goodvibes` | Default conversation id used for route binding |
 | `surfaces.homeassistant.remoteSessionTtlMs` | `1200000` | Idle TTL before the daemon closes a remote conversation session (20 minutes) |
 | `surfaces.homeassistant.deviceId` | `goodvibes-daemon` | Stable Home Assistant device identifier for this daemon |
 | `surfaces.homeassistant.deviceName` | `GoodVibes Daemon` | Device display name |
 | `surfaces.homeassistant.eventType` | `goodvibes_message` | Event type used for daemon-to-Home Assistant deliveries |
 
-The inbound daemon callback path is `/webhook/homeassistant`. Authenticated Home Assistant Assist clients can also use `GET /api/homeassistant/health`, `POST /api/homeassistant/conversation`, `POST /api/homeassistant/conversation/stream`, and `POST /api/homeassistant/conversation/cancel`. These routes are platform-owned isolated remote-chat paths with daemon-owned sessions. Responses report `mode: "remote-chat"` and expose `assistant.text` / `assistant.speechText`; Home Assistant clients should not expect `agentId`. Use a `goodvibes://` secret reference or an environment-backed secret for tokens when possible.
+The inbound daemon callback path is `/webhook/homeassistant`. Authenticated Home Assistant Assist clients can also use `GET /api/homeassistant/health`, `POST /api/homeassistant/conversation`, `POST /api/homeassistant/conversation/stream`, and `POST /api/homeassistant/conversation/cancel`. These routes are platform-owned isolated remote-chat paths with daemon-owned sessions. Responses report `mode: "remote-chat"` and expose `assistant.text` / `assistant.speechText`; Home Assistant clients should not expect `agentId`. Settings writes require a `goodvibes://secrets/...` reference (literal tokens are refused with `CONFIG_SECRET_LITERAL`); store tokens via `credentials.set`, the settings UI, or `goodvibes-daemon config set`, or supply them through environment variables.
 
 ## Shared reply pipeline
 

@@ -65,12 +65,12 @@ or picking anything in it, closes it. The drawer never traps.
 
 Settings is a dialog, not a page, so it opens over whatever you were doing.
 Open it from the account menu, with Ctrl comma, or from a `?settings=<section>`
-link. It has seven pages, each holding one or more sections; a search box at
+link. It has twelve pages, each holding one or more sections; a search box at
 the top finds a section by name or by the setting inside it. Its script loads
 the first time it opens, as Work's, the Library's and Personal's do the first
 time each is opened; the chat loads first.
 
-Density (General, Display) set to Compact tightens rows and spacing in every
+Density (Settings, Look & Feel) set to Compact tightens rows and spacing in every
 list (Work, Library, Personal, Settings, the sidebar, menus and the palette)
 and in the transcript; on a touch screen rows keep their 44-point height and
 only the spacing tightens.
@@ -82,21 +82,26 @@ palette or the model menu carries an accent bar at its start.
 
 | Page | Sections | What it covers |
 | --- | --- | --- |
-| General | Display, Network, About, Advanced | What is set up and what is left, theme (including GoodVibes Neon), density, reduce motion, how devices reach the daemon (Tailscale, relay, listeners), the daemon and connection status, and every remaining daemon setting |
-| Account | Sign-in, Devices and pairing, People and channels | How this browser signs in, passkey step-up, owner profile and mail/calendar accounts, paired devices and their tokens, power keep-awake, this browser as a phone node, and the named identities behind each channel |
-| Models and providers | Model, Credentials, Usage | The model new chats use, provider status and sign-in routes, what the credential store holds, and per-provider usage and budgets |
-| Voice | Voice | Dictation, spoken replies and the wake word |
-| Notifications | Notifications, Check-ins | Push notifications and install, occasion reminders, and the proactive check-in schedule and receipts |
-| Memory | Memory | Provenance chips, consolidation and the daemon's memory use |
-| Permissions | Permissions | The four saved daemon-wide permission modes as cards (`Ask me`, `Jev decides`, `Just vibes`, `YOLO`), each with what it does and why the mode in force differs when it does (`Plan` is a per-session read-only posture rather than a saved daemon default); under Advanced, approval rules, MCP tool rules, the permission evaluator, the sandbox and tool policy |
+| Look & Feel | Look & Feel | What is set up and what is left ("Setting up"), theme (including GoodVibes Neon), density, reduce motion, code block line numbers, terminal layout, status line, and conversation behavior |
+| Models & Routing | Models & Routing, Decision models | The model new chats use, session harness, provider status and sign-in routes, pricing, prompt caching, web search, batching, and Jev decision models (model, backups, deadlines, fallback policy, call-volume alerts) |
+| Safety & Sandbox | Safety & Sandbox, Secrets & credentials | The four saved daemon-wide permission modes as cards (`Ask me`, `Jev decides`, `Just vibes`, `YOLO`, with `Plan` as a per-session read-only posture); under Advanced, approval rules, the Tool servers (MCP) link to Tools and extensions, sandbox isolation, egress controls, policies and security; plus the daemon credential store, provider accounts and transcript redaction |
+| Tools & Agents | Tools & Agents | Tool execution, MCP server settings, subagents, orchestration, planning, contracts, worktrees, helper, fetch and browser |
+| Sessions & History | Sessions & History | Session lifecycle, hosted daemon sessions, rewind checkpoints and local storage |
+| Memory & Profile | Memory & Profile, Owner profile & sign-in | Provenance chips, memory consolidation and diagnostics; how this browser signs in to the daemon, passkey step-up verification, and owner profile |
+| Voice & Audio | Voice & Audio | Dictation, browser speech dictation, spoken replies and wake-word detection |
+| Channels & Mail | Channels & Mail, Mail & calendar, People & channels | Telegram (including delegated intake and cursor recovery), Discord, Slack, chat integrations and channel message screening; mail and calendar accounts and Google OAuth; and the named identities behind each channel and channel defaults |
+| Schedules & Alerts | Schedules & Alerts, Check-ins, Automation & watchers | Push notifications and install, occasion reminders, the proactive check-in schedule and receipts, scheduled routines, condition triggers and process watchers |
+| Network & Devices | Network, Secure address, Devices & cluster | How devices reach the daemon (LAN listeners, Tailscale, Cloudflare, relay), HTTPS certificates for phones, paired devices and their tokens, power keep-awake, this browser as a phone node, fleet and cluster peers |
+| Payments & Spend | Payments & Spend, Provider usage | Payment cards, spending limits, purchase approval/veto windows, repeat purchases, budgets and per-provider usage |
+| Daemon & Telemetry | Daemon & Telemetry, About & status, Other settings | Daemon lifecycle, background service, runtime limits, OTLP telemetry, diagnostics and updates; daemon and connection status and local sign-in; and any unclaimed daemon settings reported outside known categories |
 
 Settings read and write the daemon's own configuration through typed editors:
 secrets are masked and write-only, a refusal for lack of admin scope is
 reported as that, and a change that needs a restart is marked as pending. Every
 setting the daemon reports is reachable somewhere in the dialog, so a key this
-build has never heard of lands in Advanced instead of disappearing.
+build has never heard of lands in Other settings (under Daemon & Telemetry) instead of disappearing.
 
-General opens with "Setting up" and how many steps are done ("3 of 5 set up"):
+Look & Feel opens with "Setting up" and how many steps are done ("3 of 5 set up"):
 connect a model provider, choose the model new chats use and decide when
 GoodVibes asks you (each Recommended until done), get notified on this device
 and pair a phone or another browser (Optional). Each step not done says why in
@@ -113,11 +118,11 @@ The wake word starts listening again by itself after it stopped, when a
 microphone is plugged in or changed or the tab comes back into focus; its
 indicator offers "Listen again" to start it at once.
 
-Reduce motion (Settings, General) holds the page still in this browser: menus,
+Reduce motion (Settings, Look & Feel) holds the page still in this browser: menus,
 panels and notices appear without moving, the "Thinking…" line does not shimmer
 and nothing scrolls smoothly. It follows your operating system's
 `prefers-reduced-motion` preference by default until you explicitly turn it on
-or off in Settings, General (kept in this browser). A screen reader hears "GoodVibes
+or off in Settings, Look & Feel (kept in this browser). A screen reader hears "GoodVibes
 is replying…" when a reply starts and "GoodVibes replied." when it ends, not the
 reply word by word as it streams; the finished reply is the newest message.
 
@@ -138,7 +143,7 @@ URL immediately so it never lingers in the address bar or history. Everything
 else is under "Other ways to sign in": pasting a sign-in code by hand, the relay
 code, username and password, and where to find a code.
 
-In Settings, Devices and pairing, when a phone could not open a code because
+In Settings, Network & Devices (Devices & cluster), when a phone could not open a code because
 the daemon serves only its own computer, the page asks "Phones on your network
 cannot reach GoodVibes yet. Serve it to your network?" (No is the default),
 saying that every device on the network can then reach the sign-in page and
@@ -211,7 +216,7 @@ Supported chat behavior:
   It waits while a reply is being written
 - search chat history via the daemon across both session titles across all
   history (`sessions.search`) and message text across all chats
-  (`chat.messages.search`), newest first and paged, with an explicit toggle to
+  (`companion.chat.messages.search`), newest first and paged, with an explicit toggle to
   include closed chats
 - see queued messages while a turn is active, and dictate or speak replies
   with the voice controls. A queued message whose chat closed, or whose daemon
@@ -226,7 +231,7 @@ that provider's models, then the chosen model's effort (only for a model that
 has effort levels; the one in use is checked). Providers you are connected to
 come first; the others are listed under "Not connected" with the one action
 that connects them ("Connect in Settings", or "Sign in in Settings" for a
-subscription, which is signed in to from Settings, Models and providers, in the
+subscription, which is signed in to from Settings, Models & Routing, in the
 browser). With no model set up the control reads "Connect a model" and still
 opens: the menu says "No model
 is set up yet. Choose a provider to connect it in Settings." over the providers
@@ -248,7 +253,7 @@ a bottom sheet.
 A pick is for this chat only, an open chat at once and a new chat when its first
 message creates it; the menu says so ("For this chat only.") and offers "Make
 this the default for new chats", which saves the chat's model and effort as the
-default (also changed in Settings, Models and providers). When the chat's model
+default (also changed in Settings, Models & Routing). When the chat's model
 and effort already are the default, the menu says "This is the default for new
 chats." instead. The menu opens beside the composer on the side with more room,
 below the composer on a new chat and above it in an open chat, and stays there
@@ -262,17 +267,18 @@ step) and says what it found, for example "Microsoft Foundry: 2 models found (1
 new, 1 retired).".
 
 A new chat offers starters. "What's on my calendar" and "Check my mail" show only
-when that account answers a one-item read (the same reads Settings, Account shows
+when that account answers a one-item read (the same reads Settings, Channels & Mail (Mail & calendar) shows
 the account status from); "What's running" and "What do you remember about..."
 always show.
 
 Typing `/` lists what the composer can do from the browser, and only that:
-`/new` starts a new chat; `/mcp` and `/payments` open their screens (schedules,
-triggers, CI watches and check-ins are the Automation screen, in the command
-palette); every other command with an action the daemon carries out for
-the browser (`/calendar` and the rest) opens
-that action's guided sheet, or the command palette narrowed to its actions when
-it has several. Commands whose every action runs only in the terminal app are
+`/new` starts a new chat; `/changes`, `/mcp`, `/permissions`, and `/status`
+open their screens; and every other command with an action the daemon carries
+out for the browser (`/agents`, `/model`, `/settings`, `/update`, `/work`)
+opens that action's guided sheet, or the command palette narrowed to its
+actions when it has several. Money, Automation (schedules, triggers, CI watches
+and check-ins), and Calendar open from the command palette (`Ctrl K`, or `⌘ K`
+on a Mac). Commands whose every action runs only in the terminal app are
 not listed. Arrows move, Tab or Enter on a partly typed name completes it,
 Enter on a whole name runs it, Escape closes the list. A listed command typed
 with words after it is held ("takes nothing after it here"); any other
@@ -304,9 +310,9 @@ An approval or question a chat is waiting on appears in that chat, as a card
 below the last message with its choices and the links "Why am I asked?" and
 "Details" (the tool, the folder, the decision and the arguments, read when you
 open it), and the chat header shows a chip ("asking you · 1") that lists them.
-On a phone the header keeps the chat's title and that chip; the "When GoodVibes
-asks" chip steps aside while it shows, and the chip's sheet ends with the mode
-in force and Change. Otherwise on a phone the "When GoodVibes asks" chip is its
+On a phone the header keeps the chat's title and that chip; the "Approval mode"
+chip steps aside while it shows, and the chip's sheet ends with the mode
+in force and Change. Otherwise on a phone the "Approval mode" chip is its
 shield and one word for the mode in force ("Asking", "Jev"), so the chat's
 title keeps its room; tapping it opens the whole line. Work lists the same asks. Once one is decided, here or
 anywhere else, the card folds to one dim line saying what was decided ("You
@@ -323,8 +329,8 @@ scrollbar, the browser's find, a selection across messages and jumping to a
 message from search all work on the whole chat. A reply that failed or was refused is a
 row in the conversation: what happened, the cause and what was changed, then
 buttons for the next step (Try again, Use another model, Details, or Choose a
-model or "How to sign in again" for a refusal, which opens Models and
-providers). The prompt above it stays as typed, and
+model or "How to sign in again" for a refusal, which opens Settings, Models &
+Routing). The prompt above it stays as typed, and
 the row is the same after a reload.
 
 ## Command palette and guided sheets
@@ -338,10 +344,12 @@ in words is read back by the daemon first, and the sheet shows what will be
 kept before you save it. An action only a terminal can do is not listed here;
 it is run from the terminal app. New chat is G then N and Toggle theme is G then
 T, both outside a text field: the browsers keep Ctrl Shift N, O and T for
-themselves. The palette also opens four screens built the same way:
-Schedules, MCP servers and tools, Repeat purchases, and Triggers. The same
-actions and screens are listed when you type `/` in the chat composer (see
-Chat).
+themselves. The palette also opens nine built-in screens: eight Places tabs (Automation,
+Tools and extensions, Money, System, Devices and network, Waiting for you,
+Permissions and safety, and Code and changes) and the Repeat purchases drawer.
+Typing `/` in the chat composer lists the 10 chat slash commands (`/new`,
+`/changes`, `/mcp`, `/permissions`, `/status`, `/agents`, `/model`,
+`/settings`, `/update`, and `/work`; see Chat).
 
 ## Attachments
 
@@ -374,7 +382,7 @@ page against the registered grammars (nothing is sent anywhere); it is coloured 
 named only when the match is clear, else it is shown plain under "code" (a
 directory tree or a sentence is never labelled with a guessed language).
 
-Code block line numbers are optional and controlled from Settings, General. They are
+Code block line numbers are optional and controlled from Settings, Look & Feel. They are
 decorative and are not copied.
 
 ## Voice
@@ -390,7 +398,7 @@ Spoken replies and microphone dictation are available in Chat:
   offers "Dictate with this browser's speech service", saying that it sends
   what you say to the browser's maker; the words land in the draft the same way.
   Agreed once, the choice is remembered in this browser and the mic dictates
-  in one tap; Settings, Voice, "Dictate with this browser's speech service"
+  in one tap; Settings, Voice & Audio, "Dictate with this browser's speech service"
   shows it and turns it off
 - voice configuration (provider, voice, settings) is the shared tier used by
   the terminal and agent. Change it once, it applies everywhere
@@ -713,13 +721,15 @@ proximity word, lead time, and nudge rule is computed by the daemon; this
 page only renders answers and calls the write verbs. It is a pull surface:
 it never originates a nudge.
 
-## Models and providers
+## Models & Routing
 
-Open Settings, Models and providers when the current model is wrong, the
+Open Settings, Models & Routing when the current model is wrong, the
 composer's model list looks incomplete, a provider appears unavailable, or
 account posture needs inspection. The page shows the current model (Change
-opens the model browser), then the providers with their sign-in state, then
-Credentials and Usage.
+opens the model browser), session harness, and providers with their sign-in state
+(plus Decision models below); the daemon credential store lives under Settings,
+Safety & Sandbox (Secrets & credentials) and per-provider usage under Settings,
+Payments & Spend (Provider usage).
 
 Provider status derives from the daemon's own per-route freshness rather than a
 generic status guess. Open a provider for its models and sign-in routes.
@@ -746,29 +756,29 @@ provider.
 
 ## Sign-in, devices and people
 
-Settings, Account holds the supporting workflows:
+Supporting account, device and channel workflows live under their own Settings topics:
 
-- sign in with daemon-owned username/password auth, or paste and validate an
-  operator token; inspect the current sign-in and passkey step-up
-- the owner profile, mail and calendar accounts
-- paired devices with their tokens (revoking one is a deliberate action), power
+- **Memory & Profile (Owner profile & sign-in):** sign in with daemon-owned username/password auth, or paste and validate an
+  operator token; inspect the current sign-in, passkey step-up, and the owner profile
+- **Channels & Mail (Mail & calendar, People & channels):** mail and calendar accounts;
+  "Who is who" lists every person, bot or service with
+  their chat accounts, and adding, changing and removing each go through a
+  confirm sheet (removing is permanent); channel profiles list every surface/channel binding
+  and the model, provider and permission defaults a channel's sessions inherit,
+  with upsert and confirmed delete
+- **Network & Devices (Devices & cluster):** paired devices with their tokens (revoking one is a deliberate action), power
   keep-awake, and this browser as a phone node. Revoking a device or the
   shared token, removing a user or changing its password ends that
   credential's open connections and event streams at once; a single revoked
   sign-in session's streams end at their next event. Each is told the
   credential was revoked and to sign in or pair again
-- People and channels: "Who is who" lists every person, bot or service with
-  their chat accounts, and adding, changing and removing each go through a
-  confirm sheet (removing is permanent); channel profiles list every surface/channel binding
-  and the model, provider and permission defaults a channel's sessions inherit,
-  with upsert and confirmed delete
 
 Devices and pairing, People and channels and Check-ins also have their own
 entries in the account menu.
 
 ## Check-ins
 
-Check-ins live in Settings, Notifications. They show the proactive check-in
+Check-ins live in Settings, Schedules & Alerts. They show the proactive check-in
 configuration with an edit control, a run-now trigger with its receipt inline,
 and the receipts list. Every save is confirmed, because the configuration can
 enable proactive contact. Each receipt states its outcome plainly, never
@@ -797,7 +807,7 @@ session waiting on you.
 
 ## Phone node
 
-The phone node page (reached from Settings, Account, Devices and pairing, or
+The phone node page (reached from Settings, Network & Devices, Devices & cluster, or
 the account menu) turns this browser into a paired device node. Open it on a phone, pair
 once, and the device's capabilities become things the agent can ask for.
 Nothing is served silently. Every capture and effect is confirmed with the
@@ -814,7 +824,7 @@ relay, the token is held in the page's memory and a reload asks to pair again.
 Unpairing clears the cookie.
 
 Pair this phone sends a pairing request that waits for the owner. It is
-listed under "Waiting to pair" in Settings, Devices and pairing on any device
+listed under "Waiting to pair" in Settings, Network & Devices (Devices & cluster) on any device
 signed in as the owner (and in the Waiting to pair tab of Devices and network in
 the terminal apps), with the device's name, platform, the capabilities it offers
 and the node id it pairs as; the list updates as requests arrive. Approve or
@@ -843,7 +853,7 @@ The WebUI installs from the browser as a standalone app (add to home screen on
 iOS/Android, install prompt on desktop). The installed app caches only the app
 shell, never daemon data, so opening it offline shows the honest "can't
 reach the daemon" state. Web Push subscription for approvals/completions lives
-in Settings, Notifications. Install and push require HTTPS; see
+in Settings, Schedules & Alerts. Install and push require HTTPS; see
 [deployment.md](deployment.md).
 
 ## Expected failure handling

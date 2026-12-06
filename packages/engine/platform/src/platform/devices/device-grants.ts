@@ -651,7 +651,7 @@ export class DeviceGrantStore {
       // entry is kept. Only `used` entries age out (past the retention window, then past the newest
       // maxAuditRecords uses); each grant keeps its use count and last use in `usage`.
       const uses = snapshot.audit.filter((entry) => entry.action === 'used' && entry.at >= auditCutoff);
-      const keptUses = new Set(uses.slice(-policy.maxAuditRecords));
+      const keptUses = new Set(policy.maxAuditRecords <= 0 ? [] : uses.slice(-policy.maxAuditRecords));
       const kept = snapshot.audit.filter((entry) => entry.action !== 'used' || keptUses.has(entry));
       auditTrimmed = snapshot.audit.length - kept.length;
       return { audit: kept };

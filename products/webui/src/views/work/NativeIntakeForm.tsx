@@ -594,6 +594,7 @@ function ScopedNativeIntakeForm({
         read();
       },
       onReady: (resumed) => { if (resumed) read(); },
+      onGap: read,
     });
     // `inspect` is recreated each render; the subscription follows the selected message.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -644,7 +645,7 @@ function ScopedNativeIntakeForm({
     if (!selected || (!result && !turn && !execution)) return;
     const id = selected.command.inputId;
     const line = requestStatusLine(result, turn, execution);
-    setLines((known) => (known[id] === line ? known : { ...known, [id]: line }));
+    setLines((known) => ((Object.hasOwn(known, id) ? known[id] : undefined) === line ? known : { ...known, [id]: line }));
   }, [selected, result, turn, execution]);
 
   const hasTurnTarget = turn !== undefined && turn.kind !== "not-requested";
@@ -897,7 +898,7 @@ function ScopedNativeIntakeForm({
                   {/* The open message states its status below, with its actions. */}
                   {selected?.command.inputId !== id && (
                     <span className="dv-muted">
-                      {lines[id] ?? `Sent ${new Date(record.createdAt).toLocaleString()}.`}
+                      {(Object.hasOwn(lines, id) ? lines[id] : undefined) ?? `Sent ${new Date(record.createdAt).toLocaleString()}.`}
                     </span>
                   )}
                 </li>

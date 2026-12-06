@@ -264,8 +264,13 @@ export class PhoneNodeClient {
     this.options = options;
     this.fetchImpl = options.fetchImpl ?? ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
     this.bindings = options.bindings ?? readBrowserBindings();
-    this.executedWork = new Map((options.storage.readExecuted?.() ?? []).map(([workId, status]) => [workId, { status }] as const));
-    this.identity = options.storage.read();
+    // On the relay route, peer tokens live in memory only and must never adopt a
+    // direct-route pairing or executed-work log from browser localStorage.
+    const onRelay = options.holdTokenInMemory?.() === true;
+    this.executedWork = onRelay
+      ? new Map()
+      : new Map((options.storage.readExecuted?.() ?? []).map(([workId, status]) => [workId, { status }] as const));
+    this.identity = onRelay ? null : options.storage.read();
     this.state = {
       status: this.identity ? 'connected' : 'unpaired',
       nodeId: this.identity?.nodeId ?? '',
@@ -274,7 +279,7 @@ export class PhoneNodeClient {
       pendingRequestId: '',
       message: this.identity
         ? 'Paired. Waiting for requests.'
-        : 'Not paired yet. Ask to pair, then approve it in Settings, Devices and pairing (or Devices and network, Waiting to pair, in the terminal) on a device signed in as you.',
+        : 'Not paired yet. Ask to pair, then approve it in Settings, Network & Devices (Devices & cluster) (or Devices and network, Waiting to pair, in the terminal) on a device signed in as you.',
       activity: [],
     };
   }
@@ -302,15 +307,19 @@ export class PhoneNodeClient {
     return lifetime === this.lifetime && !lifetime.signal.aborted;
   }
 
-  private async post(path: string, body: unknown, token?: string): Promise<{ status: number; json: unknown }> {
+  private async post(path: string, body: unknown, token?: string, authenticated = false): Promise<{ status: number; json: unknown }> {
     const lifetime = this.lifetime;
     if (!this.isCurrent(lifetime)) return { status: 499, json: null };
+    // Never transmit an in-memory relay peer bearer over the direct route.
+    if (token !== undefined && this.options.holdTokenInMemory?.() !== true) return { status: 499, json: null };
+    // Never send a direct-cookie peer call over the relay tunnel where the cookie cannot travel (a 401 would wipe direct pairing).
+    if (authenticated && token === undefined && this.options.holdTokenInMemory?.() === true) return { status: 499, json: null };
     let response: Response;
     try { response = await this.fetchImpl(this.url(path), {
       signal: lifetime.signal,
       method: 'POST',
-      // A paired node on the direct route is carried by its HttpOnly cookie.
-      credentials: 'include',
+      // A paired node on the direct route is carried by its HttpOnly cookie; a relay bearer omits cookies.
+      credentials: token !== undefined ? 'omit' : 'include',
       headers: {
         'content-type': 'application/json',
         ...(token ? { authorization: `Bearer ${token}` } : {}),
@@ -389,7 +398,7 @@ export class PhoneNodeClient {
         status: 'awaiting-approval',
         pendingRequestId: requestId,
         announced,
-        message: 'Waiting for approval. Approve it in Settings, Devices and pairing (or Devices and network, Waiting to pair, in the terminal) on a device signed in as you, then press Finish pairing.',
+        message: 'Waiting for approval. Approve it in Settings, Network & Devices (Devices & cluster) (or Devices and network, Waiting to pair, in the terminal) on a device signed in as you, then press Finish pairing.',
       });
     } catch {
       if (this.isCurrent(lifetime)) this.failPairing('Could not reach the daemon. Ask to pair again.');
@@ -408,6 +417,7 @@ export class PhoneNodeClient {
         this.failPairing('There is no pairing request to finish. Ask to pair again.');
         return;
       }
+      const onRelayAtStart = this.options.holdTokenInMemory?.() === true;
       const { status, json } = await this.post('/api/remote/pair/verify', {
         requestId: this.state.pendingRequestId,
         challenge: this.pendingChallenge,
@@ -436,7 +446,7 @@ export class PhoneNodeClient {
         this.setState({
           status: 'awaiting-approval',
           message: status === 404
-            ? 'Not approved yet. Approve it in Settings, Devices and pairing (or Devices and network, Waiting to pair, in the terminal) on a device signed in as you, then press Finish pairing again.'
+            ? 'Not approved yet. Approve it in Settings, Network & Devices (Devices & cluster) (or Devices and network, Waiting to pair, in the terminal) on a device signed in as you, then press Finish pairing again.'
             : `Pairing could not be finished (HTTP ${status}).`,
         });
         return;
@@ -448,7 +458,14 @@ export class PhoneNodeClient {
         this.failPairing('The daemon approved pairing but returned no device token.');
         return;
       }
-      if (this.options.holdTokenInMemory?.() === true) {
+      if (onRelayAtStart !== (this.options.holdTokenInMemory?.() === true)) {
+        // Route flipped mid-verify: never bind a relay peer token to a direct cookie or retain a direct token in memory.
+        this.pendingChallenge = '';
+        this.setState({ pendingRequestId: '' });
+        this.failPairing('The connection route changed while finishing pairing. Request pairing again.');
+        return;
+      }
+      if (onRelayAtStart) {
         // Relay route: held for the life of this page only; a reload pairs again.
         this.identity = { nodeId, token, label: this.options.label };
       } else {
@@ -474,23 +491,29 @@ export class PhoneNodeClient {
     }
   }
 
-  /** Clears the HttpOnly node cookie a direct-route pairing set; best effort, the daemon may be unreachable. */
+  /** True only when this client currently owns a direct-route HttpOnly cookie pairing on the direct route. */
+  private isDirectCookiePairing(): boolean {
+    return this.options.holdTokenInMemory?.() !== true && this.identity?.token === undefined;
+  }
+
+  /** Clears the HttpOnly node cookie a direct-route pairing set; always direct fetch (never relay-tunnelled), best effort. */
   private releaseCredential(): void {
-    if (!this.identity || this.identity.token !== undefined) return;
+    if (!this.identity || !this.isDirectCookiePairing()) return;
     try {
-      void this.fetchImpl(this.url('/api/browser-session/node/end'), { method: 'POST', credentials: 'include' }).catch(() => undefined);
+      void globalThis.fetch(this.url('/api/browser-session/node/end'), { method: 'POST', credentials: 'include', cache: 'no-store' }).catch(() => undefined);
     } catch { /* Nothing more to do: the cookie is refused by use once the pairing is revoked. */ }
   }
 
   /** Forget this device's pairing locally. */
   unpair(): void {
-    this.releaseCredential();
+    const clearDirectPairing = this.isDirectCookiePairing();
+    if (clearDirectPairing) this.releaseCredential();
     this.stop();
     this.#runs.issue();
     this.identity = null;
     this.refusedCalls.clear();
     this.executedWork.clear();
-    this.options.storage.clear();
+    if (clearDirectPairing) this.options.storage.clear();
     this.setState({ status: 'unpaired', nodeId: '', pendingRequestId: '', message: 'This device is no longer paired here.' });
   }
 
@@ -499,13 +522,14 @@ export class PhoneNodeClient {
    * revoked or rotated it, and no amount of retrying will make it work again.
    */
   private handleAuthFailure(): void {
-    this.releaseCredential();
+    const clearDirectPairing = this.isDirectCookiePairing();
+    if (clearDirectPairing) this.releaseCredential();
     this.stop();
     this.#runs.issue();
     this.identity = null;
     this.refusedCalls.clear();
     this.executedWork.clear();
-    this.options.storage.clear();
+    if (clearDirectPairing) this.options.storage.clear();
     this.setState({
       status: 'unpaired',
       nodeId: '',
@@ -548,7 +572,7 @@ export class PhoneNodeClient {
           secureContext: this.bindings.isSecureContext,
         },
       },
-    }, this.identity.token);
+    }, this.identity.token, true);
     if (!this.isCurrent(lifetime)) return;
     if (status === 401) {
       this.handleAuthFailure();
@@ -568,7 +592,7 @@ export class PhoneNodeClient {
     if (!this.identity || this.busyLifetime === lifetime || !this.isCurrent(lifetime)) return;
     this.busyLifetime = lifetime;
     try {
-      const { status, json } = await this.post('/api/remote/work/pull', { maxItems: 3 }, this.identity.token);
+      const { status, json } = await this.post('/api/remote/work/pull', { maxItems: 3 }, this.identity.token, true);
       if (!this.isCurrent(lifetime)) return;
       if (status === 401) {
         this.handleAuthFailure();
@@ -580,7 +604,8 @@ export class PhoneNodeClient {
       }
       if (status >= 400) return;
       this.clearMissingPermission('pull');
-      const items = Array.isArray((json as { work?: unknown }).work) ? (json as { work: WorkItem[] }).work : [];
+      const body = (json && typeof json === 'object' ? json : {}) as { work?: unknown };
+      const items = Array.isArray(body.work) ? (body.work as WorkItem[]) : [];
       for (const item of items) {
         if (!this.isCurrent(lifetime)) break;
         await this.runWork(item);
@@ -669,7 +694,9 @@ export class PhoneNodeClient {
       if (oldestKey === undefined) break;
       this.executedWork.delete(oldestKey);
     }
-    this.options.storage.writeExecuted?.([...this.executedWork].map(([id, record]) => [id, record.status] as const));
+    if (this.isDirectCookiePairing()) {
+      this.options.storage.writeExecuted?.([...this.executedWork].map(([id, record]) => [id, record.status] as const));
+    }
   }
 
   private async completeWork(workId: string, status: 'completed' | 'failed', result: unknown, error?: string, capabilityId = ''): Promise<void> {
@@ -679,7 +706,7 @@ export class PhoneNodeClient {
       status,
       ...(result === undefined ? {} : { result }),
       ...(error ? { error } : {}),
-    }, this.identity.token);
+    }, this.identity.token, true);
     if (httpStatus === 401) {
       this.handleAuthFailure();
       return;

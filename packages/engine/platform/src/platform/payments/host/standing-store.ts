@@ -97,7 +97,8 @@ export function standingItem(value: string): string {
 
 /** An amount as the owner may type it: plain, optionally with the budget currency's code or a currency sign. */
 export function readOwnerAmount(raw: string, currency: CurrencyCode): number | null {
-  const plain = raw.trim().replace(new RegExp(`^${currency}\\s*|\\s*${currency}$`, 'i'), '').replace(/^[$€£¥]\s*/, '').trim();
+  const escapedCurrency = currency.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const plain = raw.trim().replace(new RegExp(`^${escapedCurrency}\\s*|\\s*${escapedCurrency}$`, 'i'), '').replace(/^[$€£¥]\s*/, '').trim();
   return parseRequestedMaximum(plain, currency);
 }
 

@@ -13,7 +13,7 @@ export function readPath(value: unknown, path: string[]): unknown {
   let current = value;
   for (const key of path) {
     const record = asRecord(current);
-    current = record[key];
+    current = Object.hasOwn(record, key) ? record[key] : undefined;
   }
   return current;
 }
@@ -21,7 +21,7 @@ export function readPath(value: unknown, path: string[]): unknown {
 export function firstString(value: unknown, keys: string[]): string {
   const record = asRecord(value);
   for (const key of keys) {
-    const item = record[key];
+    const item = Object.hasOwn(record, key) ? record[key] : undefined;
     if (typeof item === 'string' && item.trim()) return item;
     if (typeof item === 'number') return String(item);
   }
@@ -31,7 +31,8 @@ export function firstString(value: unknown, keys: string[]): string {
 export function firstArray(value: unknown, keys: string[]): unknown[] {
   const record = asRecord(value);
   for (const key of keys) {
-    if (Array.isArray(record[key])) return record[key] as unknown[];
+    const item = Object.hasOwn(record, key) ? record[key] : undefined;
+    if (Array.isArray(item)) return item as unknown[];
   }
   return [];
 }
@@ -60,7 +61,7 @@ export function bestStatus(value: unknown): string {
 export function countFrom(value: unknown, keys: string[]): number {
   const record = asRecord(value);
   for (const key of keys) {
-    const item = record[key];
+    const item = Object.hasOwn(record, key) ? record[key] : undefined;
     if (Array.isArray(item)) return item.length;
     if (typeof item === 'number') return item;
   }

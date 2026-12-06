@@ -6,9 +6,14 @@ import { createRequire } from 'node:module';
 import { platform } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isLoopbackHost } from '@goodvibes/engine/transport-http/paths';
+import { resolveGoodVibesHome } from '../config/goodvibes-home.js';
+import { classifyResolvedAddress } from '../runtime/network/destination.js';
 import { resolveSurfaceDirectory } from '../runtime/surface-root.js';
+import { cancelResponseBody } from '../utils/bounded-response.js';
+import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
 import { suiteRuntimeExecutable } from '../runtime/suite-runtime.js';
-import { extractTarGzTree } from './browser-driver-archive.js';
+import { DEFAULT_MAX_TAR_OUTPUT_BYTES, extractTarGzTree } from './browser-driver-archive.js';
 import type { BrowserDriverResolution, BrowserProvisionIo, CommandOutcome } from './browser-types.js';
 
 /**
@@ -85,7 +90,7 @@ export interface BrowserDriverLocation {
 export function driverSearchDirectories(location?: BrowserDriverLocation): readonly string[] {
   const executableDirectory = dirname(process.execPath);
   const override = process.env.GOODVIBES_PLAYWRIGHT_CORE?.trim();
-  const home = location?.homeDirectory ?? process.env.HOME ?? '';
+  const home = location?.homeDirectory ?? resolveGoodVibesHome();
   const surfaceRoot = location?.surfaceRoot;
   return [
     ...(override ? [override] : []),
@@ -259,6 +264,16 @@ function directoryWritable(path: string): boolean {
   }
 }
 
+const MAX_COMMAND_OUTPUT_CHARS = 256 * 1024;
+const RUN_COMMAND_KILL_GRACE_MS = 2_000;
+
+function appendCappedOutput(current: string, chunk: Buffer, maxChars: number): string {
+  if (current.length >= maxChars) return current;
+  const remaining = maxChars - current.length;
+  const text = chunk.toString();
+  return text.length <= remaining ? current + text : current + text.slice(0, remaining);
+}
+
 /**
  * Runs one command and waits for it.
  *
@@ -278,32 +293,62 @@ export function runCommand(
     let stderr = '';
     let timedOut = false;
     let settled = false;
+    let exited = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const child = spawn(command, [...args], {
-      env: { ...process.env, ...options.env },
+      env: { ...inheritedEnvWithoutCredentials(), ...options.env },
       stdio: ['ignore', 'pipe', 'pipe'],
       ...(options.cwd ? { cwd: options.cwd } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     });
+    const clearKillTimer = (): void => {
+      exited = true;
+      if (killTimer !== undefined) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
+    };
+    const scheduleKillEscalation = (): void => {
+      if (exited || killTimer !== undefined) return;
+      killTimer = setTimeout(() => {
+        if (exited) return;
+        try { child.kill('SIGKILL'); } catch { /* already exited */ }
+      }, RUN_COMMAND_KILL_GRACE_MS);
+      killTimer.unref?.();
+    };
+    const onAbort = (): void => {
+      scheduleKillEscalation();
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (options.signal?.aborted) onAbort();
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGTERM');
+      try { child.kill('SIGTERM'); } catch { /* already exited */ }
+      scheduleKillEscalation();
     }, options.timeoutMs);
+    timer.unref?.();
     const settle = (outcome: CommandOutcome): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
       resolve(outcome);
     };
     child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString();
+      stdout = appendCappedOutput(stdout, chunk, MAX_COMMAND_OUTPUT_CHARS);
     });
     child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString();
+      stderr = appendCappedOutput(stderr, chunk, MAX_COMMAND_OUTPUT_CHARS);
+    });
+    child.once('exit', () => {
+      clearKillTimer();
     });
     child.on('error', (error) => {
+      if (child.pid === undefined) clearKillTimer();
       settle({ code: null, stdout, stderr, timedOut, spawnError: error.message, spawnCode: (error as NodeJS.ErrnoException).code });
     });
     child.on('close', (code) => {
+      clearKillTimer();
       settle({ code, stdout, stderr, timedOut, spawnError: null });
     });
   });
@@ -331,6 +376,103 @@ export function driverTarballUrl(version: string = DRIVER_VERSION): string {
 }
 
 const DRIVER_DOWNLOAD_TIMEOUT_MS = 180_000;
+const MAX_DRIVER_ARCHIVE_BYTES = 512 * 1024 * 1024;
+const MAX_DRIVER_REDIRECTS = 5;
+const DRIVER_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+function assertSafeDriverDownloadUrl(targetUrl: string, baseUrl?: string): string {
+  const parsed = baseUrl ? new URL(targetUrl, baseUrl) : new URL(targetUrl);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`driver download URL must use https (got ${parsed.protocol})`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('driver download URL must not include credentials');
+  }
+  const bare = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!bare || isLoopbackHost(bare) || classifyResolvedAddress(bare) !== null) {
+    throw new Error(`driver download URL targets a non-public host (${bare || 'empty'})`);
+  }
+  return parsed.toString();
+}
+
+async function fetchDriverTarball(
+  initialUrl: string,
+  signal: AbortSignal,
+  lifetime: BrowserProvisionLifetime,
+): Promise<Response> {
+  let currentUrl = assertSafeDriverDownloadUrl(initialUrl);
+  for (let hop = 0; ; hop += 1) {
+    assertProvisionCurrent(lifetime);
+    const response = await fetch(currentUrl, { signal, redirect: 'manual' });
+    try {
+      assertProvisionCurrent(lifetime);
+    } catch (error) {
+      await cancelResponseBody(response);
+      throw error;
+    }
+    if (DRIVER_REDIRECT_STATUSES.has(response.status)) {
+      const location = response.headers.get('location');
+      await cancelResponseBody(response);
+      if (!location) {
+        throw new Error(`HTTP ${response.status} redirect missing Location header`);
+      }
+      if (hop >= MAX_DRIVER_REDIRECTS) {
+        throw new Error(`too many redirects (limit ${MAX_DRIVER_REDIRECTS})`);
+      }
+      currentUrl = assertSafeDriverDownloadUrl(location, currentUrl);
+      continue;
+    }
+    return response;
+  }
+}
+
+async function readBoundedDriverArchive(response: Response, maxBytes: number): Promise<Buffer> {
+  if (!response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`driver archive exceeded the ${maxBytes}-byte limit`);
+      }
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`driver archive exceeded the ${maxBytes}-byte limit`);
+    }
+    return Buffer.from(bytes);
+  }
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`driver archive exceeded the ${maxBytes}-byte limit`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
 
 /**
  * Downloads the driver package straight from the registry and writes it into
@@ -343,25 +485,29 @@ const DRIVER_DOWNLOAD_TIMEOUT_MS = 180_000;
  * dies halfway can never leave a directory that resolves as a driver but fails
  * on first use.
  */
-async function downloadDriverPackage(targetRoot: string, lifetime: BrowserProvisionLifetime): Promise<CommandOutcome> {
+export async function downloadDriverPackage(targetRoot: string, lifetime: BrowserProvisionLifetime = {}): Promise<CommandOutcome> {
   const finalDirectory = join(targetRoot, 'node_modules', DRIVER_PACKAGE);
   const staging = join(targetRoot, `.${DRIVER_PACKAGE}-incoming-${randomUUID()}`);
   const url = driverTarballUrl();
   try {
     assertProvisionCurrent(lifetime);
     const timeout = AbortSignal.timeout(DRIVER_DOWNLOAD_TIMEOUT_MS);
-    const response = await fetch(url, { signal: lifetime.signal ? AbortSignal.any([timeout, lifetime.signal]) : timeout });
-    assertProvisionCurrent(lifetime);
+    const signal = lifetime.signal ? AbortSignal.any([timeout, lifetime.signal]) : timeout;
+    const response = await fetchDriverTarball(url, signal, lifetime);
     if (!response.ok) {
+      await cancelResponseBody(response);
       return { code: 1, stdout: '', stderr: `download failed (${response.status}) for ${url}`, timedOut: false, spawnError: null };
     }
-    const archive = Buffer.from(await response.arrayBuffer());
+    const archive = await readBoundedDriverArchive(response, MAX_DRIVER_ARCHIVE_BYTES);
     assertProvisionCurrent(lifetime);
     verifyDriverArchive(archive);
     rmSync(staging, { recursive: true, force: true });
     // npm tarballs put everything under `package/`; dropping that component
     // lands the driver's own files directly in the directory that gets moved.
-    const extracted = extractTarGzTree(archive, staging, { stripComponents: 1 });
+    const extracted = extractTarGzTree(archive, staging, {
+      stripComponents: 1,
+      maxOutputLength: DEFAULT_MAX_TAR_OUTPUT_BYTES,
+    });
     for (const required of ['package.json', 'index.js', 'cli.js']) {
       if (!existsSync(join(staging, required))) {
         rmSync(staging, { recursive: true, force: true });
@@ -438,10 +584,11 @@ async function installDriverPackage(targetRoot: string, lifetime: BrowserProvisi
   const reasons: string[] = [`registry download: ${download.stderr.trim() || 'failed'}`];
   // bun records the integrity only in its lockfile, so its install saves one
   // inside this surface's own driver directory; npm's hidden lockfile is
-  // written either way.
+  // written either way. Both pass --ignore-scripts so a tampered tarball cannot
+  // execute lifecycle hooks before the post-install integrity check runs.
   const attempts: readonly (readonly ['bun' | 'npm', readonly string[]])[] = [
-    ['bun', ['add', specifier]],
-    ['npm', ['install', '--no-save', '--prefix', targetRoot, specifier]],
+    ['bun', ['add', '--ignore-scripts', specifier]],
+    ['npm', ['install', '--ignore-scripts', '--no-save', '--prefix', targetRoot, specifier]],
   ];
   for (const [command, args] of attempts) {
     assertProvisionCurrent(lifetime);

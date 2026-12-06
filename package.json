@@ -1,7 +1,7 @@
 {
   "name": "goodvibes",
   "private": true,
-  "version": "3.9.2",
+  "version": "3.10.0",
   "type": "module",
   "packageManager": "bun@1.3.14",
   "engines": {
@@ -62,7 +62,7 @@
     "contracts:check": "bun packages/engine/scripts/check-contract-artifacts.ts",
     "credential-literals:check": "bun packages/engine/scripts/check-credential-literals.ts",
     "credential-scope:check": "bun packages/engine/scripts/check-credential-scope.ts",
-    "contracts:foundation-io:check": "bun packages/engine/scripts/check-foundation-io-types.ts --check",
+    "contracts:foundation-io:check": "bun packages/engine/scripts/generate-foundation-io-entries.ts --check",
     "docs:check": "bun packages/engine/scripts/generate-api-docs.ts --check",
     "eval:tasks": "bun packages/engine/scripts/eval-tasks.ts",
     "observe:report": "bun packages/engine/scripts/observe-report.ts",

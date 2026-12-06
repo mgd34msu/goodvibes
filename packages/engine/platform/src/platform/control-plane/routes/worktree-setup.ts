@@ -14,7 +14,7 @@ import { GitService } from '../../git/index.js';
 import type { GatewayMethodCatalog } from '../method-catalog.js';
 import type { GatewayMethodHandler } from '../method-catalog-shared.js';
 import { listPersistedWorktreeMeta, summarizeWorktreeOwnership, type WorktreeRegistry } from '../../runtime/worktree/registry.js';
-import { runWorktreeSetup, type WorktreeSetupConfig } from '../../runtime/worktree/setup.js';
+import { runWorktreeSetup, type WorktreeSetupCommandAdmission, type WorktreeSetupConfig } from '../../runtime/worktree/setup.js';
 import { GatewayVerbError } from './gateway-verb-error.js';
 import { readInvocationParams, requireStringValue } from './invocation-params.js';
 
@@ -29,8 +29,10 @@ export interface WorktreeSetupGatewayDeps {
    * they were used or it has none. Said beside the setup's outcome.
    */
   readonly commandsNotUsed?: (() => string | undefined) | undefined;
+  /** Optional permission admission check run before each worktree setup command executes. */
+  readonly admitCommand?: WorktreeSetupCommandAdmission | undefined;
   /**
-   * The same three for another project the caller names (`project`: its folder's full path), the one register file
+   * The same for another project the caller names (`project`: its folder's full path), the one register file
    * that project's terminal programs keep. Absent: only the daemon's own folder is served.
    */
   readonly forProject?: ((project: string) => Omit<WorktreeSetupGatewayDeps, 'forProject'>) | undefined;
@@ -87,7 +89,12 @@ export function createWorktreeSetupRunHandler(deps: WorktreeSetupGatewayDeps): G
     const project = depsFor(deps, params, invocation.context.call?.project);
     const worktreePath = await resolveLinkedWorktree(project, path);
     const notUsed = project.commandsNotUsed?.();
-    const setup = await runWorktreeSetup(worktreePath, project.sourceRoot, project.resolveConfig());
+    const setup = await runWorktreeSetup(
+      worktreePath,
+      project.sourceRoot,
+      project.resolveConfig(),
+      project.admitCommand ? { admitCommand: project.admitCommand } : undefined,
+    );
     project.registry.recordSetup(worktreePath, setup);
     return { path: worktreePath, setup, ...(notUsed !== undefined ? { projectCommandsNotUsed: notUsed } : {}) };
   };

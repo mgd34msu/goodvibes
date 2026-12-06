@@ -146,13 +146,14 @@ export async function bootDaemon(options: BootDaemonOptions): Promise<BootedDaem
 
   const host = server.boundHost;
   const port = server.boundPort;
+  const urlHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
   return {
     server,
     approvals: server.approvals,
     memory: server.memory,
     host,
     port,
-    url: `http://${host}:${port}`,
+    url: `http://${urlHost}:${port}`,
     // The facade attempts every owned drain and reports incomplete cleanup.
     stop: (): Promise<void> => server.stop(),
   };

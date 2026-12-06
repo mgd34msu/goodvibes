@@ -13,6 +13,7 @@ import type { UntrustedContentPort } from './browser-types.js';
  */
 function pinnedFailureAbortCode(error: unknown): 'connectionrefused' | 'addressunreachable' | 'timedout' | 'failed' {
   for (const holder of [error, error instanceof Error ? error.cause : undefined]) {
+    if (holder instanceof Error && holder.name === 'TimeoutError') return 'timedout';
     const code = typeof holder === 'object' && holder !== null ? (holder as { readonly code?: unknown }).code : undefined;
     if (typeof code !== 'string') continue;
     if (code === 'ECONNREFUSED' || code === 'ConnectionRefused') return 'connectionrefused';
@@ -20,6 +21,57 @@ function pinnedFailureAbortCode(error: unknown): 'connectionrefused' | 'addressu
     if (code === 'ETIMEDOUT' || code === 'Timeout' || code === 'TimeoutError') return 'timedout';
   }
   return 'failed';
+}
+
+const PINNED_REQUEST_TIMEOUT_MS = 30_000;
+const PINNED_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+
+async function readBoundedResponseBuffer(response: Response, maxBytes: number): Promise<Buffer> {
+  if (!response.headers.has('transfer-encoding')) {
+    const rawLength = response.headers.get('content-length')?.trim();
+    if (rawLength && /^\d+$/.test(rawLength)) {
+      const parsedLength = Number(rawLength);
+      if (!Number.isSafeInteger(parsedLength) || parsedLength > maxBytes) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`Pinned browser response exceeded the ${maxBytes}-byte limit.`);
+      }
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`Pinned browser response exceeded the ${maxBytes}-byte limit.`);
+    }
+    return Buffer.from(bytes);
+  }
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        cancelled = true;
+        await reader.cancel().catch(() => undefined);
+        throw new Error(`Pinned browser response exceeded the ${maxBytes}-byte limit.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes);
 }
 
 /** No settings to read: no private host is listed as approved, so a private one needs the owner's approval. */
@@ -41,6 +93,8 @@ export interface BrowserNetworkGuardDeps {
     description: string,
     content?: Readonly<Record<string, string | undefined>>,
   ) => Promise<void>;
+  readonly pinnedTimeoutMs?: number | undefined;
+  readonly pinnedMaxResponseBytes?: number | undefined;
 }
 
 /**
@@ -242,15 +296,21 @@ export class BrowserNetworkGuard {
       if (!PINNED_DROPPED_REQUEST_HEADERS.has(name.toLowerCase())) headers[name] = value;
     }
     const body = request.postDataBuffer();
+    const timeoutMs = this.deps.pinnedTimeoutMs ?? PINNED_REQUEST_TIMEOUT_MS;
+    const maxResponseBytes = this.deps.pinnedMaxResponseBytes ?? PINNED_MAX_RESPONSE_BYTES;
     let response: Response;
-    let answerBody: ArrayBuffer;
+    let answerBody: Buffer;
     try {
       response = await pinnedFetch(checked.url.toString(), {
-        method: request.method(), headers, redirect: 'manual', ...(body ? { body: new Uint8Array(body) } : {}),
+        method: request.method(),
+        headers,
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+        ...(body ? { body: new Uint8Array(body) } : {}),
       }, checked.addresses);
-      answerBody = await response.arrayBuffer();
+      answerBody = await readBoundedResponseBuffer(response, maxResponseBytes);
     } catch (error) {
-      // The host was reached for and failed (refused, unreachable, TLS, reset):
+      // The host was reached for and failed (refused, unreachable, TLS, reset, oversized):
       // the page gets that network failure now, not a request held until it closes.
       const code = pinnedFailureAbortCode(error);
       logger.debug('Browser pinned request failed', { origin: this.deps.untrusted.originOf(url), abort: code, error: summarizeError(error) });
@@ -261,7 +321,7 @@ export class BrowserNetworkGuard {
     response.headers.forEach((value, name) => { if (!PINNED_DROPPED_RESPONSE_HEADERS.has(name)) answered[name] = value; });
     const cookies = response.headers.getSetCookie();
     if (cookies.length > 0) answered['set-cookie'] = cookies.join('\n');
-    await route.fulfill({ status: response.status, headers: answered, body: Buffer.from(answerBody) });
+    await route.fulfill({ status: response.status, headers: answered, body: answerBody });
     return true;
   }
 

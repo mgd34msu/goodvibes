@@ -2,6 +2,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, write
 import { dirname, resolve } from 'node:path';
 import { spawnSync, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { assertSynchronousJudgmentGuard } from '@goodvibes/judgment/decisions';
+import { inheritedEnvWithoutCredentials } from '../tools/exec/credential-env.js';
 import type { ConfigManager } from '../config/manager.js';
 import { processStartTime } from '../config/process-start-time.js';
 import type { FeatureFlagReader } from '../runtime/feature-flags/index.js';
@@ -282,17 +283,17 @@ export class PlatformServiceManager {
     const logPath = resolveLogPath(this.configManager, platform, this.workingDirectory, this.stateDirectory);
     const pidPath = this.pidPath(platform);
     this.assertCurrent();
-    mkdirSync(dirname(pidPath), { recursive: true });
+    mkdirSync(dirname(pidPath), { recursive: true, mode: 0o700 });
     this.assertCurrent();
-    mkdirSync(dirname(logPath), { recursive: true });
+    mkdirSync(dirname(logPath), { recursive: true, mode: 0o700 });
     this.assertCurrent();
-    const stdoutFd = openSync(logPath, 'a');
+    const stdoutFd = openSync(logPath, 'a', 0o600);
     let stderrFd: number | undefined;
     let child: ReturnType<typeof spawn> | undefined;
     let launchError: unknown;
     try {
       this.assertCurrent();
-      stderrFd = openSync(logPath, 'a');
+      stderrFd = openSync(logPath, 'a', 0o600);
       const spawnOptions: SpawnOptions = {
         cwd: definition.workingDirectory,
         detached: true,
@@ -334,7 +335,7 @@ export class PlatformServiceManager {
     try {
       this.assertCurrent();
       const startedAt = this.startTimeOf(child.pid);
-      writeFileSync(pidPath, `${child.pid}\n${startedAt ?? ''}\n`, 'utf-8');
+      writeFileSync(pidPath, `${child.pid}\n${startedAt ?? ''}\n`, { encoding: 'utf-8', mode: 0o600 });
     } catch (error) {
       // This newly acquired child belongs to this call even if its restriction retired.
       child.kill('SIGTERM');
@@ -458,7 +459,12 @@ export class PlatformServiceManager {
     this.assertCurrent();
     try {
       if (this.actionRunner) return this.actionRunner(command, args);
-      const result = spawnSync(command, args, { stdio: 'pipe', encoding: 'utf-8', timeout: timeoutMs });
+      const result = spawnSync(command, args, {
+        stdio: 'pipe',
+        encoding: 'utf-8',
+        timeout: timeoutMs,
+        env: inheritedEnvWithoutCredentials(),
+      });
       if (result.status !== null) return result;
       // spawnSync ends a command that outlives its timeout with SIGTERM and reports it in `error`.
       return unfinishedCommand(command, args, timeoutMs, {
@@ -473,10 +479,24 @@ export class PlatformServiceManager {
     try {
       if (this.actionRunner) return this.actionRunner(command, args);
       return await new Promise<ManagedServiceActionResult>((resolveResult) => {
-        let stdout = '';
-        let stderr = '';
+        const maxOutputBytes = 256 * 1024;
+        const stdoutChunks: Buffer[] = [];
+        const stderrChunks: Buffer[] = [];
+        let stdoutBytes = 0;
+        let stderrBytes = 0;
         let settled = false;
         let timer: ReturnType<typeof setTimeout> | undefined;
+        const collect = (chunks: Buffer[], total: number, chunk: Buffer): number => {
+          const remaining = maxOutputBytes - total;
+          if (remaining <= 0) return total;
+          const slice = chunk.byteLength > remaining ? chunk.subarray(0, remaining) : chunk;
+          chunks.push(slice);
+          return total + slice.byteLength;
+        };
+        const capturedOutput = (): { stdout: string; stderr: string } => ({
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        });
         const finish = (result: ManagedServiceActionResult): void => {
           if (settled) return;
           settled = true;
@@ -485,21 +505,29 @@ export class PlatformServiceManager {
         };
         let child: ChildProcess;
         try {
-          child = spawn(command, [...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+          child = spawn(command, [...args], {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: inheritedEnvWithoutCredentials(),
+          });
         } catch (error) {
           finish({ status: null, stderr: error instanceof Error ? error.message : String(error) });
           return;
         }
         timer = setTimeout(() => {
           try { child.kill('SIGKILL'); } catch { /* already gone */ }
-          finish(unfinishedCommand(command, args, timeoutMs, { timedOut: true }, { stdout, stderr }));
+          finish(unfinishedCommand(command, args, timeoutMs, { timedOut: true }, capturedOutput()));
         }, timeoutMs);
-        child.stdout?.setEncoding('utf8');
-        child.stderr?.setEncoding('utf8');
-        child.stdout?.on('data', (chunk: string) => { stdout += chunk; });
-        child.stderr?.on('data', (chunk: string) => { stderr += chunk; });
-        child.once('error', (error) => finish({ status: null, stdout, stderr: error.message }));
-        child.once('close', (code, signal) => finish(code === null ? unfinishedCommand(command, args, timeoutMs, { signal }, { stdout, stderr }) : { status: code, stdout, stderr }));
+        child.stdout?.on('data', (chunk: Buffer | string) => {
+          stdoutBytes = collect(stdoutChunks, stdoutBytes, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        child.stderr?.on('data', (chunk: Buffer | string) => {
+          stderrBytes = collect(stderrChunks, stderrBytes, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        child.once('error', (error) => finish({ status: null, stdout: capturedOutput().stdout, stderr: error.message }));
+        child.once('close', (code, signal) => {
+          const captured = capturedOutput();
+          finish(code === null ? unfinishedCommand(command, args, timeoutMs, { signal }, captured) : { status: code, ...captured });
+        });
       });
     } finally { this.assertCurrent(); }
   }
@@ -509,7 +537,11 @@ export class PlatformServiceManager {
     this.assertCurrent();
     if (this.actionRunner) return this.actionRunner(argv[0]!, argv.slice(1));
     try {
-      const child = spawn(argv[0]!, [...argv.slice(1)], { stdio: 'ignore', detached: true });
+      const child = spawn(argv[0]!, [...argv.slice(1)], {
+        stdio: 'ignore',
+        detached: true,
+        env: inheritedEnvWithoutCredentials(),
+      });
       child.once('error', () => {});
       child.unref();
       return DONE;

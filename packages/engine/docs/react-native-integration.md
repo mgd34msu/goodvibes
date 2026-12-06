@@ -17,11 +17,17 @@ const platformClient = createReactNativeGoodVibesPlatform({
 
 ## Installation
 
-```bash
-npm install @goodvibes/engine
+`@goodvibes/engine` is not published to npm by default. Build it from a repository checkout at the release tag you target (`bun install && bun run build` at the root) and depend on it as a workspace package:
+
+```json
+{
+  "dependencies": {
+    "@goodvibes/engine": "workspace:*"
+  }
+}
 ```
 
-See [Getting started](./getting-started.md#install) for the canonical install command and version. For persistent secure token storage on bare React Native, also install the optional peer dependency [`react-native-keychain`](https://github.com/oblador/react-native-keychain) (`>=8.0.0`); it is only needed when you use `createIOSKeychainTokenStore` / `createAndroidKeystoreTokenStore`.
+See [Getting it](../README.md#getting-it) and [Getting started](./getting-started.md#install) for workspace setup (or calling the daemon's HTTP/WebSocket API directly without a package). For persistent secure token storage on bare React Native, also install the optional peer dependency [`react-native-keychain`](https://github.com/oblador/react-native-keychain) (`>=8.0.0`); it is only needed when you use `createIOSKeychainTokenStore` / `createAndroidKeystoreTokenStore`.
 
 ## Realtime
 

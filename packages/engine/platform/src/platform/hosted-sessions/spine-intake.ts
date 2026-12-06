@@ -40,6 +40,7 @@ import type { HostedSessionRecord } from './types.js';
 import { HostedSessionNotFoundError, HostedSessionNotReadyError, HostedSessionUnavailableError } from './errors.js';
 import { PreInputHookBlockedError } from './session-runtime.js';
 import { isSurfaceInputPreInputChecked } from '../adapters/surface-message.js';
+import { withoutInputMark } from '../security/turn-input-party.js';
 
 /**
  * The narrow view of the shared session broker hosted sessions use.
@@ -269,7 +270,7 @@ export class HostedSessionSpineIntake {
     if (this.timer || !spine || this.stopped) return;
     if (spine.subscribe) this.unsubscribe = spine.subscribe(() => this.queueTick());
     const interval = this.options.intervalMs ?? (this.unsubscribe ? SUBSCRIBED_RETRY_INTERVAL_MS : DEFAULT_INTAKE_INTERVAL_MS);
-    this.timer = setInterval(() => { void this.tick(); }, interval);
+    this.timer = setInterval(() => { withoutInputMark(() => { void this.tick(); }); }, interval);
     // Never hold the process open on account of an idle intake tick.
     (this.timer as unknown as { unref?: () => void }).unref?.();
     if (this.unsubscribe) this.queueTick();
@@ -279,7 +280,7 @@ export class HostedSessionSpineIntake {
   private queueTick(): void {
     if (this.tickQueued || this.stopped) return;
     this.tickQueued = true;
-    queueMicrotask(() => { this.tickQueued = false; void this.tick(); });
+    queueMicrotask(() => { this.tickQueued = false; withoutInputMark(() => { void this.tick(); }); });
   }
 
   stop(): void {
@@ -502,7 +503,8 @@ export class HostedSessionSpineIntake {
                   ...(delivery.preInputChecked === true ? { preInputChecked: true } : {}),
                 }
                 : undefined;
-              steered = await this.options.steerRunning(record.id, delivery.body, delivery.correlationId, steerDelivery);
+              const steerRunning = this.options.steerRunning;
+              steered = await withoutInputMark(() => steerRunning(record.id, delivery.body, delivery.correlationId, steerDelivery));
             } catch (error) {
               const known = knownDeliveryFailure(error);
               if (known !== undefined) {
@@ -683,7 +685,7 @@ export class HostedSessionSpineIntake {
           ...(pending.preInputChecked === true ? { preInputChecked: true } : {}),
         }
         : undefined;
-      await this.options.deliver(pending.sessionId, pending.body, pending.correlationId, deliveryOptions);
+      await withoutInputMark(() => this.options.deliver(pending.sessionId, pending.body, pending.correlationId, deliveryOptions));
       this.pending.delete(key);
       // A successfully completed turn stays delivered during shutdown drain.
       try { await spine.markInputDelivered(pending.sessionId, pending.inputId, { consumed: true }); }

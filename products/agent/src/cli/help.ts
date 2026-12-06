@@ -70,7 +70,7 @@ export function renderGoodVibesHelp(binary = 'goodvibes-agent'): string {
     '  channel-profiles           Manage per-channel model/provider/permission-mode defaults',
     '  workspaces                 Manage which workspaces get automatic checkpoints',
     '  browser                    Drive a real browser from the shell (status|provision|open <url>|read <url>)',
-    '  plugin bundles ...         Browse/install/uninstall/list SHA-256-pinned capability bundles',
+    '  plugin install|bundles ... Install a plugin from git or manage SHA-256-pinned capability bundles',
     '  remote discover [--json]   Discover SSH (~/.ssh/config), Tailscale, and cluster/daemon peers',
     "  relay                      Show the connected host's relay registration and pairing (status|pair)",
     "  fleet                      Review and resolve the connected host's best-of-N attempt groups",
@@ -83,6 +83,7 @@ export function renderGoodVibesHelp(binary = 'goodvibes-agent'): string {
     '  secrets                    List, set, link, delete, and test GoodVibes secret refs',
     '  sessions                   List, show, export, or resume saved sessions',
     '  tasks                      Inspect connected-host task summaries (submission is blocked)',
+    '  ps                         List, inspect, stop, wait for, or clean daemon jobs',
     '  pair|qrcode                Mint a named device token on the connected host; print its link and QR code',
     '  bundle export|inspect|import',
     '                             Export/inspect bundles; import restores config only',
@@ -98,6 +99,7 @@ export function renderGoodVibesHelp(binary = 'goodvibes-agent'): string {
     '      --runtime-url <url>        Connected GoodVibes API root',
     '  -C, --cd <dir>                 Set working directory for this launch',
     '      --working-dir <dir>        Alias for --cd',
+    '      --ssh <target>             Run file and exec tools on a remote SSH host ([user@]host[:port][:/dir])',
     '  -c, --config <key=value>       Override a config value for this launch',
     '      --enable <feature>         Enable a feature flag for this launch',
     '      --disable <feature>        Disable a feature flag for this launch',
@@ -115,7 +117,7 @@ export function renderGoodVibesHelp(binary = 'goodvibes-agent'): string {
     '  -s, --session <id>             run: attach to a specific session',
     '      --continue                 run: continue the latest session',
     '      --yes                      Confirm a command that changes state',
-    '      --port <n>, --hostname <h> pair: endpoint to print in the pairing payload',
+    '      --port <n>, --hostname <h> pair, ps: endpoint (--host is an alias for --hostname)',
     '      --timeout <duration>       run: stop after this long (90, 90s, 5m, 1h); exits 124',
     '      --max-turns <n>            run: stop after n model answers that still ask for tools; exits 1',
     '      --omit-accumulated         run: with stream-json, leave `accumulated` out of STREAM_DELTA',
@@ -327,7 +329,7 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
       'principals list',
       'principals get <id>',
       'principals create --name <name> --kind <user|bot|service|token> [--identity channel:value,channel:value] --yes',
-      'principals update <id> [--name <name>] [--kind <kind>] [--identity channel:value,channel:value] --yes',
+      'principals update <id> [--name <name>] [--kind <kind>] [--identity channel:value,channel:value|--clear-identities] --yes',
       'principals delete <id> --yes',
       'principals resolve --channel <channel> --value <value>',
     ],
@@ -399,14 +401,16 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
   },
   plugin: {
     usage: [
+      'plugin install git:<url>[@ref] [--yes]',
       'plugin bundles browse <index-url-or-file>',
       'plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]',
       'plugin bundles uninstall <id>',
       'plugin bundles list',
     ],
     summary:
-      'Browse a governed marketplace index, install a SHA-256-pinned capability bundle, remove one, or list the installed ones. An install is never unpinned: a missing or mismatched --sha256 is refused, not overridable. Without --yes, install prints the activation plan (granted, withheld and quarantined capabilities) and changes nothing; with --yes it installs that plan and writes the receipt the plugin loader enforces. "Set what it may do" on the Plugins tab of Tools and extensions sets what an installed plugin may register.',
+      'Install a plugin from a git repository (`plugin install git:<url>[@ref] [--yes]`; previews what would be installed without --yes), or browse a governed marketplace index, install a SHA-256-pinned capability bundle, remove one, or list the installed ones. A bundle install is never unpinned: a missing or mismatched --sha256 is refused, not overridable. Without --yes, bundle install prints the activation plan (granted, withheld and quarantined capabilities) and changes nothing; with --yes it installs that plan and writes the receipt the plugin loader enforces. "Set what it may do" on the Plugins tab of Tools and extensions sets what an installed plugin may register.',
     examples: [
+      'plugin install git:https://github.com/org/my-plugin@v1.0.0 --yes',
       'plugin bundles browse ./marketplace-index.json',
       'plugin bundles install ./bundle.json --sha256 <64-hex>',
       'plugin bundles install ./bundle.json --sha256 <64-hex> --yes',
@@ -518,6 +522,27 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
       'Inspect connected-host task summaries. Agent blocks host-owned task submission; use run for one-shot work or delegate for explicit build/fix/review handoff.',
     examples: ['tasks list', 'tasks show task-123', 'run "check provider readiness"', 'delegate "fix the failing tests"'],
   },
+  ps: {
+    usage: [
+      'ps [list] [--all|-a] [--flat] [--wide|-w] [-q|--quiet] [--orphaned] [--hung|--stalled] [--project <dir>] [--kind <kind>] [--machine <host>] [--sort elapsed|cost|state|id] [--watch [seconds]] [--host <host>] [--port <port>] [--json]',
+      'ps inspect <id-or-prefix> [--host <host>] [--port <port>] [--json]',
+      'ps stop <id-or-prefix...> [--no-cascade] [--host <host>] [--port <port>] [--json]',
+      'ps clean [--dry-run] [--orphaned] [--hung|--stalled] [--stalled-for <dur>] [--project <dir>] [--kind <kind>] [--include-detached] [--host <host>] [--port <port>] [--json]',
+      'ps wait <id-or-prefix> [--timeout <dur>] [--host <host>] [--port <port>] [--json]',
+    ],
+    summary:
+      'List, inspect, stop, wait for, or clean jobs running on the connected GoodVibes daemon (agents, contracts, workflows, schedules, watchers, background processes) with client-origin provenance. Never auto-starts a stopped daemon.',
+    subcommands: ['list', 'inspect', 'stop', 'clean', 'wait'],
+    examples: [
+      'ps',
+      'ps --wide --all',
+      'ps --orphaned -q',
+      'ps inspect agent-1234',
+      'ps stop agent-1234',
+      'ps clean --dry-run',
+      'ps wait contract-1234 --timeout 5m',
+    ],
+  },
   bundle: {
     usage: ['bundle export [path]', 'bundle inspect <path>', 'bundle import <path> [--include-security] [--yes]'],
     summary: 'Export, inspect, or import a support bundle; the connected host writes and reads it for the Agent. Import applies only the config values: it refuses a bundle from another product or format version, checks every value before changing any, holds back security settings unless --include-security is given, and without --yes says what it would change and changes nothing (exit 2); other sections are inspected but never imported.',
@@ -536,6 +561,16 @@ const COMMAND_HELP: Record<string, CommandHelp> = {
     examples: ['import openclaw', 'import openclaw ~/.openclaw', 'import openclaw ~/.openclaw --apply', 'import openclaw ~/.openclaw --apply --apply-permissions'],
   },
   completion: COMMON_COMMAND_HELP['completion'],
+  help: {
+    usage: ['help [command]'],
+    summary: 'Print the command list and options, or one command\'s help.',
+    examples: ['help', 'help run'],
+  },
+  version: {
+    usage: ['version'],
+    summary: 'Print the version.',
+    examples: ['version'],
+  },
 };
 
 const HELP_ALIASES: Record<string, string> = {
@@ -558,7 +593,6 @@ const HELP_ALIASES: Record<string, string> = {
   fleets: 'fleet',
   know: 'knowledge',
   kb: 'knowledge',
-  find: 'search',
   build: 'delegate',
   subscriptions: 'subscription',
   secret: 'secrets',

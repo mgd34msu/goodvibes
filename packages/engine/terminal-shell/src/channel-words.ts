@@ -39,8 +39,9 @@ export interface ChannelSecretShown {
 export function channelSecretsOf(account: JsonRecord): readonly ChannelSecretShown[] {
   const surface = str(account, 'surface');
   const list = Array.isArray(account['secrets']) ? account['secrets'].filter(isRecord) : [];
+  const notSecrets = Object.hasOwn(NOT_SECRETS, surface) ? NOT_SECRETS[surface] : undefined;
   return list
-    .filter((secret) => !NOT_SECRETS[surface]?.has(str(secret, 'field')))
+    .filter((secret) => !notSecrets?.has(str(secret, 'field')))
     .map((secret) => ({ field: str(secret, 'field') || 'secret', label: str(secret, 'label') || str(secret, 'field') || 'secret', source: str(secret, 'source'), configured: secret['configured'] === true }));
 }
 

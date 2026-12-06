@@ -169,9 +169,10 @@ export async function watchHostedSession(
     options.onTerminate?.(error);
   };
   try {
+    const noRedirectFetch: typeof fetch = ((input, init) => fetchImpl(input, { ...init, redirect: 'error' })) as typeof fetch;
     const close = await openRawServerSentEventStream(
       // With this program's registration: the operator token alone is a script and hears none of the owner's sessions.
-      programFetch(fetchImpl),
+      programFetch(noRedirectFetch),
       hostedSessionStreamUrl(options.baseUrl),
       {
         onEvent: ({ name: eventName, payload }) => {

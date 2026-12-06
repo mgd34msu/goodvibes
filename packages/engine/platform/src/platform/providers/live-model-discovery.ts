@@ -24,6 +24,7 @@ import { logger } from '../utils/logger.js';
 import { writeJsonFileAtomic } from '../utils/atomic-json-store.js';
 import { summarizeError } from '../utils/error-display.js';
 import { instrumentedFetch, fetchWithTimeout } from '../utils/fetch-with-timeout.js';
+import { cancelResponseBody, readBoundedResponseJson } from '../utils/bounded-response.js';
 import { TTL_24H_MS, isTtlCacheStale, validateTtlCacheEnvelope } from './json-ttl-cache.js';
 import { knownFallbackContextWindow } from './context-window-fallback.js';
 import { resolveReasoningEffortSpec } from './reasoning-effort-families.js';
@@ -451,13 +452,12 @@ export async function fetchModelIdsFromListing(
   headers: Record<string, string>,
   options: { readonly filterNonChat?: boolean | undefined; readonly onUnclassifiedModel?: (modelId: string) => void } = {},
 ): Promise<string[]> {
-  const res = await fetchWithTimeout(url, { headers }, LIVE_FETCH_TIMEOUT_MS, instrumentedFetch);
+  const res = await fetchWithTimeout(url, { headers, redirect: 'manual' }, LIVE_FETCH_TIMEOUT_MS, instrumentedFetch);
   if (!res.ok) {
+    await cancelResponseBody(res);
     throw listingHttpError(`${providerName} model listing (${url}) returned ${res.status} ${res.statusText}`, res.status);
   }
-  const body = await res.json() as
-    | { data?: ListedModelEntry[] }
-    | ListedModelEntry[];
+  const body = await readBoundedResponseJson<{ data?: ListedModelEntry[] } | ListedModelEntry[]>(res, 16 * 1024 * 1024, `${providerName} model listing`);
   // Most backends use OpenAI's `{data:[{id}]}`; Together returns a bare array,
   // and a few aggregators (e.g. AiHubMix) use `model_id` instead of `id`.
   const entries = Array.isArray(body) ? body : body.data;
@@ -489,11 +489,13 @@ export async function fetchFireworksModelIds(apiKey: string): Promise<string[]> 
     const url = `https://api.fireworks.ai/v1/accounts/fireworks/models?pageSize=200${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`;
     const res = await fetchWithTimeout(url, {
       headers: { Authorization: `Bearer ${apiKey}` },
+      redirect: 'manual',
     }, LIVE_FETCH_TIMEOUT_MS, instrumentedFetch);
     if (!res.ok) {
+      await cancelResponseBody(res);
       throw listingHttpError(`Fireworks model listing (${url}) returned ${res.status} ${res.statusText}`, res.status);
     }
-    const body = await res.json() as { models?: Array<{ name?: unknown }>; nextPageToken?: unknown };
+    const body = await readBoundedResponseJson<{ models?: Array<{ name?: unknown }>; nextPageToken?: unknown }>(res, 16 * 1024 * 1024, 'Fireworks model listing');
     for (const model of body.models ?? []) {
       if (typeof model.name === 'string' && model.name.length > 0) ids.push(model.name);
     }
@@ -544,13 +546,15 @@ export async function fetchAnthropicModels(apiKey: string): Promise<AnthropicLiv
       'x-api-key': apiKey,
       'anthropic-version': '2023-06-01',
     },
+    redirect: 'manual',
   }, LIVE_FETCH_TIMEOUT_MS, instrumentedFetch);
   if (!res.ok) {
+    await cancelResponseBody(res);
     throw listingHttpError(`Anthropic /v1/models returned ${res.status} ${res.statusText}`, res.status);
   }
-  const body = await res.json() as {
+  const body = await readBoundedResponseJson<{
     data?: Array<{ id?: unknown; max_tokens?: unknown; max_input_tokens?: unknown }>;
-  };
+  }>(res, 16 * 1024 * 1024, 'Anthropic /v1/models');
   const models: AnthropicLiveModel[] = [];
   for (const entry of body.data ?? []) {
     if (typeof entry.id !== 'string' || !entry.id) continue;
@@ -574,11 +578,13 @@ export async function fetchAnthropicModelIds(apiKey: string): Promise<string[]> 
 export async function fetchOpenAIModelIds(apiKey: string): Promise<{ models: string[]; unclassifiedModels: string[] }> {
   const res = await fetchWithTimeout('https://api.openai.com/v1/models', {
     headers: { Authorization: `Bearer ${apiKey}` },
+    redirect: 'manual',
   }, LIVE_FETCH_TIMEOUT_MS, instrumentedFetch);
   if (!res.ok) {
+    await cancelResponseBody(res);
     throw listingHttpError(`OpenAI /v1/models returned ${res.status} ${res.statusText}`, res.status);
   }
-  const body = await res.json() as { data?: ListedModelEntry[] };
+  const body = await readBoundedResponseJson<{ data?: ListedModelEntry[] }>(res, 16 * 1024 * 1024, 'OpenAI /v1/models');
   // OpenAI's listing mixes speech, image and moderation models with no type field. The catalog
   // names the ones it knows; an id it does not know yet (a model released since the pin) is kept
   // and reported as unclassified, so it can be chosen the day it ships.
@@ -591,15 +597,16 @@ export async function fetchOpenAIModelIds(apiKey: string): Promise<{ models: str
 /** Fetch the live model list from Google's Gemini ListModels endpoint. */
 export async function fetchGeminiModelIds(apiKey: string): Promise<string[]> {
   const res = await fetchWithTimeout(
-    `https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&key=${encodeURIComponent(apiKey)}`,
-    {},
+    'https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000',
+    { headers: { 'x-goog-api-key': apiKey }, redirect: 'manual' },
     LIVE_FETCH_TIMEOUT_MS,
     instrumentedFetch,
   );
   if (!res.ok) {
+    await cancelResponseBody(res);
     throw listingHttpError(`Gemini ListModels returned ${res.status} ${res.statusText}`, res.status);
   }
-  const body = await res.json() as { models?: Array<{ name?: unknown; supportedGenerationMethods?: unknown }> };
+  const body = await readBoundedResponseJson<{ models?: Array<{ name?: unknown; supportedGenerationMethods?: unknown }> }>(res, 16 * 1024 * 1024, 'Gemini ListModels');
   const ids = (body.models ?? [])
     .filter((entry) => {
       const methods = entry.supportedGenerationMethods;

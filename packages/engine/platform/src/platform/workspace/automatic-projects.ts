@@ -4,7 +4,7 @@
  * A chat with no project (a channel conversation whose channel has "Project for this channel" on None, a web chat
  * started with none, a web chat kept from 3.5.0 with none) is given a project the first time the OWNER's own message
  * there needs somewhere to work (a write, a command, Work, a schedule, a trigger, a memory "for this project"). It is
- * an ordinary, permanent project: a folder of its own inside "Folder for automatic projects"
+ * an ordinary, permanent project: a folder of its own inside "Auto projects folder"
  * (`storage.automaticProjectsFolder`, default `~/goodvibes-projects`), registered in the shared register like any
  * other (so its rules, trust, memory, checkpoints, Work, schedules, triggers, hooks and records are keyed to it by the
  * one project identity, and it is listed with every other project), its trust "trusted, nothing of its own to run"
@@ -204,7 +204,7 @@ export class AutomaticProjects {
 
   async #make(ask: AutomaticProjectAsk, keep: boolean): Promise<AutomaticProject> {
     const where = this.folder();
-    if ('refused' in where) throw new Error(`No project was made for this chat: ${where.refused}. Set "Folder for automatic projects" in System, Workspaces.`);
+    if ('refused' in where) throw new Error(`No project was made for this chat: ${where.refused}. Set "Auto projects folder" in System, Workspaces.`);
     const named = await this.#name(ask);
     mkdirSync(where.folder, { recursive: true, mode: 0o755 });
     const registered = new Set(registeredWorkspaceRoots(this.#options.homeDirectory).map((root) => realOf(root)));

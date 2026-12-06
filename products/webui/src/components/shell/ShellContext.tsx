@@ -41,7 +41,8 @@ import { useHotkeys } from '../../hooks/useHotkeys';
 import { registerCommand, unregisterCommand } from '../../lib/commands';
 import { PHONE_QUERY, useMediaQuery } from '../ui/overlay';
 import { useReducedMotion } from '../motion/useReducedMotion';
-import { accountKey } from '../../lib/account-storage';
+import { accountKey, accountStorage } from '../../lib/account-storage';
+import { subscribeActiveRoute } from '../../lib/active-route';
 
 /** Kept for the person signed in (account-storage.ts). */
 export const SIDEBAR_STORAGE_KEY = 'goodvibes.webui.sidebar' as const;
@@ -71,7 +72,7 @@ export function clampSidebarWidth(width: number): number {
 export function readStoredSidebar(): StoredSidebar {
   const fallback: StoredSidebar = { collapsed: false, pinned: false, width: SIDEBAR_DEFAULT_WIDTH };
   try {
-    const raw = window.localStorage.getItem(accountKey(SIDEBAR_STORAGE_KEY));
+    const raw = accountStorage()?.getItem(accountKey(SIDEBAR_STORAGE_KEY));
     if (!raw) return fallback;
     const parsed = JSON.parse(raw) as Partial<StoredSidebar>;
     return {
@@ -86,7 +87,7 @@ export function readStoredSidebar(): StoredSidebar {
 
 function writeStoredSidebar(next: StoredSidebar): void {
   try {
-    window.localStorage.setItem(accountKey(SIDEBAR_STORAGE_KEY), JSON.stringify(next));
+    accountStorage()?.setItem(accountKey(SIDEBAR_STORAGE_KEY), JSON.stringify(next));
   } catch {
     // Storage blocked (private window): the choice lasts for this page only.
   }
@@ -187,6 +188,15 @@ export function ShellProvider({ children }: { children: ReactNode }) {
     persistedRef.current = stored;
     writeStoredSidebar(stored);
   }, [stored]);
+
+  // Switching active route changes the accountStorage() owner without remounting
+  // the shell: reload from the new route's storage without writing back old-route state.
+  useEffect(() => subscribeActiveRoute(() => {
+    if (typeof window === 'undefined') return;
+    const next = readStoredSidebar();
+    persistedRef.current = next;
+    setStored(next);
+  }), []);
 
   const update = useCallback((patch: Partial<StoredSidebar>) => {
     setStored((prev) => ({ ...prev, ...patch }));

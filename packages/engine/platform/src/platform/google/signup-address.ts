@@ -133,7 +133,11 @@ export function splitAddress(raw: string): { readonly local: string; readonly do
 
 /** Normalize a hostname or service domain: lowercase, no trailing dot, no port. */
 export function normalizeDomain(raw: string): string {
-  return raw.trim().toLowerCase().replace(/\.+$/, '').replace(/:\d+$/, '');
+  const lowered = raw.trim().toLowerCase();
+  let end = lowered.length;
+  while (end > 0 && lowered[end - 1] === '.') end -= 1;
+  const withoutDots = end === lowered.length ? lowered : lowered.slice(0, end);
+  return withoutDots.replace(/:\d+$/, '');
 }
 
 // ──────────────────────────────────────────────────────────────────

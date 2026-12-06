@@ -71,6 +71,7 @@ import type { AttemptJudge, OrchestrationEvent, WorkItem } from '../orchestratio
 import type { AgentRecord } from '../tools/agent/index.js';
 import { attemptUnitsFor, createContractAttemptJudge, selectAttempts, type AttemptSteps } from './best-of-n.js';
 import { briefWithPreviousChecks, buildUnitBrief } from './brief.js';
+import type { OwnerEvidenceReader } from './owner-evidence.js';
 import { failureFromError, isAbortError, type ContractRun, type SpawnPurpose } from './run-context.js';
 import { IllegalContractTransitionError, isTerminalUnitStatus, type ContractFailureKind, type ContractGroup, type ContractRouteSelector, type ContractUnit } from './types.js';
 import { rollUpContractUsage, type UsagePricing } from './usage.js';
@@ -119,6 +120,7 @@ export interface GroupRunnerDeps {
   readonly pricing: UsagePricing;
   readonly failContract: (run: ContractRun, kind: ContractFailureKind, reason: string) => void;
   readonly failUnit: (run: ContractRun, unit: ContractUnit, kind: ContractFailureKind, reason: string) => void;
+  readonly readOwnerEvidence?: OwnerEvidenceReader | undefined;
 }
 
 export interface GroupRunner {
@@ -277,7 +279,7 @@ export function createGroupRunner(deps: GroupRunnerDeps): GroupRunner {
       // The group check's diff is measured from here (6.4).
       group.baseline ??= await captureTreeBaseline(contract.worktreePath ?? contract.projectRoot);
       if (run.terminal) return;
-      const input: CreateWorkstreamInput = groupWorkstreamInput(contract, group, run.env.config(), contract.usage);
+      const input: CreateWorkstreamInput = groupWorkstreamInput(contract, group, run.env.config(), contract.usage, deps.readOwnerEvidence?.(contract, ''));
       const engine = run.engine;
       if (engine === null) throw new Error(`contract ${contract.id} has no engine`);
       // A snapshot of this group that the contract never recorded as started is left from a start a crash cut
@@ -527,7 +529,7 @@ export function createGroupRunner(deps: GroupRunnerDeps): GroupRunner {
     runtime.nextSpawnPurpose = purpose;
     if (agentId !== undefined) deps.activity.forget(agentId);
     run.moveUnit(unit, 'pending');
-    const task = [briefWithPreviousChecks(buildUnitBrief(run.contract, group, unit), unit), firstTurn].filter((part): part is string => part !== undefined && part.length > 0).join('\n\n');
+    const task = [briefWithPreviousChecks(buildUnitBrief(run.contract, group, unit, deps.readOwnerEvidence?.(run.contract, '')), unit), firstTurn].filter((part): part is string => part !== undefined && part.length > 0).join('\n\n');
     if (run.spawnWaits(unit)) {
       // After a restart the unit's phase waits before spawning: it spawns the fresh agent itself.
       run.decide('resumed', unit.id, reason);

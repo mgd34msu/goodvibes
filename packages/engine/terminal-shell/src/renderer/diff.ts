@@ -1,4 +1,5 @@
 import { TerminalBuffer } from './buffer.js';
+import { sanitizeCellChar } from './cell-sanitize.js';
 import { safeTerminalLink } from '../ansi-sanitize.js';
 import { type Cell } from '@goodvibes/engine/platform/platform/types';
 import {
@@ -71,16 +72,17 @@ export class DiffEngine {
 
         if (this.isCellDifferent(oldCell, newCell)) {
           const sgrOutput = this.applyStyles(newCell);
+          const safeChar = sanitizeCellChar(newCell.char, true);
           // Run-coalescing: when the previous emitted cell was (x-1, y) and
           // the SGR state did not change, skip cursor re-addressing.
           // Emit a cursor move only on run breaks (new row, gap, or style change).
           if (sgrOutput === '' && this.lastEmitY === y && this.lastEmitX === x - 1) {
             // Contiguous run on same row, same SGR, just append the char.
-            output += newCell.char;
+            output += safeChar;
           } else {
             output += `\x1b[${y + 1};${x + 1}H`;
             output += sgrOutput;
-            output += newCell.char;
+            output += safeChar;
           }
           this.lastEmitX = x;
           this.lastEmitY = y;

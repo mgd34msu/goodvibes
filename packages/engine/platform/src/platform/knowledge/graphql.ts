@@ -12,6 +12,7 @@
  */
 
 import type { DocumentNode, GraphQLSchema } from 'graphql';
+import { scopeMatches } from '@goodvibes/engine/daemon-api/route-helpers';
 import type { KnowledgeService } from './service.js';
 import {
   KNOWLEDGE_GRAPHQL_SDL,
@@ -79,7 +80,9 @@ interface KnowledgeGraphqlContext {
 /** The one write-access decision for a request, made before any resolver runs. */
 function writeAccessRefusal(context: KnowledgeGraphqlContext): string | undefined {
   if (!context.admin) return 'Knowledge GraphQL mutation requires admin access.';
-  if (!context.scopes.includes('write:knowledge')) return 'Knowledge GraphQL mutation requires write:knowledge.';
+  if (!context.scopes.some((granted) => scopeMatches(granted, 'write:knowledge'))) {
+    return 'Knowledge GraphQL mutation requires write:knowledge.';
+  }
   return undefined;
 }
 

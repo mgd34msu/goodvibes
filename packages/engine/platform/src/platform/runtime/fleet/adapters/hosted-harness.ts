@@ -104,6 +104,7 @@ export function adaptHostedHarness(snapshot: HostedHarnessSessionSnapshot, now: 
         }
       : {}),
     ...(snapshot.threadId ? { sessionRef: { sessionId: snapshot.threadId } } : {}),
+    ...(snapshot.cwd ? { projectRoot: snapshot.cwd } : {}),
     raw: { kind: 'hosted-harness', snapshot } satisfies HostedHarnessFleetRaw,
   };
 }

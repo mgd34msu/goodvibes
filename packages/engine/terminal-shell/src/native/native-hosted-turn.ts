@@ -45,7 +45,7 @@ export function nativeHostedTurnLines(result: NativeHostedTurnLookup): string[] 
     if ('kind' in result)
         return ['The daemon has not started answering your message. Try it again in Work, under Unanswered.'];
     const words: Readonly<Record<string, string>> = { 'recovery-required': 'stopped halfway', cancelled: 'stopped', failed: 'failed' };
-    const lines = [`The daemon's answer to your message: ${words[result.state] ?? result.state.replace(/-/g, ' ')}.`];
+    const lines = [`The daemon's answer to your message: ${Object.hasOwn(words, result.state) ? words[result.state]! : result.state.replace(/-/g, ' ')}.`];
     if (result.state === 'recovery-required')
         lines.push('Look at the conversation on the daemon; your message is not sent again, since it may already have been answered.');
     if (result.state === 'cancelled')

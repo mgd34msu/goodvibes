@@ -63,9 +63,10 @@ declares these WebSocket verbs. They require authenticated access; listing decla
 | `sessions.hosted.unshare` | Required `sessionId` and `principalId`. Removes the owner and detaches its clients; the last owner is refused `HOSTED_SESSION_LAST_OWNER`. | `{ session, owners, removed }` |
 
 `workspaceRoot` must be an absolute, existing directory on the daemon's machine, and it
-must be the daemon's working directory or a registered workspace (`workspaces.registrations.add`),
-or lie inside one; symlinks are resolved first. Anything else is refused with the allowed
-folders named. Contract work dispatched into a new hosted session is held to the same list.
+must be a registered workspace (`workspaces.registrations.add`, listed by
+`sessions.hosted.workspaces`), or lie inside one; symlinks are resolved first. Anything
+else is refused with the allowed folders named. Contract work dispatched into a new
+hosted session is held to the same list.
 Creation resolves a supplied `modelId` against the host's live model registry.
 Unknown or ambiguous models are refused. `clientId` attaches the creating client;
 `originSurface` preserves the originating product's settings identity across
@@ -89,7 +90,8 @@ methods it holds), and `agent_work_plan` when the session is in the daemon's own
 `agent_autonomy_schedule`, `agent_reminder_schedule` and `agent_schedule_edit` tools list, create, edit, run,
 pause, resume and delete the daemon's own schedules through the daemon's own request path, admitted and
 judged as in the Agent's own process. Its `agent_knowledge` and `agent_knowledge_ingest` tools read
-and add to the Agent's own knowledge store (`/api/goodvibes-agent/knowledge/*`) the same way, its
+and add to the daemon's single shared knowledge store (`knowledge-wiki.sqlite`, accessed under
+`/api/goodvibes-agent/knowledge/*`, with any legacy `knowledge-agent.sqlite` carried over once) the same way, its
 `agent_research_report` tool saves sourced reports under the Agent's own screening consent
 (`tools.hostedResearchScreening` in the Agent's settings, or no decision model set) with the screening keys
 (`ABACUSAI_API_KEY`, `TYPESAFE_API_KEY`) read from the environment or the Agent's own credential stores, and its `agent_model_compare` tool

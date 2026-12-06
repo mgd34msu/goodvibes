@@ -188,10 +188,10 @@ export function wireViewOpeners(options: WireViewOpenersOptions): void {
     // The remote runners are the daemon's, shown in the Work place (work-agents-entries.ts): the old screen's name opens it on Runners.
     if (lowered === 'remote' && commandContext.openPlace) { commandContext.openPlace('work', { list: 'runners' }); return true; }
     // Work is a place (terminal-shell places/work-place.ts): the old work, planning, to-do and tasks screens' names open it.
-    const workList = WORK_PLACE_NAMES[lowered];
+    const workList = Object.hasOwn(WORK_PLACE_NAMES, lowered) ? WORK_PLACE_NAMES[lowered] : undefined;
     if (workList && commandContext.openPlace) { commandContext.openPlace('work', { list: workList }); return true; }
     // Models and providers is a place (terminal-shell places/models-place.ts): the old provider, sign-in and services screens' names open it.
-    const modelsList = MODELS_PLACE_NAMES[lowered];
+    const modelsList = Object.hasOwn(MODELS_PLACE_NAMES, lowered) ? MODELS_PLACE_NAMES[lowered] : undefined;
     if (modelsList && commandContext.openPlace) { commandContext.openPlace('models', { list: modelsList }); return true; }
     // Tools and extensions is a place (terminal-shell places/tools-place.ts): the old hooks, plugins, marketplace and MCP screens' names open it.
     const toolsList = new Map([['hooks', 'hooks'], ['plugins', 'plugins'], ['marketplace', 'marketplace'], ['mcp', 'servers']]).get(lowered);

@@ -34,6 +34,7 @@ export function isAutomationJobRaw(raw: unknown): raw is AutomationJobRaw {
  * can route to the right manager.
  */
 export function adaptAutomationJob(job: AutomationJob): ProcessNode {
+  const projectRoot = job.execution.workingDirectory;
   return {
     id: automationJobNodeId(job.id),
     kind: 'schedule',
@@ -54,6 +55,8 @@ export function adaptAutomationJob(job: AutomationJob): ProcessNode {
     costUsd: null,
     costState: 'unpriced',
     capabilities: { interruptible: false, killable: true, pausable: job.enabled, resumable: !job.enabled, steerable: false },
+    origin: { program: 'schedule', detached: true, ...(projectRoot ? { projectRoot } : {}) },
+    ...(projectRoot ? { projectRoot } : {}),
     raw: { source: 'automation-manager', job } satisfies AutomationJobRaw,
   };
 }

@@ -124,7 +124,7 @@ const KINDS: { readonly [K in ArgSpec['kind']]: ArgKind<Extract<ArgSpec, { kind:
     read: (keys, _spec, answers) => yesNoReading(yesOf(answers, keys.value)),
   },
   set: {
-    ask: (keys, spec) => spec.members.map((member, index) => [keys.member(index), noul(spec.question.replaceAll('{}', member))]),
+    ask: (keys, spec) => spec.members.map((member, index) => [keys.member(index), noul(spec.question.replaceAll('{}', () => member))]),
     read: (keys, spec, answers) => {
       const members = spec.members.map((member, index) => ({ member, ...yesNoReading(yesOf(answers, keys.member(index))) }));
       return { value: members.filter(({ value }) => value).map(({ member }) => member), p: Math.min(...members.map(({ p }) => p)) };

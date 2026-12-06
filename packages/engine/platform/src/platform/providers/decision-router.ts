@@ -18,6 +18,11 @@ export function isInsideRoutingScope(): boolean {
   return routingScope.getStore() === true;
 }
 
+/** Run `fn` inside the virtual-provider recursion fence (`routingScope`). */
+export function runInsideRoutingScope<T>(fn: () => T): T {
+  return routingScope.run(true, fn);
+}
+
 export interface DecisionRouterRouteInfo {
   readonly category: string;
   readonly resolvedCategory: string;
@@ -65,10 +70,24 @@ export class DecisionRouterProvider implements LLMProvider {
 
   constructor(private readonly options: DecisionRouterProviderOptions) {}
 
+  private assertConcreteTarget(target: DecisionRouterTarget, resolved: ResolvedTarget): void {
+    if (target.provider === this.name || resolved.provider.name === this.name) {
+      throw new Error('Decision Router cannot route to itself.');
+    }
+    if (typeof resolved.provider.prepareRoute === 'function') {
+      throw new Error('Decision Router cannot route to a virtual provider.');
+    }
+  }
+
   isConfigured(): boolean {
     try {
       const general = captureDecisionRouterSettings(this.options.settings()).categories['general']?.target;
-      return general !== null && general !== undefined && this.options.resolveTarget(general).provider.isConfigured?.() !== false;
+      if (general === null || general === undefined) return false;
+      const resolved = this.options.resolveTarget(general);
+      if (general.provider === this.name || resolved.provider.name === this.name || typeof resolved.provider.prepareRoute === 'function') {
+        return false;
+      }
+      return resolved.provider.isConfigured?.() !== false;
     } catch { return false; }
   }
 
@@ -107,8 +126,9 @@ export class DecisionRouterProvider implements LLMProvider {
           if (!retried) return this.prepareTurn(input, true);
           throw error;
         }
-        input.signal?.throwIfAborted(); input.assertCurrent?.(); result.assertCurrent();
-        return result;
+        const callerCurrent = () => { input.signal?.throwIfAborted(); input.assertCurrent?.(); };
+        callerCurrent();
+        return { ...result, assertCurrent: callerCurrent };
       }
       if (this.turns.size >= 256) {
         const expired = [...this.turns].find(([, entry]) => !entry.pending)?.[0];
@@ -129,7 +149,7 @@ export class DecisionRouterProvider implements LLMProvider {
     const target = settings.categories['general']?.target;
     if (!target) throw new Error('Configure the Decision Router General model before selecting this provider.');
     const resolved = this.options.resolveTarget(target);
-    if (target.provider === this.name || resolved.provider.name === this.name) throw new Error('Decision Router cannot route to itself.');
+    this.assertConcreteTarget(target, resolved);
     const current = () => { input.signal?.throwIfAborted(); input.assertCurrent?.(); };
     current();
     const effort = resolveEffortForModelSurface(target.effort, resolved.model);
@@ -147,7 +167,7 @@ export class DecisionRouterProvider implements LLMProvider {
     if (!general) throw new Error('Configure the Decision Router General model before selecting this provider.');
     if (general.provider === this.name) throw new Error('Decision Router cannot route to itself.');
     const generalTarget = this.options.resolveTarget(general);
-    if (generalTarget.provider.name === this.name) throw new Error('Decision Router cannot route to itself.');
+    this.assertConcreteTarget(general, generalTarget);
     const callerCurrent = () => { input.signal?.throwIfAborted(); input.assertCurrent?.(); };
     callerCurrent();
     const captured = this.options.capturePort?.() ?? captureJudgmentPort(decisionRouterCategory.name);
@@ -175,10 +195,10 @@ export class DecisionRouterProvider implements LLMProvider {
         const context = buildDecisionRoutingPreview(input.messages, input.context, remembered,
           expandedContext ? settings.expandedContextChars : settings.initialContextChars, expandedContext);
         assertJudgmentInput({ context, candidates });
-        return decisionRouterCategory.select(port, toJson(context), candidates, { signal, site: decisionRouterCategory.name,
+        return runInsideRoutingScope(() => decisionRouterCategory.select(port, toJson(context), candidates, { signal, site: decisionRouterCategory.name,
           beforeAttempt: current,
           ...(input.beforeAttempt === undefined ? {} : { beforeAsyncAttempt: input.beforeAttempt }),
-        });
+        }));
       };
       let selected = await classify(false); current();
       if (selected.outcome !== 'act' || selected.chosen === undefined) {
@@ -190,7 +210,7 @@ export class DecisionRouterProvider implements LLMProvider {
       const target = configured?.target ?? general;
       const resolvedCategory = configured?.target ? category : 'general';
       const resolved = target === general ? generalTarget : this.options.resolveTarget(target);
-      if (target.provider === this.name || resolved.provider.name === this.name) throw new Error('Decision Router cannot route to itself.');
+      this.assertConcreteTarget(target, resolved);
       const effort = resolveEffortForModelSurface(target.effort, resolved.model);
       selected.recordAction(`Route ${category} to ${resolved.provider.name}:${resolved.model.id}`);
       if (sessionId && category && category !== 'lookup-navigation' && category !== 'general' && !uncertain) {

@@ -27,15 +27,19 @@ Enable the web-UI-serving capability on the daemon (it is off by default; the
 daemon stays loopback-only until you turn it on):
 
 ```
-goodvibes-daemon webui enable [--bundle-dir <dir>] [--lan]
+goodvibes-daemon webui enable [--bundle-dir <dir>] [--lan|--loopback] [--https ...] [--https-tailscale]
 ```
 
-The command sets `controlPlane.webui.serve`, the bundle directory and the
-public base URL together, so pairing links carry the address the bundle is
-actually served at. Setting only `controlPlane.webui.serve = true` by hand
-leaves the bundle directory and the public URL as they were, and links can
-point at a loopback placeholder. `goodvibes-daemon webui disable` turns it
-off again.
+The command sets `controlPlane.webui.serve`, `controlPlane.webui.bundleDir`,
+and `web.enabled` together, and clears any stale placeholder or self-derived
+`web.publicBaseUrl` rather than writing one (so pairing links derive live from
+the address the bundle is actually served at, while an address you set yourself
+is kept). Add `--https` (with `--lan`) for guided LAN HTTPS certificates or
+`--https-tailscale` to publish over Tailscale Serve. Setting only
+`controlPlane.webui.serve = true` by hand leaves the bundle directory,
+`web.enabled`, and any stale `web.publicBaseUrl` as they were, so links can
+point at a loopback placeholder. `goodvibes-daemon webui disable` turns it off
+again.
 
 With this on, the browser loads the app and calls the API from the same
 address, so the browser's same-origin rules are a non-issue. Nothing about
@@ -112,7 +116,7 @@ would replace an existing one); a link for the pairing this device already
 holds changes nothing and asks nothing. Relay use is opt-in and probe-driven, so while the daemon is reachable
 directly, requests stay direct. State-changing calls over the relay require a
 passkey step-up (a WebAuthn assertion) before the daemon accepts them, so
-register a passkey from Settings, Account before relying on the relay away from home.
+register a passkey from Settings, Memory & Profile (Owner profile & sign-in) before relying on the relay away from home.
 Over the relay the sign-in and the relay pairing are held only for the life of
 the page: a reload asks for the relay code and a sign-in again.
 
@@ -133,7 +137,7 @@ There is no app store and no separate download. The app installs straight from
 the browser once it is served over HTTPS.
 
 - **Android / Chromium:** open the app, then use the **Install app** /
-  **Add to Home Screen** button in the app's Notifications & install settings
+  **Add to Home Screen** button in Settings → Schedules & Alerts
   (or your browser's menu).
 - **iOS / Safari:** tap the **Share** button, then **Add to Home Screen**. iOS
   has no automatic install prompt, so this is the only path. The app shows those
@@ -162,7 +166,7 @@ degraded state, not a stale snapshot pretending to be current.
 The app can receive approvals and completions as notifications on your device,
 even when it isn't open.
 
-- Turn them on from **Settings → Notifications → Turn on notifications** (account menu, Settings).
+- Turn them on from **Settings → Schedules & Alerts → Turn on notifications** (account menu, Settings).
   The browser asks for permission. If you block it, the app tells you how to
   re-enable it instead of leaving a dead toggle.
 - Notifications are sent by your daemon. It must be running to deliver them,

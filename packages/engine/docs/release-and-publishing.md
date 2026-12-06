@@ -48,8 +48,11 @@ The tag push runs the Release workflow (`.github/workflows/release.yml`):
    must equal the version in `packages/engine/package.json`.
 2. **CI must be green on that commit.** The newest "CI ok" check of this
    repository's CI workflow (`.github/workflows/ci.yml`) on the tagged commit
-   must have succeeded. If CI is still running, failed, or never ran on that
-   commit, nothing is published: let it finish or fix it, then release again.
+   must have succeeded from a `push` or `workflow_dispatch` run (`pull_request`
+   "CI ok" runs skip the native platform builds and do not satisfy the release
+   gate). If CI is still running, failed, or only ran for a pull request on
+   that commit, nothing is published: let push or `workflow_dispatch` CI finish
+   or fix it, then release again.
 3. **The programs are built and installed for real.** The release files for
    every platform are built from the tag, then fresh installs and upgrades from
    the previous release are run. All of them must pass.

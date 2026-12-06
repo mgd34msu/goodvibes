@@ -17,6 +17,7 @@
  * attempt. A caller the native work rule does not admit still reads the works,
  * without the run.
  */
+import { hostname } from 'node:os';
 import { beadArgument, beadName, toolActivityFallback, toolCallActivity } from '@goodvibes/engine/contracts';
 import type { GatewayMethodCatalog } from '../method-catalog.js';
 import type { GatewayMethodInvocation } from '../method-catalog-shared.js';
@@ -31,7 +32,8 @@ import { canGoOnWithout, CONFLICT_ANSWERS, isConflictPause, type ConflictAnswer 
 import { branchPresent, discardConflictBranch, discardKeptBranch, KeptBranchRefusal, mergeKeptBranch, readKeptBranch, type KeptBranch } from '../../contract/completion.js';
 import { renderContractAnswer } from '../../contract/answer.js';
 import { allContractUnits } from '../../runtime/fleet/adapters/contract.js';
-import type { ProcessNode } from '../../runtime/fleet/types.js';
+import type { ProcessNode, ProcessOrigin } from '../../runtime/fleet/types.js';
+import { withEvaluatedOriginAlive } from '../origin-liveness.js';
 import type { ConversationMessageSnapshot } from '../../core/conversation.js';
 import type { AgentRecord } from '../../tools/agent/record.js';
 import type { DelegatedWorkActivityEntry, DelegatedWorkChildSummary } from '../../tools/agent/work-delegation.js';
@@ -41,6 +43,7 @@ import { GatewayVerbError } from './gateway-verb-error.js';
 import { readInvocationParams } from './invocation-params.js';
 import { requireNativeOwner } from './native-owner.js';
 import { isTheUser } from '../../daemon/method-owner-decision.js';
+import { missingScopes } from '@goodvibes/engine/daemon-api/route-helpers';
 
 const EXECUTION_SCOPES = ['read:work-ledger', 'write:fleet'] as const;
 
@@ -109,6 +112,7 @@ export interface WorkRunView {
   readonly budget?: { readonly maxCostUsd?: number | undefined; readonly maxTokens?: number | undefined } | undefined;
   /** An ended work's own branch whose commits are not in the project's branch (`into`): what Work merges in or discards. */
   readonly keptBranch?: KeptBranch | undefined;
+  readonly origin?: ProcessOrigin | undefined;
 }
 export interface WorkItemView {
   readonly id: string;
@@ -153,7 +157,7 @@ function readable(invocation: GatewayMethodInvocation): void {
   // A caller below an admin reads the Work of a project given to it: the dispatch's project check held it there before
   // this (effect-authority.ts `work.read`).
   if (!invocation.context.principalId
-    || !invocation.context.scopes?.some((scope) => scope === WORK_LEDGER_READ_SCOPE || scope === '*')) {
+    || missingScopes(invocation.context.scopes, [WORK_LEDGER_READ_SCOPE]).length > 0) {
     throw new GatewayVerbError('Reading your work needs read:work-ledger.', 'FORBIDDEN', 403);
   }
 }
@@ -372,7 +376,7 @@ function enrichPlanningStatusLine(base: string, planner: DelegatedWorkChildSumma
   return `${base} (${telemetry.join(' · ')})`;
 }
 
-function runOf(contract: ContractView, deadAfterRestart = false, host?: WorkRouteHost): WorkRunView {
+function runOf(contract: ContractView, deadAfterRestart = false, host?: WorkRouteHost, daemonHost?: string, originCache?: Map<string, boolean | undefined>): WorkRunView {
   const terminal = deadAfterRestart || isTerminalContractStatus(contract.status);
   const planningPhase = !terminal ? contract.planningPhase?.trim() || undefined : undefined;
   const now = Date.now();
@@ -526,6 +530,7 @@ function runOf(contract: ContractView, deadAfterRestart = false, host?: WorkRout
       const kept = readKeptBranch(contract.projectRoot, contract.branch);
       return kept ? { keptBranch: kept } : {};
     })(),
+    ...(contract.clientOrigin ? { origin: withEvaluatedOriginAlive(contract.clientOrigin, daemonHost ?? hostname(), originCache) } : {}),
   };
 }
 
@@ -568,6 +573,7 @@ function stateOf(reported: string, attemptState: string | undefined, observed: N
       if (open.length > 0) return 'step-failed';
       return 'running';
     }
+    if (observed.recovery === 'required') return 'interrupted';
     return observed.execution.state === 'prepared' ? 'starting' : 'running';
   }
   if (attemptState === 'cancelled') return 'stopped';
@@ -595,6 +601,7 @@ async function works(host: WorkRouteHost, invocation: GatewayMethodInvocation): 
   const snapshot = await host.reader.readSnapshot();
   if (snapshot.projectId !== host.projectId) throw new GatewayVerbError('The work ledger read another project.', 'WORK_LEDGER_PROJECT_MISMATCH', 409);
   const items: WorkItemView[] = [];
+  const daemonHost = hostname(), originCache = new Map<string, boolean | undefined>();
   for (const view of snapshot.works) {
     const work = view.work;
     const observed = await observe(host, invocation, work.id, work.currentAttemptId);
@@ -608,7 +615,7 @@ async function works(host: WorkRouteHost, invocation: GatewayMethodInvocation): 
       verification: { state: view.verification.state, reason: view.verification.reason },
       attention: view.attention.map((entry) => entry.reason),
       attempt: view.attempt ? { id: view.attempt.id, state: view.attempt.state, report: view.attempt.report, blocker: view.attempt.blocker } : null,
-      run: contract ? runOf(contract, isDeadUnresumable(observed), host) : null,
+      run: contract ? runOf(contract, isDeadUnresumable(observed), host, daemonHost, originCache) : null,
       plan,
       createdAt: work.createdAt, updatedAt: work.updatedAt,
     });

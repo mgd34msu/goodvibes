@@ -162,8 +162,13 @@ describe('Guided HTTPS detection (WEB-W3) & Inline Compaction Restore Card', () 
     expect(applied).toContain('42 → 6 messages (36 summarized)');
     expect(applied).toContain('saved ~71,400, 85%');
     expect(applied).toContain('Restore pre-compaction context');
-    expect(applied).toContain('/session compaction-restore cmp_abc123456_001abcd');
-    expect(applied).toContain('/session compactions');
+    expect(applied).toContain('Snapshot: cmp_abc123456_001abcd');
+    expect(applied).toContain('Ctrl+P → Restore conversation before a compaction');
+    expect(applied).toContain('This conversation → Controls (Ctrl+P → See what compaction removed)');
+    expect(applied).not.toContain('Sessions place → Compactions');
+    expect(applied).not.toContain('/session compaction-restore');
+    expect(applied).not.toContain('/session compactions');
+    expect(applied).not.toContain('Ctrl+K');
 
     const keptOriginal = buildCompactionRestoreCard({
       trigger: 'auto',
@@ -182,7 +187,7 @@ describe('Guided HTTPS detection (WEB-W3) & Inline Compaction Restore Card', () 
     });
     expect(keptOriginal).toContain('kept original');
     expect(keptOriginal).not.toContain('Restore pre-compaction context');
-    expect(keptOriginal).not.toContain('/session compaction-restore');
+    expect(keptOriginal).not.toContain('Restore conversation before a compaction');
   });
 
   test('daemon capabilities.run executes session.compactions.restore against a live session and refuses missing snapshots', async () => {

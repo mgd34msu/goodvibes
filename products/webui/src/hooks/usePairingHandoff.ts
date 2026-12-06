@@ -41,6 +41,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { client as platformClient, setExplicitAuthToken } from '../lib/goodvibes';
+import { getClientLifetime, isClientLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from '../lib/client-lifetime';
 import { parsePairingOffersFromHash, parsePairingTokenFromHash, stripPairingFragment, type PairingOfferKind } from '../lib/pairing';
 
 export type PairingStatus = 'idle' | 'pending' | 'error';
@@ -78,12 +79,29 @@ type HandoffOutcome = { readonly ok: true } | { readonly ok: false; readonly err
 const handoff: {
   run: Promise<HandoffOutcome> | null;
   outcome: HandoffOutcome | null;
+  /** The client lifetime generation this handoff settled into; any subsequent transition retires it. */
+  settledLifetime: ClientLifetime | null;
   /** Offers not yet dismissed; a remount shows what is still undecided, never what was dismissed. */
   offers: readonly PairingOfferKind[];
   /** The posture notice not yet dismissed. */
   notice: string | null;
   posture: Promise<void>;
-} = { run: null, outcome: null, offers: [], notice: null, posture: Promise.resolve() };
+} = { run: null, outcome: null, settledLifetime: null, offers: [], notice: null, posture: Promise.resolve() };
+
+// A settled pairing handoff belongs to the identity it paired into. Sign-out or an
+// account switch advances the client lifetime and retires the handoff's offers, notice,
+// and outcome while keeping capture.done = true so the scrubbed URL fragment is never re-run.
+subscribeClientLifetime(() => {
+  if (handoff.settledLifetime === null || handoff.settledLifetime === getClientLifetime()) return;
+  handoff.run = null;
+  handoff.outcome = null;
+  handoff.settledLifetime = null;
+  handoff.offers = [];
+  handoff.notice = null;
+  handoff.posture = Promise.resolve();
+  capture.token = null;
+  capture.offers = [];
+});
 
 function capturePairingHandoff(): { token: string | null; offers: readonly PairingOfferKind[] } {
   if (!capture.done) {
@@ -105,6 +123,7 @@ export function pairingHandoffToken(): string | null {
 export function resetPairingCaptureForTest(): void {
   handoff.run = null;
   handoff.outcome = null;
+  handoff.settledLifetime = null;
   handoff.offers = [];
   handoff.notice = null;
   handoff.posture = Promise.resolve();
@@ -131,17 +150,22 @@ async function runHandoff(
     await queryClient.invalidateQueries();
   } catch (error) {
     handoff.outcome = { ok: false, error };
+    handoff.settledLifetime = getClientLifetime();
     return handoff.outcome;
   }
   handoff.offers = offers;
   handoff.outcome = { ok: true };
+  const settledAt = getClientLifetime();
+  handoff.settledLifetime = settledAt;
   // Best-effort, AFTER the pairing itself has succeeded: a posture read failure
   // never blocks or errors the hand-off, it just means no notice line shows.
   handoff.posture = (async () => {
     try {
       const origin = typeof window !== 'undefined' ? window.location.origin : undefined;
       const { posture } = await platformClient.operator.pairing.posture.get(origin);
-      if (posture.notice) handoff.notice = posture.notice;
+      if (posture.notice && handoff.settledLifetime === settledAt && isClientLifetimeCurrent(settledAt)) {
+        handoff.notice = posture.notice;
+      }
     } catch {
       // Swallowed, see above.
     }
@@ -189,6 +213,15 @@ export function usePairingHandoff(): PairingHandoff {
     // is not a new pairing hand-off (the app is already mounted and interactive).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => subscribeClientLifetime(() => {
+    if (handoff.outcome === null && capture.token === null) {
+      setStatus('idle');
+      setError(null);
+      setOffers([]);
+      setPostureNotice(null);
+    }
+  }), []);
 
   const dismissOffers = useCallback(() => {
     handoff.offers = [];

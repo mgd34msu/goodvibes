@@ -285,16 +285,16 @@ export function buildScreenGroups(input: ScreenRowsInput): Map<string, ScreenEnt
   for (const setting of CONFIG_SCHEMA) {
     if (setting.deprecated) continue;
     const root = setting.key.split('.', 1)[0] ?? setting.key;
-    add(LISTED_WITH[root] ?? root, rowFor(setting, false));
+    add(Object.hasOwn(LISTED_WITH, root) ? LISTED_WITH[root]! : root, rowFor(setting, false));
   }
   for (const setting of PROGRAM_HOST_SETTINGS[input.program]) {
     const root = setting.key.split('.', 1)[0] ?? setting.key;
-    add(HOST_SECTION_CATEGORY[root] ?? root, rowFor(hostRow(setting), true));
+    add(Object.hasOwn(HOST_SECTION_CATEGORY, root) ? HOST_SECTION_CATEGORY[root]! : root, rowFor(hostRow(setting), true));
   }
   for (const setting of PROGRAM_LIST_SETTINGS) add(setting.key.split('.', 1)[0] ?? setting.key, rowFor(setting, true));
 
   // The ui rows in their order; a program's own row (outside the list) after the listed ones.
-  groups.get('ui')?.sort((a, b) => (UI_PRIORITY[a.setting.key] ?? 99) - (UI_PRIORITY[b.setting.key] ?? 99));
+  groups.get('ui')?.sort((a, b) => (Object.hasOwn(UI_PRIORITY, a.setting.key) ? UI_PRIORITY[a.setting.key]! : 99) - (Object.hasOwn(UI_PRIORITY, b.setting.key) ? UI_PRIORITY[b.setting.key]! : 99));
   // The notification privacy control after the notification toggles.
   const behavior = groups.get('behavior');
   if (behavior) {

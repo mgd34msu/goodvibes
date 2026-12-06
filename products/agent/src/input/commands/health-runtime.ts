@@ -129,7 +129,7 @@ async function healthReport(ctx: CommandContext): Promise<CommandReport> {
     mcp: ' The Servers tab of Tools and extensions shows which servers need attention and how to fix each.',
   };
   for (const check of snapshot.checks.filter(isSetupIssue)) {
-    items.push({ sentence: `${check.area}: ${check.message}.${placeFor[check.area] ?? ''}` });
+    items.push({ sentence: `${check.area}: ${check.message}.${Object.hasOwn(placeFor, check.area) ? placeFor[check.area]! : ''}` });
   }
   for (const provider of accounts.providers) {
     // What fixes it is a control on the provider in Models and providers ("how to fix it"), not a line to type.

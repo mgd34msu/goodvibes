@@ -32,6 +32,8 @@ export interface HeadlessInvocation {
 
 const DURATION = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/;
 const UNIT_MS: Readonly<Record<string, number>> = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+/** Maximum signed 32-bit delay accepted by `setTimeout` without overflowing to 1ms. */
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 /**
  * The intake mode and `run` limits of one parsed command line. The values are
@@ -45,7 +47,9 @@ export function headlessInvocationFromFlags(flags: HeadlessCliFlags): HeadlessIn
   if (flags.timeout !== undefined) {
     const match = DURATION.exec(flags.timeout);
     const ms = match ? Number(match[1]) * UNIT_MS[match[2] ?? 's']! : NaN;
-    if (Number.isFinite(ms) && ms >= 1) timeoutMs = Math.round(ms);
+    const rounded = Math.round(ms);
+    if (Number.isFinite(ms) && ms >= 1 && rounded <= MAX_TIMEOUT_MS) timeoutMs = rounded;
+    else if (Number.isFinite(ms) && ms >= 1) errors.push(`--timeout exceeds the maximum supported duration (${MAX_TIMEOUT_MS}ms): "${flags.timeout}".`);
     else errors.push(`--timeout expects a positive duration such as 90, 90s, 5m or 1h, not "${flags.timeout}".`);
   }
   if (flags.maxTurns !== undefined) {

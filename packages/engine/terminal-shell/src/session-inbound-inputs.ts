@@ -46,6 +46,7 @@ import type { SharedSessionInputIntent, SharedSessionInputRecord } from '@goodvi
 import type { RuntimeEventBus } from '@goodvibes/engine/platform/platform/runtime/state';
 import type { TurnEvent, TurnInputOrigin } from '@goodvibes/engine/platform/events/turn';
 import type { OrchestratorUserInputOptions } from '@goodvibes/engine/platform/platform/core';
+import { stripAllAnsi } from './ansi-sanitize.js';
 import { SESSION_HANDOVER_METADATA_KEY } from './session-handover.js';
 import type { OwnerInputAnswer, OwnerInputAnswered } from './companion-input.js';
 
@@ -490,7 +491,7 @@ export class SessionInboundInputPoller {
  * a prefix in the operator's notice.
  */
 function oneLine(value: string, max: number): string {
-  const flat = value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+  const flat = stripAllAnsi(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/g, ' ').trim();
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 

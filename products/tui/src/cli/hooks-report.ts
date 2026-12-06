@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { createHookDispatcher, createHookWorkbench, getHookPointContract, hookDefinitionProblem, hooksFileRefusal } from '@goodvibes/engine/platform/platform/hooks';
 import type { ConfigManager } from '@goodvibes/engine/platform/platform/config';
 import type { HookDefinition, HookEventPath, HookPointContract, HookType } from '@goodvibes/engine/platform/platform/hooks';
@@ -40,6 +40,8 @@ export interface HooksValidation {
   readonly passCount: number;
   readonly failCount: number;
 }
+
+const MAX_HOOKS_FILE_BYTES = 4 * 1024 * 1024;
 
 export const LOADER_FIELD_REASON =
   'the hooks loader did not load this entry; see the warning in the log for the reason';
@@ -101,9 +103,32 @@ export function buildHooksValidation(configManager: Pick<ConfigManager, 'get' | 
     return { path, present: false, valid: true, topLevelIssues: [], checks: [], chains: { declared: 0, accepted: 0 }, passCount: 0, failCount: 0 };
   }
 
+  let raw: string;
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { path, present: true, valid: false, reason: 'hooks.json is not a regular file.', topLevelIssues: [], checks: [], chains: { declared: 0, accepted: 0 }, passCount: 0, failCount: 1 };
+    }
+    if (st.size > MAX_HOOKS_FILE_BYTES) {
+      return { path, present: true, valid: false, reason: `hooks.json exceeds the ${MAX_HOOKS_FILE_BYTES}-byte limit.`, topLevelIssues: [], checks: [], chains: { declared: 0, accepted: 0 }, passCount: 0, failCount: 1 };
+    }
+    raw = readFileSync(fd, 'utf-8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return { path, present: false, valid: true, topLevelIssues: [], checks: [], chains: { declared: 0, accepted: 0 }, passCount: 0, failCount: 0 };
+    }
+    return { path, present: true, valid: false, reason: `hooks.json could not be read; ${summarizeError(error)}`, topLevelIssues: [], checks: [], chains: { declared: 0, accepted: 0 }, passCount: 0, failCount: 1 };
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf-8'));
+    parsed = JSON.parse(raw);
   } catch (error) {
     return { path, present: true, valid: false, reason: `hooks.json is not valid JSON; ${summarizeError(error)}`, topLevelIssues: [], checks: [], chains: { declared: 0, accepted: 0 }, passCount: 0, failCount: 1 };
   }

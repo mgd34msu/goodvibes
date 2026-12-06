@@ -108,7 +108,7 @@ const DECLARED: Readonly<Record<string, MethodRisk>> = {
   'fleet.archive': N, 'fleet.unarchive': N, 'fleet.archiveFinished': N, 'fleet.attempts.pick': N, 'fleet.attempts.judge': N,
   'fleet.observed.steer': N, 'fleet.conflicts.resolve': N, 'fleet.conflicts.retry': N,
   'checkpoints.create': N, 'checkpoints.restore': N, 'checkpoints.revertHunk': N,
-  'fleet.stop': N, 'fleet.interrupt': N, 'fleet.resume': N, 'fleet.steer': N,
+  'fleet.stop': N, 'fleet.interrupt': N, 'fleet.resume': N, 'fleet.steer': N, 'fleet.clean': N,
   'contracts.start': N, 'contracts.dispatch': N, 'contracts.cancel': N, 'contracts.reply': A, 'contracts.remove': U,
   // A contract's budget raised is a spending limit raised: the owner's own act.
   'contracts.retryUnit': N, 'contracts.budget': O,
@@ -372,7 +372,7 @@ export const OWNER_ONLY_CAPABILITIES: Readonly<Record<string, OwnerOnlyArea>> = 
   'my-skills.delete': 'tools', 'my-skills.import-discovered': 'tools', 'my-skills.import-standard': 'tools',
   'my-skills.bundle-create': 'tools', 'my-skills.bundle-update': 'tools', 'my-skills.bundle-enable': 'tools',
   'my-skills.bundle-disable': 'tools', 'my-skills.bundle-delete': 'tools', 'skills.publish-local': 'tools', 'skills.unpublish': 'tools',
-  'plugin.disable': 'tools', 'plugin.trust': 'tools',
+  'plugin.enable': 'tools', 'plugin.disable': 'tools', 'plugin.trust': 'tools', 'plugin.trust-key': 'tools',
   'plugin.publish-local': 'tools', 'plugin.unpublish': 'tools', 'marketplace.install': 'tools', 'marketplace.update': 'tools',
   'marketplace.rollback': 'tools', 'marketplace.uninstall': 'tools', 'marketplace.bundle-import': 'tools',
   'mcp.exempt': 'tools', 'mcp.unexempt': 'tools', 'mcp.trust': 'tools', 'mcp.role': 'tools',
@@ -432,7 +432,7 @@ const SETTINGS_WRITE_CAPABILITY_IDS: ReadonlySet<string> = new Set([
 ]);
 /** The capabilities that write the hooks, tool servers or rules of the project the call names, or the daemon's own with none. */
 const PROJECT_OR_OWN_CAPABILITY_IDS: ReadonlySet<string> = new Set([
-  'hooks.enable', 'hooks.disable', 'hooks.scaffold', 'hooks.chain', 'hooks.remove', 'hooks.import', 'mcp.remove',
+  'hooks.enable', 'hooks.disable', 'hooks.scaffold', 'hooks.chain', 'hooks.remove', 'hooks.import', 'mcp.add', 'mcp.remove',
 ]);
 
 /**
@@ -452,7 +452,7 @@ export function ownerOnlyCapabilityCall(id: string, values: Readonly<Record<stri
   if (SETTINGS_WRITE_CAPABILITY_IDS.has(id) && facts.loosens) return 'settings';
   if (PROJECT_OR_OWN_CAPABILITY_IDS.has(id)) {
     if (!facts.workingDirectory) return 'tools';
-    if (id === 'mcp.remove' && (values['scope'] ?? 'project') !== 'project') return 'tools';
+    if ((id === 'mcp.remove' || id === 'mcp.add') && (values['scope'] ?? 'project') !== 'project') return 'tools';
     return undefined;
   }
   return undefined;

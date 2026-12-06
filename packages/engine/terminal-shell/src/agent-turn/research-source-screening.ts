@@ -122,7 +122,7 @@ interface Acquisition { readonly owner: ProtectedSourceOwner; assertCurrent(): v
 /** The general sentence, for a refusal raised before any cause is known. */
 export const RESEARCH_SCREENING_UNCONFIGURED_DETAIL = `Research report screening needs ${AGENT_HOSTED_RESEARCH_SCREENING_KEY} turned on and the two screening provider keys stored as secrets (ABACUSAI_API_KEY and TYPESAFE_API_KEY, in Permissions and safety, Secrets), or no Decision model set.`;
 /** One fixed sentence per cause; none names a value. */
-const CONSENT_OFF = 'With a decision model set, a report\'s sources are screened by hosted models before it is saved, and that is not allowed. Turn on "Let hosted models screen research sources" among the Agent\'s settings in System (setting tools.hostedResearchScreening).';
+const CONSENT_OFF = 'With a decision model set, a report\'s sources are screened by hosted models before it is saved, and that is not allowed. Turn on "Let hosted models screen research sources" among the Agent\'s settings under Tools & Agents (setting tools.hostedResearchScreening).';
 const CONSENT_QUARANTINED = 'The settings file holding tools.hostedResearchScreening could not be read; fix or re-save it, then re-issue the call.';
 const SETTINGS_CHANGED = 'Settings or credentials changed during the call; re-issue it.';
 const SCREENING_CLOSED = 'Report screening is shutting down with this session.';
@@ -138,12 +138,17 @@ const isCredentialReference: (value: unknown) => boolean = isSecretRefInput;
  * mutation generation, and an environment value by one string compare.
  */
 function captureCredential(key: string, secrets: CredentialOwner): { readonly value: string; assertCurrent(): void } {
-  const environment = process.env[key];
+  const readEnv = (): string | undefined => {
+    if (!Object.hasOwn(process.env, key)) return undefined;
+    const raw = process.env[key];
+    return typeof raw === 'string' ? raw : undefined;
+  };
+  const environment = readEnv();
   let localKey = key;
   if (environment !== undefined) {
     if (!isCredentialReference(environment)) {
       if (!environment || environment.trim() !== environment || /[\r\n\0]/.test(environment)) return unconfigured(missingKey(key));
-      return { value: environment, assertCurrent() { if (process.env[key] !== environment) changed(); } };
+      return { value: environment, assertCurrent() { if (readEnv() !== environment) changed(); } };
     }
     const reference = normalizeSecretRef(environment);
     if (!reference || reference.source !== 'goodvibes') return unconfigured(missingKey(key));
@@ -155,7 +160,7 @@ function captureCredential(key: string, secrets: CredentialOwner): { readonly va
   if (snapshot.state !== 'resolved' || !text || text.trim() !== text || /[\r\n\0]/.test(text)) {
     return unconfigured(missingKey(key));
   }
-  return { value: text, assertCurrent() { if (process.env[key] !== environment) changed(); } };
+  return { value: text, assertCurrent() { if (readEnv() !== environment) changed(); } };
 }
 
 /**

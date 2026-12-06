@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { OperatorMethodOutput } from '@goodvibes/engine/contracts';
-import { isClientLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from '../lib/client-lifetime';
+import { getActiveRoute, subscribeActiveRoute } from '../lib/active-route';
+import { isRouteAndLifetimeCurrent, subscribeClientLifetime, type ClientLifetime } from '../lib/client-lifetime';
 import { hasSignInSync, client as platformClient } from '../lib/goodvibes';
 import { formatError, isDefiniteRefusal, isSessionClosedError, serializeError } from '../lib/errors';
 import { asRecord } from '../lib/object';
@@ -77,10 +78,11 @@ export function useSessionDispatches(lifetime: ClientLifetime, sessionId: string
     state: 'unsent' as const,
     error: entry.reason ?? 'Its answer was not seen before this view was left. Retry sends it again; the daemon records it at most once.',
   })));
+  const [route] = useState(getActiveRoute);
   const sequence = useRef(0);
   const owner = useRef(false);
   const flights = useRef(new Set<AbortController>());
-  const current = () => isClientLifetimeCurrent(lifetime) && hasSignInSync();
+  const current = () => isRouteAndLifetimeCurrent(lifetime, route) && hasSignInSync();
   const owned = () => owner.current && current();
   const key = queryKeys.sessionInputs(lifetime.revision, sessionId);
 
@@ -91,7 +93,7 @@ export function useSessionDispatches(lifetime: ClientLifetime, sessionId: string
       owner.current = false;
       client.removeQueries({ queryKey: queryKeys.sessionInputs(lifetime.revision, sessionId), exact: true });
     };
-    // A new identity must not keep a request in flight. Leaving this composer is
+    // A new identity or route must not keep a request in flight. Leaving this composer is
     // different: a POST already sent may have reached the daemon, so it is left to
     // finish (bounded by its own deadline): its answer still settles the held entry
     // and refreshes the session lists, and only this pane's rows stop updating.
@@ -100,8 +102,9 @@ export function useSessionDispatches(lifetime: ClientLifetime, sessionId: string
       aborts.clear();
       release();
     };
-    const unsubscribe = subscribeClientLifetime(retire);
-    return () => { unsubscribe(); release(); };
+    const unsubscribeLifetime = subscribeClientLifetime(retire);
+    const unsubscribeRoute = subscribeActiveRoute(retire);
+    return () => { unsubscribeLifetime(); unsubscribeRoute(); release(); };
   }, [client, lifetime, sessionId]);
 
   const watching = dispatches.some((dispatch) => dispatch.inputId && !terminal.has(dispatch.state));
@@ -110,7 +113,8 @@ export function useSessionDispatches(lifetime: ClientLifetime, sessionId: string
     queryFn: async ({ signal }) => {
       const abort = new AbortController();
       const cancel = () => abort.abort();
-      const unsubscribe = subscribeClientLifetime(cancel);
+      const unsubscribeLifetime = subscribeClientLifetime(cancel);
+      const unsubscribeRoute = subscribeActiveRoute(cancel);
       const timer = setTimeout(cancel, 15_000);
       signal.addEventListener('abort', cancel, { once: true });
       try {
@@ -123,7 +127,7 @@ export function useSessionDispatches(lifetime: ClientLifetime, sessionId: string
           throw new Error('The daemon returned unreadable input receipts.');
         }
         return result;
-      } finally { clearTimeout(timer); unsubscribe(); signal.removeEventListener('abort', cancel); }
+      } finally { clearTimeout(timer); unsubscribeLifetime(); unsubscribeRoute(); signal.removeEventListener('abort', cancel); }
     },
     enabled: watching && current(),
     retry: false,
@@ -133,7 +137,7 @@ export function useSessionDispatches(lifetime: ClientLifetime, sessionId: string
   });
 
   useEffect(() => {
-    if (!inputs.data || !isClientLifetimeCurrent(lifetime)) return;
+    if (!inputs.data || !isRouteAndLifetimeCurrent(lifetime, route)) return;
     const receipts = new Map(inputs.data.inputs.map((input) => [input.id, input]));
     setDispatches((previous) => {
       const next = previous.map((dispatch) => {

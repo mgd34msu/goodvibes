@@ -27,7 +27,7 @@ import type {
   SequenceNode,
   SubshellNode,
 } from './ast.js';
-import { tokenize } from './tokenizer.js';
+import { findBacktickClose, findBalancedParenClose, tokenize, tokenizeBounded } from './tokenizer.js';
 import { canonicalize } from './canonicalizer.js';
 
 // ── Token stream helpers ────────────────────────────────────────────────────────
@@ -49,25 +49,43 @@ function isAtEnd(cur: TokenCursor): boolean {
 // ── Subshell extraction helpers ────────────────────────────────────────────────
 
 /**
- * Extracts inner content from a backtick subshell token.
- * Input: "`cmd arg`" → Output: "cmd arg"
+ * Extracts inner content from a backtick subshell token and unescapes one POSIX
+ * level of `\` before `` ` ``, `$`, and `\`.
+ * Input: "`echo \`cmd\``" → Output: "echo `cmd`"
  */
 function backtickInner(raw: string): string {
-  if (raw.startsWith('`') && raw.endsWith('`') && raw.length >= 2) {
-    return raw.slice(1, -1);
+  const stripped = raw.startsWith('`') && raw.endsWith('`') && raw.length >= 2
+    ? raw.slice(1, -1)
+    : raw.startsWith('`')
+      ? raw.slice(1)
+      : raw;
+  return stripped.replace(/\\([`$\\])/g, '$1');
+}
+
+/**
+ * Extracts inner content from a `$(...)`, `<(...)`, or `>(...)` subshell token.
+ * Input: "$(cmd arg)" / "<(cmd arg)" / ">(cmd arg)" → Output: "cmd arg"
+ */
+function parenSubshellInner(raw: string): string {
+  if ((raw.startsWith('$(') || raw.startsWith('<(') || raw.startsWith('>(')) && raw.length >= 2) {
+    return raw.endsWith(')') && raw.length >= 3 ? raw.slice(2, -1) : raw.slice(2);
   }
   return raw;
 }
 
 /**
- * Extracts inner content from a $(...) subshell token.
- * Input: "$(cmd arg)" → Output: "cmd arg"
+ * Whether `raw` is a single balanced substitution (`$(...)`, `<(...)`, `>(...)`,
+ * or `` `...` ``) spanning the entire token, not concatenated adjacent substitutions
+ * like `` `a``b` `` or `$(a)$(b)` or a substitution with a trailing suffix.
  */
-function dollarParenInner(raw: string): string {
-  if (raw.startsWith('$(') && raw.endsWith(')') && raw.length >= 3) {
-    return raw.slice(2, -1);
+function isSingleBalancedSubshell(raw: string): boolean {
+  if (raw.startsWith('`')) {
+    return findBacktickClose(raw, 0) === raw.length - 1;
   }
-  return raw;
+  if (raw.startsWith('$(') || raw.startsWith('<(') || raw.startsWith('>(')) {
+    return findBalancedParenClose(raw, 0) === raw.length - 1;
+  }
+  return false;
 }
 
 /**
@@ -76,7 +94,7 @@ function dollarParenInner(raw: string): string {
  */
 function parseSubshellContent(raw: string): ShellNode | undefined {
   try {
-    const inner = raw.startsWith('`') ? backtickInner(raw) : dollarParenInner(raw);
+    const inner = raw.startsWith('`') ? backtickInner(raw) : parenSubshellInner(raw);
     if (!inner.trim()) return undefined;
     const tokens = tokenize(inner);
     if (tokens.length === 0) return undefined;
@@ -131,7 +149,8 @@ function parseAtom(cur: TokenCursor): ShellNode {
         // list instead, so `raw` retains the backticks in first position.
         const next = peek(cur);
         const standalone =
-          next === undefined || next.type === 'operator' || next.type === 'pipe';
+          (next === undefined || next.type === 'operator' || next.type === 'pipe')
+          && isSingleBalancedSubshell(t.value);
         if (standalone) {
           const inner = parseSubshellContent(t.value);
           return { kind: 'subshell', raw: t.value, inner };
@@ -243,4 +262,13 @@ export function parseAST(tokens: CommandToken[]): ShellNode {
 export function parseCommandAST(command: string): ShellNode {
   const tokens = tokenize(command.trim());
   return parseAST(tokens);
+}
+
+/**
+ * Parses a raw shell command string into a ShellNode AST while reporting whether
+ * the tokenizer cut the input at its character or token limit.
+ */
+export function parseCommandASTBounded(command: string): { readonly ast: ShellNode; readonly truncated: boolean } {
+  const { tokens, truncated } = tokenizeBounded(command.trim());
+  return { ast: parseAST(tokens), truncated };
 }

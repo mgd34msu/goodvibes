@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GoodVibesError } from '@goodvibes/engine/errors';
 import { jsonErrorResponse, readServiceErrorResponse } from './error-response.js';
+import { parseStrictContentLength } from './content-length.js';
 
 export type ArtifactUploadFieldMap = Record<string, unknown>;
 
@@ -82,6 +83,7 @@ interface UploadFileLike {
 const JSON_FIELD_NAMES = new Set(['metadata', 'target', 'options']);
 const MAX_MULTIPART_FIELD_BYTES = 1024 * 1024;
 const MAX_MULTIPART_BODY_OVERHEAD_BYTES = MAX_MULTIPART_FIELD_BYTES;
+const MAX_MULTIPART_FIELDS = 128;
 
 function artifactUploadError(message: string, options: { readonly status?: number; readonly code?: string } = {}): GoodVibesError {
   return new GoodVibesError(message, {
@@ -95,8 +97,8 @@ function artifactUploadError(message: string, options: { readonly status?: numbe
   });
 }
 
-function artifactSizeError(maxBytes: number): GoodVibesError {
-  return artifactUploadError(`Artifact exceeds the ${maxBytes}-byte limit.`, {
+function artifactSizeError(maxBytes: number, message?: string): GoodVibesError {
+  return artifactUploadError(message ?? `Artifact exceeds the ${maxBytes}-byte limit.`, {
     status: 413,
     code: 'ARTIFACT_UPLOAD_TOO_LARGE',
   });
@@ -268,10 +270,21 @@ async function createArtifactFromMultipart(
 
   const fields: ArtifactUploadFieldMap = {};
   let file: UploadFileLike | null = null;
+  let fieldCount = 0;
+  let totalFieldBytes = 0;
   for (const [name, value] of form.entries() as Iterable<[string, unknown]>) {
     if (typeof value === 'string') {
-      if (Buffer.byteLength(value, 'utf8') > MAX_MULTIPART_FIELD_BYTES) {
+      fieldCount += 1;
+      if (fieldCount > MAX_MULTIPART_FIELDS) {
+        return jsonErrorResponse({ error: `Multipart upload exceeds the ${MAX_MULTIPART_FIELDS}-field limit.` }, { status: 413 });
+      }
+      const fieldBytes = Buffer.byteLength(value, 'utf8');
+      if (fieldBytes > MAX_MULTIPART_FIELD_BYTES) {
         return jsonErrorResponse({ error: `Multipart field ${name} is too large.` }, { status: 413 });
+      }
+      totalFieldBytes += fieldBytes;
+      if (totalFieldBytes > MAX_MULTIPART_BODY_OVERHEAD_BYTES) {
+        return jsonErrorResponse({ error: `Multipart fields exceed the ${MAX_MULTIPART_BODY_OVERHEAD_BYTES}-byte limit.` }, { status: 413 });
       }
       try {
         const parsed = parseUploadField(name, value);
@@ -403,8 +416,7 @@ function readFieldsFromSearchParams(params: URLSearchParams): ArtifactUploadFiel
 }
 
 function readContentLength(req: Request): number | undefined {
-  const parsed = Number(req.headers.get('content-length') ?? NaN);
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+  return parseStrictContentLength(req) ?? undefined;
 }
 
 function filenameFromContentDisposition(header: string | null): string | undefined {
@@ -547,6 +559,11 @@ export async function describeArtifactUpload(req: Request, maxFileBytes?: number
     };
   }
   if (!req.body) throw artifactUploadError('Raw artifact upload requires a request body.');
+  const contentLength = readContentLength(req);
+  if (typeof maxFileBytes === 'number' && typeof contentLength === 'number' && contentLength > maxFileBytes) {
+    await drainUnreadBody(req.body);
+    throw artifactSizeError(maxFileBytes);
+  }
   const fields = readFieldsFromSearchParams(new URL(req.url).searchParams);
   const hash = createHash('sha256');
   let sizeBytes = 0;
@@ -602,9 +619,28 @@ async function parseMultipartUpload(
   let filename: string | undefined;
   let mimeType: string | undefined;
   let sizeBytes = 0;
+  let totalReadBytes = 0;
+  let totalNonFileBytes = 0;
+  let fieldCount = 0;
+  const maxTotalBytes = typeof maxFileBytes === 'number'
+    ? maxFileBytes + MAX_MULTIPART_BODY_OVERHEAD_BYTES
+    : undefined;
+  const addNonFileBytes = (bytes: number): void => {
+    totalNonFileBytes += bytes;
+    if (totalNonFileBytes > MAX_MULTIPART_BODY_OVERHEAD_BYTES) {
+      throw artifactSizeError(
+        maxFileBytes ?? MAX_MULTIPART_BODY_OVERHEAD_BYTES,
+        `Multipart metadata exceeds the ${MAX_MULTIPART_BODY_OVERHEAD_BYTES}-byte limit.`,
+      );
+    }
+  };
   const readMore = async (): Promise<boolean> => {
     const { done, value } = await reader.read();
     if (done) return false;
+    totalReadBytes += value.byteLength;
+    if (maxTotalBytes !== undefined && totalReadBytes > maxTotalBytes) {
+      throw artifactSizeError(maxFileBytes!);
+    }
     buffer = Buffer.concat([buffer, Buffer.from(value)]);
     return true;
   };
@@ -614,10 +650,12 @@ async function parseMultipartUpload(
       if (!await readMore()) throw artifactUploadError('Unexpected end of multipart body.');
     }
     if (buffer.subarray(0, 2).toString() === '--') {
+      addNonFileBytes(2);
       buffer = buffer.subarray(2);
       return 'done';
     }
     if (buffer.subarray(0, 2).toString() === '\r\n') {
+      addNonFileBytes(2);
       buffer = buffer.subarray(2);
       return 'next';
     }
@@ -628,17 +666,27 @@ async function parseMultipartUpload(
     for (;;) {
       const index = buffer.indexOf(firstBoundary);
       if (index >= 0) {
+        addNonFileBytes(index + firstBoundary.length);
         buffer = buffer.subarray(index + firstBoundary.length);
         return consumeBoundarySuffix();
       }
       if (!await readMore()) throw artifactUploadError('Invalid multipart upload.');
       const readIndex = buffer.indexOf(firstBoundary);
       if (readIndex >= 0) {
+        addNonFileBytes(readIndex + firstBoundary.length);
         buffer = buffer.subarray(readIndex + firstBoundary.length);
         return consumeBoundarySuffix();
       }
       if (buffer.length > firstBoundary.length * 2) {
-        buffer = buffer.subarray(buffer.length - firstBoundary.length * 2);
+        const dropBytes = buffer.length - firstBoundary.length * 2;
+        addNonFileBytes(dropBytes);
+        buffer = buffer.subarray(dropBytes);
+      }
+      if (totalNonFileBytes + buffer.length > MAX_MULTIPART_BODY_OVERHEAD_BYTES) {
+        throw artifactSizeError(
+          maxFileBytes ?? MAX_MULTIPART_BODY_OVERHEAD_BYTES,
+          `Multipart preamble exceeds the ${MAX_MULTIPART_BODY_OVERHEAD_BYTES}-byte limit.`,
+        );
       }
     }
   };
@@ -648,11 +696,23 @@ async function parseMultipartUpload(
       const index = buffer.indexOf(headerSeparator);
       if (index >= 0) {
         const headerText = buffer.subarray(0, index).toString('utf8');
+        addNonFileBytes(index + headerSeparator.length);
         buffer = buffer.subarray(index + headerSeparator.length);
         return parseMultipartPartHeaders(headerText);
       }
       if (!await readMore()) throw artifactUploadError('Unexpected end of multipart headers.');
-      if (buffer.length > MAX_MULTIPART_FIELD_BYTES) throw artifactUploadError('Multipart part headers are too large.');
+      if (buffer.length > MAX_MULTIPART_FIELD_BYTES) {
+        throw artifactSizeError(
+          maxFileBytes ?? MAX_MULTIPART_FIELD_BYTES,
+          'Multipart part headers are too large.',
+        );
+      }
+      if (totalNonFileBytes + buffer.length > MAX_MULTIPART_BODY_OVERHEAD_BYTES) {
+        throw artifactSizeError(
+          maxFileBytes ?? MAX_MULTIPART_BODY_OVERHEAD_BYTES,
+          `Multipart metadata exceeds the ${MAX_MULTIPART_BODY_OVERHEAD_BYTES}-byte limit.`,
+        );
+      }
     }
   };
 
@@ -662,6 +722,7 @@ async function parseMultipartUpload(
       const index = buffer.indexOf(bodyBoundary);
       if (index >= 0) {
         if (index > 0) await onChunk(buffer.subarray(0, index));
+        addNonFileBytes(bodyBoundary.length);
         buffer = buffer.subarray(index + bodyBoundary.length);
         return consumeBoundarySuffix();
       }
@@ -674,11 +735,24 @@ async function parseMultipartUpload(
   };
 
   const readFieldPart = async (name: string): Promise<BoundaryState> => {
+    fieldCount += 1;
+    if (fieldCount > MAX_MULTIPART_FIELDS) {
+      throw artifactSizeError(
+        maxFileBytes ?? MAX_MULTIPART_BODY_OVERHEAD_BYTES,
+        `Multipart upload exceeds the ${MAX_MULTIPART_FIELDS}-field limit.`,
+      );
+    }
     const chunks: Buffer[] = [];
     let fieldBytes = 0;
     const state = await readPart(async (chunk) => {
+      addNonFileBytes(chunk.byteLength);
       fieldBytes += chunk.byteLength;
-      if (fieldBytes > MAX_MULTIPART_FIELD_BYTES) throw artifactUploadError(`Multipart field ${name} is too large.`);
+      if (fieldBytes > MAX_MULTIPART_FIELD_BYTES) {
+        throw artifactSizeError(
+          maxFileBytes ?? MAX_MULTIPART_FIELD_BYTES,
+          `Multipart field ${name} is too large.`,
+        );
+      }
       chunks.push(chunk);
     });
     const parsed = parseUploadField(name, Buffer.concat(chunks).toString('utf8'));
@@ -711,11 +785,15 @@ async function parseMultipartUpload(
       if (headers.filename !== undefined && !fileSeen) {
         state = await readFilePart(headers);
       } else if (headers.filename !== undefined) {
-        state = await readPart(async () => {});
+        state = await readPart(async (chunk) => {
+          addNonFileBytes(chunk.byteLength);
+        });
       } else if (headers.name) {
         state = await readFieldPart(headers.name);
       } else {
-        state = await readPart(async () => {});
+        state = await readPart(async (chunk) => {
+          addNonFileBytes(chunk.byteLength);
+        });
       }
     }
     if (!fileSeen) throw artifactUploadError('Multipart upload requires a file field.');

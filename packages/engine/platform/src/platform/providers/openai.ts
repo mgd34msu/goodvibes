@@ -52,6 +52,59 @@ import { fetchOpenAISubscriptionModelIds, OpenAISubscriptionRoute, subscriptionA
 import { logger } from '../utils/logger.js';
 import { httpStatusOf } from '@goodvibes/engine/errors';
 
+const MAX_BATCH_RESULTS_BYTES = 64 * 1024 * 1024;
+
+async function readBoundedOpenAIBatchText(
+  response: Response,
+  maxBytes: number,
+  label: string,
+): Promise<string> {
+  if (!response.headers.has('transfer-encoding')) {
+    const contentLength = response.headers.get('content-length')?.trim();
+    if (contentLength && /^\d+$/.test(contentLength) && Number(contentLength) > maxBytes) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new Error(`${label} exceeded the ${maxBytes}-byte limit.`);
+    }
+  }
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) {
+      throw new Error(`${label} exceeded the ${maxBytes}-byte limit.`);
+    }
+    return new TextDecoder().decode(bytes);
+  }
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let text = '';
+  let completed = false;
+  let cancelled = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        completed = true;
+        break;
+      }
+      if (!value || value.byteLength === 0) continue;
+      if (totalBytes + value.byteLength > maxBytes) {
+        cancelled = true;
+        await reader.cancel(`${label} exceeded limit`).catch(() => undefined);
+        throw new Error(`${label} exceeded the ${maxBytes}-byte limit.`);
+      }
+      totalBytes += value.byteLength;
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+    return text;
+  } finally {
+    if (!completed && !cancelled) {
+      await reader.cancel().catch(() => undefined);
+    }
+    reader.releaseLock();
+  }
+}
+
 /** What a failed sign-in's category means, in a fixed sentence. */
 const SIGN_IN_FAILURE_WORDS: Readonly<Record<string, string>> = {
   authentication: 'the sign-in was not accepted',
@@ -774,7 +827,17 @@ export class OpenAIProvider implements LLMProvider {
 
   private async readOpenAIBatchResultFile(fileId: string, forceFailed: boolean): Promise<ProviderBatchResult[]> {
     const response = await (await this.client()).files.content(fileId);
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await readBoundedOpenAIBatchText(response, MAX_BATCH_RESULTS_BYTES, 'OpenAI batch results');
+    } catch (error: unknown) {
+      throw new ProviderError(summarizeError(error), {
+        statusCode: 502,
+        provider: this.name,
+        operation: 'batch.results',
+        phase: 'response',
+      });
+    }
     const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
     const results: ProviderBatchResult[] = [];
     for (const line of lines) {

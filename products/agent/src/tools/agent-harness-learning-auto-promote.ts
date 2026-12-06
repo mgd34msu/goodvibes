@@ -341,9 +341,9 @@ async function runAutoPromoterOnce(
     && candidate.consolidation !== undefined && candidate.domain !== 'memory'
     && pendingDuplicates(candidate.consolidation).length > 0);
   const eligible = promotions.length + consolidations.length;
-  const log: string[] = [], domains: Record<string, number> = {};
+  const log: string[] = [], domainCounts = new Map<string, number>();
   let promoted = 0, skipped = 0, consolidated = 0;
-  const bump = (domain: string) => { domains[domain] = (domains[domain] ?? 0) + 1; };
+  const bump = (domain: string) => { domainCounts.set(domain, (domainCounts.get(domain) ?? 0) + 1); };
   const skills = await runSkillDraftProposer(context, skillRegistry, options, collection);
   skillResult = skills;
   assertCurrent();
@@ -403,7 +403,7 @@ async function runAutoPromoterOnce(
     }
   }
   assertCurrent();
-  return issueResult({ eligible, promoted, skipped, consolidated, domains, log }, context, options, assertCurrent);
+  return issueResult({ eligible, promoted, skipped, consolidated, domains: Object.fromEntries(domainCounts), log }, context, options, assertCurrent);
 }
 
 const activePromotions = new Map<string, Promise<AutoPromoteResult>>();

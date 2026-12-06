@@ -8,6 +8,7 @@ import type { HookEvent, HookResult } from '../hooks/types.js';
 import type { ContentPart } from '../providers/interface.js';
 import type { PermissionManager } from '../permissions/manager.js';
 import { currentTurn } from '../security/turn-boundary.js';
+import type { TurnInputParty } from '../security/turn-input-party.js';
 import type { AgentManager } from '../tools/agent/index.js';
 import type { ContractIntake, ContractRunner } from '../contract/index.js';
 import type { FeatureFlagManager } from '../runtime/feature-flags/manager.js';
@@ -105,6 +106,7 @@ export interface TurnRequest {
   readonly origin: TurnInputOrigin | undefined;
   readonly ownerRequest: boolean;
   readonly guest?: GuestCaller | undefined;
+  readonly party?: TurnInputParty | undefined;
 }
 
 /** A channel guest whose turn a message arrived in (security/turn-boundary.ts withGuestTurn): who, and on which channel. */

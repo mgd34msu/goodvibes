@@ -66,7 +66,7 @@ export function partIdOf(answer: unknown): string {
  */
 async function prepare(body: Record<string, unknown>, cwd: string, upload?: CarriedUpload): Promise<{ readonly body: Record<string, unknown>; readonly after: (answer: unknown) => void } | undefined> {
   const id = typeof body.id === 'string' ? body.id : '';
-  const rule = FILE_CAPABILITIES[id];
+  const rule = Object.hasOwn(FILE_CAPABILITIES, id) ? FILE_CAPABILITIES[id] : undefined;
   // Every other capability with a path input: its files and folders travel as content (carryFilesHere).
   if (!rule) return carryFilesHere(body, cwd, upload);
   // These ten too: the daemon takes `filesAt` only from the owner's own program (a paired device's or a member's is
@@ -97,7 +97,7 @@ async function prepare(body: Record<string, unknown>, cwd: string, upload?: Carr
     }
     case 'read-folder': {
       if (!existsSync(join(local, SUPPORT_FOLDER_MARK))) throw new FileWorkRefusal(`${local} holds no support folder; nothing was read.`, 'Save one first: "Save a support folder about this setup".');
-      const files: Record<string, string> = {};
+      const files: Record<string, string> = Object.create(null);
       for (const entry of readdirSync(local, { withFileTypes: true })) if (entry.isFile()) files[entry.name] = readFileSync(join(local, entry.name), 'utf-8');
       outInputs.content = JSON.stringify(files);
       return { body: out, after: () => {} };
@@ -122,7 +122,15 @@ async function prepare(body: Record<string, unknown>, cwd: string, upload?: Carr
           if (!Array.isArray(files)) return;
           mkdirSync(local, { recursive: true });
           for (const file of files.map(record)) {
-            if (typeof file.name !== 'string' || typeof file.content !== 'string' || file.name !== basename(file.name)) continue;
+            if (
+              typeof file.name !== 'string'
+              || typeof file.content !== 'string'
+              || file.name.length === 0
+              || file.name === '.'
+              || file.name === '..'
+              || /[\\/]/.test(file.name)
+              || file.name !== basename(file.name)
+            ) continue;
             atomicWriteFileSync(join(local, file.name), file.content, { mkdirp: true });
           }
         },
@@ -177,11 +185,12 @@ export async function carryFilesHere(body: Record<string, unknown>, cwd: string,
     after: (answer) => {
       const back = record(record(record(answer).data).carried);
       for (const [inputId, value] of Object.entries(back)) {
+        if (!Object.hasOwn(local, inputId)) continue;
         const target = local[inputId];
         const content = record(value) as unknown as ReturnType<typeof contentAt>;
         if (target === undefined || (content.kind !== 'file' && content.kind !== 'folder')) continue;
         // Unchanged from what was sent: nothing to write.
-        if (sameContent(carried[inputId], content)) continue;
+        if (Object.hasOwn(carried, inputId) && sameContent(carried[inputId], content)) continue;
         placeContent(target, content);
       }
     },

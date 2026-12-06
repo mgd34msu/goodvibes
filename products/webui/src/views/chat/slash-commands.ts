@@ -4,8 +4,8 @@
  * (or picked from the list) does it:
  *
  * - `/new` starts a new chat (ChatView);
- * - a command with its own screen in the web UI (`/schedule`, `/mcp`,
- *   `/payments`, `/triggers`) opens that screen;
+ * - a command with its own screen in the web UI (`/changes`, `/mcp`,
+ *   `/permissions`, `/status`, etc.) opens that screen;
  * - any other command with an action the daemon carries out for the browser
  *   (lib/generated/command-actions.ts, the same actions the Ctrl+K palette
  *   lists) opens that action's sheet when it has one, or the palette narrowed

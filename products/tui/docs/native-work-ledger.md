@@ -6,4 +6,4 @@ Where it stands, whether it was checked, how far its run got and whether it need
 
 Work brought in from old planning records is kept as history: it is shown in the Work place's History list with what it asked for and what done meant, and it never runs by itself.
 
-The Work place, its keys and the setting "Show me the plan before it runs" are described in [Work](native-work.md).
+The Work place, its keys and the setting "Preview plan first" are described in [Work](native-work.md).

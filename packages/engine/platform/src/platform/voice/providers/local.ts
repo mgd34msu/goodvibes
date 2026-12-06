@@ -31,6 +31,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
+import { inheritedEnvWithoutCredentials } from '../../tools/exec/credential-env.js';
 import { structuredLocalEngineFailure, type LocalEngineFailure } from './local-failure-reading.js';
 import type {
   VoiceProvider,
@@ -100,7 +101,7 @@ function prependPathEntries(dirs: readonly string[], existing: string | undefine
  */
 export function buildLocalEngineEnv(binaryPath: string, options?: LocalEngineEnvOptions): NodeJS.ProcessEnv {
   const platform = options?.platform ?? process.platform;
-  const env: NodeJS.ProcessEnv = { ...(options?.baseEnv ?? process.env) };
+  const env: NodeJS.ProcessEnv = { ...(options?.baseEnv ?? inheritedEnvWithoutCredentials()) };
   const dirExists = options?.dirExists ?? existsSync;
   const binaryDir = dirname(binaryPath);
   const libDirs: string[] = [];

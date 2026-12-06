@@ -28,6 +28,8 @@ import {
   evaluatePrefixRule,
 } from '../runtime/permissions/rules/index.js';
 import { execContextOf, extractCommandArgs, splitShellCommand } from '../runtime/permissions/rules/prefix.js';
+import { isEnvAssignmentToken } from '../runtime/permissions/normalization/canonicalizer.js';
+import { matchRedirectAt } from '../runtime/permissions/normalization/tokenizer.js';
 import { extractPathArgs } from '../runtime/permissions/rules/path-scope.js';
 import { execShellCommands } from '../runtime/permissions/exec-command-text.js';
 import { toolAskWords } from './tool-ask-words.js';
@@ -47,9 +49,26 @@ export interface RememberTierOption {
   readonly detail: string;
 }
 
-/** First whitespace token of a command, its class (git, npm, bun, ...). */
+/** Shell keywords and operators that prefix another command and must never become a command class. */
+const NON_GENERALIZABLE_LEADERS: ReadonlySet<string> = new Set([
+  '!', 'time', 'coproc', 'function', '{', '}', '(', ')',
+  'if', 'then', 'elif', 'else', 'fi', 'for', 'select', 'while', 'until', 'do', 'done', 'case', 'esac', '[[', ']]',
+]);
+
+/**
+ * First bare executable token of a simple command, its class (git, npm, bun, ...).
+ * Returns `''` when the command starts with a comment, redirection, env assignment,
+ * shell keyword/operator, or metacharacter so non-generalizable prefixes never poison
+ * session keys or command-class rules.
+ */
 export function commandClassOf(command: string): string {
-  return command.trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+  const trimmed = command.trim();
+  if (trimmed.length === 0 || trimmed.startsWith('#') || /[\r\n]/.test(trimmed)) return '';
+  if (matchRedirectAt(trimmed, 0) !== undefined) return '';
+  const first = trimmed.split(/\s+/)[0] ?? '';
+  if (first.length === 0 || isEnvAssignmentToken(first) || NON_GENERALIZABLE_LEADERS.has(first)) return '';
+  if (/[=<>#!{}();|&$`'"\\]/.test(first)) return '';
+  return first.toLowerCase();
 }
 
 function uniqueSorted(values: string[]): string[] {
@@ -74,7 +93,8 @@ export function buildRememberOptions(toolName: string, args: Record<string, unkn
       label: commands.length === 1 ? 'This exact command' : 'These exact commands',
       detail: commands.join(' ; '),
     });
-    const classes = uniqueSorted(commands.map(commandClassOf).filter((cls) => cls.length > 0));
+    const rawClasses = commands.map(commandClassOf);
+    const classes = rawClasses.every((cls) => cls.length > 0) ? uniqueSorted(rawClasses) : [];
     if (classes.length > 0) {
       const classOption: RememberTierOption = {
         tier: 'command-class',
@@ -92,7 +112,7 @@ export function buildRememberOptions(toolName: string, args: Record<string, unkn
       tier: 'path',
       // The rule is kept for the project it was made in; the folder may be outside it, so the label says where it applies, not where the folder is.
       label: dirs.length === 1 ? `Edits under ${dirs[0]}, while you work in this project` : 'Edits under these folders, while you work in this project',
-      detail: dirs.map((dir) => `everything under ${dir}/`).join(' ; '),
+      detail: dirs.map((dir) => (dir === '/' ? 'everything under /' : `everything under ${dir}/`)).join(' ; '),
     });
   }
 
@@ -206,11 +226,12 @@ export function ruleCovers(broader: PolicyRule, narrower: PolicyRule): boolean {
   if (broader.type === 'prefix' && broader.exactCommandMatch === 'command-class' && narrower.type === 'prefix') {
     const exact = narrower.exactCommands ?? [];
     // Covered only when the class rule itself decides each exact command: a class allow does not
-    // reach a command with a pipe, a second command of another class, a redirection or a
-    // substitution, so the exact answer for `npm test 2>&1 | tee log` stays. One match per stored
-    // exact command, at answer time only.
+    // reach a command with a pipe, a second command of another class, a redirection, a
+    // substitution, or non-empty exact execution context (env, file_ops, background, alternate cwd),
+    // so the exact answer stays. One match per stored exact command, at answer time only.
     const tools = narrowTools ?? ['*'];
     return narrower.exactCommandMatch === undefined && narrower.commandPrefixes === undefined && exact.length > 0
+      && (broader.effect !== 'allow' || !(narrower.exactContext && narrower.exactContext.length > 0))
       && exact.every((command) => tools.every((tool) => evaluatePrefixRule(broader, tool, {}, [command]).matched));
   }
   if (broader.type === 'path-scope' && narrower.type === 'path-scope') {
@@ -235,8 +256,10 @@ function sessionScope(toolName: string, args: Record<string, unknown>): string {
   if (toolName === CAPABILITY_RUN_TOOL_NAME) return `Any call to ${capabilityOfCall(args)?.name ?? 'this capability'}${askedByOf(args) !== undefined ? ` from ${askedByNameOf(args) ?? 'this caller'}` : ''}`;
   const commands = extractCommandArgs(args);
   if (toolName === 'exec' && commands.length > 0) {
-    if (commands.some(isCompound)) return commands.length === 1 ? 'This exact command' : 'These exact commands';
-    const classes = uniqueSorted(commands.map(commandClassOf).filter((cls) => cls.length > 0));
+    if (commands.some((cmd) => isCompound(cmd) || commandClassOf(cmd) === '') || execContextOf(args) !== '') {
+      return commands.length === 1 ? 'This exact command' : 'These exact commands';
+    }
+    const classes = uniqueSorted(commands.map(commandClassOf));
     if (classes.length > 0) return `Any ${classes.join(' or ')} command`;
   }
   const paths = extractPathArgs(args);
@@ -268,8 +291,10 @@ export function sessionApprovalKey(toolName: string, args: Record<string, unknow
   }
   const commands = extractCommandArgs(args);
   if (toolName === 'exec' && commands.length > 0) {
-    if (commands.some(isCompound)) return `${toolName}:exact:${JSON.stringify(commands)}`;
-    const classes = uniqueSorted(commands.map(commandClassOf).filter((cls) => cls.length > 0));
+    const context = execContextOf(args);
+    if (context !== '') return `${toolName}:exact:${JSON.stringify({ commands, context })}`;
+    if (commands.some((cmd) => isCompound(cmd) || commandClassOf(cmd) === '')) return `${toolName}:exact:${JSON.stringify(commands)}`;
+    const classes = uniqueSorted(commands.map(commandClassOf));
     if (classes.length > 0) return `${toolName}:class:${classes.join('+')}`;
   }
   const paths = extractPathArgs(args);
@@ -323,8 +348,9 @@ function durableRuleFor(input: Parameters<typeof buildDurableRuleForDecision>[0]
       };
     }
     case 'command-class': {
-      const classes = uniqueSorted(commands.map(commandClassOf).filter((cls) => cls.length > 0));
-      if (classes.length === 0) return null;
+      const rawClasses = commands.map(commandClassOf);
+      if (rawClasses.length === 0 || rawClasses.some((cls) => cls.length === 0)) return null;
+      const classes = uniqueSorted(rawClasses);
       return {
         type: 'prefix',
         id,
@@ -349,7 +375,7 @@ function durableRuleFor(input: Parameters<typeof buildDurableRuleForDecision>[0]
         origin: 'user',
         effect,
         toolPattern: ['edit', 'write'],
-        pathPatterns: dirs.map((dir) => `${dir}/**`),
+        pathPatterns: dirs.map((dir) => (dir === '/' ? '/**' : `${dir}/**`)),
         description: `${effect} edits under ${dirs.join(', ')}`,
       };
     }

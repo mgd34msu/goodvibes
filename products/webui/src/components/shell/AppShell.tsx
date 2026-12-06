@@ -40,6 +40,7 @@ import { ToastProvider } from '../../lib/toast';
 import { ToastViewport } from '../toast/ToastViewport';
 import { OwnerApprovalNotices } from './OwnerApprovalNotices';
 import { SpendingAlertNotice } from './SpendingAlertNotice';
+import { clearOwnerApprovals } from '../../lib/owner-approval';
 import CommandProvider from '../command/CommandProvider';
 import { PeekProvider } from '../peek/PeekPanel';
 import { ShellProvider } from './ShellContext';
@@ -76,6 +77,8 @@ export interface AppShellProps {
   onNavigate: (view: ViewId, options?: { newChat?: boolean; tab?: string }) => void;
   /** Open the settings dialog (palette commands, g p / g a). */
   onOpenSettings?: (section?: string) => void;
+  /** True only when the operator is signed in; gates live alerts, command palette, and navigation hotkeys. */
+  signedIn?: boolean;
 }
 
 // ─── Inner shell (rendered inside ThemeProvider so useTheme is available) ──
@@ -84,9 +87,10 @@ interface InnerShellProps {
   children: ReactNode;
   onNavigate: (view: ViewId, options?: { newChat?: boolean; tab?: string }) => void;
   onOpenSettings?: (section?: string) => void;
+  signedIn?: boolean;
 }
 
-function InnerShell({ children, onNavigate, onOpenSettings }: InnerShellProps) {
+function InnerShell({ children, onNavigate, onOpenSettings, signedIn }: InnerShellProps) {
   const { toggleTheme, density, setDensity } = useTheme();
   const { AnnouncerRegion } = useAnnouncer();
 
@@ -120,15 +124,23 @@ function InnerShell({ children, onNavigate, onOpenSettings }: InnerShellProps) {
 
   useHotkeys([{ combo: TOGGLE_THEME_KEYS, handler: () => toggleTheme() }]);
 
+  const isSignedIn = signedIn === true;
+
+  // When the operator is signed out (explicit sign-out or 401 expiry), drop tracked owner-approval
+  // entries immediately so Account A's 'left' summaries can never toast to Account B on next sign-in.
+  useEffect(() => {
+    if (!isSignedIn) clearOwnerApprovals();
+  }, [isSignedIn]);
+
   return (
     <ErrorBoundary>
-      <ToastProvider>
-        <CommandProvider onNavigate={onNavigate} onOpenSettings={onOpenSettings}>
+      <ToastProvider signedIn={isSignedIn}>
+        <CommandProvider onNavigate={onNavigate} onOpenSettings={onOpenSettings} signedIn={isSignedIn}>
           <ShellProvider>
-            <PeekProvider>
+            <PeekProvider signedIn={isSignedIn}>
               {children}
-              <OwnerApprovalNotices />
-              <SpendingAlertNotice />
+              {isSignedIn ? <OwnerApprovalNotices /> : null}
+              {isSignedIn ? <SpendingAlertNotice enabled={isSignedIn} /> : null}
               <ToastViewport />
               <AnnouncerRegion />
             </PeekProvider>
@@ -141,14 +153,14 @@ function InnerShell({ children, onNavigate, onOpenSettings }: InnerShellProps) {
 
 // ─── AppShell (public export) ───────────────────────────────────────────────
 
-export default function AppShell({ children, view: _view, onNavigate, onOpenSettings }: AppShellProps) {
+export default function AppShell({ children, view: _view, onNavigate, onOpenSettings, signedIn }: AppShellProps) {
   // _view is accepted but not used internally, CommandProvider receives
   // onNavigate and fires it; the current view is owned by App via useUrlState.
   // It is in the prop signature so App.tsx has a clear contract and can
   // conditionally pass data-view attributes or similar in a future iteration.
   return (
     <ThemeProvider>
-      <InnerShell onNavigate={onNavigate} onOpenSettings={onOpenSettings}>
+      <InnerShell onNavigate={onNavigate} onOpenSettings={onOpenSettings} signedIn={signedIn}>
         {children}
       </InnerShell>
     </ThemeProvider>

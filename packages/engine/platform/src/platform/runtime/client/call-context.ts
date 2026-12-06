@@ -14,9 +14,15 @@
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
-import { resolveGoodVibesDaemonHome } from '../../config/goodvibes-home.js';
+import {
+  CALL_CLIENT_HOST_HEADER,
+  CALL_CLIENT_PID_HEADER,
+  CALL_CLIENT_PROGRAM_HEADER,
+  CALL_CLIENT_STARTED_AT_HEADER,
+} from '@goodvibes/engine/daemon-api';
+import { resolveGoodVibesDaemonHome, resolveGoodVibesHome } from '../../config/goodvibes-home.js';
 import { openForReading } from '../../utils/process-privacy.js';
 import { shortSocketPath } from '../../utils/short-socket-path.js';
 import { encodeCarriedExposure, exposureNow, exposureOf } from '../../security/conversation-exposure.js';
@@ -42,6 +48,54 @@ export const CALL_READ_OUTSIDE_HEADER = 'x-goodvibes-read-outside';
  * logged or shown. A program that cannot register sends none and works the same.
  */
 export const CALL_PROGRAM_KEY_HEADER = 'x-goodvibes-program-key';
+
+export {
+  CALL_CLIENT_HOST_HEADER,
+  CALL_CLIENT_PID_HEADER,
+  CALL_CLIENT_PROGRAM_HEADER,
+  CALL_CLIENT_STARTED_AT_HEADER,
+};
+
+const CLIENT_STARTED_AT_MS = Date.now();
+const SAFE_ORIGIN_PROGRAM_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,63}$/;
+const SAFE_ORIGIN_HOST_RE = /^[A-Za-z0-9:][A-Za-z0-9._:-]{0,252}$/;
+
+function sanitizeOriginProgram(program: string | undefined): string {
+  const trimmed = program?.trim();
+  if (!trimmed) return 'cli';
+  if (trimmed === 'tui') return 'goodvibes';
+  if (trimmed === 'agent') return 'goodvibes-agent';
+  if (trimmed === 'daemon') return 'goodvibes-daemon';
+  return SAFE_ORIGIN_PROGRAM_RE.test(trimmed) ? trimmed : 'cli';
+}
+
+function safeOriginHost(): string | undefined {
+  try {
+    const raw = hostname().trim();
+    const unwrapped = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1).trim() : raw;
+    return unwrapped && SAFE_ORIGIN_HOST_RE.test(unwrapped) ? unwrapped : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Sanitized client-origin provenance headers stamped on daemon HTTP requests so
+ * the daemon can attribute every job to the client program, PID, host, and
+ * process start time that launched it.
+ */
+export function clientOriginHeaders(program?: string): Record<string, string> {
+  const host = safeOriginHost();
+  const pid = typeof process !== 'undefined' && typeof process.pid === 'number' && Number.isSafeInteger(process.pid) && process.pid > 0
+    ? String(process.pid)
+    : undefined;
+  return {
+    [CALL_CLIENT_PROGRAM_HEADER]: sanitizeOriginProgram(program),
+    ...(pid !== undefined ? { [CALL_CLIENT_PID_HEADER]: pid } : {}),
+    ...(host !== undefined ? { [CALL_CLIENT_HOST_HEADER]: host } : {}),
+    [CALL_CLIENT_STARTED_AT_HEADER]: String(CLIENT_STARTED_AT_MS),
+  };
+}
 
 /** What a program says about itself once, read again at every call (the session moves, the folder may). */
 export interface ProgramCallContext {
@@ -121,7 +175,7 @@ function loopbackPort(target: string): number | undefined {
  */
 function programSocketPath(): string | undefined {
   if (process.platform !== 'linux' || typeof process.getuid !== 'function') return undefined;
-  const path = join(resolveGoodVibesDaemonHome(homedir()), PROGRAM_SOCKET_NAME);
+  const path = join(resolveGoodVibesDaemonHome(resolveGoodVibesHome()), PROGRAM_SOCKET_NAME);
   try {
     const socket = lstatSync(path, { throwIfNoEntry: false });
     const folder = statSync(dirname(path));
@@ -154,7 +208,7 @@ export function agentVerificationRefusal(): string | undefined {
 export function programUnverifiedReason(): string | undefined {
   if (process.platform !== 'linux') return `on ${process.platform} the daemon has no way to verify the program that connects`;
   try {
-    const why = readFileSync(join(resolveGoodVibesDaemonHome(homedir()), 'programs-unverified.txt'), 'utf8').trim();
+    const why = readFileSync(join(resolveGoodVibesDaemonHome(resolveGoodVibesHome()), 'programs-unverified.txt'), 'utf8').trim();
     return why || undefined;
   } catch {
     return undefined;
@@ -200,7 +254,13 @@ function exchange(path: string, token: string, program: 'tui' | 'agent' | 'daemo
   const nonce = randomBytes(32).toString('hex');
   const named = origin === undefined ? Promise.resolve(false)
     // With the operator token (the daemon names the secret only for a holder of it on this machine).
-    : fetch(new URL(PROGRAM_NONCE_PATH, origin), { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ nonce }), redirect: 'error' })
+    : fetch(new URL(PROGRAM_NONCE_PATH, origin), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ nonce }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(EXCHANGE_LIMIT_MS),
+    })
       .then((response) => { void response.body?.cancel(); return response.status === 204; }, () => false);
   return named.then((ok) => ok ? exchangeProved(path, token, program, onEnded, asCommandLine, nonce) : undefined);
 }
@@ -360,7 +420,12 @@ export function programCallContextNow(): { readonly program: 'tui' | 'agent'; re
  * the program when no context was set yet (a command-line call before bootstrap): the header it always sent.
  */
 export function programCallHeaders(program?: 'tui' | 'agent'): Record<string, string> {
-  if (commandLine) return { [CALL_PROGRAM_HEADER]: COMMAND_LINE_CLIENT };
+  if (commandLine) {
+    return {
+      [CALL_PROGRAM_HEADER]: COMMAND_LINE_CLIENT,
+      ...clientOriginHeaders(commandLineProgram ?? program ?? COMMAND_LINE_CLIENT),
+    };
+  }
   const context = programContext;
   const named = context?.program ?? program;
   const project = context ? safely(context.project) : undefined;
@@ -371,6 +436,7 @@ export function programCallHeaders(program?: 'tui' | 'agent'): Record<string, st
     ...(project ? { [CALL_PROJECT_HEADER]: encodeURIComponent(project) } : {}),
     ...(sessionId ? { [CALL_SESSION_HEADER]: encodeURIComponent(sessionId) } : {}),
     ...(readOutside ? { [CALL_READ_OUTSIDE_HEADER]: readOutside } : {}),
+    ...clientOriginHeaders(named),
   };
 }
 

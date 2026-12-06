@@ -41,6 +41,7 @@ import type {
   ChannelSurface,
 } from '../channels/index.js';
 import type { ModelTier, TokenLimits } from '../providers/registry.js';
+import { createSafeBunTranspiler } from '../utils/safe-bun-transpiler.js';
 
 const LIMITED_PLUGIN_MEMORY_BYTES = 64 * 1024 * 1024;
 const LIMITED_PLUGIN_TIMEOUT_MS = 10_000;
@@ -62,10 +63,6 @@ const RESOLVE_EXTENSIONS = [
   '/index.mjs',
   '/index.cjs',
 ] as const;
-
-type StrictTranspilerOptions = Omit<Bun.TranspilerOptions, 'macro'> & {
-  readonly macro?: Bun.TranspilerOptions['macro'] | false;
-};
 
 interface CachedPluginSource {
   readonly contents: string;
@@ -690,12 +687,7 @@ async function bundleLimitedPluginSource(entryPath: string, pluginDir?: string):
     }
 
     const loader = transpilerLoaderForExtension(ext);
-    const transpilerOptions: StrictTranspilerOptions = {
-      loader,
-      allowBunRuntime: false,
-      macro: false,
-    };
-    const transpiler = new Bun.Transpiler(transpilerOptions as Bun.TranspilerOptions);
+    const transpiler = createSafeBunTranspiler({ loader });
     const imports = transpiler.scanImports(raw);
     const transpiled = transpiler.transformSync(raw);
 
@@ -1919,13 +1911,31 @@ export async function loadLimitedPluginInSandbox(
 
       const setWidgetFn = ctx.newFunction('setWidget', (idH, widgetH) => {
         const id = idH ? String(safeDumpVm(ctx, idH)) : '';
-        const widget = widgetH ? safeDumpVm(ctx, widgetH) : null;
-        callHost(() => api.ui.setWidget(
-          id,
-          widget && typeof widget === 'object'
-            ? (widget as Parameters<PluginAPI['ui']['setWidget']>[1])
-            : null,
-        ));
+        const rawWidget = widgetH ? safeDumpVm(ctx, widgetH) : null;
+        let validated: Parameters<PluginAPI['ui']['setWidget']>[1] = null;
+        if (rawWidget !== null && typeof rawWidget === 'object' && !Array.isArray(rawWidget)) {
+          const rec = rawWidget as Record<string, unknown>;
+          if (Array.isArray(rec['lines'])) {
+            const lines = rec['lines'].map((line) => String(line));
+            const title = typeof rec['title'] === 'string' ? rec['title'] : undefined;
+            const rawPlacement = rec['placement'];
+            const rawPosition = rec['position'];
+            const placement: 'above-editor' | 'below-editor' | 'footer' | undefined =
+              rawPlacement === 'above-editor' || rawPlacement === 'below-editor' || rawPlacement === 'footer'
+                ? rawPlacement
+                : rawPosition === 'above'
+                  ? 'above-editor'
+                  : rawPosition === 'below'
+                    ? 'below-editor'
+                    : undefined;
+            validated = {
+              lines,
+              ...(title !== undefined ? { title } : {}),
+              ...(placement !== undefined ? { placement } : {}),
+            };
+          }
+        }
+        callHost(() => api.ui.setWidget(id, validated));
         return ctx.undefined;
       });
       ctx.setProp(uiObj, 'setWidget', setWidgetFn);

@@ -5,6 +5,7 @@ import net from 'node:net';
 import { randomBytes } from 'node:crypto';
 import { DAEMON_CHALLENGE_HEADER, DAEMON_PROOF_HEADER, verifyDaemonIdentityAnswer } from '../daemon/identity-proof.js';
 import { summarizeError } from '../utils/error-display.js';
+import { cancelResponseBody, DEFAULT_MAX_RESPONSE_BYTES, readBoundedResponseJson } from '../utils/bounded-response.js';
 import { createTimeoutController } from '../utils/fetch-with-timeout.js';
 import { VERSION } from '../version.js';
 import { isDaemonVersionCompatible, describeVersionIncompatibility } from './daemon-version-compat.js';
@@ -254,11 +255,15 @@ async function probeGoodVibesDaemonIdentity(
     disposers.push(dispose);
     const headers: Record<string, string> = { [DAEMON_CHALLENGE_HEADER]: challenge };
     if (withToken && bearer) headers.Authorization = `Bearer ${bearer}`;
-    return fetch(url, { headers, signal });
+    return fetch(url, { headers, signal, redirect: 'error' });
   };
   try {
     // Whatever answers the port has not shown it is the daemon yet, so the token is not sent to it first.
     let response = await request(false);
+    if (response.redirected) {
+      await cancelResponseBody(response);
+      return { kind: 'unknown', reason: `Identity probe at ${host}:${port} was redirected` };
+    }
     if (bearer) {
       // The daemon proves on every answer, whatever its status, that it holds the
       // token and answers at the address dialled here (its listening port, a public
@@ -266,6 +271,7 @@ async function probeGoodVibesDaemonIdentity(
       // else never receives the token, and a proof-less answer (a 200 included) is not the daemon.
       const proof = response.headers.get(DAEMON_PROOF_HEADER);
       if (!proof) {
+        await cancelResponseBody(response);
         // A daemon started before proofs existed keeps running across a host upgrade; it cannot be told apart from a stranger, so the token stays unsent.
         return {
           kind: 'unauthorized',
@@ -273,14 +279,23 @@ async function probeGoodVibesDaemonIdentity(
         };
       }
       if (!verifyDaemonIdentityAnswer(bearer, challenge, response.headers, { port, scheme })) {
+        await cancelResponseBody(response);
         return {
           kind: 'unauthorized',
           reason: `The configured token was not sent: whatever answers ${host}:${port} did not prove it is the GoodVibes daemon listening there that holds it`,
         };
       }
-      if (response.status === 401 || response.status === 403) response = await request(true);
+      if (response.status === 401 || response.status === 403) {
+        await cancelResponseBody(response);
+        response = await request(true);
+        if (response.redirected) {
+          await cancelResponseBody(response);
+          return { kind: 'unknown', reason: `Identity probe at ${host}:${port} was redirected` };
+        }
+      }
     }
     if (response.status === 401 || response.status === 403) {
+      await cancelResponseBody(response);
       return {
         kind: 'unauthorized',
         reason: bearer
@@ -289,12 +304,18 @@ async function probeGoodVibesDaemonIdentity(
       };
     }
     if (!response.ok) {
+      await cancelResponseBody(response);
       return { kind: 'unknown', reason: `Identity probe returned HTTP ${response.status}` };
     }
     let body: { status?: unknown; version?: unknown; platformVersion?: unknown } | null = null;
     try {
-      body = await response.json() as { status?: unknown; version?: unknown; platformVersion?: unknown };
+      body = await readBoundedResponseJson<{ status?: unknown; version?: unknown; platformVersion?: unknown }>(
+        response,
+        DEFAULT_MAX_RESPONSE_BYTES,
+        'Daemon identity probe',
+      );
     } catch (error) {
+      await cancelResponseBody(response);
       return {
         kind: 'unknown',
         reason: `Identity probe response was not valid JSON: ${summarizeError(error)}`,

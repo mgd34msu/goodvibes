@@ -44,9 +44,11 @@ export function AttemptComparison({ open, group, onClose, onPicked }: AttemptCom
     [group.candidates],
   );
   const [judgment, setJudgment] = useState<FleetAttemptJudgment | null>(group.judgment ?? null);
-  const [selectedId, setSelectedId] = useState<string>(
-    () => group.judgment?.proposedWinnerItemId ?? heldCandidates[0]?.itemId ?? '',
-  );
+  const [selectedId, setSelectedId] = useState<string>(() => {
+    const proposed = group.judgment?.proposedWinnerItemId;
+    if (proposed && heldCandidates.some((c) => c.itemId === proposed)) return proposed;
+    return heldCandidates[0]?.itemId ?? '';
+  });
   const [confirmPick, setConfirmPick] = useState(false);
   const [conflict, setConflict] = useState<string | null>(null);
 
@@ -61,7 +63,11 @@ export function AttemptComparison({ open, group, onClose, onPicked }: AttemptCom
     onMutate: () => choiceEpochRef.current,
     onSuccess: (result, _variables, askedAtEpoch) => {
       setJudgment(result);
-      if (result.proposedWinnerItemId && askedAtEpoch === choiceEpochRef.current) {
+      if (
+        result.proposedWinnerItemId
+        && askedAtEpoch === choiceEpochRef.current
+        && heldCandidates.some((c) => c.itemId === result.proposedWinnerItemId)
+      ) {
         setSelectedId(result.proposedWinnerItemId);
       }
     },
@@ -88,6 +94,7 @@ export function AttemptComparison({ open, group, onClose, onPicked }: AttemptCom
   });
 
   const judgeUnavailable = judge.isError && isMethodNotInvokableError(judge.error);
+  const selectedIsHeld = heldCandidates.some((c) => c.itemId === selectedId);
 
   return (
     <Dialog
@@ -100,7 +107,7 @@ export function AttemptComparison({ open, group, onClose, onPicked }: AttemptCom
           variant="primary"
           className="attempt-cmp__pick-btn"
           icon={<Trophy size={16} aria-hidden="true" />}
-          disabled={!selectedId || pick.isPending || heldCandidates.length === 0}
+          disabled={!selectedIsHeld || pick.isPending}
           onClick={() => { choiceEpochRef.current += 1; setConfirmPick(true); }}
         >
           {pick.isPending ? 'Merging winner…' : 'Pick this winner'}

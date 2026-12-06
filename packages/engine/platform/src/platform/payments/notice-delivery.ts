@@ -195,8 +195,21 @@ const HOLD_WORDS: ReadonlySet<string> = new Set(['hold', 'pause', 'wait']);
  * a veto window (the purchase is held for an explicit yes), so no wording code
  * cannot read ever buys.
  */
+function stripTrailingReplyPunctuation(value: string): string {
+  let end = value.length;
+  while (end > 0) {
+    const ch = value[end - 1]!;
+    if (ch === '.' || ch === '!' || /\s/u.test(ch)) {
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+  return end === value.length ? value : value.slice(0, end);
+}
+
 function codeReplyReading(reply: string, kind: 'approval' | 'veto'): PaymentReplyReading | null {
-  const word = reply.normalize('NFKC').trim().toLowerCase().replace(/[.!\s]+$/u, '');
+  const word = stripTrailingReplyPunctuation(reply.normalize('NFKC').trim().toLowerCase());
   if (word.length === 0) return null;
   if (REFUSAL_WORDS.has(word)) return kind === 'approval' ? 'deny' : 'object';
   if (kind === 'approval') return word === 'approve' ? 'approve' : null;

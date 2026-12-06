@@ -63,7 +63,7 @@ import { applyFailure, applySuccess, backoffDelayFor, checkReset, holdsAgainstCh
 import { activateStreamTrigger, startStreamTrigger, type StreamOwner, type StreamRuntime } from './manager-streams.js';
 import type {
   ConditionTriggerSpec, OnExitTriggerSpec, StreamTriggerSpec, TerminationMetadata, TriggerActionGrant, TriggerDefinition,
-  TriggerEventLogEntry, TriggerFireAction, TriggerRecord, TriggerRecoveryReport, TriggerRunRecord,
+  TriggerEventLogEntry, TriggerFireAction, TriggerRecord, TriggerRecoveryReport, TriggerRule, TriggerRunRecord,
 } from './types.js';
 import { validateDefinition } from './validation.js';
 import type { TriggerSpec } from './types.js';
@@ -156,6 +156,8 @@ export class TriggerManager {
   private readonly stored = new Set<string>();
   /** Each saved trigger's project, so the notice of its removal names the project it was of (its record is gone). */
   private readonly storedProjects = new Map<string, string | undefined>();
+  /** Project identity recorded for triggers that emitted correlation events, surviving removal within this process. */
+  private readonly eventProjects = new Map<string, string>();
   /** Ids whose last save failed (or whose removal did); retried on the next tick. */
   private readonly unsaved = new Set<string>();
   private lastRecovery: TriggerRecoveryReport | null = null;
@@ -284,6 +286,7 @@ export class TriggerManager {
     this.grants.clear();
     for (const grant of contents.grants) this.grants.set(grant.id, grant);
     this.eventLog = [...swept.eventLog];
+    this.pruneEventProjects();
     this.loaded = true;
     for (const record of contents.records) if (!kept.has(record) || this.records.get(record.definition.id) !== record) this.persist(record.definition.id);
     this.keepReport(swept.report);
@@ -467,6 +470,7 @@ export class TriggerManager {
     this.records.clear();
     for (const record of swept.triggers) this.records.set(record.definition.id, record);
     this.eventLog = [...swept.eventLog];
+    this.pruneEventProjects();
     for (const [id, record] of before) if (this.records.get(id) !== record) this.persist(id);
     let eventsReaped = swept.report.eventsReaped;
     try { eventsReaped = Math.max(eventsReaped, this.store.trimEvents(now - this.retention.eventLogTtlMs, this.retention.eventLogLimit)); }
@@ -890,7 +894,7 @@ export class TriggerManager {
       observations: [...record.observations, current],
       ruleState: record.ruleState,
       now,
-      eventLog: this.eventLog,
+      eventLog: this.correlationEventLogFor(record, spec.rule),
       selfTriggerId: id,
     });
 
@@ -960,10 +964,101 @@ export class TriggerManager {
     return next;
   }
 
+  /** Collect all trigger identifiers named by correlation rules (including inside debounce/dedup wrappers). */
+  private collectCorrelationIds(rule: TriggerRule, target: Set<string>): void {
+    if (rule.kind === 'correlation') {
+      for (const id of rule.triggerIds) target.add(id);
+      return;
+    }
+    if (rule.kind === 'debounce-n' || rule.kind === 'dedup-ttl') {
+      this.collectCorrelationIds(rule.inner, target);
+    }
+  }
+
+  /**
+   * Project-scoped correlation event log for one evaluating trigger:
+   * - Excludes the trigger's own fires (never matches itself via stored id or `chosenId`).
+   * - Scopes events strictly to triggers in the same `projectIdentityOf(workingDirectory)` so
+   *   a sibling trigger's `chosenId` matches within the project and never leaks across projects.
+   * - Maps each same-project fire event to the rule's referenced `chosenId` (or stored id)
+   *   without duplicating entries (preserving exact `sequence` order/counts).
+   */
+  private correlationEventLogFor(record: TriggerRecord, rule: TriggerRule): readonly TriggerEventLogEntry[] {
+    const ruleIds = new Set<string>();
+    this.collectCorrelationIds(rule, ruleIds);
+    if (ruleIds.size === 0) return this.eventLog;
+
+    const selfId = record.definition.id;
+    const selfProject = record.definition.workingDirectory
+      ? projectIdentityOf(record.definition.workingDirectory)
+      : '';
+    const storedIdToChosenRef = new Map<string, string>();
+    for (const ref of ruleIds) {
+      storedIdToChosenRef.set(storedTriggerId(ref, selfProject), ref);
+    }
+
+    const scoped: TriggerEventLogEntry[] = [];
+    for (const entry of this.eventLog) {
+      if (entry.triggerId === selfId) continue;
+      const source = this.records.get(entry.triggerId);
+      const hasKnownProject = source !== undefined || this.eventProjects.has(entry.triggerId);
+      const sourceProject = source !== undefined
+        ? (source.definition.workingDirectory ? projectIdentityOf(source.definition.workingDirectory) : '')
+        : this.eventProjects.get(entry.triggerId);
+
+      if (hasKnownProject) {
+        if (sourceProject !== selfProject) continue;
+        if (ruleIds.has(entry.triggerId)) {
+          scoped.push(entry);
+          continue;
+        }
+        const chosenId = source?.definition.chosenId;
+        if (chosenId !== undefined && ruleIds.has(chosenId)) {
+          scoped.push({ ...entry, triggerId: chosenId });
+          continue;
+        }
+        const refFromHash = storedIdToChosenRef.get(entry.triggerId);
+        if (refFromHash !== undefined) {
+          scoped.push({ ...entry, triggerId: refFromHash });
+          continue;
+        }
+        scoped.push(entry);
+        continue;
+      }
+
+      // Event whose trigger record is no longer present (e.g. removed before daemon restart):
+      // match deterministically via same-project `storedTriggerId(ref, selfProject)`.
+      const refFromHash = storedIdToChosenRef.get(entry.triggerId);
+      if (refFromHash !== undefined) {
+        scoped.push({ ...entry, triggerId: refFromHash });
+        continue;
+      }
+      if (selfProject === '' && ruleIds.has(entry.triggerId)) {
+        scoped.push(entry);
+      }
+    }
+    return scoped;
+  }
+
+  /** Drop cached project mappings for triggers no longer referenced by `records` or `eventLog`. */
+  private pruneEventProjects(): void {
+    if (this.eventProjects.size === 0) return;
+    const referenced = new Set<string>();
+    for (const entry of this.eventLog) referenced.add(entry.triggerId);
+    for (const triggerId of this.eventProjects.keys()) {
+      if (!referenced.has(triggerId) && !this.records.has(triggerId)) {
+        this.eventProjects.delete(triggerId);
+      }
+    }
+  }
+
   /** Records a fire in the shared correlation log (the only entries a rule reads). */
-  private appendEvent(entry: TriggerEventLogEntry): void {
+  private appendEvent(entry: TriggerEventLogEntry, workingDirectory?: string | undefined): void {
+    const folder = workingDirectory ?? this.records.get(entry.triggerId)?.definition.workingDirectory;
+    this.eventProjects.set(entry.triggerId, folder ? projectIdentityOf(folder) : '');
     this.eventLog.push(entry);
     this.eventLog = [...boundEventLog(this.eventLog, this.retention, entry.at).eventLog];
+    this.pruneEventProjects();
     try { this.store.appendEvent(entry); }
     catch (error) { logger.warn('Trigger fire could not be added to the saved correlation log', { triggerId: entry.triggerId, error: summarizeError(error) }); }
   }
@@ -1026,7 +1121,7 @@ export class TriggerManager {
       runs: [...current.runs, { at: now, outcome: 'fired', detail: reason, actionResult: result }],
       updatedAt: now,
     });
-    this.appendEvent({ at: now, triggerId: id, kind, event: 'fired', fingerprint });
+    this.appendEvent({ at: now, triggerId: id, kind, event: 'fired', fingerprint }, current.definition.workingDirectory);
     this.persist(id);
     return true;
   }
@@ -1281,7 +1376,7 @@ export class TriggerManager {
       kind: 'on-exit',
       event: 'fired',
       fingerprint: `on-exit:${termination.state}:${termination.reason}`,
-    });
+    }, current.definition.workingDirectory);
     this.persist(id);
   }
 

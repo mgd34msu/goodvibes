@@ -6,10 +6,13 @@ export const MEMORY_SPINE_RECHECK_DEFAULT_MS = 30_000;
 export const MEMORY_SPINE_RECHECK_MIN_MS = 1_000;
 
 /** Interval for the reachability recheck: the configured value when finite, floored; the default otherwise. */
+/** Maximum signed 32-bit delay accepted by `setInterval` without overflowing to 1ms. */
+const MAX_TIMER_INTERVAL_MS = 2_147_483_647;
+
 export function resolveMemorySpineRecheckMs(configured: unknown): number {
   const value = typeof configured === 'number' ? configured : typeof configured === 'string' && configured.trim() !== '' ? Number(configured) : NaN;
   if (!Number.isFinite(value)) return MEMORY_SPINE_RECHECK_DEFAULT_MS;
-  return Math.max(MEMORY_SPINE_RECHECK_MIN_MS, value);
+  return Math.min(MAX_TIMER_INTERVAL_MS, Math.max(MEMORY_SPINE_RECHECK_MIN_MS, value));
 }
 
 export interface MemorySpineRecheck {

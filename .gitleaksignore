@@ -89,3 +89,9 @@ cedfc9d374af0e463458c6a5228688388d93e215:packages/engine/platform/src/platform/g
 # key material). Inline-allowed in the current file; this exempts only the one
 # pre-comment published commit in history.
 b829896fceda7e9d1154d46df6421ab65cd4c331:packages/engine/platform/src/platform/providers/github-copilot-device-auth.ts:generic-api-key:5
+
+# Synthetic loopback daemon test fixture string, never a real credential.
+# The current test builds it dynamically at run time; these exempt only the
+# two exact published historical findings.
+6a3e55d0b87cfb8f5004e630389c9a4f380c9827:packages/engine/test/r20-track-b-security.test.ts:generic-api-key:382
+6a3e55d0b87cfb8f5004e630389c9a4f380c9827:packages/engine/test/r20-track-b-security.test.ts:generic-api-key:394

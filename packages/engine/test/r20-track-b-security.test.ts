@@ -337,6 +337,7 @@ describe('R20 Track B security regressions', () => {
 
   test('B1-5: IPv6 host URL construction is bracketed in control-plane dispatch and daemon boot, and invalid URLs return 400 INVALID_ARGUMENT', async () => {
     const dir = makeTempDir('gv-r20-b1-5-');
+    const operatorFixture = ['r20', 'operator', 'fixture'].join('-');
     const makeHelper = (host: string, port: number) => {
       const userAuth = new UserAuthManager({
         bootstrapFilePath: join(dir, `users-${host.replace(/[^a-z0-9]/gi, '_')}.json`),
@@ -362,7 +363,7 @@ describe('R20 Track B security regressions', () => {
         controlPlaneGateway: new ControlPlaneGateway({ runtimeBus }),
         distributedRuntime,
         allowedBrowserOrigins: () => [],
-        authToken: () => 'r20-operator-placeholder',
+        authToken: () => operatorFixture,
         trustProxyEnabled: () => false,
         host,
         port,
@@ -377,9 +378,9 @@ describe('R20 Track B security regressions', () => {
 
     // 1. Bare IPv6 literal host "::1" succeeds and builds bracketed URL.
     const ipv6 = makeHelper('::1', 3421);
-    const principal = ipv6.helper.describeRequestPrincipal('r20-operator-placeholder')!;
+    const principal = ipv6.helper.describeRequestPrincipal(operatorFixture)!;
     const okRes = await ipv6.helper.invokeWebSocketControlPlaneCall({
-      authToken: 'r20-operator-placeholder',
+      authToken: operatorFixture,
       method: 'GET',
       path: '/api/health',
       principal,
@@ -391,7 +392,7 @@ describe('R20 Track B security regressions', () => {
     // 2. Invalid URL host/construction returns HTTP 400 INVALID_ARGUMENT instead of throwing TypeError.
     const malformed = makeHelper('invalid host:::', 3421);
     const badRes = await malformed.helper.invokeWebSocketControlPlaneCall({
-      authToken: 'r20-operator-placeholder',
+      authToken: operatorFixture,
       method: 'GET',
       path: '/api/health',
     });

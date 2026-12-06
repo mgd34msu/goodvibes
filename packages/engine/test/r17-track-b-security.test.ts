@@ -197,6 +197,8 @@ describe('R17 Track B security & reliability invariants', () => {
     }) as typeof fetch;
 
     const userRoot = makeTempDir('gv-r17-lsp-user-');
+    // Isolate PATH so pre-installed host binaries (e.g. rust-analyzer on CI runners) do not short-circuit installServer.
+    process.env['PATH'] = makeTempDir('gv-r17-empty-path-');
     const service = new LspService({
       workingDirectory: userRoot,
       resolveUserPath: (...parts: string[]) => join(userRoot, ...parts),

@@ -150,11 +150,12 @@ describe('R24 WebUI fixes', () => {
 
       // Change value + submit synchronously before the dynamic chunk resolves, then switch to session-b.
       const nativeValueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-      await act(async () => {
+      act(() => {
         nativeValueSetter?.call(textarea, '/new');
         textarea!.dispatchEvent(new Event('input', { bubbles: true }));
       });
-      await act(async () => {
+      expect(commandCatalog()).toBeNull();
+      act(() => {
         form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
         root.render(renderFor('session-b'));
       });

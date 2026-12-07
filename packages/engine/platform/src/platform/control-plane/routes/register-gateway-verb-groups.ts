@@ -435,7 +435,8 @@ export interface GatewayVerbGroupDeps extends FleetCheckpointsSearchGatewayDeps,
 }
 
 /** Adapt a fleet event payload down to the structural notice the push source needs. */
-function toFleetNotice(event: FleetEvent): FleetNotice {
+function toFleetNotice(event: FleetEvent, parentId?: string | undefined): FleetNotice {
+  const resolvedParentId = 'parentId' in event && event.parentId ? event.parentId : parentId;
   return {
     type: event.type,
     nodeId: event.nodeId,
@@ -444,6 +445,7 @@ function toFleetNotice(event: FleetEvent): FleetNotice {
     ...('sessionId' in event && event.sessionId ? { sessionId: event.sessionId } : {}),
     ...('kind' in event && event.kind ? { kind: event.kind } : {}),
     ...('state' in event && event.state ? { state: event.state } : {}),
+    ...(resolvedParentId ? { parentId: resolvedParentId } : {}),
   };
 }
 
@@ -814,8 +816,67 @@ export function registerGatewayVerbGroups(catalog: GatewayMethodCatalog, deps: G
   // already attached to that session. Only when the runtime bus is wired.
   if (deps.runtimeBus) {
     const bus = deps.runtimeBus;
+    // Remember each node's parentId from STARTED (and fall back to live registry
+    // lookup + raw agent metadata) so FLEET_NODE_FINISHED for contract child
+    // workers carries parentId and does not fan out separate completion pushes
+    // per unit/planner/owner. One bus subscription fans out to all FleetNoticeSource
+    // listeners so knownParents is only cleaned up after every listener runs.
+    const knownParents = new Map<string, string>();
+    const fleetListeners = new Set<(notice: FleetNotice) => void>();
+    let busUnsub: (() => void) | null = null;
+    const inferParentFromNode = (nodeId: string): string | undefined => {
+      const node = deps.processRegistry.getNode(nodeId);
+      if (!node) return undefined;
+      if (node.parentId) return node.parentId;
+      if (node.kind === 'agent' && node.raw && typeof node.raw === 'object') {
+        const raw = node.raw as {
+          readonly contractRole?: unknown;
+          readonly contractUnitId?: unknown;
+          readonly contractId?: unknown;
+          readonly delegatedWorkId?: unknown;
+          readonly parentAgentId?: unknown;
+          readonly parentNodeId?: unknown;
+        };
+        if (typeof raw.parentAgentId === 'string' && raw.parentAgentId) return raw.parentAgentId;
+        if (typeof raw.parentNodeId === 'string' && raw.parentNodeId) return raw.parentNodeId;
+        if (
+          raw.contractRole !== undefined
+          || raw.contractUnitId !== undefined
+          || (typeof raw.contractId === 'string' && raw.contractId.length > 0 && raw.delegatedWorkId === undefined)
+        ) {
+          return typeof raw.contractId === 'string' && raw.contractId.length > 0 ? `contract:${raw.contractId}` : 'contract';
+        }
+      }
+      return undefined;
+    };
+    const ensureBusSubscribed = (): void => {
+      if (busUnsub) return;
+      busUnsub = bus.onDomain('fleet', (envelope) => {
+        const event = envelope.payload;
+        if (event.type === 'FLEET_NODE_STARTED' && event.parentId) {
+          knownParents.set(event.nodeId, event.parentId);
+          if (knownParents.size > 4096) knownParents.delete(knownParents.keys().next().value!);
+        }
+        const parentId = event.type === 'FLEET_NODE_FINISHED'
+          ? (knownParents.get(event.nodeId) ?? inferParentFromNode(event.nodeId))
+          : undefined;
+        const notice = toFleetNotice(event, parentId);
+        for (const listener of [...fleetListeners]) listener(notice);
+        if (event.type === 'FLEET_NODE_FINISHED') knownParents.delete(event.nodeId);
+      });
+    };
     const source: FleetNoticeSource = {
-      subscribe: (listener) => bus.onDomain('fleet', (envelope) => listener(toFleetNotice(envelope.payload))),
+      subscribe: (listener) => {
+        fleetListeners.add(listener);
+        ensureBusSubscribed();
+        return () => {
+          fleetListeners.delete(listener);
+          if (fleetListeners.size === 0 && busUnsub) {
+            busUnsub();
+            busUnsub = null;
+          }
+        };
+      },
       // Asks already waiting when this source attaches (a daemon restart) keep their escalation.
       currentlyBlocked: () => blockedFleetNotices(deps.processRegistry),
     };

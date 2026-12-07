@@ -272,7 +272,7 @@ export function adaptContract(
 ): ProcessNode {
   const state = contractState(contract);
   const terminal = TERMINAL_STATES.has(state);
-  const completedAt = contract.completedAt;
+  const completedAt = contract.completedAt ?? (terminal ? (contract.statusChangedAt ?? contract.createdAt) : undefined);
   const attention = openEscalationFor(contract, ['plan', 'deliverable', 'shape'], undefined);
   const allUnits = allContractUnits(contract);
   const check = deriveCheckSummary(contract, nudgeCount(allUnits));
@@ -332,7 +332,9 @@ export function adaptContractGroup(group: ContractGroupView, contract: ContractV
   const state = groupState(group);
   const terminal = TERMINAL_STATES.has(state);
   const units = allContractUnits(contract).filter((unit) => unit.groupId === group.id);
-  const { startedAt, completedAt } = memberTimes(memberNodes, terminal);
+  const times = memberTimes(memberNodes, terminal);
+  const startedAt = times.startedAt;
+  const completedAt = times.completedAt ?? (terminal ? (contract.completedAt ?? contract.statusChangedAt ?? contract.createdAt) : undefined);
   const attention = openEscalationFor(contract, ['group'], group.id);
   const check = deriveCheckSummary(group, nudgeCount(units));
   const liveAgents = memberNodes.some((node) => isLiveNode(node));
@@ -416,7 +418,9 @@ export function adaptContractUnit(unit: ContractUnitView, contract: ContractView
   const activeAgent = unit.activeAgentId !== undefined && isLiveNode(opts.activeAgent) ? opts.activeAgent : undefined;
   const state = unitState(unit, activeAgent);
   const terminal = TERMINAL_STATES.has(state);
-  const { startedAt, completedAt } = memberTimes(opts.memberNodes, terminal);
+  const times = memberTimes(opts.memberNodes, terminal);
+  const startedAt = times.startedAt;
+  const completedAt = times.completedAt ?? (terminal ? (contract.completedAt ?? contract.statusChangedAt ?? contract.createdAt) : undefined);
   const escalation = openEscalationFor(contract, ['unit'], unit.attemptOf ?? unit.id);
   // An attempt's pick is one decision over the siblings: the flag rides the plan unit only.
   const pick = unit.attemptOf === undefined ? escalation : undefined;

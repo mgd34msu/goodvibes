@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.10.1] - 2026-12-06
+
+### Fixed
+
+- **Fleet notification flood on lazy project attach & child-agent push spam:**
+  Added a module-internal source-seeding channel (`source-seed-bus.ts`) between `ProcessRegistry.attachNativeFleetSource` and `attachFleetEmitBridge` so pre-existing historical terminal contracts loaded from disk when a project first runs work are seeded silently instead of emitting `FLEET_NODE_STARTED` + `FLEET_NODE_FINISHED` bursts. Scoped seeding strictly to newly attached managers with `try/catch` protection, unwrapping `withFleetArchive` wrappers, added `completedAt` fallbacks for historical terminal contract/group/unit nodes, and suppressed `PushService.attachCompletionSource` desktop pushes for child workers (`parentId` set, including contract planner, owner, and unit agents) using a single shared fleet bus subscription with raw-metadata parent fallback so each completed contract fires one notification instead of fanning out per worker.
+- **In-process native authority lock self-deadlock on parallel contract units & duplicate failure ledger writes:**
+  Changed `insideNativeAuthority` in `pairing-native-continuations.ts` to track a per-hold active token (`{ owner, active }`) acquired and released atomically in one `finally` block inside `serializeNativeAuthority`, shared across both `withNativeAuthority` and `withNativeContinuation`, and added `exitNativeAuthorityScope` + a launch barrier in `runner-durable.ts` (`launchDurable` / `withCurrentDurableExecution`) so detached background contracts and concurrent parallel units wait their turn on `nativeAuthorityTail` instead of colliding on `pairing-tokens.json.lock` (`PairingTokenStoreBusyError`). Fixed `runner-lifecycle.ts`, `store-native-work-execution.ts`, and `native-execution.ts` to populate `contract.statusLine` before `CONTRACT_STATUS_CHANGED` and deduplicate `native-failed:<key>` ledger reports.
+- **Unified OpenAI subscription & API model lists, catalog sync, and capability-tier pricing:**
+  Removed the split `openai.subscription.json` cache and `subscriptionModels` route pre-filter in `OpenAIProvider` so ChatGPT subscription and OpenAI API share one unified `provider-models/openai.json` list, consistent `resolveEffortForRequest` reasoning controls across `openai.ts` and `openai-codex.ts`, and `cacheKey`-aware `LiveModelListings` borrowing. Excluded `SIGN_IN_CATALOG_IDS` (`openai-codex`) at catalog ingestion (`updateCatalogState`), fixed `route-planner.ts` (`factsFor`) to resolve published API list prices (`signInRoute: null`) for capability tiering so subscription and API classify the same model identically, fixed MIME-type `image/*` multimodal detection in `model-catalog.ts` and `model-catalog-synthetic.ts` (and `text/*` in `model-catalog-facts.ts`), preserved reasoning capability for configured-model fallbacks (`gpt-6.2-sol` and family specs in `reasoning-effort-families.ts` / `registry-selection.ts`), and adopted newer on-disk `model-catalog.json` caches automatically before routing delegated work (`refreshCatalogWhenDue` / `adoptNewerCatalogCache`).
+
 ## [3.10.0] - 2026-12-06
 
 ### Added

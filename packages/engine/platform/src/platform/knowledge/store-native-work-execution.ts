@@ -409,12 +409,16 @@ export function createNativeWorkExecutionStorage(sqlite: SQLiteStore, projectId:
         if (!record?.receipt || current.settlement) return { changed: false, value: false };
         const work = current.ledger.works.find(item => item.id === record.target.workId);
         const attempt = current.ledger.attempts.find(item => item.id === record.target.attemptId);
+        const bounded = reason.slice(0, 2000);
+        const requestId = `native-failed:${durableKeyIdentity(record.request.key)}`;
         // A run waiting for the owner already says "blocked" with its wait; its failure replaces that.
-        if (!work || !attempt || work.currentAttemptId !== attempt.id || (work.reportedState === 'blocked' && attempt.blocker === reason) || work.reportedState === 'complete' || work.reportedState === 'cancelled'
-          || !nativeTargetMatches(current.ledger.history,record.target, work, attempt)) return { changed: false, value: false };
+        if (!work || !attempt || work.currentAttemptId !== attempt.id || (work.reportedState === 'blocked' && attempt.blocker === bounded)
+          || current.ledger.receipts.some(item => item.actorId === attempt.ownerId && item.requestId === requestId)
+          || work.reportedState === 'complete' || work.reportedState === 'cancelled'
+          || !nativeTargetMatches(current.ledger.history, record.target, work, attempt)) return { changed: false, value: false };
         const at = Math.max(Date.now(), current.ledger.history.at(-1)?.at ?? 0);
-        const reduced = reduceWorkLedgerFailure(current.ledger, { target: record.target, actorId: attempt.ownerId, reason: reason.slice(0, 2000),
-          requestId: `native-failed:${durableKeyIdentity(record.request.key)}` }, { now: () => at, newId: () => crypto.randomUUID() });
+        const reduced = reduceWorkLedgerFailure(current.ledger, { target: record.target, actorId: attempt.ownerId, reason: bounded,
+          requestId }, { now: () => at, newId: () => crypto.randomUUID() });
         writeKnowledgeWorkLedger(db, reduced.state);
         return { changed: true, value: true };
       }, refresh).then(result => { if (result.kind !== 'completed') throw new NativeWorkExecutionError('unavailable'); return result.value; });

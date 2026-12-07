@@ -30,8 +30,29 @@ import {
   type StoredPairingToken,
 } from './pairing-token-types.js';
 
-/** The store whose native ownership lock the running code holds (a nested ask is refused as before, never queued). */
-const insideNativeAuthority = new AsyncLocalStorage<object>();
+/**
+ * Active native ownership lock hold in the current async context. Storing a
+ * per-hold `{ owner, active }` token (flipped to `active = false` when the hold
+ * releases) guarantees that true nested re-entrancy inside a live hold is still
+ * refused immediately, while detached background work spawned inside a hold
+ * (such as `launchDurable` starting a contract's background run) stops looking
+ * re-entrant the instant the hold exits and queues normally on `nativeAuthorityTail`.
+ */
+interface ActiveNativeAuthorityHold {
+  readonly owner: object;
+  active: boolean;
+}
+const insideNativeAuthority = new AsyncLocalStorage<ActiveNativeAuthorityHold>();
+
+/**
+ * Run `fn` outside any active `insideNativeAuthority` AsyncLocalStorage scope.
+ * Used when starting detached background work from inside a native authority
+ * launch boundary so that background work queues normally on `nativeAuthorityTail`
+ * instead of falsely looking like synchronous re-entrancy.
+ */
+export function exitNativeAuthorityScope<T>(fn: () => T): T {
+  return insideNativeAuthority.exit(fn);
+}
 
 export interface PairingNativeAuthorityHost {
   readonly filePath: string;
@@ -133,35 +154,60 @@ export class PairingNativeAuthority {
     }
   }
 
+  /**
+   * Serialize in-process callers of `acquireOwnerLock()` (both `withNativeAuthority`
+   * and `withNativeContinuation`) so concurrent submissions or parallel contract
+   * units in the same daemon wait their turn instead of colliding on the process's
+   * own directory lock. A nested call inside an active hold still runs immediately
+   * and is refused by the lock rather than deadlocking the queue.
+   */
+  private async serializeNativeAuthority<T>(run: (lock: PairingOwnerLock) => Promise<T>): Promise<T> {
+    const current = insideNativeAuthority.getStore();
+    if (current?.owner === this && current.active) {
+      const lock = this.host.acquireOwnerLock();
+      try {
+        return await run(lock);
+      } finally {
+        lock.release();
+      }
+    }
+    const previous = this.nativeAuthorityTail;
+    let release!: () => void;
+    const turn = new Promise<void>((resolve) => { release = resolve; });
+    this.nativeAuthorityTail = previous.then(() => turn);
+    await previous;
+    const hold: ActiveNativeAuthorityHold = { owner: this, active: true };
+    let lock: PairingOwnerLock | undefined;
+    try {
+      return await insideNativeAuthority.run(hold, async () => {
+        lock = this.host.acquireOwnerLock();
+        return await run(lock);
+      });
+    } finally {
+      hold.active = false;
+      try {
+        lock?.release();
+      } finally {
+        release();
+      }
+    }
+  }
+
   /** Hold native ownership through the caller's workspace/ledger/launch boundary. */
   async withNativeAuthority<T>(
     credential: NativeCredential,
     expected: AuthenticatedNativePairingToken,
     operation: (assertCurrent: () => AuthenticatedNativePairingToken) => T | Promise<T>,
   ): Promise<T> {
-    // Callers in this process take the ownership lock one after another: two submissions at the same moment (two
-    // programs, two projects) wait their turn instead of one being refused as "busy" by the other's hold. The file lock
-    // still refuses another process holding it.
-    // A hold asked for inside a hold is refused as before (never waits on itself).
-    if (insideNativeAuthority.getStore() === this) return this.holdNativeAuthority(credential, expected, operation);
-    const previous = this.nativeAuthorityTail;
-    let release!: () => void;
-    const turn = new Promise<void>((resolve) => { release = resolve; });
-    this.nativeAuthorityTail = previous.then(() => turn);
-    await previous;
-    try {
-      return await insideNativeAuthority.run(this, () => this.holdNativeAuthority(credential, expected, operation));
-    } finally {
-      release();
-    }
+    return this.serializeNativeAuthority((lock) => this.holdNativeAuthority(lock, credential, expected, operation));
   }
 
   private async holdNativeAuthority<T>(
+    lock: PairingOwnerLock,
     credential: NativeCredential,
     expected: AuthenticatedNativePairingToken,
     operation: (assertCurrent: () => AuthenticatedNativePairingToken) => T | Promise<T>,
   ): Promise<T> {
-    const lock = this.host.acquireOwnerLock();
     let active = true;
     try {
       const assertCurrent = () => {
@@ -178,7 +224,6 @@ export class PairingNativeAuthority {
       return await operation(assertCurrent);
     } finally {
       active = false;
-      lock.release();
     }
   }
 
@@ -362,7 +407,15 @@ export class PairingNativeAuthority {
     expected: NativeContinuationAuthority,
     operation: (assertCurrent: () => NativeContinuationAuthority) => T | Promise<T>,
   ): Promise<T> {
-    const lock = this.host.acquireOwnerLock();
+    return this.serializeNativeAuthority((lock) => this.holdNativeContinuation(lock, grant, expected, operation));
+  }
+
+  private async holdNativeContinuation<T>(
+    lock: PairingOwnerLock,
+    grant: NativeContinuationGrant,
+    expected: NativeContinuationAuthority,
+    operation: (assertCurrent: () => NativeContinuationAuthority) => T | Promise<T>,
+  ): Promise<T> {
     let active = true;
     try {
       const assertCurrent = () => {
@@ -375,7 +428,6 @@ export class PairingNativeAuthority {
       return await operation(assertCurrent);
     } finally {
       active = false;
-      lock.release();
     }
   }
 

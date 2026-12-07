@@ -207,13 +207,11 @@ export class OpenAIProvider implements LLMProvider {
   readonly credentialAuthority = 'resolver' as const;
   readonly modelSource: ProviderModelSource = { kind: 'live-discovery' };
 
-  /** The provider's own listing (both sign-ins); empty until it answers, when the pinned catalog stands. */
+  /** The provider's own listing; empty until it answers, when the pinned catalog stands. */
   private _models: string[] = [];
   get models(): string[] {
     return this._models;
   }
-  /** What the subscription's own listing says it serves; null while it has not answered. */
-  private subscriptionModels: ReadonlySet<string> | null = null;
   /** The sign-in that answered last, for status surfaces, and the one that answered each model. */
   private lastAnswered: OpenAISignInRoute | null = null;
   private readonly answeredBy = new Map<string, OpenAISignInRoute>();
@@ -300,21 +298,16 @@ export class OpenAIProvider implements LLMProvider {
   }
 
   /**
-   * The sign-ins a request for `modelId` tries, in order: the subscription
-   * when it is set up, then the API key. A model the subscription's own
-   * current listing does not show goes to the API key first; with no API key
-   * it is still asked of the subscription, so the refusal is reported as it
-   * is. The listing is the one record of what the plan serves: it is read
-   * again when the subscription refuses a model, so the order follows the
-   * plan and account as they are now.
+   * The sign-ins a request tries, in order: the subscription when it is set up,
+   * then the API key. Subscription and API share one OpenAI model list — no
+   * model is split or pre-filtered out of the subscription route; if the
+   * subscription refuses a call, `chat()` falls through to the API key when set.
    */
-  signInRoutes(modelId?: string): OpenAISignInRoute[] {
-    const id = modelId ? normalizeOpenAIModelId(modelId) : undefined;
+  signInRoutes(_modelId?: string): OpenAISignInRoute[] {
     const subscription = this.subscriptionConfigured();
     const apiKey = this.apiKeyConfigured();
-    const notOnPlan = id !== undefined && this.subscriptionModels !== null && !this.subscriptionModels.has(id);
     const routes: OpenAISignInRoute[] = [];
-    if (subscription && !(notOnPlan && apiKey)) routes.push('subscription');
+    if (subscription) routes.push('subscription');
     if (apiKey) routes.push('api-key');
     return routes;
   }
@@ -564,51 +557,78 @@ export class OpenAIProvider implements LLMProvider {
    */
   async refreshModels(force = false, options: ProviderModelRefreshOptions = {}): Promise<LiveModelDiscoveryResult> {
     const subscriptionToken = this.subscription?.storedAccessToken() ?? null;
-    const [api, plan] = await Promise.all([
-      runLiveModelRefresh({
-        providerName: this.name,
-        address: 'https://api.openai.com',
-        recordTo: options.recordTo,
-        borrowFrom: options.borrowFrom,
-        cachePath: this.modelsCachePath,
-        isConfigured: this.apiKeyConfigured(),
-        fetchLive: () => fetchOpenAIModelIds(this.apiKey),
-        force,
-      }),
-      this.subscription ? runLiveModelRefresh({
-        providerName: `${this.name}@subscription`,
-        recordTo: options.recordTo,
-        borrowFrom: options.borrowFrom,
-        cachePath: this.modelsCachePath?.replace(/\.json$/, '.subscription.json'),
-        cacheKey: subscriptionToken ? subscriptionAccountKey(subscriptionToken) ?? undefined : undefined,
-        isConfigured: subscriptionToken !== null,
-        fetchLive: async () => {
+    const hasApiKey = this.apiKeyConfigured();
+    const hasSubscription = this.subscription !== null && subscriptionToken !== null;
+    const cacheKey = hasApiKey
+      ? (hasSubscription ? `both:${subscriptionAccountKey(subscriptionToken) ?? 'unknown'}` : 'api-key')
+      : (hasSubscription ? `subscription:${subscriptionAccountKey(subscriptionToken) ?? 'unknown'}` : undefined);
+    let partialError: string | undefined;
+    const result = await runLiveModelRefresh({
+      providerName: this.name,
+      address: hasApiKey ? 'https://api.openai.com' : 'https://chatgpt.com/backend-api/codex',
+      recordTo: options.recordTo,
+      borrowFrom: options.borrowFrom,
+      cachePath: this.modelsCachePath,
+      cacheKey,
+      isConfigured: hasApiKey || hasSubscription,
+      fetchLive: async () => {
+        const fetchPlan = async (): Promise<string[]> => {
           const accessToken = await this.subscription!.freshAccessToken();
           if (accessToken === null) throw new Error('the subscription sign-in has ended');
           return fetchOpenAISubscriptionModelIds(accessToken);
-        },
-        force,
-      }) : Promise.resolve(null),
-    ]);
+        };
+        if (hasApiKey && !hasSubscription) {
+          return fetchOpenAIModelIds(this.apiKey);
+        }
+        if (!hasApiKey && hasSubscription) {
+          return fetchPlan();
+        }
+        const [apiOutcome, planOutcome] = await Promise.allSettled([
+          fetchOpenAIModelIds(this.apiKey),
+          fetchPlan(),
+        ]);
+        const collected: string[] = [];
+        const unclassifiedModels: string[] = [];
+        const errors: string[] = [];
+        if (apiOutcome.status === 'fulfilled') {
+          collected.push(...apiOutcome.value.models);
+          unclassifiedModels.push(...apiOutcome.value.unclassifiedModels);
+        } else {
+          errors.push(`API key: ${summarizeError(apiOutcome.reason)}`);
+        }
+        if (planOutcome.status === 'fulfilled') {
+          collected.push(...planOutcome.value);
+        } else {
+          errors.push(`subscription: ${summarizeError(planOutcome.reason)}`);
+        }
+        const merged = [...new Set(collected)];
+        if (merged.length === 0 && errors.length > 0) {
+          throw new Error(errors.join('; '));
+        }
+        if (errors.length > 0) {
+          partialError = errors.join('; ');
+          logger.warn('[provider-models] Partial OpenAI model discovery failure', { error: partialError });
+        }
+        return { models: merged, unclassifiedModels };
+      },
+      force,
+    });
     const previous = this._models;
-    const models = [...new Set([...api.models, ...(plan?.models ?? [])])];
-    this._models = models;
-    this.subscriptionModels = plan && plan.source !== 'catalog' && plan.models.length > 0 ? new Set(plan.models) : null;
-    const sources = [api.source, plan?.source].filter((source): source is 'live' | 'cache' | 'catalog' => source !== undefined);
-    const source = sources.includes('live') ? 'live' : sources.includes('cache') ? 'cache' : 'catalog';
-    const listedAt = Math.max(api.listedAt ?? 0, plan?.listedAt ?? 0) || undefined;
-    this.listing = { source, ...(listedAt ? { listedAt } : {}) };
-    const errors = [api.error ? `API key: ${api.error}` : '', plan?.error ? `subscription: ${plan.error}` : ''].filter(Boolean);
-    const { added, removed } = diffModelIds(previous, models);
+    this._models = [...result.models];
+    this.listing = { source: result.source, ...(result.listedAt ? { listedAt: result.listedAt } : {}) };
+    const { added, removed } = diffModelIds(previous, result.models);
+    const error = result.error ?? partialError;
     return {
-      models,
-      source,
-      added: previous.length === 0 ? [...api.added, ...(plan?.added ?? [])] : added,
-      removed: previous.length === 0 ? [...api.removed, ...(plan?.removed ?? [])] : removed,
-      ...(listedAt ? { listedAt } : {}),
-      ...(errors.length ? { error: errors.join('; ') } : {}),
-      ...(api.unclassifiedModels?.length ? { unclassifiedModels: api.unclassifiedModels } : {}),
-      ...(api.skippedReason ? { skippedReason: api.skippedReason } : {}),
+      models: result.models,
+      source: result.source,
+      added: previous.length === 0 ? result.added : added,
+      removed: previous.length === 0 ? result.removed : removed,
+      ...(result.listedAt ? { listedAt: result.listedAt } : {}),
+      ...(error ? { error } : {}),
+      ...(result.cannotServe !== undefined ? { cannotServe: result.cannotServe } : {}),
+      ...(result.note ? { note: result.note } : {}),
+      ...(result.unclassifiedModels?.length ? { unclassifiedModels: result.unclassifiedModels } : {}),
+      ...(result.skippedReason ? { skippedReason: result.skippedReason } : {}),
     };
   }
 
@@ -662,7 +682,7 @@ export class OpenAIProvider implements LLMProvider {
         local: false,
         streamProtocol: active === 'subscription' ? 'openai-codex-responses-sse' : 'openai-chat-completions',
         reasoningMode: active === 'subscription' ? 'responses-reasoning' : 'reasoning_effort',
-        ...(active === 'subscription' ? { supportedReasoningEfforts: reasoningEffortLevels(resolveReasoningEffortSpec({ provider: this.name, modelId: defaultModel ?? this.models[0] ?? '' })) } : {}),
+        supportedReasoningEfforts: reasoningEffortLevels(resolveReasoningEffortSpec({ provider: this.name, modelId: defaultModel ?? this.models[0] ?? '' })),
         cacheStrategy: active === 'subscription' ? 'subscription-session-cache-key' : 'implicit-openai-cache-observation',
         notes: [
           `Sign-in order: ${order.length ? order.map((route) => OPENAI_SIGN_IN_ROUTE_LABELS[route]).join(' → ') : 'none set up'}.`,

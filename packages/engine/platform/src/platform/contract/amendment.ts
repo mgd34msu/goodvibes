@@ -227,9 +227,9 @@ export async function amendTarget(run: ContractRun, escalation: Escalation, inst
       signal: run.abort.signal,
       forAgentId: contract.ownerAgentId,
     }, authority)));
+    if (result.agentId !== undefined && !contract.plannerAgentIds.includes(result.agentId)) contract.plannerAgentIds.push(result.agentId);
     run.abort.signal.throwIfAborted();
     if (authority) await assertContractInputAuthority(authority, workingDirectory, run.abort.signal);
-    if (result.agentId !== undefined) contract.plannerAgentIds.push(result.agentId);
     if (result.status !== 'completed') return { kind: 'problems', problems: [`the planner did not finish (${result.status}${result.detail === undefined ? '' : `: ${result.detail}`})`] };
     const parsed = parseAmendment(result.output, target, servableIds);
     problems = parsed.problems;

@@ -264,18 +264,19 @@ export interface ProviderModelRefreshOptions {
  * A borrowed listing is reported as `cache`: the borrower fetched nothing.
  */
 export class LiveModelListings {
-  readonly #byProvider = new Map<string, { readonly result: LiveModelDiscoveryResult; readonly listedAt: number }>();
+  readonly #byProvider = new Map<string, { readonly result: LiveModelDiscoveryResult; readonly listedAt: number; readonly cacheKey?: string | undefined }>();
 
   /** `now` is injectable so a listing's lifetime can be driven without waiting. */
   constructor(private readonly now: () => number = Date.now) {}
 
-  record(providerName: string, result: LiveModelDiscoveryResult, listedAt: number): void {
-    this.#byProvider.set(providerName, { result, listedAt });
+  record(providerName: string, result: LiveModelDiscoveryResult, listedAt: number, cacheKey?: string): void {
+    this.#byProvider.set(providerName, { result, listedAt, cacheKey });
   }
 
-  lend(providerName: string): LiveModelDiscoveryResult | undefined {
+  lend(providerName: string, cacheKey?: string): LiveModelDiscoveryResult | undefined {
     const entry = this.#byProvider.get(providerName);
     if (!entry || this.now() - entry.listedAt > TTL_24H_MS) return undefined;
+    if (cacheKey !== undefined && entry.cacheKey !== cacheKey) return undefined;
     const { result } = entry;
     return { ...result, source: result.source === 'live' ? 'cache' : result.source, added: [], removed: [] };
   }
@@ -295,11 +296,11 @@ export interface LentModelListings {
  */
 export async function runLiveModelRefresh(opts: LiveModelRefreshOptions): Promise<LiveModelDiscoveryResult> {
   if (!opts.force && opts.borrowFrom) {
-    const lent = opts.borrowFrom.lend(opts.providerName);
+    const lent = opts.borrowFrom.lend(opts.providerName, opts.cacheKey);
     if (lent) return lent;
   }
   const { result, listedAt } = await refreshListing(opts);
-  opts.recordTo?.record(opts.providerName, result, listedAt);
+  opts.recordTo?.record(opts.providerName, result, listedAt, opts.cacheKey);
   return result;
 }
 

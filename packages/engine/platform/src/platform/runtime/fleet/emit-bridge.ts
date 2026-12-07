@@ -43,6 +43,7 @@ import type { ProcessRegistry } from './types.js';
 import { logger } from '../../utils/logger.js';
 import { summarizeError } from '../../utils/error-display.js';
 import { isTerminalProcessState as isTerminal } from './terminal-states.js';
+import { registerSourceSeedListener } from './source-seed-bus.js';
 
 /** The minimal per-node prior state the diff needs, plus what an UNBLOCKED for a node that left must carry. */
 interface PriorNodeState {
@@ -74,6 +75,24 @@ export function attachFleetEmitBridge(deps: FleetEmitBridgeDeps): () => void {
   const nextTraceId = deps.traceId ?? ((): string => randomUUID());
   const prior = new Map<string, PriorNodeState>();
   let seeded = false;
+  let lastCapturedAt: number | undefined;
+
+  // Seed already-terminal nodes brought in by a lazily attached source (e.g.
+  // a project's historical ended contracts) without touching any node already
+  // tracked in `prior`. Unwrap `withFleetArchive` wrappers if one was passed.
+  const seedTarget = 'unfiltered' in deps.registry
+    ? (deps.registry as Pick<ProcessRegistry, 'subscribe'> & { readonly unfiltered: Pick<ProcessRegistry, 'subscribe'> }).unfiltered
+    : deps.registry;
+  const detachSourceSeed = registerSourceSeedListener(seedTarget, (terminalNodes) => {
+    for (const node of terminalNodes) {
+      if (prior.has(node.id) || !isTerminal(node.state)) continue;
+      prior.set(node.id, {
+        state: node.state,
+        attentionReason: node.needsAttention?.reason,
+        node: { id: node.id, kind: node.kind, label: node.label, sessionRef: node.sessionRef },
+      });
+    }
+  });
 
   // Envelope sessionId is required; a node without a bound session uses a clear
   // non-session sentinel (mirrors the bus's own 'runtime-bus' synthetic). The
@@ -94,35 +113,45 @@ export function attachFleetEmitBridge(deps: FleetEmitBridgeDeps): () => void {
         const prev = prior.get(node.id);
 
         if (seeded && !prev) {
-          // Newly observed node.
-          emitFleetNodeStarted(deps.bus, ctxFor(node), {
-            nodeId: node.id,
-            kind: node.kind,
-            label: node.label,
-            state: node.state,
-            ...(node.parentId ? { parentId: node.parentId } : {}),
-            ...(node.sessionRef?.sessionId ? { sessionId: node.sessionRef.sessionId } : {}),
-          });
-          if (attentionReason) {
-            emitFleetNodeBlockedOnUser(deps.bus, ctxFor(node), {
+          // A node first seen already terminal whose completion timestamp predates
+          // the previous snapshot is historical state (e.g. loaded from disk by a
+          // late-attached source), not a live run that started and finished between
+          // consecutive snapshots: seed it silently without fabricating events.
+          const completedBeforePreviousSnapshot = isTerminal(node.state)
+            && node.completedAt !== undefined
+            && lastCapturedAt !== undefined
+            && node.completedAt < lastCapturedAt;
+          if (!completedBeforePreviousSnapshot) {
+            // Newly observed node.
+            emitFleetNodeStarted(deps.bus, ctxFor(node), {
               nodeId: node.id,
               kind: node.kind,
-              reason: attentionReason,
               label: node.label,
-              ...(node.needsAttention?.detail ? { detail: node.needsAttention.detail } : {}),
-              ...(node.sessionRef?.sessionId ? { sessionId: node.sessionRef.sessionId } : {}),
-              ...(node.sessionRef?.agentId ? { agentId: node.sessionRef.agentId } : {}),
-            });
-          }
-          if (isTerminal(node.state)) {
-            emitFleetNodeFinished(deps.bus, ctxFor(node), {
-              nodeId: node.id,
-              kind: node.kind,
               state: node.state,
-              previousState: node.state,
-              label: node.label,
+              ...(node.parentId ? { parentId: node.parentId } : {}),
               ...(node.sessionRef?.sessionId ? { sessionId: node.sessionRef.sessionId } : {}),
             });
+            if (attentionReason) {
+              emitFleetNodeBlockedOnUser(deps.bus, ctxFor(node), {
+                nodeId: node.id,
+                kind: node.kind,
+                reason: attentionReason,
+                label: node.label,
+                ...(node.needsAttention?.detail ? { detail: node.needsAttention.detail } : {}),
+                ...(node.sessionRef?.sessionId ? { sessionId: node.sessionRef.sessionId } : {}),
+                ...(node.sessionRef?.agentId ? { agentId: node.sessionRef.agentId } : {}),
+              });
+            }
+            if (isTerminal(node.state)) {
+              emitFleetNodeFinished(deps.bus, ctxFor(node), {
+                nodeId: node.id,
+                kind: node.kind,
+                state: node.state,
+                previousState: node.state,
+                label: node.label,
+                ...(node.sessionRef?.sessionId ? { sessionId: node.sessionRef.sessionId } : {}),
+              });
+            }
           }
         } else if (seeded && prev) {
           const attentionAppeared = attentionReason !== undefined && prev.attentionReason === undefined;
@@ -190,10 +219,15 @@ export function attachFleetEmitBridge(deps: FleetEmitBridgeDeps): () => void {
         });
       }
       seeded = true;
+      lastCapturedAt = snapshot.capturedAt;
     } catch (error) {
       logger.warn('[fleet] emit-bridge snapshot handling failed', { error: summarizeError(error) });
     }
   };
 
-  return deps.registry.subscribe(onSnapshot);
+  const unsubscribe = deps.registry.subscribe(onSnapshot);
+  return () => {
+    detachSourceSeed();
+    unsubscribe();
+  };
 }

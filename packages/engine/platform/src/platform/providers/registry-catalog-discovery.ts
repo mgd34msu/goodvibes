@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { resolveSharedDirectory } from '../runtime/surface-root.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
@@ -16,6 +17,7 @@ import {
   getSyntheticBackendModelIds,
   getSyntheticModelDefinitions,
   getSyntheticModelInfo,
+  loadCatalogCache,
   modelCapabilityFactsFromCatalog,
   type CatalogModel,
   type CatalogModelPricing,
@@ -108,6 +110,8 @@ export class CatalogDiscoveryController {
   private readonly modelListReadings = new Map<string, ProviderModelListReading>();
   /** When the shared model catalog was last checked (read from its source or found unchanged); 0 before initCatalog. */
   private catalogCheckedAt = 0;
+  /** Last observed mtimeMs of the on-disk catalog cache file so another process's refresh is adopted without restart. */
+  private catalogCacheMtimeMs = 0;
   /** Set by initCatalog: only a host that loads the catalog checks it again when it is due. */
   private catalogManaged = false;
   private readonly startupDiscovery = new StartupModelDiscovery();
@@ -188,10 +192,16 @@ export class CatalogDiscoveryController {
   }
 
   private updateCatalogState(models: readonly CatalogModel[], fetchedAt = Date.now()): void {
-    this.catalogModels = [...models];
+    // Sign-in catalog aliases (`openai-codex`) describe the same models as
+    // their maker's primary provider (`openai`). Exclude them at ingestion so
+    // pricing, facts, and configured-provider checks never split them.
+    this.catalogModels = models.filter((model) => !SIGN_IN_CATALOG_IDS.has(model.providerId));
     installCatalogModelFacts(this.catalogModels);
     this.pricingCatalog = { fetchedAt, models: this.catalogModels };
     this.catalogCheckedAt = Math.max(this.catalogCheckedAt, fetchedAt);
+    try {
+      this.catalogCacheMtimeMs = Math.max(this.catalogCacheMtimeMs, statSync(this.getCatalogCachePaths().cachePath).mtimeMs);
+    } catch { /* cache file may not exist in in-memory or first-run registries */ }
     this.syntheticCanonicalModels = buildSyntheticCanonicalModels(this.catalogModels, this.catalogProviderUsable);
     this.deps.capabilityRegistry.setModelFactsSource(
       this.deps.modelFactsSource(modelCapabilityFactsFromCatalog(this.catalogModels)),
@@ -294,9 +304,32 @@ export class CatalogDiscoveryController {
     return reports;
   }
 
+  /** Adopt a newer on-disk model-catalog.json written by another process (e.g. TUI while daemon is running). */
+  adoptNewerCatalogCache(): boolean {
+    if (!this.catalogManaged) return false;
+    const { cachePath } = this.getCatalogCachePaths();
+    let mtimeMs: number;
+    try {
+      mtimeMs = statSync(cachePath).mtimeMs;
+    } catch {
+      return false;
+    }
+    if (mtimeMs <= this.catalogCacheMtimeMs) return false;
+    this.catalogCacheMtimeMs = mtimeMs;
+    const cached = loadCatalogCache(cachePath);
+    if (!cached || cached.fetchedAt <= this.catalogCheckedAt) return false;
+    this.updateCatalogState(cached.models, cached.fetchedAt);
+    if (this.deps.runtimeBus) {
+      emitProvidersChanged(this.deps.runtimeBus, { sessionId: 'system', traceId: `providers:catalog:${Date.now()}`, source: 'provider-registry' }, { added: [], removed: [], updated: [] });
+    }
+    return true;
+  }
+
   /** Check the shared model catalog in the background when its last check is older than its lifetime (24 hours). */
   refreshCatalogWhenDue(): void {
-    if (!this.catalogManaged || Date.now() - this.catalogCheckedAt <= TTL_24H_MS) return;
+    if (!this.catalogManaged) return;
+    this.adoptNewerCatalogCache();
+    if (Date.now() - this.catalogCheckedAt <= TTL_24H_MS) return;
     void this.refreshCatalog().catch((error: unknown) => {
       logger.warn('[model-catalog] Background refresh failed', { error: summarizeError(error) });
     });

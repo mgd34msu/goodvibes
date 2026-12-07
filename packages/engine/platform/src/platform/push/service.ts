@@ -87,6 +87,8 @@ export interface FleetNotice {
   readonly kind?: string | undefined;
   /** Terminal state on a FLEET_NODE_FINISHED notice (done/failed/killed). */
   readonly state?: string | undefined;
+  /** Owning parent node id when this node is a child worker (e.g. a contract's planner/unit/owner agent). */
+  readonly parentId?: string | undefined;
 }
 
 /** The slice of a fleet event stream the needs-input push source subscribes to. */
@@ -647,6 +649,10 @@ export class PushService {
     return source.subscribe((notice) => {
       if (notice.type !== 'FLEET_NODE_FINISHED') return;
       if (notice.kind !== undefined && !RUN_KINDS.has(notice.kind)) return;
+      // Child workers (contract planner/owner/unit agents, nested sub-agents)
+      // report completion through their owning top-level run instead of fanning
+      // out one desktop push per worker.
+      if (notice.parentId !== undefined) return;
       if (!this.isCategoryEnabled('completion')) return;
       if (this.notifiedCompletions.has(notice.nodeId)) return;
       remember(this.notifiedCompletions, notice.nodeId);

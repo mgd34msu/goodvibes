@@ -17,6 +17,7 @@ import type { CatalogModel } from './model-catalog.js';
 import { CATALOG_PROVIDER_NAME_ALIASES } from './builtin-registry.js';
 import type { ModelLimitsService } from './model-limits.js';
 import { knownFallbackContextWindow } from './context-window-fallback.js';
+import { findFamilyReasoningEffortSpec, resolveReasoningEffortSpec } from './reasoning-effort-families.js';
 import { ContextWindowOverrideStore, getContextWindowOverridesPath, type LearnedContextWindow } from './context-window-overrides.js';
 import { CatalogContextWindowResolver } from './context-window-catalog.js';
 import { splitModelRegistryKey } from './registry-helpers.js';
@@ -386,17 +387,21 @@ export class ModelSelectionController {
     }
     const provider = this.deps.tryGetProvider(providerId);
     if (!provider) return null;
+    const familySpec = findFamilyReasoningEffortSpec(resolvedModelId);
+    const hasReasoning = familySpec !== undefined && familySpec.kind !== 'unavailable';
+    const reasoningEffort = hasReasoning ? resolveReasoningEffortSpec({ provider: providerId, modelId: resolvedModelId, spec: familySpec }) : undefined;
     return this.contextWindowOverrideStore().apply({
       id: resolvedModelId,
       provider: providerId,
       registryKey: `${providerId}:${resolvedModelId}`,
       displayName: resolvedModelId,
       description: `${resolvedModelId}, the configured model; no model list names it yet.`,
-      capabilities: { toolCalling: true, codeEditing: true, reasoning: false, multimodal: false },
+      capabilities: { toolCalling: true, codeEditing: true, reasoning: hasReasoning, multimodal: false },
       contextWindow: knownFallbackContextWindow(providerId, resolvedModelId),
       contextWindowProvenance: 'fallback', contextWindowOrigin: { kind: 'family_default' },
       selectable: true,
       tier: 'standard',
+      ...(reasoningEffort ? { reasoningEffort } : {}),
     });
   }
 

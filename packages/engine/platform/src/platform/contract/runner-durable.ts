@@ -5,6 +5,7 @@
  */
 import { assertNeverObserved, RefusalError } from '@goodvibes/engine/errors';
 import { withUntrustedContentScope } from '../security/untrusted-content.js';
+import { exitNativeAuthorityScope } from '../pairing/pairing-native-continuations.js';
 import type { AgentRecord } from '../tools/agent/index.js';
 import { summarizeError } from '../utils/error-display.js';
 import {
@@ -134,7 +135,7 @@ export function createRunnerDurable(durableDeps: RunnerDurableDeps): RunnerDurab
         // resumed or answered it: a later request from the person's program (the Work place reading its lists is a
         // fresh request of the person's) starts a new turn in that request's window, and a step's call admitted before
         // it would be refused as "evidence changed" (permissions/manager.ts `assertOwners`).
-        execution = withUntrustedContentScope(nativeWorkContentScope(admission.key), execute);
+        execution = exitNativeAuthorityScope(() => withUntrustedContentScope(nativeWorkContentScope(admission.key), execute));
         // Observe rejection immediately even when the host's lock-release promise is still pending.
         void execution.catch(() => undefined);
       });
@@ -156,10 +157,20 @@ export function createRunnerDurable(durableDeps: RunnerDurableDeps): RunnerDurab
   }
 
   async function launchDurable(run: ContractRun): Promise<void> {
-    return withCurrentDurableExecution(run, () => {
-      void run.work.run('contract work', () => run.contract.resumeFrom === undefined ? durableDeps.activate(run) : durableDeps.continueResumed(run));
-      return Promise.resolve();
-    }, true);
+    let releaseBackground!: () => void;
+    const launchSettled = new Promise<void>((resolve) => { releaseBackground = resolve; });
+    try {
+      return await withCurrentDurableExecution(run, () => {
+        void run.work.run('contract work', async () => {
+          await launchSettled;
+          if (run.terminal || run.abort.signal.aborted) return;
+          return run.contract.resumeFrom === undefined ? durableDeps.activate(run) : durableDeps.continueResumed(run);
+        });
+        return Promise.resolve();
+      }, true);
+    } finally {
+      releaseBackground();
+    }
   }
 
   async function startDurable(request: DurableContractRequest): Promise<DurableStartedContract> {

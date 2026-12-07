@@ -1,6 +1,6 @@
 export const FOUNDATION_METADATA = {
   "productId": "goodvibes",
-  "productVersion": "3.10.0",
+  "productVersion": "3.10.1",
   "operatorMethodCount": 689,
   "operatorEventCount": 37,
   "peerEndpointCount": 6

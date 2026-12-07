@@ -44,7 +44,7 @@ export interface RoutePlannerCatalog {
   listModels(): readonly ModelDefinition[];
   getConfiguredProviderIds(): readonly string[];
   getContextWindowForModel(model: ModelDefinition): number;
-  resolveModelPricing(modelRef: string, providerId?: string): ResolvedModelPricing;
+  resolveModelPricing(modelRef: string, providerId?: string, signInRoute?: string | null): ResolvedModelPricing;
 }
 
 export interface RoutePlannerDeps {
@@ -114,7 +114,11 @@ export interface RoutePlanner {
 const UNUSABLE: ReadonlySet<ProviderStatus> = new Set(['unavailable', 'auth_error']);
 
 function priceOf(catalog: RoutePlannerCatalog, model: ModelDefinition): ModelFacts['price'] {
-  const resolved = catalog.resolveModelPricing(model.registryKey, model.provider);
+  // Capability tiering classifies the model itself (flagship vs mid-range vs
+  // economy), not how the user pays for it. Passing `signInRoute: null` reads
+  // the model's published API list price even on a subscription sign-in, so the
+  // same model receives identical capability-tier facts on subscription and API.
+  const resolved = catalog.resolveModelPricing(model.registryKey, model.provider, null);
   if (resolved.status === 'priced') return { input: resolved.rates.inputPerMTok, output: resolved.rates.outputPerMTok };
   if (resolved.status === 'subscription') return 'subscription';
   return model.tier === 'free' ? 'free' : 'unpriced';

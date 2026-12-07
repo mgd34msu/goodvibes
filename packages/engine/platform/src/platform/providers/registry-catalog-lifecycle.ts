@@ -92,6 +92,14 @@ async function applyCatalogRefresh(ctx: CatalogLifecycleContext): Promise<void> 
   const { cachePath, tmpPath } = ctx.getCatalogCachePaths();
   const feed = await fetchCatalogFeedIfChanged(cachePath);
   if (!feed) {
+    // Another process (e.g. TUI while daemon is running) may have already
+    // refreshed the on-disk catalog cache, causing 304/unchanged here. Adopt
+    // the on-disk file if it is newer than what this process holds in memory.
+    const disk = loadCatalogCache(cachePath);
+    if (disk && disk.models.length > 0) {
+      ctx.updateCatalogState(disk.models, disk.fetchedAt);
+      ctx.afterCatalogApplied();
+    }
     logger.debug('[model-catalog] Catalog unchanged since the last check');
     return;
   }

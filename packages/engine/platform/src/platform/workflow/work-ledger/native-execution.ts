@@ -519,9 +519,10 @@ export function createNativeWorkExecutionHost(deps: {
       // with the failure in words (a run stopped at a failed step is not ended: it waits at that step, live).
       let ended: ContractView | null = null;
       try { ended = closed ? null : currentContract(record); } catch { ended = null; }
-      if (ended?.status === 'failed' && deps.storage.reportFailed) {
+      if (ended?.status === 'failed' && deps.storage.reportFailed && rememberTerminalWrite(ended.id)) {
         const reason = (ended.statusLine ?? ended.error ?? 'the work failed').replace(/\s+/g, ' ').trim().replace(/^(?:The work failed:\s*)+/iu, '');
         void deps.storage.reportFailed(key, `The work failed: ${reason}`, record).catch((reportError: unknown) => {
+          answeredStops.delete(ended.id);
           logger.warn('Native work failure was not written to the ledger', { attemptId: key.attemptId, error: summarizeError(reportError) });
         });
         // A failed run has nothing to settle: its end is the failure just written, not a fault of the settlement.

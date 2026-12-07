@@ -316,12 +316,12 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
     contract.failureKind = kind;
     contract.error = reason;
     contract.completedAt = state.now();
+    contract.statusLine = failureStatusLine(contract, reason);
     closeOpenEscalations(contract, contract.completedAt);
     run.moveContract('failed');
     run.endOpenUnits('cancelled', reason);
     run.abort.abort();
     lifecycleDeps.groups().stopRun(run);
-    contract.statusLine = failureStatusLine(contract, reason);
     run.decide('failed', contract.id, reason);
     run.emit({ type: 'CONTRACT_FAILED', contractId: contract.id, reason, failureKind: kind, membersSettled: settled ?? membersSettled(contract) });
     settleEnded(run);
@@ -346,11 +346,6 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
     contract.planningPhase = undefined;
     contract.error = reason;
     contract.completedAt = state.now();
-    closeOpenEscalations(contract, contract.completedAt);
-    run.moveContract('cancelled');
-    run.endOpenUnits('cancelled', reason);
-    run.abort.abort();
-    lifecycleDeps.groups().stopRun(run);
     const count = filesModified(contract);
     const files = `${count === 1 ? 'the 1 file' : `the ${count} files`} it changed`;
     // Said to a person: what became of the files, the branch they are on, and the controls in Work that act on it.
@@ -358,6 +353,11 @@ export function createRunnerLifecycle(lifecycleDeps: RunnerLifecycleDeps): Runne
       : contract.isolation === 'worktree' && contract.branch !== undefined
         ? `The work was stopped; ${files} ${count === 1 ? 'is kept on its own branch' : 'are kept on its own branch'} ${contract.branch}: in Work, History, merge it into the project's branch or discard it.`
         : `The work was stopped; ${files} stay as they are in the project.`;
+    closeOpenEscalations(contract, contract.completedAt);
+    run.moveContract('cancelled');
+    run.endOpenUnits('cancelled', reason);
+    run.abort.abort();
+    lifecycleDeps.groups().stopRun(run);
     run.decide('cancelled', contract.id, reason);
     run.emit({ type: 'CONTRACT_CANCELLED', contractId: contract.id, reason, filesModified: count });
     settleEnded(run);

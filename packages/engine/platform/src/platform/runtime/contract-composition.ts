@@ -322,6 +322,7 @@ export function composeContractRunner(options: ContractRunnerCompositionOptions)
       getSelectedModel: () => options.providerRegistry.getCurrentModel(),
       getModelPool: () => captureAgentModelPoolSettings(options.configManager.get('agents.modelPool')),
       catalogSettled: async () => {
+        options.providerRegistry.refreshCatalogWhenDue?.();
         await Promise.all([options.providerRegistry.modelDiscoverySettled(), options.providerRegistry.benchmarks.benchmarksSettled()]);
       },
     }),

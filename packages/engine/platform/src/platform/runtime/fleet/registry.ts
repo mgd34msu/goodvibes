@@ -78,6 +78,8 @@ import type { ObservedAgentSource } from './observed/source.js';
 import type { AcpHostService } from '../../acp/host.js';
 import type { HostedHarnessManager } from '../../harnesses/index.js';
 import { DEFAULT_STALL_TELL_MS, HeadlineTable, deriveStallTell } from './headlines.js';
+import { isTerminalProcessState } from './terminal-states.js';
+import { hasSourceSeedListeners, notifySourceSeed } from './source-seed-bus.js';
 import { logger } from '../../utils/logger.js';
 import { outsideEveryCall } from '../../utils/outside-every-call.js';
 import { summarizeError } from '../../utils/error-display.js';
@@ -328,8 +330,99 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     readonly messageBus?: Pick<AgentMessageBus, 'send'> | undefined;
   }
 
+  let registryHandle: ProcessRegistry | undefined;
+
+  function collectSourcePreexistingTerminalNodes(
+    source: NativeFleetSource,
+    previousSource: NativeFleetSource | undefined,
+  ): ProcessNode[] {
+    const capturedAt = now();
+    const terminalNodes: ProcessNode[] = [];
+    const newAgentManager = previousSource?.agentManager !== source.agentManager;
+    const newContractRunner = source.contractRunner !== undefined && previousSource?.contractRunner !== source.contractRunner;
+    if (!newAgentManager && !newContractRunner) return terminalNodes;
+
+    const agents = newAgentManager ? source.agentManager.list() : [];
+    const contracts = newContractRunner
+      ? source.contractRunner!.list({ includeTerminal: true, includeInputSnapshot: false })
+      : [];
+    const ownerByAgentId = new Map<string, AgentOwner>();
+    for (const record of agents) {
+      ownerByAgentId.set(record.id, {
+        agentManager: source.agentManager,
+        messageBus: source.messageBus,
+        ...(source.projectRoot !== undefined ? { projectRoot: source.projectRoot } : {}),
+      });
+    }
+    const ownerByContractId = new Map<string, ContractOwner>();
+    if (source.contractRunner) {
+      for (const contract of contracts) {
+        ownerByContractId.set(contract.id, {
+          contractRunner: source.contractRunner,
+          agentManager: source.agentManager,
+          messageBus: source.messageBus,
+        });
+      }
+    }
+    const agentCtx = agentContext(capturedAt, agents, ownerByAgentId, contracts, false);
+    const agentNodeById = new Map<string, ProcessNode>();
+    for (const record of agents) {
+      const node = adaptAgent(record, agentCtx);
+      agentNodeById.set(node.id, node);
+      if (isTerminalProcessState(node.state)) terminalNodes.push(node);
+    }
+    for (const contract of contracts) {
+      const units = allContractUnits(contract);
+      const memberNodes = [...new Set([...contract.plannerAgentIds, ...units.flatMap((unit) => unit.agentIds)])]
+        .map((agentId) => agentNodeById.get(agentId))
+        .filter((node): node is ProcessNode => node !== undefined && node.id !== contract.ownerAgentId);
+      const ownerNode = agentNodeById.get(contract.ownerAgentId);
+      const contractNode = adaptContract(contract, memberNodes, capturedAt, ownerNode);
+      if (isTerminalProcessState(contractNode.state)) terminalNodes.push(contractNode);
+      for (const group of contract.groups) {
+        const groupAgents = units
+          .filter((unit) => unit.groupId === group.id)
+          .flatMap((unit) => unit.agentIds)
+          .map((agentId) => agentNodeById.get(agentId))
+          .filter((node): node is ProcessNode => node !== undefined);
+        const groupNode = adaptContractGroup(group, contract, groupAgents, capturedAt);
+        if (isTerminalProcessState(groupNode.state)) terminalNodes.push(groupNode);
+      }
+      for (const unit of units) {
+        const unitAgents = unit.agentIds
+          .map((agentId) => agentNodeById.get(agentId))
+          .filter((node): node is ProcessNode => node !== undefined);
+        const unitNode = adaptContractUnit(unit, contract, {
+          activeAgent: unit.activeAgentId !== undefined ? agentNodeById.get(unit.activeAgentId) : undefined,
+          memberNodes: unitAgents,
+          messageBusPresent: source.messageBus !== undefined,
+          now: capturedAt,
+        });
+        if (isTerminalProcessState(unitNode.state)) terminalNodes.push(unitNode);
+      }
+    }
+    return terminalNodes;
+  }
+
   function attachNativeFleetSource(source: NativeFleetSource): () => void {
     if (disposed) return () => undefined;
+    const previousSource = nativeSources.get(source.id);
+    // Pre-existing terminal nodes on a lazily attached source (such as historical
+    // ended contracts loaded from disk when a project first runs work) must seed
+    // any attached emit-bridge before the next snapshot fires so they do not
+    // fabricate STARTED + FINISHED bursts. Scoped strictly to newly attached
+    // managers so live fast-finishing nodes on unrelated sources are untouched.
+    if (registryHandle && hasSourceSeedListeners(registryHandle)) {
+      try {
+        const terminalNodes = collectSourcePreexistingTerminalNodes(source, previousSource);
+        notifySourceSeed(registryHandle, terminalNodes);
+      } catch (error) {
+        logger.warn('[fleet] pre-existing terminal seed failed on native source attach', {
+          sourceId: source.id,
+          error: summarizeError(error),
+        });
+      }
+    }
     nativeSources.set(source.id, source);
     markDirty();
     let active = true;
@@ -1237,10 +1330,11 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     try { return act(...args); } finally { markDirty(); }
   };
 
-  return {
+  registryHandle = {
     query, getNode, subscribe,
     interrupt: afterControl(interrupt), kill: afterControl(kill), resume: afterControl(resume), steer: afterControl(steer),
     attachNativeFleetSource,
     dispose,
   };
+  return registryHandle;
 }

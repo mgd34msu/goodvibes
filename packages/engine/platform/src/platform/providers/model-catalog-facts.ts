@@ -111,10 +111,13 @@ export function catalogModelsForReference(modelId: string, provider?: string): r
  */
 export type CatalogTextWork = 'text' | 'other' | 'unknown';
 
+const hasTextModality = (modalities: readonly string[]): boolean =>
+  modalities.some((modality) => modality === 'text' || modality.startsWith('text/'));
+
 function textWorkOf(model: CatalogModel): CatalogTextWork {
   if (model.modelType !== undefined && NON_CONVERSATION_TYPES.has(model.modelType)) return 'other';
-  if (model.outputModalities !== undefined && !model.outputModalities.includes('text')) return 'other';
-  if (model.inputModalities !== undefined && !model.inputModalities.includes('text')) return 'other';
+  if (model.outputModalities !== undefined && !hasTextModality(model.outputModalities)) return 'other';
+  if (model.inputModalities !== undefined && !hasTextModality(model.inputModalities)) return 'other';
   if (model.outputModalities !== undefined || model.inputModalities !== undefined || model.modelType === 'chat') return 'text';
   return 'unknown';
 }

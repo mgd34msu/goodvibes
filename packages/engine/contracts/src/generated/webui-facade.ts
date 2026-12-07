@@ -9,7 +9,7 @@ import type { OperatorMethodId } from './operator-method-ids.js';
  * webui keeps its ergonomic wrappers (route interpolation, per-family typed
  * call sites) hand-written on top of these generated primitives.
  *
- * Contract product version: 3.10.0
+ * Contract product version: 3.10.1
  * Methods: 689 total, 550 REST-routed, 139 ws-only invoke.
  */
 

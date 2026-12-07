@@ -156,6 +156,9 @@ export function getSyntheticModelDefinitions(
     const catalogSpec = parseReasoningOptions(catalogMatch?.reasoningOptions);
     const hasReasoning = documentedReasoningEffortSpec(bestBackend.modelId) !== undefined || catalogMatch?.reasoning === true
       || (catalogSpec !== undefined && catalogSpec.kind !== 'unavailable');
+    const isMultimodal = catalogMatch?.inputModalities !== undefined
+      ? catalogMatch.inputModalities.some((modality) => modality === 'image' || modality.startsWith('image/'))
+      : false;
 
     const hasCatalogContextWindow = bestBackend?.contextWindow != null && bestBackend.contextWindow > 0;
     return {
@@ -168,7 +171,7 @@ export function getSyntheticModelDefinitions(
         toolCalling: true,
         codeEditing: true,
         reasoning: hasReasoning,
-        multimodal: false,
+        multimodal: isMultimodal,
       },
       contextWindow: hasCatalogContextWindow ? bestBackend.contextWindow! : knownFallbackContextWindow('synthetic', canonical.id),
       ...(!hasCatalogContextWindow ? { contextWindowProvenance: 'fallback' as const } : {}),

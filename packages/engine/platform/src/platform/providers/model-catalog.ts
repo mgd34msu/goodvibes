@@ -230,7 +230,7 @@ export function getCatalogModelDefinitionsFrom(models: readonly CatalogModel[], 
     // bug, so an entry that says nothing is reported as saying nothing.
     const inputModalities = model.inputModalities;
     const isMultimodal = inputModalities !== undefined
-      ? inputModalities.includes('image')
+      ? inputModalities.some((modality) => modality === 'image' || modality.startsWith('image/'))
       : false;
     // The catalog's own per-model answer decides, rather than the vendor the
     // model happens to come from: OpenAI, Anthropic and Google all ship models

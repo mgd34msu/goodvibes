@@ -634,4 +634,7 @@ export class ProviderRegistry {
   }
 
   async refreshCatalog(options: ProviderCatalogOptions = {}): Promise<void> { return this.catalogDiscovery.refreshCatalog(options); }
+
+  /** Adopt a newer on-disk model-catalog.json written by another process and refresh in the background if due. */
+  refreshCatalogWhenDue(): void { this.catalogDiscovery.refreshCatalogWhenDue(); }
 }

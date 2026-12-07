@@ -142,7 +142,7 @@ leads to everything deeper.
 
 ## Releases
 
-- [3.10.0](releases/3.10.0.md), [3.8.0](releases/3.8.0.md), [3.7.0](releases/3.7.0.md): recent major releases (3.9.0–3.9.3 details are in the [suite changelog](../packages/engine/CHANGELOG.md)).
+- [3.10.1](releases/3.10.1.md), [3.10.0](releases/3.10.0.md), [3.8.0](releases/3.8.0.md), [3.7.0](releases/3.7.0.md): recent releases (3.9.0–3.9.3 details are in the [suite changelog](../packages/engine/CHANGELOG.md)).
 - [3.6.18](releases/3.6.18.md) back to [3.6.0](releases/3.6.0.md): the 3.6 release series.
 - [3.5.0](releases/3.5.0.md), [3.4.8](releases/3.4.8.md), [3.4.6](releases/3.4.6.md), [3.4.5](releases/3.4.5.md), [3.4.4](releases/3.4.4.md), [3.4.3](releases/3.4.3.md), [3.4.2](releases/3.4.2.md), [3.4.1](releases/3.4.1.md), [3.4.0](releases/3.4.0.md): what changed in each 3.4 and 3.5 release.
 - [3.3.4](releases/3.3.4.md), [3.3.3](releases/3.3.3.md), [3.3.2](releases/3.3.2.md), [3.3.1](releases/3.3.1.md), [3.3.0](releases/3.3.0.md), [3.2.0](releases/3.2.0.md): what changed in each 3.2 and 3.3 release.

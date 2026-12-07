@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "GoodVibes Operator API",
-    "version": "3.10.0",
+    "version": "3.10.1",
     "description": "Generated from the operator contract (packages/contracts/artifacts/operator-contract.json). 689 cataloged methods: 550 with dedicated REST bindings, 139 reachable only through the generic invoke endpoint. Regenerate with `bun run openapi:generate`; drift fails `contracts:check`."
   },
   "servers": [

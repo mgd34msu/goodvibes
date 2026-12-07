@@ -208,11 +208,8 @@ export function cliProviderSignInFacts(input: {
     ...(keyVar ? [`API key (${keyVar})`] : []),
   ];
   const dir = join(input.persistenceRoot, 'provider-models');
-  const lists = [listedAt(join(dir, `${input.providerId}.json`)), listedAt(join(dir, `${input.providerId}.subscription.json`))]
-    .filter((entry): entry is { at: number; count: number } => entry !== null);
+  const newest = listedAt(join(dir, `${input.providerId}.json`)) ?? listedAt(join(dir, `${input.providerId}.subscription.json`));
   const now = input.now ?? Date.now();
-  // One listing, whole: the newer file's time with that file's own count, never a time from one and a count from the other.
-  const newest = lists.reduce<{ at: number; count: number } | undefined>((best, entry) => (!best || entry.at > best.at ? entry : best), undefined);
   const modelList = newest
     ? `listed by the provider ${age(now - newest.at)} ago (${new Date(newest.at).toISOString()}, ${newest.count} models); the pinned catalog fills in what it does not list`
     : 'the pinned catalog that ships with this release (the provider\'s own list is read once requests to it are signed in)';

@@ -21,6 +21,7 @@ import { toolCallArgumentFields } from './tool-formats.js';
 import { openAIResponsesReasoningBlocks, type ReasoningBlock } from './reasoning-blocks.js';
 import { SseLineBuffer } from './sse-line-buffer.js';
 import { listingHttpError } from './live-model-discovery.js';
+import { resolveEffortForRequest } from './reasoning-effort-families.js';
 import { VERSION as PLATFORM_VERSION } from '../version.js';
 
 /**
@@ -319,6 +320,14 @@ export async function chatWithOpenAICodex(
           inputItems.push(devItem);
         }
       }
+      const resolvedEffort = resolveEffortForRequest(params.reasoningEffort, {
+        provider: OPENAI_CODEX_PROVIDER_NAME,
+        modelId: model,
+        ...(params.reasoningEffortSpec ? { spec: params.reasoningEffortSpec } : {}),
+      });
+      const codexReasoningEffort = resolvedEffort.spec.source === 'fallback' || resolvedEffort.value === 'instant'
+        ? undefined
+        : resolvedEffort.value;
       const body = {
         model,
         store: false,
@@ -331,8 +340,8 @@ export async function chatWithOpenAICodex(
         tool_choice: params.toolChoice === 'none' ? 'none' : 'auto',
         parallel_tool_calls: true,
         ...(buildResponsesTools(params.tools) ? { tools: buildResponsesTools(params.tools) } : {}),
-        ...(params.reasoningEffort && params.reasoningEffort !== 'instant'
-          ? { reasoning: { effort: params.reasoningEffort, summary: 'auto' } }
+        ...(codexReasoningEffort
+          ? { reasoning: { effort: codexReasoningEffort, summary: 'auto' } }
           : {}),
       };
 

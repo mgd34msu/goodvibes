@@ -1,0 +1,10 @@
+[package]
+name = "gv-pty"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gv-markdown = { path = "../gv-markdown" }
+portable-pty.workspace = true
+vte.workspace = true

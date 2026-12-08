@@ -1,0 +1,10 @@
+[package]
+name = "gv-diff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gv-markdown = { path = "../gv-markdown" }
+serde.workspace = true
+uuid.workspace = true

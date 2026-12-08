@@ -45,3 +45,16 @@ __pycache__/
 
 # Local platform development plans, reviews and working documentation
 /.goodvibes/dev/
+
+# Rust desktop (`products/desktop/`) build artifacts and temporary files
+products/desktop/target/
+products/desktop/**/target/
+products/desktop/**/*.rs.bk
+products/desktop/**/*.pdb
+products/desktop/**/*.profraw
+products/desktop/**/*.profdata
+products/desktop/.tmp/
+products/desktop/.test-tmp/
+products/desktop/.cargo-cache/
+products/desktop/result
+products/desktop/result-*

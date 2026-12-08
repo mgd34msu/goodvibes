@@ -1,0 +1,11 @@
+[package]
+name = "gv-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gv-diff = { path = "../gv-diff" }
+gv-protocol = { path = "../gv-protocol" }
+gv-theme = { path = "../gv-theme" }
+serde.workspace = true

@@ -3,6 +3,7 @@ import { basename, dirname, relative, resolve } from 'node:path';
 import ts from 'typescript';
 
 export const PRODUCT_NAMES = ['daemon', 'tui', 'agent', 'webui'] as const;
+export const NATIVE_RUST_PRODUCT_NAMES = ['desktop'] as const;
 export type ProductName = typeof PRODUCT_NAMES[number];
 export interface ProductDefinition {
   readonly name: ProductName;
@@ -289,7 +290,17 @@ export function inspectProductWorkspaces(root: string, definitions: readonly Pro
   }
   const directory = resolve(root, 'products');
   if (existsSync(directory)) for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    if (entry.isDirectory() && !definitions.some((definition) => definition.name === entry.name)) findings.push(`products/${entry.name}: undeclared product workspace`);
+    if (!entry.isDirectory()) continue;
+    if (definitions.some((definition) => definition.name === entry.name)) continue;
+    if ((NATIVE_RUST_PRODUCT_NAMES as readonly string[]).includes(entry.name)) {
+      const rustDir = resolve(directory, entry.name);
+      const cargoPath = containedFile(rustDir, 'Cargo.toml');
+      if (cargoPath === undefined || !readFileSync(cargoPath, 'utf8').includes('[workspace]')) {
+        findings.push(`products/${entry.name}: native Rust product must declare a Cargo [workspace] manifest`);
+      }
+      continue;
+    }
+    findings.push(`products/${entry.name}: undeclared product workspace`);
   }
   return { products, missing, findings };
 }

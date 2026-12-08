@@ -27,6 +27,15 @@ Architecture & design specification: [docs/design/goodvibes-desktop-rust-proposa
 - `Enter` / `Shift+Enter` — Send prompt / insert newline in Composer
 - `Esc` — Close modal or return focus to Composer
 
+## Daemon Connection & Environment
+
+By default, `goodvibes-desktop` auto-discovers the local daemon from `~/.goodvibes/daemon/detached-daemon.json` and loads the local operator token from `~/.goodvibes/daemon/operator-tokens.json` (mode `0600`, loopback targets only).
+
+- `GOODVIBES_DAEMON_URL` — Override the daemon base URL (defaults to discovered local endpoint or `http://127.0.0.1:3421`)
+- `GOODVIBES_DAEMON_TOKEN` — Override the bearer operator token (required for non-loopback targets)
+- `GOODVIBES_DAEMON_HOME` / `GOODVIBES_HOME` — Override the daemon state directory used for discovery
+- `RUST_LOG` — Control tracing verbosity (e.g. `RUST_LOG=info`)
+
 ## Build & Test
 
 ```sh

@@ -5,6 +5,8 @@
  */
 import type { PlannedRoute, RoutePlanRequest } from '../routing/route-planner.js';
 import type { AgentModelPoolSettings } from '../config/agent-model-pool-settings.js';
+import type { HostedHarnessSelectionId } from '../harnesses/types.js';
+import { resolveModelForHostedHarness } from '../agents/harness-agent-runner.js';
 import type { ContractRouteSelector, ContractRouteSubject, UnitRoute } from './types.js';
 
 /** What the selector reads from the route planner's answer. */
@@ -56,11 +58,35 @@ export interface ContractSelectorOptions {
   readonly catalogSettled?: (() => Promise<void>) | undefined;
   /** Optional reader for the owner-configured cross-provider subagent model pool (`agents.modelPool`). */
   readonly getModelPool?: (() => AgentModelPoolSettings | undefined) | undefined;
+  /** Optional reader for the effective worker harness (`agents.harness` / `provider.harness`). */
+  readonly getWorkerHarness?: (() => HostedHarnessSelectionId) | undefined;
 }
 
 export function createRoutePlannerContractSelector(planner: ContractRoutePlanner, options: ContractSelectorOptions = {}): ContractRouteSelector {
   return async (request) => {
     request.signal?.throwIfAborted();
+    const workerHarness = options.getWorkerHarness?.() ?? 'native';
+    if (workerHarness !== 'native') {
+      let selectedModel = request.contract.selectedModel;
+      if (selectedModel === undefined) {
+        try {
+          selectedModel = options.getSelectedModel?.();
+        } catch {
+          selectedModel = undefined;
+        }
+      }
+      const compatModel = selectedModel
+        ? resolveModelForHostedHarness(workerHarness, {
+            provider: selectedModel.provider,
+            model: selectedModel.registryKey,
+          })
+        : undefined;
+      return {
+        provider: workerHarness,
+        model: `${workerHarness}:${compatModel ?? 'default'}`,
+        reason: `Routed to hosted CLI harness ${workerHarness}.`,
+      };
+    }
     await options.catalogSettled?.();
     request.signal?.throwIfAborted();
     const modelPool = options.getModelPool?.();

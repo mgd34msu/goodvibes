@@ -250,7 +250,8 @@ export function adaptAgent(record: AgentRecord, ctx: AgentAdapterContext): Proce
   let costState: ProcessNode['costState'] = 'unpriced';
   let costSource: ProcessNode['costSource'];
   let pricingAsOf: string | undefined;
-  if (usage && ctx.priceUsage) {
+  const isHostedHarnessAgent = record.harness !== undefined && record.harness !== 'native';
+  if (usage && ctx.priceUsage && !isHostedHarnessAgent) {
     let priced: number | null = null;
     try {
       // The provider too, so the fleet figure matches cost attribution's for the same run.
@@ -314,7 +315,7 @@ export function adaptAgent(record: AgentRecord, ctx: AgentAdapterContext): Proce
     elapsedMs,
     usage,
     model: record.model,
-    provider: record.provider,
+    provider: record.harness && record.harness !== 'native' ? record.harness : record.provider,
     costUsd,
     costState,
     ...(costSource !== undefined ? { costSource } : {}),

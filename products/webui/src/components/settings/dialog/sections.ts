@@ -102,8 +102,8 @@ const SECTION_SEARCH: Readonly<Record<SettingsSectionId, { keywords: readonly st
     items: ['Credential status', 'Accounts and subscriptions'],
   },
   tools: {
-    keywords: ['tool', 'tools', 'mcp', 'server', 'codemode', 'agent', 'agents', 'subagent', 'subagents', 'orchestration', 'planner', 'contract', 'wrfc', 'worktree', 'worktrees', 'helper', 'fetch', 'browser'],
-    items: ['Tool servers (MCP)', 'Subagents', 'Worktrees'],
+    keywords: ['tool', 'tools', 'mcp', 'server', 'codemode', 'agent', 'agents', 'subagent', 'subagents', 'harness', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp', 'fleet', 'orchestration', 'planner', 'contract', 'wrfc', 'worktree', 'worktrees', 'helper', 'fetch', 'browser'],
+    items: ['Tool servers (MCP)', 'Subagents', 'Agent & fleet worker harness', 'Worktrees'],
   },
   sessions: {
     keywords: ['session', 'sessions', 'history', 'rewind', 'checkpoint', 'checkpoints', 'compaction', 'detach', 'hosted', 'storage'],

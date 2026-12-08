@@ -352,9 +352,14 @@ describe('ToS-safe hosted CLI harnesses', () => {
     expect(events.some((e) => e.type === 'usage.updated' && e.inputTokens === 120)).toBe(true);
     await session.stop();
 
-    // Missing optional SDK surfaces a crisp structured install error (never a proxy fallback)
-    await expect(loadClaudeAgentSdk()).rejects.toThrow(ClaudeSdkUnavailableError);
-    await expect(loadClaudeAgentSdk()).rejects.toThrow('npm install @anthropic-ai/claude-agent-sdk');
+    // Bundled SDK loads out of the box with a real query() function
+    const bundledSdk = await loadClaudeAgentSdk();
+    expect(typeof bundledSdk.query).toBe('function');
+
+    // Missing optional SDK still surfaces a crisp structured install error (never a proxy fallback)
+    const missingImporter = () => Promise.reject(Object.assign(new Error('Cannot find package'), { code: 'ERR_MODULE_NOT_FOUND' }));
+    await expect(loadClaudeAgentSdk(missingImporter)).rejects.toThrow(ClaudeSdkUnavailableError);
+    await expect(loadClaudeAgentSdk(missingImporter)).rejects.toThrow('npm install @anthropic-ai/claude-agent-sdk');
   });
 
   test('codex app-server adapter completes JSON-RPC handshake, streams deltas, and routes interactive & autonomous approvals', async () => {

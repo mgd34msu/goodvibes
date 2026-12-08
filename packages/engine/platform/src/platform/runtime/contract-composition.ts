@@ -39,6 +39,7 @@ import type { ResumeReport } from '../contract/resume.js';
 import type { ExecutionPlans, WorkPlanService } from '../contract/plan-sync.js';
 import type { AgentMessageBus } from '../agents/message-bus.js';
 import { createAgentManagerDecompositionRunner } from '../agents/planner-decomposition-runner.js';
+import { resolveWorkerHarness } from '../agents/harness-agent-runner.js';
 import type { FleetCapacityFn } from '../orchestration/elastic-pool.js';
 import { createOrchestrationEngine } from '../orchestration/engine.js';
 import { compositeScore, type BenchmarkStore } from '../providers/model-benchmarks.js';
@@ -321,6 +322,7 @@ export function composeContractRunner(options: ContractRunnerCompositionOptions)
     routeSelector: createRoutePlannerContractSelector(planner, {
       getSelectedModel: () => options.providerRegistry.getCurrentModel(),
       getModelPool: () => captureAgentModelPoolSettings(options.configManager.get('agents.modelPool')),
+      getWorkerHarness: () => resolveWorkerHarness({}, options.configManager),
       catalogSettled: async () => {
         options.providerRegistry.refreshCatalogWhenDue?.();
         await Promise.all([options.providerRegistry.modelDiscoverySettled(), options.providerRegistry.benchmarks.benchmarksSettled()]);

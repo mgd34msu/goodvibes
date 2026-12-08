@@ -340,6 +340,7 @@ export function projectAgentToolDependencies<
       readonly sandboxEscalationHandler: unknown;
       readonly onSandboxedRun: unknown;
       readonly agentManager: unknown;
+      readonly hostedHarnesses?: unknown;
       readonly execPromptAnswerHandler: unknown;
       readonly localhostFetchApproval: unknown;
       readonly workingDirectory: unknown;
@@ -380,6 +381,7 @@ export function projectAgentToolDependencies<
     sandboxEscalationHandler: input.services.sandboxEscalationHandler,
     onSandboxedRun: input.services.onSandboxedRun,
     agentManager: input.services.agentManager,
+    ...(input.services.hostedHarnesses !== undefined ? { hostedHarnesses: input.services.hostedHarnesses } : {}),
     execPromptAnswerHandler: input.services.execPromptAnswerHandler,
     localhostFetchApproval: input.services.localhostFetchApproval,
     fileCache: input.fileCache,
@@ -418,6 +420,7 @@ export function projectAgentToolDependencies<
     sandboxEscalationHandler: Input['services']['sandboxEscalationHandler'];
     onSandboxedRun: Input['services']['onSandboxedRun'];
     agentManager: Input['services']['agentManager'];
+    hostedHarnesses?: Input['services']['hostedHarnesses'];
     execPromptAnswerHandler: Input['services']['execPromptAnswerHandler'];
     localhostFetchApproval: Input['services']['localhostFetchApproval'];
     fileCache: Input['fileCache'];

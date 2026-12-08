@@ -1,3 +1,4 @@
+import type { HostedHarnessSelectionId } from '../../harnesses/types.js';
 import type { ToolDefinition } from '../../types/tools.js';
 import type { ExecutionIntent } from '../../runtime/execution-intents.js';
 import { REASONING_EFFORT_SEVERITY } from '../../providers/reasoning-effort.js';
@@ -269,7 +270,7 @@ export type AgentInputFieldRule = 'host-stamped' | 'host-only' | 'contract-fence
 export const AGENT_INPUT_FIELD_RULES = {
   authoritativeTask: 'host-stamped',
   captureAuthority: 'host-only', systemPromptAddendum: 'host-only', proposedUnits: 'host-only',
-  replyStyle: 'host-only', workingDirectory: 'host-only', routing: 'host-only', sessionId: 'host-only', spendingSource: 'host-only',
+  replyStyle: 'host-only', workingDirectory: 'host-only', routing: 'host-only', sessionId: 'host-only', spendingSource: 'host-only', harness: 'host-only',
   // The agent whose call this is, set by the host from the turn it runs in (security/turn-boundary.ts
   // callerAgentId): a model can neither name another agent's ceiling nor drop its own.
   parentAgentId: 'host-only',
@@ -343,6 +344,8 @@ export interface AgentInput {
   template?: string | undefined;
   model?: string | undefined;
   provider?: string | undefined;
+  /** Host-selected execution harness override for this worker (native or a hosted CLI harness). */
+  harness?: HostedHarnessSelectionId | undefined;
   fallbackModels?: string[] | undefined;
   routing?: AgentProviderRoutingPolicy | undefined;
   executionIntent?: ExecutionIntent | undefined;

@@ -50,6 +50,8 @@ export class HostedHarnessCapacityError extends Error {
 interface ManagedSessionEntry {
   readonly session: HostedHarnessSession;
   readonly unsubscribe: () => void;
+  readonly skipFleetAdmission: boolean;
+  readonly ownerAgentId?: string | undefined;
 }
 
 export class HostedHarnessManager {
@@ -83,9 +85,12 @@ export class HostedHarnessManager {
 
   /** Start and initialize a hosted CLI harness session. */
   async start(options: HostedHarnessStartOptions): Promise<HostedHarnessSession> {
-    const capacityRefusal = this.deps.admitSession?.();
-    if (capacityRefusal !== undefined) {
-      throw new HostedHarnessCapacityError(capacityRefusal);
+    const skipFleetAdmission = options.skipFleetAdmission === true || options.ownerAgentId !== undefined;
+    if (!skipFleetAdmission) {
+      const capacityRefusal = this.deps.admitSession?.();
+      if (capacityRefusal !== undefined) {
+        throw new HostedHarnessCapacityError(capacityRefusal);
+      }
     }
 
     const discovered = resolveHostedHarness(
@@ -101,6 +106,11 @@ export class HostedHarnessManager {
     }
 
     const approvalMode = options.approvalMode ?? 'interactive';
+    const defaultPolicyDeny = this.deps.defaultApprovalRouter?.checkPolicyDeny;
+    const extraPolicyDeny = options.checkPolicyDeny;
+    const combinedPolicyDeny = defaultPolicyDeny && extraPolicyDeny
+      ? (request: import('./types.js').HostedHarnessApprovalRequest) => extraPolicyDeny(request) ?? defaultPolicyDeny(request)
+      : extraPolicyDeny ?? defaultPolicyDeny;
     const approvalHandler = options.approvalHandler ?? createHostedHarnessApprovalHandler({
       mode: approvalMode,
       ...(options.permissionMode !== undefined
@@ -114,8 +124,8 @@ export class HostedHarnessManager {
       ...(this.deps.defaultApprovalRouter?.evaluateAutonomous !== undefined
         ? { evaluateAutonomous: this.deps.defaultApprovalRouter.evaluateAutonomous }
         : {}),
-      ...(this.deps.defaultApprovalRouter?.checkPolicyDeny !== undefined
-        ? { checkPolicyDeny: this.deps.defaultApprovalRouter.checkPolicyDeny }
+      ...(combinedPolicyDeny !== undefined
+        ? { checkPolicyDeny: combinedPolicyDeny }
         : {}),
     });
 
@@ -126,7 +136,7 @@ export class HostedHarnessManager {
     };
 
     const session = this.createSession(discovered, effectiveOptions);
-    let slotReleased = false;
+    let slotReleased = skipFleetAdmission;
     const releaseSlotOnce = (): void => {
       if (slotReleased) return;
       slotReleased = true;
@@ -158,7 +168,12 @@ export class HostedHarnessManager {
       }
     });
 
-    this.sessions.set(session.id, { session, unsubscribe: cleanupSession });
+    this.sessions.set(session.id, {
+      session,
+      unsubscribe: cleanupSession,
+      skipFleetAdmission,
+      ...(options.ownerAgentId !== undefined ? { ownerAgentId: options.ownerAgentId } : {}),
+    });
     try {
       await session.initialize();
     } catch (error) {
@@ -218,7 +233,10 @@ export class HostedHarnessManager {
   }
 
   list(): HostedHarnessSessionSnapshot[] {
-    return [...this.sessions.values()].map((entry) => entry.session.snapshot());
+    return [...this.sessions.values()].map((entry) => {
+      const snap = entry.session.snapshot();
+      return entry.ownerAgentId !== undefined ? { ...snap, ownerAgentId: entry.ownerAgentId } : snap;
+    });
   }
 
   get(id: string): HostedHarnessSession | null {
@@ -227,15 +245,19 @@ export class HostedHarnessManager {
 
   getSnapshot(id: string): HostedHarnessSessionSnapshot | null {
     const entry = this.sessions.get(id);
-    return entry ? entry.session.snapshot() : null;
+    if (!entry) return null;
+    const snap = entry.session.snapshot();
+    return entry.ownerAgentId !== undefined ? { ...snap, ownerAgentId: entry.ownerAgentId } : snap;
   }
 
   fleetOwnership(): { readonly id: string; readonly active: boolean }[] {
-    return [...this.sessions.values()].map((entry) => {
-      const snap = entry.session.snapshot();
-      const active = snap.state !== 'stopped' && snap.state !== 'failed';
-      return { id: `harness:${snap.id}`, active };
-    });
+    return [...this.sessions.values()]
+      .filter((entry) => !entry.skipFleetAdmission)
+      .map((entry) => {
+        const snap = entry.session.snapshot();
+        const active = snap.state !== 'stopped' && snap.state !== 'failed';
+        return { id: `harness:${snap.id}`, active };
+      });
   }
 
   async prompt(id: string, text: string): Promise<HostedHarnessTurnResult> {
@@ -279,6 +301,5 @@ export class HostedHarnessManager {
     for (const entry of entries) {
       entry.unsubscribe();
     }
-    this.sessions.clear();
   }
 }

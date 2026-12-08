@@ -68,7 +68,13 @@
  */
 
 import { createProjectEnvironment } from './project-environment.js';
-import { decideInProject } from '../permissions/call-project.js';
+import { decideInProject, projectOfDecision } from '../permissions/call-project.js';
+import { HostedHarnessManager } from '../harnesses/index.js';
+import {
+  canonicalizeHarnessGateTarget,
+  createHostedHarnessPolicyDenyCheck,
+  normalizeHarnessApprovalRequestArgs,
+} from '../harnesses/approval-router.js';
 import type { ConfigManager } from '../config/manager.js';
 import type { SecretsManager } from '../config/secrets.js';
 import { ServiceRegistry } from '../config/service-registry.js';
@@ -740,11 +746,41 @@ function composeClientRuntimeServices(
     projectRoot: workingDirectory,
     fleetCapacity: nativeAgentFleetCapacity(configManager, agents.agentManager),
   });
+  const hostedHarnesses = new HostedHarnessManager({
+    defaultApprovalRouter: {
+      getPermissionMode: () => permissionManager.getMode(),
+      checkPolicyDeny: createHostedHarnessPolicyDenyCheck({
+        userRuleStore: userPermissionRuleStore,
+        workspaceRoot: workingDirectory,
+        sandboxEnabled: () => configManager.get('sandbox.enabled'),
+      }),
+      evaluateAutonomous: async (request, signal) => {
+        const { toolName, definition } = canonicalizeHarnessGateTarget(request);
+        const projectDir = projectOfDecision() ?? (typeof request.cwd === 'string' && request.cwd.trim().length > 0
+          ? request.cwd.trim()
+          : undefined);
+        const result = await decideInProject(projectDir, () => permissionManager.checkDetailed(
+          toolName,
+          normalizeHarnessApprovalRequestArgs(request),
+          undefined,
+          {
+            signal,
+            ...((definition.sideEffects?.length ?? 0) > 0 ? { definition } : {}),
+          },
+        ));
+        const detail = result.detail ?? result.userReason ?? result.analysis.summary;
+        return result.approved
+          ? { action: 'allow', ...(detail !== undefined ? { reason: detail } : {}) }
+          : { action: 'deny', reason: detail ?? 'Refused by GoodVibes permission policy.' };
+      },
+    },
+  });
   agents.agentOrchestrator.setDependencies({
     contractRunner: contracts.runner,
     // A native request's files, read for the agents that do its work (the store artifacts.create writes).
     artifacts: artifactStore,
     contractHooks: contracts.runner.hooks(),
+    hostedHarnesses,
     sandboxEscalationHandler: approvalHandlers.sandboxEscalationHandler,
     execPromptAnswerHandler: approvalHandlers.execPromptAnswerHandler,
     localhostFetchApproval: approvalHandlers.localhostFetchApproval,
@@ -791,6 +827,7 @@ function composeClientRuntimeServices(
     bus: options.runtimeBus,
   }));
   if (!borrowedSessionOrchestration) disposalScope.registry.add('cross-session task registry', () => sessionOrchestration.dispose());
+  disposalScope.registry.add('hosted harness sessions', () => hostedHarnesses.stopAll());
   disposalScope.registry.add('agent orchestrator', () => agents.agentOrchestrator.dispose());
   // The runner is told first: agents ending with the program neither stop nor fail the work they run.
   disposalScope.registry.add('hosted agent runs', () => { contracts.runner.prepareToClose?.(); cancelAllAgentRuns(agents.agentManager); });

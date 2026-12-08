@@ -221,14 +221,16 @@ The model picker has six targets, each writing its own config keys, so a choice 
 
 The search index and decision model targets have no catalog model to pick, so each opens its own short list instead of the model list the other four targets share. Those four list only models the model catalog says read and write text (its published type and input and output modalities); a model the catalog does not describe is listed after the described ones, marked `not in the catalog`.
 
-## Native CLI harness hosting (`provider.harness`)
+## Native CLI harness hosting (`provider.harness` and `agents.harness`)
 
-Interactive sessions run on GoodVibes's built-in orchestrator (`native`, the default), or can delegate turns to a locally installed coding-agent CLI using your own existing sign-in via `provider.harness` (**Settings → Models & Routing → Session harness**, or WebUI's Chat `HarnessPicker`, backed by `harnesses.list` and `harnesses.select`):
+Interactive sessions run on GoodVibes's built-in orchestrator (`native`, the default), or can delegate turns to a locally installed coding-agent CLI using your own existing sign-in via `provider.harness` (**Settings → Models & Routing → Session harness**, or WebUI's Chat `HarnessPicker`, backed by `harnesses.list` and `harnesses.select`). Switching harnesses mid-thread automatically hands off prior conversation context into the newly started harness session.
 
-| `provider.harness` | Hosted CLI |
+Fleet subagents and parallel contract units follow `agents.harness` (**Settings → Tools & Agents → Agent & fleet worker harness**). Its default `'inherit'` follows `provider.harness`, `'native'` pins fleet workers to GoodVibes's built-in engine, and setting `'claude-code'`, `'codex'`, `'antigravity'`, `'opencode'`, or `'acp'` fans out contract units and subagents across isolated worktrees on your locally installed subscription CLI harness while keeping GoodVibes's Fleet Process Tree, Jev verification, and approval routing in charge:
+
+| Harness value | Hosted CLI |
 | --- | --- |
 | `native` (default) | GoodVibes's own built-in turn orchestrator |
-| `claude-code` | Claude Code (`@anthropic-ai/claude-agent-sdk`) |
+| `claude-code` | Claude Code (bundled `@anthropic-ai/claude-agent-sdk`) |
 | `codex` | OpenAI Codex (`codex app-server`) |
 | `opencode` | OpenCode (managed local `opencode serve` on `127.0.0.1` with automatic `opencode acp` fallback) |
 | `antigravity` | Antigravity (`agy` over ACP) |

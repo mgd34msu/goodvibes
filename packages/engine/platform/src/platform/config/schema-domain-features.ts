@@ -97,6 +97,15 @@ export interface PolicyConfig {
   bundlePath: string;
 }
 
+export type AgentWorkerHarnessSetting =
+  | 'inherit'
+  | 'native'
+  | 'claude-code'
+  | 'codex'
+  | 'antigravity'
+  | 'opencode'
+  | 'acp';
+
 /** Passive-injection and context-window tuning for the agent orchestrator. */
 export interface AgentsConfig {
   passiveInjection: {
@@ -115,6 +124,8 @@ export interface AgentsConfig {
   maxTurns: number;
   /** Upper bound a per-spawn maxTurns override cannot exceed, the policy cap always wins. */
   maxTurnsCap: number;
+  /** Which harness runs fleet subagents and contract units ('inherit' follows provider.harness). */
+  harness: AgentWorkerHarnessSetting;
   /** Owner-configured cross-provider subagent model pool with allowed effort levels. */
   modelPool?: AgentModelPoolSettings;
 }
@@ -184,6 +195,7 @@ export const featureConfigDefaults: {
     contextCompactThreshold: 0.85,
     maxTurns: 0,
     maxTurnsCap: 0,
+    harness: 'inherit',
     modelPool: DEFAULT_AGENT_MODEL_POOL_SETTINGS,
   },
 };
@@ -481,6 +493,25 @@ export const featureConfigSettings: ConfigSettingRow[] = [
     description:
       'Owner-controlled ceiling on per-spawn turn budgets. Zero (default) disables this ceiling; a positive value cannot be raised by a spawn override.',
     ...intRange(0, Number.MAX_SAFE_INTEGER),
+  },
+  {
+    key: 'agents.harness',
+    valueKind: 'request-target',
+    label: 'Agent & fleet worker harness',
+    appliesWhen: 'now',
+    type: 'enum',
+    description:
+      "Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'antigravity', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in.",
+    enumValues: ['inherit', 'native', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp'],
+    enumLabels: {
+      inherit: 'Follow session harness (provider.harness)',
+      native: 'GoodVibes Native',
+      'claude-code': 'Claude Code',
+      codex: 'Codex CLI',
+      antigravity: 'Antigravity (agy)',
+      opencode: 'OpenCode',
+      acp: 'ACP bridge',
+    },
   },
   {
     key: 'agents.modelPool',

@@ -307,6 +307,7 @@ export const coreHeadConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
   },
   {
     key: 'provider.harness',
+    valueKind: 'request-target',
     label: 'Session harness',
     appliesWhen: 'next-session',
     type: 'enum',

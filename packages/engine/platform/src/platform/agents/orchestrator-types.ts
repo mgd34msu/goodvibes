@@ -170,6 +170,8 @@ export type AgentOrchestratorToolDeps = {
   readonly agentMessageBus: AgentMessageBus;
   /** The agent manager the sub-agents' agent and workflow tools spawn through (registerAllTools requires it). */
   readonly agentManager: import('../tools/agent/manager.js').AgentManager;
+  /** Optional hosted CLI harness manager (`claude-code`, `codex`, `antigravity`, `opencode`, `acp`) for fleet & contract worker execution. */
+  readonly hostedHarnesses?: import('../harnesses/manager.js').HostedHarnessManager | undefined;
   readonly webSearchService?: import('../web-search/index.js').WebSearchService | undefined;
   readonly channelRegistry?: import('../channels/index.js').ChannelPluginRegistry | null | undefined;
   readonly remoteRunnerRegistry?: import('../runtime/remote/index.js').RemoteRunnerRegistry | undefined;

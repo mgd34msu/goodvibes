@@ -127,7 +127,7 @@ import { WorkspaceTrustManager } from './workspace-trust.js';
 import { createProjectEnvironment } from './project-environment.js';
 import { createWorkspaceTrustDecisionAsk, trustGatedApprovalRaiser, WORKSPACE_TRUST_ASK_TIMEOUT_MS } from './workspace-trust-approval.js';
 import { methodAskWords, nativeMutationAskWords } from '../control-plane/native-mutation-words.js';
-import { decideInProject } from '../permissions/call-project.js';
+import { decideInProject, projectOfDecision } from '../permissions/call-project.js';
 import { presentToolAskWith, toolAskWords } from '../permissions/tool-ask-words.js';
 import { FeatureAnnouncementStore, announceStoredSkips, featureAnnouncementsPath } from './feature-announcements.js';
 import { DeterministicReplayEngine } from '../core/deterministic-replay.js';
@@ -963,9 +963,9 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
       }),
       evaluateAutonomous: async (request, signal) => {
         const { toolName, definition } = canonicalizeHarnessGateTarget(request);
-        const projectDir = typeof request.cwd === 'string' && request.cwd.trim().length > 0
+        const projectDir = projectOfDecision() ?? (typeof request.cwd === 'string' && request.cwd.trim().length > 0
           ? request.cwd.trim()
-          : undefined;
+          : undefined);
         const result = await decideInProject(projectDir, () => permissionManager.checkDetailed(
           toolName,
           normalizeHarnessApprovalRequestArgs(request),
@@ -1203,6 +1203,7 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
     processManager,
     agentMessageBus,
     agentManager,
+    hostedHarnesses,
     webSearchService,
     channelRegistry: channelPlugins,
     remoteRunnerRegistry,

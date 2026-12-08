@@ -5,7 +5,7 @@
  * existence checks only. Never executes any binary, never reads vendor OAuth
  * credential files, and never makes network requests.
  */
-import { existsSync } from 'node:fs';
+import { accessSync, constants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
 import type {
@@ -67,7 +67,17 @@ export const KNOWN_HOSTED_HARNESSES: readonly KnownHostedHarnessSpec[] = [
 ];
 
 const defaultHostedDiscoveryIo: HostedDiscoveryIo = {
-  fileExists: (path) => existsSync(path),
+  fileExists: (path) => {
+    try {
+      if (!statSync(path).isFile()) return false;
+      if (process.platform !== 'win32') {
+        accessSync(path, constants.X_OK);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  },
   envPath: () => process.env['PATH'] ?? '',
   home: () => homedir(),
   env: process.env,
@@ -75,8 +85,28 @@ const defaultHostedDiscoveryIo: HostedDiscoveryIo = {
 
 function knownInstallDirs(io: HostedDiscoveryIo): string[] {
   const home = io.home();
-  return [
+  const env = io.env ?? {};
+  const dirs: string[] = [];
+  const pushNonEmpty = (value: string | undefined, ...suffix: string[]): void => {
+    if (typeof value === 'string' && value.trim().length > 0) {
+      dirs.push(suffix.length > 0 ? join(value.trim(), ...suffix) : value.trim());
+    }
+  };
+  pushNonEmpty(env['MISE_DATA_DIR'], 'shims');
+  pushNonEmpty(env['XDG_DATA_HOME'], 'mise', 'shims');
+  pushNonEmpty(env['ASDF_DATA_DIR'], 'shims');
+  pushNonEmpty(env['VOLTA_HOME'], 'bin');
+  pushNonEmpty(env['BUN_INSTALL'], 'bin');
+  if (process.platform === 'win32') {
+    pushNonEmpty(env['LOCALAPPDATA'], 'mise', 'shims');
+    pushNonEmpty(env['LOCALAPPDATA'], 'Volta', 'bin');
+    pushNonEmpty(env['APPDATA'], 'npm');
+  }
+  dirs.push(
     join(home, '.local', 'bin'),
+    join(home, '.local', 'share', 'mise', 'shims'),
+    join(home, '.asdf', 'shims'),
+    join(home, '.volta', 'bin'),
     join(home, '.bun', 'bin'),
     join(home, '.npm-global', 'bin'),
     join(home, '.claude', 'local'),
@@ -84,7 +114,8 @@ function knownInstallDirs(io: HostedDiscoveryIo): string[] {
     join(home, 'bin'),
     '/usr/local/bin',
     '/opt/homebrew/bin',
-  ];
+  );
+  return dirs;
 }
 
 function searchDirectories(io: HostedDiscoveryIo): string[] {
@@ -99,7 +130,7 @@ function searchDirectories(io: HostedDiscoveryIo): string[] {
 
 function resolveBinary(binary: string, dirs: readonly string[], io: HostedDiscoveryIo): string | null {
   const candidates = process.platform === 'win32'
-    ? [binary, `${binary}.exe`, `${binary}.cmd`]
+    ? [`${binary}.exe`, `${binary}.cmd`, `${binary}.bat`, binary]
     : [binary];
   for (const dir of dirs) {
     for (const name of candidates) {

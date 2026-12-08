@@ -23,6 +23,7 @@ import {
   emitAgentRunning,
 } from '../runtime/emitters/index.js';
 import { runAgentTask, type AgentOrchestratorRunContext } from './orchestrator-runner.js';
+import { resolveWorkerHarness, runHostedHarnessAgentTask } from './harness-agent-runner.js';
 import { forgetProjectFramework } from './orchestrator-observations.js';
 import { decideInProject } from '../permissions/call-project.js';
 import { currentUntrustedContentScope, getProcessUntrustedContentLedger, withUntrustedContentScope } from '../security/untrusted-content.js';
@@ -361,7 +362,22 @@ export class AgentOrchestrator {
       // Every permission decision of this run is made for its own project (a captured view's: the project it was
       // captured from): that project's rules, folder trust and session answers, never the folder this daemon started in.
       const runContext = context;
-      const run = () => decideInProject(authority ? contractInputAuthoritySourceRoot(authority) : cwd, () => runAgentTask(runContext, record));
+      const workerHarness = resolveWorkerHarness(record, runContext.configManager);
+      const useHostedHarness = workerHarness !== 'native' && authority === undefined && autonomousSource === undefined;
+      const run = () => decideInProject(
+        authority ? contractInputAuthoritySourceRoot(authority) : cwd,
+        () => {
+          if (!useHostedHarness) {
+            return runAgentTask(runContext, record);
+          }
+          if (!runContext.hostedHarnesses) {
+            throw new Error(
+              `Worker harness "${workerHarness}" is configured, but this host has no HostedHarnessManager wired. Check your daemon/runtime composition or switch agents.harness to "native".`,
+            );
+          }
+          return runHostedHarnessAgentTask(runContext, record, workerHarness, runContext.hostedHarnesses);
+        },
+      );
       // What a run of its own (a schedule, a trigger, a channel's agent) reads from outside is its own: judged against its
       // own outward actions, never counted in another project's or conversation's turn. A run started inside a
       // conversation's or a piece of work's window stays in that window (stricter, never looser).

@@ -81,6 +81,7 @@ export const SETTING_TOPICS: readonly SettingTopic[] = [
         label: 'Models & Routing',
         description: 'Default model, session harness, providers, pricing, prompt caching, web search, and batching.',
         namespaces: ['provider', 'pricing', 'cache', 'webSearch', 'batch'],
+        alsoShows: ['agents.harness'],
       },
       {
         id: 'decision-models',
@@ -113,7 +114,7 @@ export const SETTING_TOPICS: readonly SettingTopic[] = [
   {
     id: 'tools',
     label: 'Tools & Agents',
-    scope: 'MCP, codemode, subagents, worktrees',
+    scope: 'MCP, codemode, subagents, harness, worktrees',
     description: 'Tool execution, MCP servers, subagents, orchestration, planning, contracts, worktrees, and fetch.',
     sections: [
       {

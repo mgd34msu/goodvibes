@@ -213,6 +213,12 @@ export interface HostedHarnessStartOptions {
   readonly approvalMode?: HostedHarnessApprovalMode | undefined;
   readonly permissionMode?: HostedHarnessPermissionMode | undefined;
   readonly approvalHandler?: HostedHarnessApprovalHandler | undefined;
+  /**
+   * Optional additional hard policy-deny check composed ahead of the manager's
+   * default approval router (used e.g. to enforce read-only or tool-scoped
+   * worker ceilings without bypassing `PermissionManager` / `never-run` checks).
+   */
+  readonly checkPolicyDeny?: ((request: HostedHarnessApprovalRequest) => string | undefined) | undefined;
   /** Concise workspace + GoodVibes MCP append context; never replaces vendor system prompt. */
   readonly systemPromptAppend?: string | undefined;
   /** Optional GoodVibes local MCP servers to attach to the hosted harness. */
@@ -225,6 +231,14 @@ export interface HostedHarnessStartOptions {
   readonly binaryPath?: string | undefined;
   /** Optional extra environment variables (anti-ban guardrails still apply). */
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  /**
+   * When started on behalf of an already-admitted `AgentManager` agent (e.g. a
+   * contract unit or fleet subagent), skip duplicate fleet-slot admission and
+   * link ownership back to that agent id so `ProcessRegistry` does not emit a
+   * duplicate row alongside the `agent:<id>` node.
+   */
+  readonly skipFleetAdmission?: boolean | undefined;
+  readonly ownerAgentId?: string | undefined;
   readonly onEvent?: ((event: HostedHarnessEvent) => void) | undefined;
 }
 
@@ -251,6 +265,7 @@ export interface HostedHarnessSessionSnapshot {
   readonly maxTurns?: number | undefined;
   readonly model?: string | undefined;
   readonly threadId?: string | undefined;
+  readonly ownerAgentId?: string | undefined;
   readonly pendingApproval?: HostedHarnessApprovalRequest | undefined;
   readonly error?: { readonly stage: HostedHarnessErrorStage; readonly message: string } | undefined;
 }

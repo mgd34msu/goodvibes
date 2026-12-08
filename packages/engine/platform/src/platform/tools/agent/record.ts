@@ -1,5 +1,6 @@
 // The agent record AgentManager keeps for every spawned agent. Split out of
 // manager.ts, which re-exports it unchanged.
+import type { HostedHarnessSelectionId } from '../../harnesses/types.js';
 import type { ExecutionIntent } from '../../runtime/execution-intents.js';
 import type { TurnInjectionRecord } from '../../agents/turn-knowledge-injection.js';
 import type { ProgressBearingRecord } from '../../agents/progress-audience.js';
@@ -17,6 +18,8 @@ export interface AgentRecord extends ProgressBearingRecord {
   template: string;
   model?: string | undefined;
   provider?: string | undefined;
+  /** Execution harness backing this agent when routed through a hosted CLI harness (`claude-code`, `codex`, `antigravity`, `opencode`, `acp`). */
+  harness?: HostedHarnessSelectionId | undefined;
   fallbackModels?: string[] | undefined;
   routing?: AgentInput['routing'] | undefined;
   executionIntent?: ExecutionIntent | undefined;

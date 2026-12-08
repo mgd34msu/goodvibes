@@ -218,6 +218,7 @@ export const DAEMON_OWNED_CONFIG_KEYS: readonly string[] = [
   // providers, or by `models.current.set`.
   'provider.model',
   'provider.harness',
+  'agents.harness',
   'provider.reasoningEffort',
   'provider.fallbackModels',
   'provider.optimizerMode',

@@ -7,6 +7,7 @@ import { spendingName } from '../../runtime/cost/model-usage.js';
 import { splitModelRegistryKey } from '../../providers/registry-helpers.js';
 import type { ProviderRegistry } from '../../providers/registry.js';
 import { sameProviderCatalog } from '../../providers/provider-aliases.js';
+import { resolveModelForHostedHarness, resolveWorkerHarness } from '../../agents/harness-agent-runner.js';
 import { AgentSpawnInputError, requireProviderQualifiedModel, normalizeProviderQualifiedModelList } from './model-routing.js';
 import {
   bindContractActionSignal,
@@ -79,6 +80,19 @@ export function resolveSpawnModelRouting(
     readonly getCurrentModel?: ProviderRegistry['getCurrentModel'] | undefined;
   }) | null,
 ): SpawnModelRoutingResolution {
+  const workerHarness = resolveWorkerHarness({ harness: input.harness }, configManager);
+  if (workerHarness !== 'native') {
+    const compatModel = resolveModelForHostedHarness(workerHarness, {
+      provider: input.provider,
+      model: input.model,
+    });
+    return {
+      provider: workerHarness,
+      model: compatModel !== undefined ? `${workerHarness}:${compatModel}` : undefined,
+      resolvedPoolEffort: input.reasoningEffort,
+      effectiveFallbackModels: undefined,
+    };
+  }
   const modelCandidates = providerRegistry?.listModels();
   let provider = input.provider?.trim() || undefined;
   let model = requireProviderQualifiedModel(input.model, 'Agent model overrides', modelCandidates, provider);
@@ -243,6 +257,7 @@ export function buildSpawnedAgentRecord(params: BuildSpawnedAgentRecordParams): 
     template,
     model: modelRouting.model,
     provider: modelRouting.provider,
+    ...(input.harness ? { harness: input.harness } : {}),
     fallbackModels: modelRouting.effectiveFallbackModels,
     routing: input.routing
       ? {

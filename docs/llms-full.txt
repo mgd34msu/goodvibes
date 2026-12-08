@@ -4255,6 +4255,7 @@ Full entries (files, project rule, environment variable): "Settings" in the part
 | --- | --- | --- | --- | --- | --- |
 | `agents.contextCompactThreshold` | number | `0.85` | number in [0.1, 0.99] | each program | Fraction of the model context window at which the agent context-window guard triggers sub-agent conversation compaction (estimated system + messages + tool tokens above this fraction compacts). Distinct from behavior.autoCompactThreshold, which governs main-session conversation compaction. |
 | `agents.contextWindowGuard` | boolean | `true` |  | each program | Before each sub-agent provider call, estimate total token count (system prompt + messages + tool definitions) and compact the conversation past agents.contextCompactThreshold, with layered system-prompt assembly for small windows and a single compaction retry on context-size errors. Turn off to revert to unchecked provider calls. |
+| `agents.harness` | enum | `"inherit"` | `inherit`, `native`, `claude-code`, `codex`, `antigravity`, `opencode`, `acp` | daemon file | Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'antigravity', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in. |
 | `agents.maxTurns` | number | `0` | integer in [0, 9007199254740991] | each program | Per-agent turn budget. Zero (default) continues until completion, cancellation, or a call that keeps returning the same result (8 identical calls with identical results end the run as repeated_call). A positive value stops the run with a max-turns outcome. A positive agents.maxTurnsCap remains an owner-controlled ceiling. |
 | `agents.maxTurnsCap` | number | `0` | integer in [0, 9007199254740991] | each program | Owner-controlled ceiling on per-spawn turn budgets. Zero (default) disables this ceiling; a positive value cannot be raised by a spawn override. |
 | `agents.modelPool` | object | `{"enabled":false,"entries":[]}` | { enabled: boolean, maxCostUsdPerMTok?, maxOutputCostUsdPerMTok?, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok?, maxOutputCostUsdPerMTok? }] } | daemon file | Owner-approved cross-provider pool of models and allowed reasoning effort levels that subagents and contract planners may pick from based on task complexity, ZeroEval benchmarks, and cost. Daemon-owned: project settings files cannot set or widen it. |
@@ -12291,6 +12292,11 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may set it.
 
+- `agents.harness`: Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'antigravity', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in.
+  - type `enum`; default `"inherit"`; allowed: `inherit`, `native`, `claude-code`, `codex`, `antigravity`, `opencode`, `acp`.
+  - Stored in the daemon file (one value, which all three programs read).
+  - A project file may not set it; a change that would change which provider or model your requests are sent to counts as loosening security.
+
 - `agents.maxTurns`: Per-agent turn budget. Zero (default) continues until completion, cancellation, or a call that keeps returning the same result (8 identical calls with identical results end the run as repeated_call). A positive value stops the run with a max-turns outcome. A positive agents.maxTurnsCap remains an owner-controlled ceiling.
   - type `number`; default `0`; allowed: integer in [0, 9007199254740991].
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
@@ -14162,7 +14168,7 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
 - `provider.harness`: Which harness runs interactive sessions by default. 'native' uses GoodVibes's built-in orchestrator, while 'claude-code', 'codex', 'antigravity', 'opencode', and 'acp' delegate interactive sessions to your locally installed CLI harness using your own sign-in.
   - type `enum`; default `"native"`; allowed: `native`, `claude-code`, `codex`, `antigravity`, `opencode`, `acp`.
   - Stored in the daemon file (one value, which all three programs read).
-  - A project file may not set it.
+  - A project file may not set it; a change that would change which provider or model your requests are sent to counts as loosening security.
 
 - `provider.localContextIngestion`: Uses the context size a local model's server reports, so the conversation is shortened at the right point for that model. Turn off to use only explicitly configured or static limits.
   - type `boolean`; default `true`.
@@ -21035,6 +21041,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `ANTHROPIC_VERTEX_PROJECT_ID` | every program | A sign-in value (key, token, profile or project) the `anthropic-vertex` provider reads; read before a secret of the same name in the secret store. |
 | `ANTHROPIC_VERTEX_USE_GCP_METADATA` | every program | `1` lets the `anthropic-vertex` provider authenticate with the Google Cloud metadata server (on a Google Cloud machine). |
 | `APPDATA` | every program | On Windows, where the Google Cloud CLI keeps its credentials (`%APPDATA%\gcloud`) when `CLOUDSDK_CONFIG` is not set; read for the `anthropic-vertex` provider. |
+| `ASDF_DATA_DIR` | every program | Optional asdf data directory scanned (`shims/`) during read-only discovery of installed hosted CLI harnesses. |
 | `AWS_ACCESS_KEY_ID` | every program | A sign-in value (key, token, profile or project) the `amazon-bedrock`, `amazon-bedrock-mantle` providers read; read before a secret of the same name in the secret store. |
 | `AWS_BEARER_TOKEN_BEDROCK` | every program | A sign-in value (key, token, profile or project) the `amazon-bedrock`, `amazon-bedrock-mantle` providers read; read before a secret of the same name in the secret store. |
 | `AWS_DEFAULT_REGION` | every program | Read like `AWS_REGION` when that is not set. |
@@ -21049,6 +21056,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `BLUEBUBBLES_SERVER_URL` | goodvibes-daemon | The BlueBubbles server address for sending iMessage through BlueBubbles. |
 | `BRAVE_API_KEY` | every program | Read like `BRAVE_SEARCH_API_KEY` when that is not set. |
 | `BRAVE_SEARCH_API_KEY` | every program | The Brave Search key for web search; read before a `brave-search` service entry. |
+| `BUN_INSTALL` | every program | Optional Bun install directory scanned (`bin/`) during read-only discovery of installed hosted CLI harnesses. |
 | `BWS_ACCESS_TOKEN` | every program | The Bitwarden Secrets Manager access token passed to the `bws` CLI when no other variable is named in its setting. |
 | `BW_SESSION` | every program | The unlocked Bitwarden session passed to the Bitwarden CLI when a `bitwarden` or `vaultwarden` secret reference is read and `storage.secretProviders.bitwarden.sessionEnv` names no other variable. |
 | `BYTEPLUS_API_KEY` | every program | A sign-in value (key, token, profile or project) the `byteplus` provider reads; read before a secret of the same name in the secret store. |
@@ -21246,6 +21254,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `LM_STUDIO_API_KEY` | every program | The key sent to an LM Studio server that requires one, for chat and memory embeddings. |
 | `LM_STUDIO_BASE_URL` | every program | The OpenAI-compatible server (LM Studio or similar) used for memory embeddings; `http://127.0.0.1:1234/v1` when neither it nor `OPENAI_COMPATIBLE_BASE_URL` is set. |
 | `LM_STUDIO_EMBEDDING_MODEL` | every program | The embedding model on the OpenAI-compatible server used for memory search. |
+| `LOCALAPPDATA` | every program | Windows local AppData directory scanned for mise/Volta shims during read-only discovery of installed hosted CLI harnesses. |
 | `LOGNAME` | goodvibes-daemon | The account name used for `loginctl enable-linger` when `USER` is not set. |
 | `MATRIX_ACCESS_TOKEN` | every program | A credential, read before a stored secret of the same name. The daemon holds the Matrix session and sends as that account. |
 | `MATRIX_HOMESERVER` | goodvibes-daemon | The Matrix homeserver address for sending. |
@@ -21254,6 +21263,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `MATTERMOST_BOT_TOKEN` | every program | A credential, read before a stored secret of the same name. The daemon runs the Mattermost bot connection. |
 | `MATTERMOST_WEBHOOK_SECRET` | goodvibes-daemon | The secret incoming Mattermost webhook requests are checked against, when `surfaces.mattermost.webhookSecret` and the stored Mattermost signing secret are not set. With none of the three, the Mattermost bot token is used. Setting: `surfaces.mattermost.webhookSecret` (used when the setting is empty). |
 | `MINIMAX_API_KEY` | every program | A sign-in value (key, token, profile or project) the `minimax` provider reads; read before a secret of the same name in the secret store. |
+| `MISE_DATA_DIR` | every program | Optional mise data directory scanned (`shims/`) during read-only discovery of installed hosted CLI harnesses (`claude`, `codex`, `opencode`, `agy`). |
 | `MISTRAL_API_KEY` | every program | A sign-in value (key, token, profile or project) the `mistral` provider reads; read before a secret of the same name in the secret store. |
 | `MISTRAL_BASE_URL` | every program | The Mistral API address used for memory embeddings. |
 | `MISTRAL_EMBEDDING_MODEL` | every program | The Mistral embedding model used for memory search. |
@@ -21350,6 +21360,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `VIRTUAL_ENV` | every program | An active Python virtual environment; a new worktree's setup commands run inside it. |
 | `VISUAL` | terminal apps | The editor the apps open for editing a prompt or a file; read before `EDITOR`. |
 | `VOLCANO_ENGINE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `volcengine` provider reads; read before a secret of the same name in the secret store. |
+| `VOLTA_HOME` | every program | Optional Volta home directory scanned (`bin/`) during read-only discovery of installed hosted CLI harnesses. |
 | `VYDRA_API_KEY` | every program | A sign-in value (key, token, profile or project) the `vydra` provider reads; read before a secret of the same name in the secret store. |
 | `VYDRA_BASE_URL` | every program | The Vydra API address for voice. |
 | `WAYLAND_DISPLAY` | every program | A Wayland display; see `DISPLAY`. Its presence selects the Wayland clipboard command. |
@@ -21362,6 +21373,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `WSL_DISTRO_NAME` | every program | Present inside WSL: links and images open in Windows, and the sandbox is treated as running under WSL. |
 | `WSL_INTEROP` | every program | Present inside WSL; read with `WSL_DISTRO_NAME` to detect WSL. |
 | `XAI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `xai` provider reads; read before a secret of the same name in the secret store. |
+| `XDG_DATA_HOME` | every program | Optional XDG data directory scanned (`mise/shims/`) during read-only discovery of installed hosted CLI harnesses. |
 | `XDG_STATE_HOME` | installer | Where the release installer keeps its receipt of the programs it installed (`$XDG_STATE_HOME/goodvibes/installed-programs`, else `~/.local/state/goodvibes/installed-programs`), one absolute path per line. A copy of a program that shadows the installed one on `PATH` is removed only when this receipt lists it. |
 | `XIAOMI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `xiaomi`, `xiaomi-token-plan` providers read; read before a secret of the same name in the secret store. |
 | `XIAOMI_TOKEN_PLAN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `xiaomi-token-plan` provider reads; read before a secret of the same name in the secret store. |
@@ -22188,7 +22200,7 @@ Each row is one settings domain: how its keys are classed, and every key that is
 
 | Domain | Keys | Classed | Reason | Keys classed the other way |
 | --- | --- | --- | --- | --- |
-| `agents.*` | 1 | node-local | no ruling has been made about this domain, so it stays local | none |
+| `agents.*` | 2 | node-local | no ruling has been made about this domain, so it stays local | none |
 | `atRest.*` | 3 | replicated | the group should agree on this | none |
 | `automation.*` | 7 | replicated | the group should agree on this | none |
 | `behavior.*` | 1 | node-local | no ruling has been made about this domain, so it stays local | none |

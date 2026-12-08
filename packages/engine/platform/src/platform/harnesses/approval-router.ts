@@ -129,7 +129,7 @@ function normalizedAcpKind(request: HostedHarnessApprovalRequest): string | unde
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function effectiveApprovalKind(request: HostedHarnessApprovalRequest): HostedHarnessApprovalKind {
+export function effectiveApprovalKind(request: HostedHarnessApprovalRequest): HostedHarnessApprovalKind {
   if (request.kind !== 'tool') return request.kind;
   const acpKind = normalizedAcpKind(request);
   if (acpKind === 'execute') return 'command';

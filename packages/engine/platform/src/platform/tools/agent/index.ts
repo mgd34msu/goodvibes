@@ -154,6 +154,7 @@ function batchTaskToSpawnInput(input: AgentInput, taskDef: NonNullable<AgentInpu
     template: taskDef.template ?? input.template ?? 'general',
     model: taskDef.model ?? input.model,
     provider: taskDef.provider ?? input.provider,
+    ...(input.harness !== undefined ? { harness: input.harness } : {}),
     fallbackModels: taskDef.fallbackModels ?? input.fallbackModels,
     routing: taskDef.routing ?? input.routing,
     executionIntent: taskDef.executionIntent === undefined ? input.executionIntent
@@ -688,6 +689,7 @@ export function createAgentTool(config: AgentToolConfig): Tool {
           template: record.template,
           model: record.model,
           provider: record.provider,
+          ...(record.harness ? { harness: record.harness } : {}),
           executionIntent: record.executionIntent ?? null,
           status: record.status,
           durationMs: duration,

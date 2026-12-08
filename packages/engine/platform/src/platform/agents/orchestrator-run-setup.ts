@@ -335,6 +335,7 @@ export async function buildAgentRunContext(options: BuildAgentRunContextOptions)
       providerOptimizer: toolDeps?.providerOptimizer,
       providerRegistry: toolDeps!.providerRegistry!,
       ...(toolDeps?.permissionManager ? { permissionManager: toolDeps.permissionManager } : {}),
+      ...(toolDeps?.hostedHarnesses ? { hostedHarnesses: toolDeps.hostedHarnesses } : {}),
       ...(turnHooks ? { hookDispatcher: turnHooks } : {}),
       getFullRegistry: () =>
         registryPool.getFullRegistry({

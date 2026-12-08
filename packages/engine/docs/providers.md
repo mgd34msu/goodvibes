@@ -180,16 +180,21 @@ orchestration dollar budgets all compute from this same resolver.
   `30` min), `behavior.budgetAlertUsd`, consecutive miss-streak auto-disable,
   and Anthropic `budget_tokens` replayability checks.
 
-## Native CLI harness hosting (`provider.harness`)
+## Native CLI harness hosting (`provider.harness` and `agents.harness`)
 
 Interactive sessions default to `provider.harness = 'native'` (GoodVibes's
 built-in orchestrator), or can host locally installed CLI harnesses using the
-user's own sign-in: `claude-code` (`@anthropic-ai/claude-agent-sdk`), `codex`
-(`codex app-server`), `opencode` (managed loopback `opencode serve` with
-`opencode acp` fallback), `antigravity` (`agy` via ACP), and generic `acp`
-CLIs. Harness adapters never harvest vendor credentials or MITM traffic, expose
-`harnesses.list` and `harnesses.select` on the daemon, and bridge approvals into
-GoodVibes's `PermissionManager` / `ApprovalBroker`.
+user's own sign-in: `claude-code` (bundled `@anthropic-ai/claude-agent-sdk`),
+`codex` (`codex app-server`), `opencode` (managed loopback `opencode serve`
+with `opencode acp` fallback), `antigravity` (`agy` via ACP), and generic `acp`
+CLIs. Switching harnesses mid-thread hands off prior conversation context into
+the new harness session. Fleet subagents and contract units follow
+`agents.harness` (default `'inherit'` follows `provider.harness`, or explicitly
+targets `'native'`, `'claude-code'`, `'codex'`, `'antigravity'`, `'opencode'`,
+or `'acp'`) so parallel worktree fan-outs can execute directly on any hosted
+CLI subscription. Harness adapters never harvest vendor credentials or MITM
+traffic, expose `harnesses.list` and `harnesses.select` on the daemon, and
+bridge approvals into GoodVibes's `PermissionManager` / `ApprovalBroker`.
 
 ## Which model answered (response identity)
 

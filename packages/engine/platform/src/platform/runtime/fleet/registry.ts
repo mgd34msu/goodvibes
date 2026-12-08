@@ -804,7 +804,10 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
       for (const hosted of deps.acpHost.list()) nodes.push(adaptHostedAcpAgent(hosted, capturedAt));
     }
     if (deps.hostedHarnesses) {
-      for (const harness of deps.hostedHarnesses.list()) nodes.push(adaptHostedHarness(harness, capturedAt));
+      for (const harness of deps.hostedHarnesses.list()) {
+        if (harness.ownerAgentId !== undefined) continue;
+        nodes.push(adaptHostedHarness(harness, capturedAt));
+      }
     }
     if (deps.observedAgents) {
       for (const row of deps.observedAgents.list()) nodes.push(adaptObservedAgent(row, capturedAt));
@@ -918,7 +921,9 @@ export function createProcessRegistry(deps: ProcessRegistryDeps): ProcessRegistr
     if (processRecord) return finish(adaptBackgroundProcess(processRecord, capturedAt));
     const hosted = deps.acpHost?.list().find((candidate) => acpHostNodeId(candidate.id) === id);
     if (hosted) return finish(adaptHostedAcpAgent(hosted, capturedAt));
-    const harness = deps.hostedHarnesses?.list().find((candidate) => hostedHarnessNodeId(candidate.id) === id);
+    const harness = deps.hostedHarnesses?.list().find(
+      (candidate) => candidate.ownerAgentId === undefined && hostedHarnessNodeId(candidate.id) === id,
+    );
     if (harness) return finish(adaptHostedHarness(harness, capturedAt));
     const observed = deps.observedAgents?.list().find((row) => observedNodeId(row.pid) === id);
     if (observed) return finish(adaptObservedAgent(observed, capturedAt));

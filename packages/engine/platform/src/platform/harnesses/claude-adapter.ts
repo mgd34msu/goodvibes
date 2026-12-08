@@ -132,27 +132,43 @@ function isClaudeAgentSdkModule(candidate: unknown): candidate is ClaudeAgentSdk
 }
 
 /**
- * Lazy-load `@anthropic-ai/claude-agent-sdk` without statically linking it on
- * the daemon or terminal startup graph. Throws `ClaudeSdkUnavailableError`
- * naming `npm install @anthropic-ai/claude-agent-sdk` when absent.
+ * Lazy-load `@anthropic-ai/claude-agent-sdk` via a static module specifier so
+ * compiled binaries bundle it out of the box without adding it to the startup
+ * graph. Throws `ClaudeSdkUnavailableError` naming
+ * `npm install @anthropic-ai/claude-agent-sdk` if the package is unavailable.
  */
-export async function loadClaudeAgentSdk(): Promise<ClaudeAgentSdkModule> {
-  const pkgName = CLAUDE_AGENT_SDK_PACKAGE;
-  const loaded = await loadOptionalDependency<unknown>(
-    pkgName,
-    () => import(/* @vite-ignore */ pkgName),
-  );
-  if (!loaded.available) {
-    throw new ClaudeSdkUnavailableError(
-      `${CLAUDE_AGENT_SDK_PACKAGE} is not installed. ${CLAUDE_SDK_INSTALL_HINT}`,
+export async function loadClaudeAgentSdk(
+  importer?: () => Promise<unknown>,
+): Promise<ClaudeAgentSdkModule> {
+  let loadedModule: unknown;
+  if (importer) {
+    try {
+      loadedModule = await importer();
+    } catch (error) {
+      const detail = summarizeError(error);
+      throw new ClaudeSdkUnavailableError(
+        `${CLAUDE_AGENT_SDK_PACKAGE} is not installed (${detail}). ${CLAUDE_SDK_INSTALL_HINT}`,
+      );
+    }
+  } else {
+    const loaded = await loadOptionalDependency<unknown>(
+      CLAUDE_AGENT_SDK_PACKAGE,
+      () => import('@anthropic-ai/claude-agent-sdk'),
     );
+    if (!loaded.available) {
+      const detail = loaded.reason ? ` (${loaded.reason})` : '';
+      throw new ClaudeSdkUnavailableError(
+        `${CLAUDE_AGENT_SDK_PACKAGE} is not installed${detail}. ${CLAUDE_SDK_INSTALL_HINT}`,
+      );
+    }
+    loadedModule = loaded.module;
   }
-  if (!isClaudeAgentSdkModule(loaded.module)) {
+  if (!isClaudeAgentSdkModule(loadedModule)) {
     throw new ClaudeSdkUnavailableError(
       `${CLAUDE_AGENT_SDK_PACKAGE} loaded but did not export a valid query() function. ${CLAUDE_SDK_INSTALL_HINT}`,
     );
   }
-  return loaded.module;
+  return loadedModule;
 }
 
 /** Map GoodVibes's active permission mode onto the Claude Agent SDK permissionMode. */
@@ -510,6 +526,8 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
     let streamedTruncated = false;
     let finalText = '';
     let stopReason: string | undefined;
+    let rateLimitEmitted = false;
+    const openToolCalls = new Map<string, string>();
 
     const queryHandle = this.sdk.query({ prompt: text, options: queryOptions });
     this.activeQuery = queryHandle;
@@ -518,6 +536,60 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
       for await (const message of queryHandle) {
         if (typeof message.session_id === 'string' && message.session_id.trim()) {
           this.threadId = message.session_id.trim();
+        }
+
+        if (message.type === 'stream_event' && message.event?.['type'] === 'content_block_start') {
+          const block = message.event['content_block'];
+          if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'tool_use') {
+            const toolName = typeof (block as { name?: unknown }).name === 'string'
+              ? (block as { name: string }).name
+              : 'tool';
+            const toolCallId = typeof (block as { id?: unknown }).id === 'string'
+              ? (block as { id: string }).id
+              : undefined;
+            const inputObj = (block as { input?: unknown }).input;
+            const summary = inputObj && typeof inputObj === 'object' && !Array.isArray(inputObj)
+              ? summarizeClaudeToolRequest(toolName, inputObj as Readonly<Record<string, unknown>>)
+              : toolName;
+            if (toolCallId) {
+              openToolCalls.set(toolCallId, toolName);
+            }
+            this.emit({
+              type: 'tool.started',
+              sessionId: this.id,
+              harnessId: this.harnessId,
+              at: this.now(),
+              toolName,
+              ...(toolCallId !== undefined ? { toolCallId } : {}),
+              summary,
+            });
+            continue;
+          }
+        }
+
+        if (message.type === 'user' && message.message && typeof message.message === 'object') {
+          const content = (message.message as { content?: unknown }).content;
+          if (Array.isArray(content)) {
+            for (const block of content) {
+              if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'tool_result') {
+                const toolCallId = typeof (block as { tool_use_id?: unknown }).tool_use_id === 'string'
+                  ? (block as { tool_use_id: string }).tool_use_id
+                  : undefined;
+                const toolName = (toolCallId ? openToolCalls.get(toolCallId) : undefined) ?? 'tool';
+                if (toolCallId) openToolCalls.delete(toolCallId);
+                const isErr = (block as { is_error?: unknown }).is_error === true;
+                this.emit({
+                  type: 'tool.completed',
+                  sessionId: this.id,
+                  harnessId: this.harnessId,
+                  at: this.now(),
+                  toolName,
+                  ...(toolCallId !== undefined ? { toolCallId } : {}),
+                  ok: !isErr,
+                });
+              }
+            }
+          }
         }
 
         const delta = extractStreamTextDelta(message);
@@ -582,7 +654,8 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
             const errorMessage = (message.errors && message.errors.length > 0)
               ? message.errors.join('; ')
               : (message.result ?? 'Claude Code turn failed.');
-            if (isRateLimitOrQuotaError(errorMessage)) {
+            if (isRateLimitOrQuotaError(errorMessage) && !rateLimitEmitted) {
+              rateLimitEmitted = true;
               this.emit({
                 type: 'rate.limited',
                 sessionId: this.id,
@@ -600,6 +673,20 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
           stopReason = message.subtype ?? 'end_turn';
         }
       }
+
+      // Flush any tool_use blocks that completed without an explicit user tool_result block.
+      for (const [toolCallId, toolName] of openToolCalls) {
+        this.emit({
+          type: 'tool.completed',
+          sessionId: this.id,
+          harnessId: this.harnessId,
+          at: this.now(),
+          toolName,
+          toolCallId,
+          ok: true,
+        });
+      }
+      openToolCalls.clear();
 
       const output = streamedText
         ? (streamedTruncated ? `${streamedText}\n[output truncated at ${OUTPUT_CAP_CHARS} characters]` : streamedText)
@@ -619,7 +706,8 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
       return { output, turnId, ...(stopReason !== undefined ? { stopReason } : {}) };
     } catch (error) {
       const message = summarizeError(error);
-      if (isRateLimitOrQuotaError(message)) {
+      if (isRateLimitOrQuotaError(message) && !rateLimitEmitted) {
+        rateLimitEmitted = true;
         this.emit({
           type: 'rate.limited',
           sessionId: this.id,
@@ -649,6 +737,9 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
   }
 
   steer(text: string): { readonly queued: true } | { readonly queued: false; readonly reason: string } {
+    if (!this.sdk || this.state === 'starting') {
+      return { queued: false, reason: 'Claude Code harness session has not finished starting.' };
+    }
     if (this.state === 'stopped' || this.state === 'failed') {
       return { queued: false, reason: `Claude Code harness session is ${this.state}.` };
     }

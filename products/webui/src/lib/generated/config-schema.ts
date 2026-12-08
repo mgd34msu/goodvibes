@@ -5346,6 +5346,32 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "validationHint": "integer in [0, 9007199254740991]"
   },
   {
+    "key": "agents.harness",
+    "label": "Agent & fleet worker harness",
+    "appliesWhen": "now",
+    "type": "enum",
+    "default": "inherit",
+    "description": "Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'antigravity', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in.",
+    "enumValues": [
+      "inherit",
+      "native",
+      "claude-code",
+      "codex",
+      "antigravity",
+      "opencode",
+      "acp"
+    ],
+    "enumLabels": {
+      "inherit": "Follow session harness (provider.harness)",
+      "native": "GoodVibes Native",
+      "claude-code": "Claude Code",
+      "codex": "Codex CLI",
+      "antigravity": "Antigravity (agy)",
+      "opencode": "OpenCode",
+      "acp": "ACP bridge"
+    }
+  },
+  {
     "key": "agents.modelPool",
     "label": "Subagent model pool",
     "appliesWhen": "now",

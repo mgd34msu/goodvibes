@@ -595,7 +595,7 @@ Read-only discovery of all supported interactive session harnesses (GoodVibes Na
             "type": "string",
             "enum": [
               "native",
-              "claude-agent-sdk",
+              "claude-cli",
               "codex-app-server",
               "opencode-http",
               "acp"

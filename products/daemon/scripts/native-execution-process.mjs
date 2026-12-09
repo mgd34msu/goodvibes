@@ -51,13 +51,13 @@ export async function drainNativeProcessGroup(child, stopped) {
 
 /** Retain the complete build process group through its deadline and final drain. */
 export async function runNativeBuildCommand(command, args, {
-  cwd, timeoutMs = 300_000, signal, maxOutputBytes = 8 * 1024 * 1024,
+  cwd, env, timeoutMs = 300_000, signal, maxOutputBytes = 8 * 1024 * 1024,
   onStdout = chunk => process.stdout.write(chunk), onStderr = chunk => process.stderr.write(chunk),
 } = {}) {
   assert(Number.isSafeInteger(timeoutMs) && timeoutMs > 0, 'Native build requires a positive deadline');
   assert(Number.isSafeInteger(maxOutputBytes) && maxOutputBytes > 0, 'Native build requires a positive output limit');
   signal?.throwIfAborted();
-  const child = spawnNativeProcessGroup(command, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawnNativeProcessGroup(command, args, { cwd, ...(env ? { env } : {}), stdio: ['ignore', 'pipe', 'pipe'] });
   let rejectExecution;
   const interrupted = new Promise((_yes, no) => { rejectExecution = no; });
   const closed = new Promise((yes, no) => {

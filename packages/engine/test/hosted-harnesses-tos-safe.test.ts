@@ -2,23 +2,18 @@ import { describe, expect, test } from 'bun:test';
 import { discoverAcpAgents, KNOWN_ACP_AGENTS } from '../platform/src/platform/acp/host.js';
 import { getBuiltinSubscriptionProvider } from '../platform/src/platform/config/subscription-providers.js';
 import {
-  buildClaudeQueryOptions,
+  buildClaudeCliLaunchSpec,
   CLAUDE_CODE_ENTRYPOINT_VALUE,
   CLAUDE_HOST_SESSION_ENV_VARS,
   ClaudeHarnessSession,
-  ClaudeSdkUnavailableError,
   CodexAppServerSession,
   AcpBridgeHarnessSession,
   createHostedHarnessApprovalHandler,
   discoverHostedHarnesses,
   HostedHarnessManager,
-  loadClaudeAgentSdk,
   resolveHostedHarness,
   sanitizeClaudeHostEnvironment,
   sanitizeHarnessEnvironment,
-  type ClaudeAgentSdkModule,
-  type ClaudeSdkMessage,
-  type ClaudeSdkQueryOptions,
   type DiscoveredHostedHarness,
   type HostedHarnessApprovalRequest,
   type HostedHarnessEvent,
@@ -219,7 +214,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
     const byId = new Map(discovered.map((d) => [d.id, d]));
 
     expect(byId.get('claude-code')).toMatchObject({
-      transport: 'claude-agent-sdk',
+      transport: 'claude-cli',
       binaryPath: '/home/dev/.local/bin/claude',
       args: [],
     });
@@ -248,77 +243,104 @@ describe('ToS-safe hosted CLI harnesses', () => {
     });
   });
 
-  test('Claude adapter preserves claude_code preset, honest entrypoint, canUseTool approval bridge, and crisp missing-SDK setup error', async () => {
+  test('Claude CLI adapter spawns claude directly with stream-json stdio, strips ANTHROPIC_API_KEY/ANTHROPIC_BASE_URL, never passes --bare, and bridges control_request approvals', async () => {
     const claudeHarness: DiscoveredHostedHarness = {
       id: 'claude-code',
       agentId: 'claude-code',
       title: 'Claude Code',
-      transport: 'claude-agent-sdk',
+      transport: 'claude-cli',
       binaryPath: '/usr/local/bin/claude',
       args: [],
       available: true,
     };
 
-    const built = buildClaudeQueryOptions({
+    const built = buildClaudeCliLaunchSpec({
       harness: claudeHarness,
       options: {
         harness: claudeHarness,
         cwd: '/repo/workspace',
         approvalMode: 'autonomous',
         maxTurns: 7,
+        model: 'claude-opus-4-6',
         mcpServers: {
           goodvibes: { type: 'stdio', command: 'goodvibes-mcp' },
         },
-        env: { ANTHROPIC_BASE_URL: 'http://localhost:8080/proxy', CLAUDECODE: '1' },
+        env: {
+          ANTHROPIC_BASE_URL: 'http://localhost:8080/proxy',
+          ANTHROPIC_API_KEY: 'api-key-must-be-stripped',
+          CLAUDECODE: '1',
+        },
       },
-      baseEnv: { HOME: '/home/operator', CLAUDECODE: '1', ANTHROPIC_BASE_URL: 'http://localhost:8080' },
+      baseEnv: {
+        HOME: '/home/operator',
+        CLAUDECODE: '1',
+        ANTHROPIC_BASE_URL: 'http://localhost:8080',
+        ANTHROPIC_API_KEY: 'inherited-api-key-must-be-stripped',
+      },
     });
 
-    expect(built.pathToClaudeCodeExecutable).toBe('/usr/local/bin/claude');
-    expect(built.systemPrompt.type).toBe('preset');
-    expect(built.systemPrompt.preset).toBe('claude_code');
-    expect(built.systemPrompt.append).toContain('/repo/workspace');
-    expect(built.systemPrompt.append).toContain('goodvibes');
+    expect(built.command).toBe('/usr/local/bin/claude');
+    expect(built.args).toContain('--print');
+    expect(built.args).toContain('--output-format');
+    expect(built.args).toContain('stream-json');
+    expect(built.args).toContain('--input-format');
+    expect(built.args).toContain('--verbose');
+    expect(built.args).toContain('--include-partial-messages');
+    expect(built.args).toContain('--permission-prompt-tool');
+    expect(built.args).toContain('stdio');
+    expect(built.args).not.toContain('--bare');
+    expect(built.args).toContain('--model');
+    expect(built.args).toContain('claude-opus-4-6');
+    const appendIdx = built.args.indexOf('--append-system-prompt');
+    expect(appendIdx).toBeGreaterThan(-1);
+    expect(built.args[appendIdx + 1]).toContain('/repo/workspace');
+    expect(built.args[appendIdx + 1]).toContain('goodvibes');
     expect(built.env['CLAUDE_CODE_ENTRYPOINT']).toBe('goodvibes');
     expect(built.env['CLAUDECODE']).toBeUndefined();
     expect(built.env['ANTHROPIC_BASE_URL']).toBeUndefined();
-    expect(built.includePartialMessages).toBe(true);
-    expect(built.maxTurns).toBe(7);
+    expect(built.env['ANTHROPIC_API_KEY']).toBeUndefined();
+    expect(built.env['HOME']).toBe('/home/operator');
 
-    // End-to-end mock SDK proving canUseTool approval routing + streaming
-    let capturedOptions: ClaudeSdkQueryOptions | undefined;
+    // End-to-end mock direct `claude` CLI child proving stdio NDJSON control_request approval + streaming
+    let capturedCmd: string[] | undefined;
+    let approvalResponseSeen: unknown;
     const approvalRequests: HostedHarnessApprovalRequest[] = [];
     const events: HostedHarnessEvent[] = [];
 
-    const mockSdk: ClaudeAgentSdkModule = {
-      query({ options }) {
-        capturedOptions = options;
-        async function* generate(): AsyncGenerator<ClaudeSdkMessage> {
-          const decision = await options.canUseTool?.(
-            'Bash',
-            { command: 'bun run test' },
-            { signal: new AbortController().signal, toolUseID: 'toolu_1' },
-          );
-          if (decision?.behavior !== 'allow') {
-            throw new Error('Expected approval to allow Bash');
-          }
-          yield {
-            type: 'stream_event',
-            session_id: 'claude-sess-42',
-            event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Tests passed.' } },
-          };
-          yield {
-            type: 'result',
-            subtype: 'success',
-            session_id: 'claude-sess-42',
-            result: 'Tests passed.',
-            total_cost_usd: 0.01,
-            usage: { input_tokens: 120, output_tokens: 30 },
-          };
-        }
-        return generate();
-      },
-    };
+    const mockChild = createMockStdioChild((msg, send) => {
+      if (msg['type'] === 'user') {
+        send({ type: 'system', subtype: 'init', session_id: 'claude-sess-42' });
+        send({
+          type: 'control_request',
+          request_id: 'ctrl_1',
+          session_id: 'claude-sess-42',
+          request: {
+            subtype: 'can_use_tool',
+            tool_name: 'Bash',
+            tool_use_id: 'toolu_1',
+            input: { command: 'bun run test' },
+          },
+        });
+        return;
+      }
+      if (msg['type'] === 'control_response') {
+        const resp = msg['response'] as Record<string, unknown> | undefined;
+        approvalResponseSeen = (resp?.['response'] as Record<string, unknown> | undefined)?.['behavior'];
+        send({
+          type: 'stream_event',
+          session_id: 'claude-sess-42',
+          event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Tests passed.' } },
+        });
+        send({
+          type: 'result',
+          subtype: 'success',
+          session_id: 'claude-sess-42',
+          result: 'Tests passed.',
+          total_cost_usd: 0.01,
+          usage: { input_tokens: 120, output_tokens: 30 },
+        });
+      }
+    });
 
     const interactiveApproval = createHostedHarnessApprovalHandler({
       mode: 'interactive',
@@ -339,27 +361,26 @@ describe('ToS-safe hosted CLI harnesses', () => {
         approvalHandler: interactiveApproval,
         onEvent: (event) => events.push(event),
       },
-      { loadSdk: async () => mockSdk, baseEnv: { HOME: '/home/operator', CLAUDECODE: '1' } },
+      {
+        spawn: (cmd) => {
+          capturedCmd = cmd;
+          return mockChild.child;
+        },
+        baseEnv: { HOME: '/home/operator', CLAUDECODE: '1', ANTHROPIC_API_KEY: 'must-strip' },
+      },
     );
 
     await session.initialize();
     const result = await session.prompt('Run tests');
     expect(result.output).toBe('Tests passed.');
-    expect(capturedOptions?.systemPrompt.preset).toBe('claude_code');
+    expect(capturedCmd?.[0]).toBe('/usr/local/bin/claude');
+    expect(capturedCmd).not.toContain('--bare');
     expect(approvalRequests).toHaveLength(1);
     expect(approvalRequests[0]?.kind).toBe('command');
+    expect(approvalResponseSeen).toBe('allow');
     expect(events.some((e) => e.type === 'text.delta' && e.text === 'Tests passed.')).toBe(true);
     expect(events.some((e) => e.type === 'usage.updated' && e.inputTokens === 120)).toBe(true);
     await session.stop();
-
-    // Bundled SDK loads out of the box with a real query() function
-    const bundledSdk = await loadClaudeAgentSdk();
-    expect(typeof bundledSdk.query).toBe('function');
-
-    // Missing optional SDK still surfaces a crisp structured install error (never a proxy fallback)
-    const missingImporter = () => Promise.reject(Object.assign(new Error('Cannot find package'), { code: 'ERR_MODULE_NOT_FOUND' }));
-    await expect(loadClaudeAgentSdk(missingImporter)).rejects.toThrow(ClaudeSdkUnavailableError);
-    await expect(loadClaudeAgentSdk(missingImporter)).rejects.toThrow('npm install @anthropic-ai/claude-agent-sdk');
   });
 
   test('codex app-server adapter completes JSON-RPC handshake, streams deltas, and routes interactive & autonomous approvals', async () => {

@@ -19,7 +19,9 @@ use gv_protocol::{
     RouteBindingItem, RuntimeMetricsSummary, SecuritySettingItem, VoiceStatusResponse, WorkItem,
     WorkspaceProject, extract_message_content_text,
 };
-use gv_state::{LiveToolActivity, PendingHunkRevert, SseLaneStatus};
+use gv_state::{
+    LiveToolActivity, PendingHunkRevert, SseLaneStatus, canonicalize_harness_provider_id,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -38,7 +40,7 @@ pub struct CoreSnapshotData {
     pub current_model_route: Option<String>,
     pub current_model_effort: Option<String>,
     pub permission_mode: Option<String>,
-    pub fleet_harness: Option<HarnessSelectionId>,
+    pub provider_harnesses: Option<std::collections::BTreeMap<String, HarnessSelectionId>>,
     pub checkpoints: Option<Vec<CheckpointSummary>>,
     pub ci_watches: Option<Vec<CiWatchItem>>,
 }
@@ -76,6 +78,8 @@ pub enum DaemonUpdate {
     MemoryUpdated(Vec<MemoryRecordItem>),
     CapabilitiesUpdated(Vec<CapabilityItem>),
     ConfigInspected(String),
+    ProviderHarnessesUpdated(std::collections::BTreeMap<String, HarnessSelectionId>),
+    SessionHarnessSynced(HarnessSelectionId),
     RewindPlanned(RewindPlanResponse),
     HunkRevertPlanned(PendingHunkRevert),
     CheckpointDiffLoaded(String),
@@ -157,7 +161,11 @@ pub enum DaemonCommand {
         session_id: Option<String>,
         harness: HarnessSelectionId,
     },
-    SelectFleetHarness(HarnessSelectionId),
+    SetDefaultHarness(HarnessSelectionId),
+    SetProviderHarness {
+        provider: String,
+        harness: HarnessSelectionId,
+    },
     SelectModel {
         registry_key: String,
         effort: Option<String>,
@@ -612,24 +620,51 @@ async fn handle_command(
             session_id,
             harness,
         } => {
-            let res = if let Some(sid) = session_id {
-                rpc_client.harnesses_select(&sid, harness).await.map(|_| ())
+            if let Some(sid) = session_id {
+                match rpc_client.harnesses_select(&sid, harness).await {
+                    Ok(_) => {
+                        let _ = update_tx.send(DaemonUpdate::SessionHarnessSynced(harness));
+                        let _ = update_tx.send(DaemonUpdate::Notice(format!(
+                            "Session harness switched to {}",
+                            harness.display_name()
+                        )));
+                    }
+                    Err(err) => {
+                        let _ = update_tx.send(DaemonUpdate::Notice(format!(
+                            "Could not switch session harness: {err}"
+                        )));
+                    }
+                }
+                poll_core(
+                    rpc_client,
+                    tracked_project.as_deref(),
+                    tracked_session.as_deref(),
+                    update_tx,
+                )
+                .await;
             } else {
-                rpc_client
-                    .config_set("provider.harness", json!(harness.as_str()))
-                    .await
-                    .map(|_| ())
-            };
-            match res {
-                Ok(()) => {
+                // Local draft override for the next new chat; never mutates global provider.harness.
+                let _ = update_tx.send(DaemonUpdate::SessionHarnessSynced(harness));
+                let _ = update_tx.send(DaemonUpdate::Notice(format!(
+                    "Draft session harness set to {}",
+                    harness.display_name()
+                )));
+            }
+        }
+        DaemonCommand::SetDefaultHarness(harness) => {
+            match rpc_client
+                .config_set("provider.harness", json!(harness.as_str()))
+                .await
+            {
+                Ok(_) => {
                     let _ = update_tx.send(DaemonUpdate::Notice(format!(
-                        "Session harness switched to {}",
+                        "Default session harness (provider.harness) set to {}",
                         harness.display_name()
                     )));
                 }
                 Err(err) => {
                     let _ = update_tx.send(DaemonUpdate::Notice(format!(
-                        "Could not switch harness: {err}"
+                        "Could not set provider.harness: {err}"
                     )));
                 }
             }
@@ -641,22 +676,51 @@ async fn handle_command(
             )
             .await;
         }
-        DaemonCommand::SelectFleetHarness(harness) => {
-            match rpc_client.set_worker_harness(harness.as_str()).await {
-                Ok(_) => {
-                    let _ = update_tx.send(DaemonUpdate::Notice(format!(
-                        "Fleet worker harness (agents.harness) set to {}",
-                        harness.display_name()
-                    )));
+        DaemonCommand::SetProviderHarness { provider, harness } => {
+            // Serialized read-modify-write against the daemon so concurrent
+            // polls, rapid clicks, or external WebUI/TUI edits are never clobbered.
+            let canonical_target = canonicalize_harness_provider_id(&provider);
+            match rpc_client.config_get("provider.harnesses").await {
+                Ok(existing) => {
+                    let mut raw_obj = match existing {
+                        Value::Object(map) => map,
+                        Value::Null => serde_json::Map::new(),
+                        _ => serde_json::Map::new(),
+                    };
+                    // Strip all vendor aliases for this canonical provider (e.g. "gemini" + "google")
+                    // so alphabetical ordering in the JSON object can never shadow the new choice.
+                    raw_obj.retain(|k, _| canonicalize_harness_provider_id(k) != canonical_target);
+                    if harness != HarnessSelectionId::Native {
+                        raw_obj.insert(canonical_target.clone(), json!(harness.as_str()));
+                    }
+                    let next_value = Value::Object(raw_obj);
+                    match rpc_client
+                        .config_set("provider.harnesses", next_value.clone())
+                        .await
+                    {
+                        Ok(_) => {
+                            let parsed = parse_provider_harnesses_value(&next_value);
+                            let _ = update_tx.send(DaemonUpdate::ProviderHarnessesUpdated(parsed));
+                            let _ = update_tx.send(DaemonUpdate::Notice(format!(
+                                "{canonical_target} models routed to {}",
+                                harness.display_name()
+                            )));
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let notice = if msg.contains("Invalid config key") {
+                                "Running goodvibes-daemon predates provider.harnesses — rebuild and restart goodvibes-daemon to configure per-provider harnesses.".to_string()
+                            } else {
+                                format!("Could not update provider.harnesses: {msg}")
+                            };
+                            let _ = update_tx.send(DaemonUpdate::Notice(notice));
+                        }
+                    }
                 }
                 Err(err) => {
-                    let msg = err.to_string();
-                    let notice = if msg.contains("Invalid config key") {
-                        "Running goodvibes-daemon predates agents.harness — rebuild and restart goodvibes-daemon to configure fleet worker harnesses.".to_string()
-                    } else {
-                        format!("Could not set agents.harness: {msg}")
-                    };
-                    let _ = update_tx.send(DaemonUpdate::Notice(notice));
+                    let _ = update_tx.send(DaemonUpdate::Notice(format!(
+                        "Could not read provider.harnesses before update: {err}"
+                    )));
                 }
             }
             poll_core(
@@ -1826,15 +1890,11 @@ async fn poll_core(
                 .as_ref()
                 .map(|r| lookup_config_path(r, "permissions.mode"))
                 .and_then(|v| extract_config_string(Some(v)));
-            let fleet_harness = cfg_root
+            // Distinguish RPC failure (`None`) from empty/absent key (`Some(BTreeMap::new())`)
+            // so failed updates or cleared maps always reconcile UI state cleanly.
+            let provider_harnesses = cfg_root
                 .as_ref()
-                .map(|r| lookup_config_path(r, "agents.harness"))
-                .and_then(|v| extract_config_string(Some(v)))
-                .and_then(|s| {
-                    HarnessSelectionId::ALL
-                        .into_iter()
-                        .find(|h| h.as_str() == s)
-                });
+                .map(|r| parse_provider_harnesses_value(&lookup_config_path(r, "provider.harnesses")));
 
             let active_approvals = approvals_res.ok().map(|a| {
                 a.approvals
@@ -1871,7 +1931,7 @@ async fn poll_core(
                 current_model_route,
                 current_model_effort,
                 permission_mode,
-                fleet_harness,
+                provider_harnesses,
                 checkpoints: checkpoints_res.ok().map(|c| c.checkpoints),
                 ci_watches: ci_watches_res.ok().map(|c| c.watches),
             })));
@@ -1964,4 +2024,22 @@ async fn poll_extended(client: &DaemonClient, tx: &mpsc::UnboundedSender<DaemonU
             runtime_metrics: metrics_res.ok(),
         },
     )));
+}
+
+fn parse_provider_harnesses_value(
+    value: &Value,
+) -> std::collections::BTreeMap<String, HarnessSelectionId> {
+    let mut map = std::collections::BTreeMap::new();
+    if let Some(obj) = value.as_object() {
+        for (k, v) in obj {
+            if let Some(s) = v.as_str()
+                && let Some(hid) = HarnessSelectionId::ALL
+                    .into_iter()
+                    .find(|h| h.as_str() == s)
+            {
+                map.insert(canonicalize_harness_provider_id(k), hid);
+            }
+        }
+    }
+    map
 }

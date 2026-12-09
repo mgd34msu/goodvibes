@@ -1083,11 +1083,33 @@ describe('OpenCode managed local HTTP adapter & daemon/WebUI harness routes', ()
       id: 'claude-code',
       agentId: 'claude-code',
       title: 'Claude Code',
-      transport: 'claude-agent-sdk',
+      transport: 'claude-cli',
       binaryPath: '/usr/local/bin/claude',
       args: [],
       available: true,
     };
+    let respondedCount = 0;
+    const claudeChild = createFakeAcpChild((msg, send) => {
+      if (msg['type'] === 'user') {
+        send({
+          type: 'control_request',
+          request_id: 'ctrl-a',
+          request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'req-a', input: { command: 'echo 1' } },
+        });
+        send({
+          type: 'control_request',
+          request_id: 'ctrl-b',
+          request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'req-b', input: { command: 'echo 2' } },
+        });
+        return;
+      }
+      if (msg['type'] === 'control_response') {
+        respondedCount += 1;
+        if (respondedCount === 2) {
+          send({ type: 'result', subtype: 'end_turn', result: 'done' });
+        }
+      }
+    });
     const claudeSession = new ClaudeHarnessSession(
       claudeDiscovered,
       {
@@ -1101,16 +1123,7 @@ describe('OpenCode managed local HTTP adapter & daemon/WebUI harness routes', ()
         },
       },
       {
-        loadSdk: async () => ({
-          query: ({ options }) => ({
-            async *[Symbol.asyncIterator]() {
-              const p1 = options.canUseTool!('Bash', { command: 'echo 1' }, { signal: new AbortController().signal, toolUseID: 'req-a' });
-              const p2 = options.canUseTool!('Bash', { command: 'echo 2' }, { signal: new AbortController().signal, toolUseID: 'req-b' });
-              await Promise.all([p1, p2]);
-              yield { type: 'result', subtype: 'end_turn', result: 'done' };
-            },
-          }),
-        }),
+        spawn: () => claudeChild.child,
       },
     );
     await claudeSession.initialize();

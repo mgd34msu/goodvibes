@@ -80,18 +80,41 @@ export function resolveSpawnModelRouting(
     readonly getCurrentModel?: ProviderRegistry['getCurrentModel'] | undefined;
   }) | null,
 ): SpawnModelRoutingResolution {
-  const workerHarness = resolveWorkerHarness({ harness: input.harness }, configManager);
-  if (workerHarness !== 'native') {
-    const compatModel = resolveModelForHostedHarness(workerHarness, {
-      provider: input.provider,
-      model: input.model,
-    });
-    return {
-      provider: workerHarness,
-      model: compatModel !== undefined ? `${workerHarness}:${compatModel}` : undefined,
-      resolvedPoolEffort: input.reasoningEffort,
-      effectiveFallbackModels: undefined,
-    };
+  const modelPool = captureAgentModelPoolSettings(configManager?.get('agents.modelPool'));
+  const hasPool = modelPool.enabled && modelPool.entries.length > 0;
+  let currentModel: ReturnType<ProviderRegistry['getCurrentModel']> | undefined;
+  try {
+    currentModel = providerRegistry?.getCurrentModel?.();
+  } catch {
+    currentModel = undefined;
+  }
+
+  // Zero-API-provider / non-pool hosted CLI shortcut: resolve against explicit
+  // input (or currentModel when no input model was supplied) BEFORE requiring a
+  // populated ProviderRegistry catalog, while still enforcing cross-provider guards.
+  if (!hasPool) {
+    const targetProvider = input.provider?.trim() || (!input.model?.trim() ? currentModel?.provider : undefined);
+    const targetModel = input.model?.trim() || (!input.provider?.trim() ? currentModel?.registryKey : undefined);
+    const workerHarness = resolveWorkerHarness(
+      {
+        harness: input.harness,
+        ...(targetProvider !== undefined ? { provider: targetProvider } : {}),
+        ...(targetModel !== undefined ? { model: targetModel } : {}),
+      },
+      configManager,
+    );
+    if (workerHarness !== 'native') {
+      const compatModel = resolveModelForHostedHarness(workerHarness, {
+        provider: targetProvider,
+        model: targetModel,
+      });
+      return {
+        provider: workerHarness,
+        model: compatModel !== undefined ? `${workerHarness}:${compatModel}` : undefined,
+        resolvedPoolEffort: input.reasoningEffort,
+        effectiveFallbackModels: undefined,
+      };
+    }
   }
   const modelCandidates = providerRegistry?.listModels();
   let provider = input.provider?.trim() || undefined;
@@ -102,8 +125,6 @@ export function resolveSpawnModelRouting(
   if (model && provider && !sameProviderCatalog(splitModelRegistryKey(model).providerId, provider)) {
     throw new AgentSpawnInputError(`Agent model override '${model}' conflicts with provider '${provider}'.`);
   }
-  const modelPool = captureAgentModelPoolSettings(configManager?.get('agents.modelPool'));
-  const hasPool = modelPool.enabled && modelPool.entries.length > 0;
   const poolCostDeps = {
     ...(providerRegistry?.resolveModelPricing
       ? { resolveModelPricing: (modelRef: string, providerId?: string) => providerRegistry.resolveModelPricing!(modelRef, providerId) }
@@ -128,12 +149,6 @@ export function resolveSpawnModelRouting(
       }
       resolvedPoolEffort = poolValidation.reasoningEffort ?? resolvedPoolEffort;
     } else {
-      let currentModel: ReturnType<ProviderRegistry['getCurrentModel']> | undefined;
-      try {
-        currentModel = providerRegistry?.getCurrentModel?.();
-      } catch {
-        currentModel = undefined;
-      }
       const currentValidation = currentModel
         ? validateModelPoolSelection(
             modelPool,
@@ -162,6 +177,30 @@ export function resolveSpawnModelRouting(
         }
         resolvedPoolEffort = poolValidation.reasoningEffort ?? resolvedPoolEffort;
       }
+    }
+    // After agents.modelPool has validated/selected the provider & model,
+    // route that provider through its configured hosted CLI harness if mapped.
+    const pooledProvider = provider ?? currentModel?.provider;
+    const pooledModel = model ?? currentModel?.registryKey;
+    const pooledHarness = resolveWorkerHarness(
+      {
+        harness: input.harness,
+        ...(pooledProvider !== undefined ? { provider: pooledProvider } : {}),
+        ...(pooledModel !== undefined ? { model: pooledModel } : {}),
+      },
+      configManager,
+    );
+    if (pooledHarness !== 'native') {
+      const compatModel = resolveModelForHostedHarness(pooledHarness, {
+        provider: pooledProvider,
+        model: pooledModel,
+      });
+      return {
+        provider: pooledHarness,
+        model: compatModel !== undefined ? `${pooledHarness}:${compatModel}` : undefined,
+        resolvedPoolEffort,
+        effectiveFallbackModels: undefined,
+      };
     }
   }
   const fallbackModels = normalizeProviderQualifiedModelList(input.fallbackModels, 'Agent fallback models', modelCandidates);

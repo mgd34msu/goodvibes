@@ -291,6 +291,7 @@ export const ENV_CATALOG: readonly EnvEntry[] = [
 
   // Hosted CLI harnesses & local voice runtime environments
   { name: 'ANTHROPIC_BASE_URL', readBy: 'every program', does: 'Custom Anthropic API base URL; stripped from hosted Claude Code / ACP CLI harness child environments to preserve ToS-safe direct vendor authentication.', internal: true },
+  { name: 'ANTHROPIC_AUTH_TOKEN', readBy: 'every program', does: 'Anthropic bearer auth token; stripped from hosted Claude Code / ACP CLI harness child environments so the local Claude Code subscription login owns authentication.', internal: true },
   { name: 'CLAUDECODE', readBy: 'every program', does: 'Claude Code nested-session marker; stripped before spawning hosted CLI harnesses.', internal: true },
   { name: 'CLAUDE_AGENT_SDK_VERSION', readBy: 'every program', does: 'Inherited Claude Agent SDK version variable; stripped before spawning hosted CLI harnesses.', internal: true },
   { name: 'CLAUDE_CODE_CHILD_SESSION', readBy: 'every program', does: 'Inherited Claude Code child-session marker; stripped before spawning hosted CLI harnesses.', internal: true },

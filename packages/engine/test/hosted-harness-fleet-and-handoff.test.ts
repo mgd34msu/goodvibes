@@ -17,10 +17,9 @@ import { topicOf } from '../platform/src/platform/config/setting-topics.js';
 import { createRoutePlannerContractSelector } from '../platform/src/platform/contract/route.js';
 import { ConversationManager } from '../platform/src/platform/core/conversation.js';
 import {
+  CrossProviderHarnessMismatchError,
   HostedHarnessManager,
   discoverHostedHarnesses,
-  type ClaudeSdkMessage,
-  type ClaudeSdkQueryOptions,
 } from '../platform/src/platform/harnesses/index.js';
 import {
   HostedSessionHarnessBridge,
@@ -142,23 +141,61 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
     expect(byId.get('antigravity')?.binaryPath).toBe('/home/operator/.local/bin/agy');
   });
 
-  test('agents.harness ownership/loosening facts, zero-API-provider contract routing, modelPool coexistence, and gateway model filtering', async () => {
+  test('per-provider concurrent harness routing (provider.harnesses), cross-provider ban-protection guards, and model filtering', async () => {
     const dir = createTempDir('gv-harness-cfg-');
     try {
+      expect(isDaemonOwnedConfigKey('provider.harnesses')).toBe(true);
       expect(isDaemonOwnedConfigKey('agents.harness')).toBe(true);
+      expect(configKeyFacts('provider.harnesses').loosens).toBeDefined();
       expect(configKeyFacts('agents.harness').loosens).toBeDefined();
       expect(configKeyFacts('provider.harness').loosens).toBeDefined();
       expect(topicOf('agents.harness')).toMatchObject({ topic: 'tools' });
 
       const cfg = new ConfigManager({ workingDir: dir, homeDir: dir, surfaceRoot: 'daemon' });
+      // GoodVibes Native is ALWAYS the default.
       expect(resolveWorkerHarness({}, cfg)).toBe('native');
+      expect(resolveWorkerHarness({ provider: 'openai', model: 'openai:gpt-6.2-sol' }, cfg)).toBe('native');
+      expect(resolveWorkerHarness({ provider: 'anthropic', model: 'anthropic:claude-opus-4-6' }, cfg)).toBe('native');
+      expect(resolveWorkerHarness({ provider: 'google', model: 'google:gemini-2.5-pro' }, cfg)).toBe('native');
 
+      // Concurrent multi-harness routing: OpenAI in GoodVibes Native, Claude in Claude Code CLI, Gemini in Antigravity CLI at the same time!
+      cfg.set(
+        'provider.harnesses',
+        { openai: 'native', anthropic: 'claude-code', google: 'antigravity' },
+        { daemonNotRunning: true },
+      );
+      expect(resolveWorkerHarness({ provider: 'openai', model: 'openai:gpt-6.2-sol' }, cfg)).toBe('native');
+      expect(resolveWorkerHarness({ provider: 'anthropic', model: 'anthropic:claude-opus-4-6' }, cfg)).toBe('claude-code');
+      expect(resolveWorkerHarness({ provider: 'google', model: 'google:gemini-2.5-pro' }, cfg)).toBe('antigravity');
+      expect(resolveWorkerHarness({ model: 'gemini:gemini-2.5-pro' }, cfg)).toBe('antigravity');
+
+      // Hard cross-provider ban protection: mismatched config or explicit overrides are REFUSED!
+      expect(() =>
+        cfg.set('provider.harnesses', { google: 'claude-code' }, { daemonNotRunning: true }),
+      ).toThrow();
+      expect(() =>
+        cfg.set('provider.harnesses', { anthropic: 'codex' }, { daemonNotRunning: true }),
+      ).toThrow();
+      expect(() =>
+        resolveWorkerHarness({ harness: 'claude-code', provider: 'google', model: 'google:gemini-2.5-pro' }, cfg),
+      ).toThrow(CrossProviderHarnessMismatchError);
+      expect(() =>
+        resolveWorkerHarness({ harness: 'codex', provider: 'anthropic', model: 'anthropic:claude-opus-4-6' }, cfg),
+      ).toThrow(CrossProviderHarnessMismatchError);
+
+      // Legacy global overrides NEVER cross-route a foreign provider into a mismatched vendor harness.
+      cfg.set('provider.harnesses', {}, { daemonNotRunning: true });
       cfg.set('provider.harness', 'claude-code', { daemonNotRunning: true });
       expect(resolveWorkerHarness({}, cfg)).toBe('claude-code');
+      expect(resolveWorkerHarness({ provider: 'anthropic', model: 'anthropic:claude-opus-4-6' }, cfg)).toBe('claude-code');
+      expect(resolveWorkerHarness({ provider: 'google', model: 'google:gemini-2.5-pro' }, cfg)).toBe('native');
+      expect(resolveWorkerHarness({ provider: 'openai', model: 'openai:gpt-6.2-sol' }, cfg)).toBe('native');
 
       cfg.set('agents.harness', 'antigravity', { daemonNotRunning: true });
       expect(resolveWorkerHarness({}, cfg)).toBe('antigravity');
-      expect(resolveWorkerHarness({ harness: 'codex' }, cfg)).toBe('codex');
+      expect(resolveWorkerHarness({ provider: 'google', model: 'google:gemini-2.5-pro' }, cfg)).toBe('antigravity');
+      expect(resolveWorkerHarness({ provider: 'openai', model: 'openai:gpt-6.2-sol' }, cfg)).toBe('native');
+      expect(resolveWorkerHarness({ harness: 'codex', provider: 'openai', model: 'openai:gpt-6.2-sol' }, cfg)).toBe('codex');
 
       // Foreign provider models and gateway/cloud-delimited model IDs are never forwarded.
       expect(resolveModelForHostedHarness('claude-code', { provider: 'openai', model: 'openai:gpt-6.2-sol' })).toBeUndefined();
@@ -168,6 +205,7 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
       expect(resolveModelForHostedHarness('codex', { provider: 'openrouter', model: 'openrouter:openai/gpt-5-codex' })).toBeUndefined();
       expect(resolveModelForHostedHarness('codex', { provider: 'openai', model: 'openai:gpt-6.2-sol' })).toBe('gpt-6.2-sol');
       expect(resolveModelForHostedHarness('antigravity', { provider: 'openai', model: 'openai:gpt-6.2-sol' })).toBeUndefined();
+      expect(resolveModelForHostedHarness('antigravity', { provider: 'google', model: 'google:gemini-2.5-pro' })).toBe('gemini-2.5-pro');
 
       // Zero-API-provider subscription user: contract routeSelector short-circuits BEFORE planRoute/catalogSettled.
       let planRouteCalled = false;
@@ -178,7 +216,7 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
             throw new Error('No configured, healthy provider');
           },
         },
-        { getWorkerHarness: () => resolveWorkerHarness({}, cfg) },
+        { getWorkerHarness: (target) => resolveWorkerHarness(target ?? {}, cfg) },
       );
       const route = await selector({
         purpose: 'planner',
@@ -188,27 +226,42 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
       expect(route.provider).toBe('antigravity');
       expect(route.model).toBe('antigravity:default');
 
-      // Spawn routing bypasses ProviderRegistry & agents.modelPool when a hosted CLI harness is active.
-      cfg.set('agents.harness', 'claude-code', { daemonNotRunning: true });
-      const spawnRouting = resolveSpawnModelRouting(
-        { mode: 'spawn', task: 'Run unit', provider: 'claude-code', model: 'claude-code:default' },
+      // Spawn routing routes Anthropic through Claude Code CLI and OpenAI through GoodVibes Native concurrently.
+      cfg.set('agents.harness', 'inherit', { daemonNotRunning: true });
+      cfg.set('provider.harness', 'native', { daemonNotRunning: true });
+      cfg.set(
+        'provider.harnesses',
+        { openai: 'native', anthropic: 'claude-code', google: 'antigravity' },
+        { daemonNotRunning: true },
+      );
+      const claudeSpawn = resolveSpawnModelRouting(
+        { mode: 'spawn', task: 'Run unit', provider: 'anthropic', model: 'anthropic:claude-opus-4-6' },
         cfg,
         { listModels: () => [] },
       );
-      expect(spawnRouting.provider).toBe('claude-code');
-      expect(spawnRouting.model).toBeUndefined();
+      expect(claudeSpawn.provider).toBe('claude-code');
+      expect(claudeSpawn.model).toBe('claude-code:claude-opus-4-6');
+
+      const geminiSpawn = resolveSpawnModelRouting(
+        { mode: 'spawn', task: 'Run unit', provider: 'google', model: 'google:gemini-2.5-pro' },
+        cfg,
+        { listModels: () => [] },
+      );
+      expect(geminiSpawn.provider).toBe('antigravity');
+      expect(geminiSpawn.model).toBe('antigravity:gemini-2.5-pro');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test('fleet contract worker runs on claude-code with nudge consumption, deduplicated steers, resumeSteer, zero double admission, and hidden ProcessRegistry row', async () => {
+  test('fleet contract worker runs on direct claude CLI with nudge consumption, deduplicated steers, resumeSteer, zero double admission, and hidden ProcessRegistry row', async () => {
     const dir = createTempDir('gv-harness-fleet-');
     try {
       let admitCalls = 0;
       let releaseCalls = 0;
       const promptsSeen: string[] = [];
-      const capturedOptions: ClaudeSdkQueryOptions[] = [];
+      let capturedSpawnCwd: string | undefined;
+      let capturedSpawnCmd: string[] | undefined;
 
       const hostedHarnesses = new HostedHarnessManager({
         discoveryIo: {
@@ -225,47 +278,45 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
           releaseCalls += 1;
         },
         claude: {
-          loadSdk: async () => ({
-            query: ({ prompt, options }) => {
+          spawn: (cmd, opts) => {
+            capturedSpawnCmd = cmd;
+            capturedSpawnCwd = opts.cwd;
+            return createFakeAcpChild((msg, send) => {
+              if (msg['type'] !== 'user') return;
+              const message = msg['message'] as { content?: string } | undefined;
+              const prompt = typeof message?.content === 'string' ? message.content : '';
               promptsSeen.push(prompt);
-              capturedOptions.push(options);
               const round = promptsSeen.length;
-              return {
-                async *[Symbol.asyncIterator](): AsyncGenerator<ClaudeSdkMessage> {
-                  yield {
-                    type: 'stream_event',
-                    session_id: 'claude-sess-1',
-                    event: {
-                      type: 'content_block_start',
-                      content_block: { type: 'tool_use', id: `tu_${round}`, name: 'Edit', input: { file_path: 'src/widget.ts' } },
-                    },
-                  };
-                  yield {
-                    type: 'stream_event',
-                    session_id: 'claude-sess-1',
-                    event: {
-                      type: 'content_block_delta',
-                      delta: { type: 'text_delta', text: round === 1 ? 'Draft implementation.' : `Round ${round} done.` },
-                    },
-                  };
-                  yield {
-                    type: 'result',
-                    subtype: 'success',
-                    session_id: 'claude-sess-1',
-                    result: round === 1 ? 'Draft implementation.' : `Round ${round} done.`,
-                    usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 20 },
-                  };
+              send({
+                type: 'stream_event',
+                session_id: 'claude-sess-1',
+                event: {
+                  type: 'content_block_start',
+                  content_block: { type: 'tool_use', id: `tu_${round}`, name: 'Edit', input: { file_path: 'src/widget.ts' } },
                 },
-                async interrupt() {},
-                close() {},
-              };
-            },
-          }),
+              });
+              send({
+                type: 'stream_event',
+                session_id: 'claude-sess-1',
+                event: {
+                  type: 'content_block_delta',
+                  delta: { type: 'text_delta', text: round === 1 ? 'Draft implementation.' : `Round ${round} done.` },
+                },
+              });
+              send({
+                type: 'result',
+                subtype: 'success',
+                session_id: 'claude-sess-1',
+                result: round === 1 ? 'Draft implementation.' : `Round ${round} done.`,
+                usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 20 },
+              });
+            }) as ReturnType<typeof Bun.spawn>;
+          },
         },
       });
 
       const cfg = new ConfigManager({ workingDir: dir, homeDir: dir, surfaceRoot: 'daemon' });
-      cfg.set('agents.harness', 'claude-code', { daemonNotRunning: true });
+      cfg.set('provider.harnesses', { anthropic: 'claude-code' }, { daemonNotRunning: true });
       const bus = new RuntimeEventBus();
       const consumedMessageIds: string[] = [];
       const awaitingToolCount = { value: 0 };
@@ -281,6 +332,8 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
 
       const messageBus = new AgentMessageBus();
       const record = makeTestAgentRecord({
+        provider: 'anthropic',
+        model: 'anthropic:claude-opus-4-6',
         contractId: 'ctr-1',
         contractRole: 'unit',
         contractUnitId: 'u1',
@@ -343,7 +396,7 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
       expect(record.status).toBe('completed');
       expect(record.harness).toBe('claude-code');
       expect(record.provider).toBe('claude-code');
-      expect(record.model).toBeUndefined();
+      expect(record.model).toBe('claude-opus-4-6');
       expect(record.resumeSteer).toBeUndefined();
       expect(record.toolCallCount).toBe(3);
       expect(record.filesChanged).toBe(3);
@@ -353,8 +406,9 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
       expect(promptsSeen[1]).toBe('Also document the helper.');
       expect(promptsSeen[2]).toBe('Handle empty input edge case too.');
       expect(consumedMessageIds).toContain('nudge-1');
-      expect(capturedOptions[0]?.cwd).toBe(dir);
-      expect(capturedOptions[1]?.resume).toBe('claude-sess-1');
+      expect(capturedSpawnCwd).toBe(dir);
+      expect(capturedSpawnCmd).toContain('--model');
+      expect(capturedSpawnCmd).toContain('claude-opus-4-6');
       expect(admitCalls).toBe(0);
       expect(releaseCalls).toBe(0);
       expect(hostedHarnesses.fleetOwnership()).toEqual([]);
@@ -457,6 +511,8 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
       const cfg = new ConfigManager({ workingDir: dir, homeDir: dir, surfaceRoot: 'daemon' });
       const record = makeTestAgentRecord({
         id: 'agent-planner-1',
+        provider: 'google',
+        model: 'google:gemini-2.5-pro',
         template: 'planner',
         contractRole: 'planner',
         tools: ['read', 'grep', 'glob'],
@@ -504,33 +560,28 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
           env: {},
         },
         claude: {
-          loadSdk: async () => ({
-            query: ({ prompt }) => {
-              attempts += 1;
-              promptsSent.push(prompt);
-              if (attempts === 1) {
-                return {
-                  async *[Symbol.asyncIterator](): AsyncGenerator<ClaudeSdkMessage> {
-                    throw new Error('429 rate limited');
-                  },
-                  async interrupt() {},
-                  close() {},
-                };
-              }
-              return {
-                async *[Symbol.asyncIterator](): AsyncGenerator<ClaudeSdkMessage> {
-                  yield {
-                    type: 'result',
-                    subtype: 'success',
-                    session_id: 'claude-handoff-1',
-                    result: `Ack #${attempts}`,
-                  };
-                },
-                async interrupt() {},
-                close() {},
-              };
-            },
-          }),
+          spawn: () => createFakeAcpChild((msg, send) => {
+            if (msg['type'] !== 'user') return;
+            const message = msg['message'] as { content?: string } | undefined;
+            const prompt = typeof message?.content === 'string' ? message.content : '';
+            attempts += 1;
+            promptsSent.push(prompt);
+            if (attempts === 1) {
+              send({
+                type: 'result',
+                subtype: 'error',
+                is_error: true,
+                errors: ['429 rate limited'],
+              });
+              return;
+            }
+            send({
+              type: 'result',
+              subtype: 'success',
+              session_id: 'claude-handoff-1',
+              result: `Ack #${attempts}`,
+            });
+          }) as ReturnType<typeof Bun.spawn>,
         },
       });
 

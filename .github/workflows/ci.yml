@@ -367,6 +367,31 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # Native Rust + GPUI desktop app tests, lint, release build, and --version check.
+  desktop:
+    name: Desktop
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Linux desktop build dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: pkg-config build-essential libfontconfig1-dev libfreetype-dev libxcb1-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Setup Rust + Cargo cache
+        uses: ./.github/actions/setup-rust
+      - name: Test, clippy, and build goodvibes-desktop
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path products/desktop/Cargo.toml --workspace --locked
+          cargo clippy --manifest-path products/desktop/Cargo.toml --workspace --all-targets --locked -- -D warnings
+          cargo build --manifest-path products/desktop/Cargo.toml --release --locked --bin goodvibes-desktop
+          expected="goodvibes-desktop $(python3 -c 'import json; print(json.load(open("package.json"))["version"])')"
+          actual="$(./products/desktop/target/release/goodvibes-desktop --version)"
+          echo "Desktop binary version: $actual"
+          test "$actual" = "$expected"
+
   # The one job a branch rule and the release gate require (release.yml's
   # ci-green reads its "CI ok" check run). It fails when any job it needs did not
   # succeed; only `native` may be skipped, and only on a pull request.
@@ -382,6 +407,7 @@ jobs:
       - proofs
       - live-sandbox
       - package
+      - desktop
       # security-audit is left out: a new public advisory turns it red with no change to the code, so it reports but never blocks.
       - native
     steps:

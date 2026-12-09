@@ -322,7 +322,13 @@ export function composeContractRunner(options: ContractRunnerCompositionOptions)
     routeSelector: createRoutePlannerContractSelector(planner, {
       getSelectedModel: () => options.providerRegistry.getCurrentModel(),
       getModelPool: () => captureAgentModelPoolSettings(options.configManager.get('agents.modelPool')),
-      getWorkerHarness: () => resolveWorkerHarness({}, options.configManager),
+      getWorkerHarness: (target) => resolveWorkerHarness(
+        {
+          ...(target?.provider !== undefined ? { provider: target.provider } : {}),
+          ...(target?.model !== undefined ? { model: target.model } : {}),
+        },
+        options.configManager,
+      ),
       catalogSettled: async () => {
         options.providerRegistry.refreshCatalogWhenDue?.();
         await Promise.all([options.providerRegistry.modelDiscoverySettled(), options.providerRegistry.benchmarks.benchmarksSettled()]);

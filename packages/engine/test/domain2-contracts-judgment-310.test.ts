@@ -1227,18 +1227,38 @@ describe('Domain 2 v3.10.0 burn-down: contracts, orchestration, work-ledger & ju
     expect(desc?.configurable).toBe(true);
 
     // M1: ClaudeHarnessSession caps accumulated turn output at 64_000 chars.
+    let claudeStdoutCtrl!: ReadableStreamDefaultController<Uint8Array>;
+    const claudeStdout = new ReadableStream<Uint8Array>({ start(c) { claudeStdoutCtrl = c; } });
+    const claudeEnc = new TextEncoder();
+    let claudeExitResolve!: (code: number) => void;
+    const claudeExited = new Promise<number>((r) => { claudeExitResolve = r; });
     const claudeSession = new ClaudeHarnessSession(
-      { id: 'claude-code', agentId: 'claude-code', title: 'Claude', transport: 'claude-agent-sdk', binaryPath: '/bin/claude', args: [], available: true },
-      { harness: { id: 'claude-code', agentId: 'claude-code', title: 'Claude', transport: 'claude-agent-sdk', binaryPath: '/bin/claude', args: [], available: true }, cwd: dir },
+      { id: 'claude-code', agentId: 'claude-code', title: 'Claude', transport: 'claude-cli', binaryPath: '/bin/claude', args: [], available: true },
+      { harness: { id: 'claude-code', agentId: 'claude-code', title: 'Claude', transport: 'claude-cli', binaryPath: '/bin/claude', args: [], available: true }, cwd: dir },
       {
-        loadSdk: async () => ({
-          query: () => ({
-            async *[Symbol.asyncIterator]() {
-              yield { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'A'.repeat(70_000) } } };
-              yield { type: 'result', subtype: 'end_turn', result: 'A'.repeat(70_000) };
+        spawn: () => ({
+          pid: 99990,
+          stdin: {
+            write() {
+              claudeStdoutCtrl.enqueue(claudeEnc.encode(`${JSON.stringify({
+                type: 'stream_event',
+                event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'A'.repeat(70_000) } },
+              })}\n`));
+              claudeStdoutCtrl.enqueue(claudeEnc.encode(`${JSON.stringify({
+                type: 'result',
+                subtype: 'end_turn',
+                result: 'A'.repeat(70_000),
+              })}\n`));
+              return 1;
             },
-          }),
-        }),
+            flush() { return 0; },
+            end() { return 0; },
+          },
+          stdout: claudeStdout,
+          stderr: new ReadableStream<Uint8Array>({ start(c) { c.close(); } }),
+          exited: claudeExited,
+          kill() { try { claudeStdoutCtrl.close(); } catch {} claudeExitResolve(0); },
+        } as unknown as ReturnType<typeof Bun.spawn>),
       },
     );
     await claudeSession.initialize();

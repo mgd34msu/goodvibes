@@ -88,7 +88,8 @@ export interface GoodVibesConfig {
     decisionRouter?: DecisionRouterSettings;
     reasoningEffort: string;    // default: 'medium'. Per-model levels, see providers/reasoning-effort.ts
     model: string;              // default: 'openrouter:openrouter/free'
-    harness: 'native' | 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'acp'; // default: 'native'. Default interactive session harness
+    harness: 'native' | 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'acp'; // default: 'native'. Legacy global session harness fallback
+    harnesses: Record<string, 'native' | 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'acp'>; // default: {}. Per-provider concurrent CLI harness routing (e.g. { openai: 'native', anthropic: 'claude-code', google: 'antigravity' })
     embeddingProvider: string;  // default: 'hashed-local'
     systemPromptFile: string;   // default: ''
     optimizerMode: 'off' | 'manual' | 'auto' | 'pinned'; // default: 'off'. Provider routing optimizer ('off' = optimizer inactive)

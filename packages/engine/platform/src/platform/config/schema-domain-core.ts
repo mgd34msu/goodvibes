@@ -2,6 +2,7 @@ import type { ConfigSettingRow } from './schema-types.js';
 import { DEFAULT_DECISION_ROUTER_SETTINGS, validDecisionRouterSettings } from './decision-router-settings.js';
 import { type ConfigSettingDefinition, intRange, numRange, optionalWorkLimit, reasoningEffortSetting } from './schema-shared.js';
 import { parseDaemonOrigin } from './control-plane-base-url.js';
+import { validateProviderHarnessesConfig } from '../harnesses/routing.js';
 
 export const coreConfigDefaults = {
   display: {
@@ -23,6 +24,7 @@ export const coreConfigDefaults = {
     reasoningEffort: 'medium',
     model: 'openrouter:openrouter/free',
     harness: 'native',
+    harnesses: {} as Record<string, 'native' | 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'acp'>,
     embeddingProvider: 'hashed-local',
     systemPromptFile: '',
     optimizerMode: 'off',
@@ -312,7 +314,7 @@ export const coreHeadConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
     appliesWhen: 'next-session',
     type: 'enum',
     description:
-      "Which harness runs interactive sessions by default. 'native' uses GoodVibes's built-in orchestrator, while 'claude-code', 'codex', 'antigravity', 'opencode', and 'acp' delegate interactive sessions to your locally installed CLI harness using your own sign-in.",
+      "Default interactive session harness. Always defaults to 'native' (GoodVibes Native). To run multiple vendor subscriptions concurrently (e.g. OpenAI in GoodVibes Native, Claude in Claude Code CLI, Gemini in Antigravity), leave this as 'native' and configure provider.harnesses instead.",
     enumValues: ['native', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp'],
     enumLabels: {
       native: 'GoodVibes Native',
@@ -322,6 +324,17 @@ export const coreHeadConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
       opencode: 'OpenCode',
       acp: 'ACP bridge',
     },
+  },
+  {
+    key: 'provider.harnesses',
+    valueKind: 'request-target',
+    label: 'Per-provider CLI harnesses',
+    appliesWhen: 'now',
+    type: 'object',
+    description:
+      "Map each model provider to GoodVibes Native or its own locally installed CLI subscription harness so multiple subscriptions run concurrently (for example { openai: 'native', anthropic: 'claude-code', google: 'antigravity' }). GoodVibes Native is always the default for unmapped providers, and mismatched vendor pairings are refused.",
+    validate: validateProviderHarnessesConfig,
+    validationHint: "{ openai?: 'native' | 'codex' | 'opencode' | 'acp', anthropic?: 'native' | 'claude-code' | 'opencode' | 'acp', google?: 'native' | 'antigravity' | 'opencode' | 'acp' }",
   },
   {
     key: 'provider.embeddingProvider', valueKind: 'request-target',

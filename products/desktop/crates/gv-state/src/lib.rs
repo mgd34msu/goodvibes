@@ -197,7 +197,7 @@ impl SettingsPage {
             Self::DecisionModels => "Jev judgment models, fallbacks, and policy overrides.",
             Self::Safety => "Approval posture (Ask me / Jev decides / Plan / YOLO) and security checks.",
             Self::Credentials => "Provider subscriptions, OAuth freshness, and operator token status.",
-            Self::Tools => "Fleet worker harness (agents.harness), MCP servers, and worktrees.",
+            Self::Tools => "Per-provider CLI harnesses (provider.harnesses), MCP servers, and worktrees.",
             Self::Sessions => "Companion sessions, checkpoints, and rewind retention.",
             Self::Memory => "Memory spine diagnostics, search, and provenance.",
             Self::Account => "Operator identity and configured principals.",
@@ -324,7 +324,9 @@ pub struct DesktopState {
     // Harnesses, Models & Permissions
     pub harnesses: Vec<HarnessCatalogEntry>,
     pub session_harness: HarnessSelectionId,
-    pub fleet_harness: HarnessSelectionId,
+    /// Per-provider concurrent CLI harness routing (`provider.harnesses`).
+    /// GoodVibes Native is always the default for unmapped providers.
+    pub provider_harnesses: std::collections::BTreeMap<String, HarnessSelectionId>,
     pub permission_mode: String,
     pub models: Vec<ModelCatalogItem>,
     pub current_model: Option<String>,
@@ -440,7 +442,7 @@ impl Default for DesktopState {
             copied_feedback_id: None,
             harnesses: default_harness_catalog(),
             session_harness: HarnessSelectionId::Native,
-            fleet_harness: HarnessSelectionId::Native,
+            provider_harnesses: std::collections::BTreeMap::new(),
             permission_mode: "ask-me".into(),
             models: Vec::new(),
             current_model: None,
@@ -514,6 +516,30 @@ impl DesktopState {
             || self.perm_picker_open
             || self.account_menu_open
             || self.composer_plus_open
+    }
+
+    /// Effective harness configured for a given provider (defaults to GoodVibes Native).
+    pub fn provider_harness(&self, provider: &str) -> HarnessSelectionId {
+        let canonical = canonicalize_harness_provider_id(provider);
+        self.provider_harnesses
+            .get(&canonical)
+            .copied()
+            .unwrap_or(HarnessSelectionId::Native)
+    }
+
+    /// Effective harness that will run the next chat turn:
+    /// explicit non-native `session_harness` override wins; otherwise resolves
+    /// `provider.harnesses` for the active model's provider, defaulting to Native.
+    pub fn effective_chat_harness(&self) -> HarnessSelectionId {
+        if self.session_harness != HarnessSelectionId::Native {
+            return self.session_harness;
+        }
+        if let Some(model) = self.current_model.as_deref()
+            && let Some((provider, _)) = model.split_once(':')
+        {
+            return self.provider_harness(provider);
+        }
+        HarnessSelectionId::Native
     }
 
     /// Exact WebUI `ShellContext.tsx` auto-collapse rule:
@@ -735,6 +761,17 @@ impl DesktopState {
     }
 }
 
+/// Canonicalize provider aliases into stable vendor buckets matching
+/// `packages/engine/platform/src/platform/harnesses/routing.ts`.
+pub fn canonicalize_harness_provider_id(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "anthropic" | "claude" | "claude-code" => "anthropic".to_string(),
+        "openai" | "openai-codex" | "codex" => "openai".to_string(),
+        "google" | "gemini" | "google-gemini" | "google-ai" | "antigravity" => "google".to_string(),
+        other => other.to_string(),
+    }
+}
+
 pub fn default_harness_catalog() -> Vec<HarnessCatalogEntry> {
     HarnessSelectionId::ALL
         .into_iter()
@@ -743,7 +780,7 @@ pub fn default_harness_catalog() -> Vec<HarnessCatalogEntry> {
             title: id.display_name().to_string(),
             transport: match id {
                 HarnessSelectionId::Native => "native",
-                HarnessSelectionId::ClaudeCode => "claude-agent-sdk",
+                HarnessSelectionId::ClaudeCode => "claude-cli",
                 HarnessSelectionId::Codex => "codex-app-server",
                 HarnessSelectionId::Antigravity | HarnessSelectionId::Acp => "acp",
                 HarnessSelectionId::OpenCode => "opencode-http",

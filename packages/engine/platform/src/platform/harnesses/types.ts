@@ -1,19 +1,25 @@
 /**
- * Unified types for ToS-safe native CLI harness hosting (T3 Code model).
+ * Unified types for ToS-safe native CLI harness hosting.
  *
- * GoodVibes hosts official vendor CLI harnesses (Claude Code via the official
- * `@anthropic-ai/claude-agent-sdk`, Codex CLI via `codex app-server` NDJSON
- * JSON-RPC, and ACP-native harnesses such as Antigravity `agy acp` and
- * OpenCode `opencode acp`) while letting each vendor CLI own its own
- * authentication, storage, and upstream API traffic directly.
+ * GoodVibes drives locally installed official vendor CLI harnesses directly
+ * over their native stdio/RPC/ACP protocols:
+ * - Claude Code via direct `claude` CLI NDJSON stdio (`--print --output-format stream-json --input-format stream-json --permission-prompt-tool stdio`) using the user's own Claude subscription sign-in (never the API-key SDK, never `--bare`)
+ * - Codex CLI via `codex app-server` NDJSON JSON-RPC
+ * - Antigravity via `agy acp`
+ * - OpenCode via `opencode serve` / `opencode acp`
+ * - Generic ACP harnesses
+ *
+ * Each vendor CLI owns its own authentication, storage, and upstream traffic.
+ * Multiple harnesses run concurrently alongside GoodVibes Native, routed per
+ * provider so each vendor's models stay strictly on that vendor's harness.
  */
 
 export type HostedHarnessId = 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'acp';
 
 /**
- * Per-session harness selection vocabulary exposed to interactive surfaces
- * (WebUI, TUI, daemon RPC). `'native'` runs GoodVibes's own built-in
- * orchestrator; any other value routes turns through that hosted CLI harness.
+ * Per-provider or per-session harness selection vocabulary.
+ * `'native'` runs GoodVibes's own built-in orchestrator (always the default);
+ * any other value routes compatible provider turns through that installed CLI harness.
  */
 export const HOSTED_HARNESS_SELECTION_IDS = [
   'native',
@@ -26,7 +32,15 @@ export const HOSTED_HARNESS_SELECTION_IDS = [
 
 export type HostedHarnessSelectionId = (typeof HOSTED_HARNESS_SELECTION_IDS)[number];
 
-export type HostedHarnessTransport = 'claude-agent-sdk' | 'codex-app-server' | 'opencode-http' | 'acp';
+/**
+ * Per-provider harness routing map (e.g. `{ openai: 'native', anthropic: 'claude-code', google: 'antigravity' }`).
+ * Lets multiple vendor CLI subscriptions and GoodVibes Native run concurrently
+ * in the same workspace and fleet without ever cross-routing a model to another
+ * vendor's harness.
+ */
+export type ProviderHarnessRoutingMap = Readonly<Record<string, HostedHarnessSelectionId>>;
+
+export type HostedHarnessTransport = 'claude-cli' | 'codex-app-server' | 'opencode-http' | 'acp';
 
 export type HostedHarnessSessionState =
   | 'starting'

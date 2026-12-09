@@ -1,11 +1,18 @@
 /**
  * @goodvibes/engine/platform/platform/harnesses
  *
- * ToS-safe native CLI harness hosting layer (T3 Code official-protocol model).
- * Unifies Claude Code (`@anthropic-ai/claude-agent-sdk`), Codex CLI
- * (`codex app-server` NDJSON JSON-RPC), Antigravity (`agy acp`), OpenCode
- * (`opencode acp`), and generic ACP harnesses under one discovery, approval,
- * and lifecycle manager for interactive TUI/Agent/WebUI surfaces and Fleet.
+ * ToS-safe native CLI harness hosting layer.
+ * Drives locally installed official vendor CLIs directly:
+ * - Claude Code (`claude` CLI direct NDJSON stdio — user subscription login)
+ * - Codex CLI (`codex app-server` NDJSON JSON-RPC)
+ * - Antigravity (`agy acp`)
+ * - OpenCode (`opencode serve` / `opencode acp`)
+ * - Generic ACP harnesses
+ *
+ * Supports concurrent per-provider routing (e.g. OpenAI in GoodVibes Native,
+ * Claude in Claude Code CLI, Gemini in Antigravity CLI at the same time) with
+ * hard cross-provider compatibility guards so no vendor's models are ever
+ * routed through another vendor's CLI harness.
  */
 
 export type {
@@ -28,6 +35,7 @@ export type {
   HostedHarnessStartOptions,
   HostedHarnessTransport,
   HostedHarnessTurnResult,
+  ProviderHarnessRoutingMap,
 } from './types.js';
 export {
   DEFAULT_AUTONOMOUS_MAX_TURNS,
@@ -37,9 +45,23 @@ export {
 } from './types.js';
 
 export {
+  CrossProviderHarnessMismatchError,
+  assertProviderCompatibleWithHarness,
+  canonicalizeHarnessProviderId,
+  compatibleHarnessesForProvider,
+  extractProviderFromModelRef,
+  isProviderCompatibleWithHarness,
+  lookupProviderHarness,
+  resolveHarnessForProvider,
+  validateProviderHarnessesConfig,
+  type ResolveHarnessForProviderInput,
+} from './routing.js';
+
+export {
   CLAUDE_CODE_ENTRYPOINT_VALUE,
   CLAUDE_HOST_SESSION_ENV_VARS,
   FORBIDDEN_CLAUDE_PROXY_ENV_VARS,
+  FORBIDDEN_CLAUDE_SUBSCRIPTION_AUTH_ENV_VARS,
   buildConciseHarnessAppendPrompt,
   isRateLimitOrQuotaError,
   sanitizeClaudeHostEnvironment,
@@ -61,23 +83,13 @@ export {
 } from './discovery.js';
 
 export {
-  CLAUDE_AGENT_SDK_PACKAGE,
-  CLAUDE_SDK_INSTALL_HINT,
   ClaudeHarnessSession,
-  ClaudeSdkUnavailableError,
-  buildClaudeQueryOptions,
-  loadClaudeAgentSdk,
-  mapPermissionModeToClaudeSdk,
+  buildClaudeCliLaunchSpec,
+  mapPermissionModeToClaudeCli,
   type ClaudeAdapterDeps,
-  type ClaudeAgentSdkModule,
-  type ClaudeSdkCanUseTool,
-  type ClaudeSdkCanUseToolContext,
-  type ClaudeSdkMessage,
-  type ClaudeSdkPermissionMode,
-  type ClaudeSdkPermissionResult,
-  type ClaudeSdkQueryHandle,
-  type ClaudeSdkQueryOptions,
-  type ClaudeSdkSystemPromptPreset,
+  type ClaudeCliLaunchSpec,
+  type ClaudeCliMessage,
+  type ClaudeCliSpawnFn,
 } from './claude-adapter.js';
 
 export {

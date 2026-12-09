@@ -1,6 +1,13 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { fallbackPattern, VERSION_FALLBACKS, VERSIONED_WORKSPACES } from './version-carriers.ts';
+import {
+  DESKTOP_CARGO_CARRIER,
+  fallbackPattern,
+  VERSION_FALLBACKS,
+  VERSIONED_WORKSPACES,
+  writeCargoLockWorkspaceVersions,
+  writeCargoWorkspaceVersion,
+} from './version-carriers.ts';
 
 const root = join(import.meta.dir, '..');
 const repoRoot = resolve(root, '../..');
@@ -31,6 +38,17 @@ for (const workspace of VERSIONED_WORKSPACES) {
   }
   const after = manifest.version === version ? before : `${JSON.stringify({ ...manifest, version }, null, 2)}\n`;
   files.push({ path, before, after });
+}
+{
+  const cargoManifestPath = join(repoRoot, DESKTOP_CARGO_CARRIER.manifestPath);
+  const before = readFileSync(cargoManifestPath, 'utf8');
+  const after = writeCargoWorkspaceVersion(before, version);
+  files.push({ path: cargoManifestPath, before, after });
+
+  const cargoLockPath = join(repoRoot, DESKTOP_CARGO_CARRIER.lockPath);
+  const lockBefore = readFileSync(cargoLockPath, 'utf8');
+  const lockAfter = writeCargoLockWorkspaceVersions(lockBefore, DESKTOP_CARGO_CARRIER.workspaceCrates, version);
+  files.push({ path: cargoLockPath, before: lockBefore, after: lockAfter });
 }
 // Every write sets a carrier to the root version, so a run cut short is finished
 // by running it again; nothing is rolled back.

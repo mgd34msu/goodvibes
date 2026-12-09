@@ -55,7 +55,12 @@ import {
   type TurnInputParty,
 } from '../security/turn-input-party.js';
 import { TURN_EXEC_CONTAINMENT } from '../tools/exec/containment.js';
-import type { HostedHarnessManager, HostedHarnessSelectionId } from '../harnesses/index.js';
+import {
+  resolveHarnessForProvider,
+  type HostedHarnessManager,
+  type HostedHarnessSelectionId,
+  type ProviderHarnessRoutingMap,
+} from '../harnesses/index.js';
 import { HostedSessionHarnessBridge } from './harness-turn-bridge.js';
 
 /**
@@ -616,6 +621,29 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
     userRuleStore: services.userPermissionRuleStore,
     getPermissionMode: () => services.permissionManager.modeInForce(permissionMode, permissionModeChosen),
     sandboxEnabled: () => services.configManager.get('sandbox.enabled'),
+    resolveProviderHarness: () => {
+      let currentModel: ReturnType<typeof providerRegistry.getCurrentModel> | undefined;
+      try {
+        currentModel = providerRegistry.getCurrentModel();
+      } catch {
+        currentModel = undefined;
+      }
+      const modelRef = currentModel?.registryKey ?? (services.configManager.get('provider.model') as string | undefined);
+      const providerId = currentModel?.provider;
+      const providerHarnesses = services.configManager.get('provider.harnesses') as ProviderHarnessRoutingMap | undefined;
+      const legacySessionHarness = services.configManager.get('provider.harness') as string | undefined;
+      const harness = resolveHarnessForProvider({
+        ...(providerId !== undefined ? { provider: providerId } : {}),
+        ...(modelRef !== undefined ? { model: modelRef } : {}),
+        ...(providerHarnesses !== undefined ? { providerHarnesses } : {}),
+        ...(legacySessionHarness !== undefined ? { legacySessionHarness } : {}),
+      });
+      return {
+        harness,
+        ...(providerId !== undefined ? { provider: providerId } : {}),
+        ...(modelRef !== undefined ? { model: modelRef } : {}),
+      };
+    },
     ...(options.hostedHarnesses !== undefined ? { hostedHarnesses: options.hostedHarnesses } : {}),
     ...(options.harness !== undefined ? { initialHarness: options.harness } : {}),
   });
@@ -757,11 +785,12 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         }
       }
       try {
-        if (harnessBridge.getHarness() !== 'native') {
+        if (harnessBridge.effectiveHarness() !== 'native') {
           const turnParty: TurnInputParty = ownerTyped
             ? { party: 'owner' }
             : { party: 'other', who: 'input an outside caller sent' };
-          await withUntrustedContentScope(contentScope, async () => {
+          await harnessBridge.releaseIfActive();
+        await withUntrustedContentScope(contentScope, async () => {
             if (submitOptions?.operatorInput === true && !harnessBridge.isRunning()) ledger.startTurn();
             const runHarnessTurn = (): Promise<void> =>
               harnessBridge.runTurn(finalText, correlationId, { party: turnParty, modeOwner });
@@ -773,6 +802,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
           });
           return;
         }
+        await harnessBridge.releaseIfActive();
         await withUntrustedContentScope(contentScope, async () => {
           if (submitOptions?.operatorInput === true && !orchestrator.isTurnInFlight && !orchestrator.isThinking) ledger.startTurn();
           const runNativeTurn = (): Promise<void> => orchestrator.handleUserInput(finalText, undefined, {

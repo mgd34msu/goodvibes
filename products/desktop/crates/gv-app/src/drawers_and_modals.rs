@@ -8,6 +8,7 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 use gv_diff::{DiffLineKind, format_review_comments_prompt};
+use gv_protocol::HarnessSelectionId;
 use gv_state::{NavSection, RightPanel, SettingsPage};
 use gv_theme::{Density, ThemeMode, ThemeTokens, glyphs, layout};
 
@@ -1618,11 +1619,7 @@ impl GoodVibesDesktop {
                             .text_color(c(if active { t.primary_fg } else { t.text }))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.session_harness = hid;
-                                let _ = this.cmd_tx.send(DaemonCommand::SelectSessionHarness {
-                                    session_id: this.state.active_session_id.clone(),
-                                    harness: hid,
-                                });
+                                let _ = this.cmd_tx.send(DaemonCommand::SetDefaultHarness(hid));
                                 cx.notify();
                             }))
                             .child(format!(
@@ -1944,28 +1941,103 @@ impl GoodVibesDesktop {
                 }
             }
             SettingsPage::Tools => {
-                let mut fleet_chips = div().flex().flex_wrap().gap_2();
-                for (idx, h) in self.state.harnesses.iter().enumerate() {
-                    let active = self.state.fleet_harness == h.id;
-                    let hid = h.id;
-                    fleet_chips = fleet_chips.child(
+                let mut provider_rows = div().flex().flex_col().gap_2();
+                let provider_specs: [(&str, &str, &[HarnessSelectionId]); 3] = [
+                    (
+                        "openai",
+                        "OpenAI models",
+                        &[
+                            HarnessSelectionId::Native,
+                            HarnessSelectionId::Codex,
+                            HarnessSelectionId::OpenCode,
+                            HarnessSelectionId::Acp,
+                        ],
+                    ),
+                    (
+                        "anthropic",
+                        "Anthropic (Claude) models",
+                        &[
+                            HarnessSelectionId::Native,
+                            HarnessSelectionId::ClaudeCode,
+                            HarnessSelectionId::OpenCode,
+                            HarnessSelectionId::Acp,
+                        ],
+                    ),
+                    (
+                        "google",
+                        "Google (Gemini) models",
+                        &[
+                            HarnessSelectionId::Native,
+                            HarnessSelectionId::Antigravity,
+                            HarnessSelectionId::OpenCode,
+                            HarnessSelectionId::Acp,
+                        ],
+                    ),
+                ];
+                for (pidx, (prov_key, prov_label, allowed)) in provider_specs.into_iter().enumerate()
+                {
+                    let current = self.state.provider_harness(prov_key);
+                    let mut chips = div().flex().flex_wrap().gap_2();
+                    for (hidx, &hid) in allowed.iter().enumerate() {
+                        let active = current == hid;
+                        let available = self
+                            .state
+                            .harnesses
+                            .iter()
+                            .find(|h| h.id == hid)
+                            .is_some_and(|h| h.available);
+                        let is_secondary = matches!(
+                            hid,
+                            HarnessSelectionId::OpenCode | HarnessSelectionId::Acp
+                        );
+                        if is_secondary && !available && !active {
+                            continue;
+                        }
+                        let prov_owned = prov_key.to_string();
+                        let label = match hid {
+                            HarnessSelectionId::Native => "GoodVibes Native",
+                            HarnessSelectionId::ClaudeCode => "Claude Code CLI",
+                            HarnessSelectionId::Codex => "Codex CLI",
+                            HarnessSelectionId::Antigravity => "Antigravity (agy)",
+                            HarnessSelectionId::OpenCode => "OpenCode",
+                            HarnessSelectionId::Acp => "ACP",
+                        };
+                        let dot = if available { glyphs::ACTIVE } else { glyphs::IDLE };
+                        chips = chips.child(
+                            div()
+                                .id(("set-prov-h", pidx * 10 + hidx))
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.0))
+                                .bg(c(if active { t.primary_bg } else { t.surface }))
+                                .border_1()
+                                .border_color(c(t.line))
+                                .text_xs()
+                                .text_color(c(if active { t.primary_fg } else { t.text }))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ = this.cmd_tx.send(DaemonCommand::SetProviderHarness {
+                                        provider: prov_owned.clone(),
+                                        harness: hid,
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(format!("{dot} {label}")),
+                        );
+                    }
+                    provider_rows = provider_rows.child(
                         div()
-                            .id(("set-fleet-h", idx))
-                            .px_3()
-                            .py_1p5()
-                            .rounded(px(8.0))
-                            .bg(c(if active { t.primary_bg } else { t.surface }))
+                            .p_2p5()
+                            .rounded(px(10.0))
+                            .bg(c(t.surface))
                             .border_1()
                             .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(if active { t.primary_fg } else { t.text }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.fleet_harness = hid;
-                                let _ = this.cmd_tx.send(DaemonCommand::SelectFleetHarness(hid));
-                                cx.notify();
-                            }))
-                            .child(h.title.clone()),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_xs().text_color(c(t.text)).child(prov_label))
+                            .child(chips),
                     );
                 }
                 body = body
@@ -1974,8 +2046,8 @@ impl GoodVibesDesktop {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(div().text_xs().text_color(c(t.text_2)).child("Fleet & Contract Worker Harness (agents.harness)"))
-                            .child(fleet_chips),
+                            .child(div().text_xs().text_color(c(t.text_2)).child("Per-Provider CLI Harnesses (provider.harnesses — runs subscriptions concurrently)"))
+                            .child(provider_rows),
                     )
                     .child(
                         div()
@@ -2158,7 +2230,7 @@ impl GoodVibesDesktop {
                                     .child(if keep_awake_on { "Enabled" } else { "Off" }),
                             ),
                     )
-                    .child(self.render_raw_config_editor(t, "agents.harness", cx));
+                    .child(self.render_raw_config_editor(t, "provider.harnesses", cx));
             }
         }
         body
@@ -2183,7 +2255,7 @@ impl GoodVibesDesktop {
 
         let mut presets = div().flex().flex_wrap().gap_1p5();
         for (pidx, preset) in [
-            "agents.harness",
+            "provider.harnesses",
             "permissions.mode",
             "provider.model",
             "power.keepAwake",

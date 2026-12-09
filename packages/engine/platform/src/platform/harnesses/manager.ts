@@ -12,6 +12,7 @@ import { createHostedHarnessApprovalHandler, type HostedHarnessApprovalRouterOpt
 import { ClaudeHarnessSession, type ClaudeAdapterDeps } from './claude-adapter.js';
 import { CodexAppServerSession, type CodexAdapterDeps } from './codex-adapter.js';
 import { discoverHostedHarnesses, resolveHostedHarness } from './discovery.js';
+import { assertProviderCompatibleWithHarness } from './routing.js';
 import {
   createOpenCodeHarnessAdapter,
   type OpenCodeAdapterDeps,
@@ -85,14 +86,6 @@ export class HostedHarnessManager {
 
   /** Start and initialize a hosted CLI harness session. */
   async start(options: HostedHarnessStartOptions): Promise<HostedHarnessSession> {
-    const skipFleetAdmission = options.skipFleetAdmission === true || options.ownerAgentId !== undefined;
-    if (!skipFleetAdmission) {
-      const capacityRefusal = this.deps.admitSession?.();
-      if (capacityRefusal !== undefined) {
-        throw new HostedHarnessCapacityError(capacityRefusal);
-      }
-    }
-
     const discovered = resolveHostedHarness(
       options.harness,
       options.binaryPath,
@@ -103,6 +96,17 @@ export class HostedHarnessManager {
       throw new HostedHarnessNotFoundError(
         `Hosted CLI harness "${requested}" was not found in PATH or known install directories.`,
       );
+    }
+
+    // Defense-in-depth cross-provider check before admitting a slot or spawning any vendor CLI.
+    assertProviderCompatibleWithHarness(discovered.id, undefined, options.model);
+
+    const skipFleetAdmission = options.skipFleetAdmission === true || options.ownerAgentId !== undefined;
+    if (!skipFleetAdmission) {
+      const capacityRefusal = this.deps.admitSession?.();
+      if (capacityRefusal !== undefined) {
+        throw new HostedHarnessCapacityError(capacityRefusal);
+      }
     }
 
     const approvalMode = options.approvalMode ?? 'interactive';
@@ -214,7 +218,7 @@ export class HostedHarnessManager {
       });
     }
     switch (discovered.transport) {
-      case 'claude-agent-sdk':
+      case 'claude-cli':
         return new ClaudeHarnessSession(discovered, options, {
           ...(this.deps.claude ?? {}),
           ...(now !== undefined && this.deps.claude?.now === undefined ? { now } : {}),

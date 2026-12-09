@@ -111,8 +111,10 @@ async function createSession(
       ? resolveHostedModelDefinition(lease.floor.services.providerRegistry, input.modelId)
       : undefined;
     const at = state.now();
-    const configuredDefaultHarness = defaultHarness(state);
-    const resolvedHarness = input.harness ?? (configuredDefaultHarness !== 'native' ? configuredDefaultHarness : undefined);
+    // Only pass an explicit per-session harness override here so per-provider
+    // routing (`provider.harnesses`) and cross-provider safety guards govern
+    // default sessions (legacy `provider.harness` is consulted safely per turn).
+    const resolvedHarness = input.harness;
     const runtime = createHostedSessionRuntime({
       sessionId, workspaceRoot, floor: lease.floor,
       ...(ownership?.permissionMode === undefined ? {} : { permissionMode: ownership.permissionMode }),

@@ -8,6 +8,7 @@ use gpui::{
     Context, Div, FontWeight, InteractiveElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, div, px,
 };
+use gv_protocol::HarnessSelectionId;
 use gv_state::{DaemonConnectionState, NavSection, PlacesTab, PersonalTab, RightPanel, SettingsPage, SseLaneStatus, WorkTab};
 use gv_theme::{ThemeTokens, glyphs, layout};
 
@@ -1388,7 +1389,6 @@ impl GoodVibesDesktop {
                     .justify_between()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.session_harness = hid;
                         this.state.close_all_popovers();
                         let _ = this.cmd_tx.send(DaemonCommand::SelectSessionHarness {
                             session_id: this.state.active_session_id.clone(),
@@ -1427,34 +1427,107 @@ impl GoodVibesDesktop {
             );
         }
 
-        let mut fleet_chips = div().flex().flex_wrap().gap_1().pt_1();
-        for (idx, h) in self.state.harnesses.iter().enumerate() {
-            let selected = self.state.fleet_harness == h.id;
-            let hid = h.id;
-            fleet_chips = fleet_chips.child(
+        let mut provider_rows = div().flex().flex_col().gap_1p5().pt_1();
+        let provider_specs: [(&str, &str, &[HarnessSelectionId]); 3] = [
+            (
+                "openai",
+                "OpenAI",
+                &[
+                    HarnessSelectionId::Native,
+                    HarnessSelectionId::Codex,
+                    HarnessSelectionId::OpenCode,
+                    HarnessSelectionId::Acp,
+                ],
+            ),
+            (
+                "anthropic",
+                "Anthropic (Claude)",
+                &[
+                    HarnessSelectionId::Native,
+                    HarnessSelectionId::ClaudeCode,
+                    HarnessSelectionId::OpenCode,
+                    HarnessSelectionId::Acp,
+                ],
+            ),
+            (
+                "google",
+                "Google (Gemini)",
+                &[
+                    HarnessSelectionId::Native,
+                    HarnessSelectionId::Antigravity,
+                    HarnessSelectionId::OpenCode,
+                    HarnessSelectionId::Acp,
+                ],
+            ),
+        ];
+        for (pidx, (prov_key, prov_label, allowed)) in provider_specs.into_iter().enumerate() {
+            let current = self.state.provider_harness(prov_key);
+            let mut chips = div().flex().flex_wrap().gap_1();
+            for (hidx, &hid) in allowed.iter().enumerate() {
+                let selected = current == hid;
+                let available = self
+                    .state
+                    .harnesses
+                    .iter()
+                    .find(|h| h.id == hid)
+                    .is_some_and(|h| h.available);
+                // Keep OpenCode / ACP compact: always show Native + primary vendor CLI,
+                // plus OpenCode/ACP when installed or currently selected.
+                let is_secondary = matches!(hid, HarnessSelectionId::OpenCode | HarnessSelectionId::Acp);
+                if is_secondary && !available && !selected {
+                    continue;
+                }
+                let prov_owned = prov_key.to_string();
+                let label = match hid {
+                    HarnessSelectionId::Native => "GoodVibes Native",
+                    HarnessSelectionId::ClaudeCode => "Claude Code CLI",
+                    HarnessSelectionId::Codex => "Codex CLI",
+                    HarnessSelectionId::Antigravity => "Antigravity (agy)",
+                    HarnessSelectionId::OpenCode => "OpenCode",
+                    HarnessSelectionId::Acp => "ACP",
+                };
+                let dot = if available { glyphs::ACTIVE } else { glyphs::IDLE };
+                chips = chips.child(
+                    div()
+                        .id(("pop-prov-h", pidx * 10 + hidx))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.0))
+                        .bg(c(if selected { t.ok_soft } else { t.surface }))
+                        .hover(|s| s.bg(hover_bg(t)))
+                        .border_1()
+                        .border_color(c(if selected { t.ok } else { t.line }))
+                        .text_xs()
+                        .text_color(c(if selected { t.ok } else { t.text_2 }))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let _ = this.cmd_tx.send(DaemonCommand::SetProviderHarness {
+                                provider: prov_owned.clone(),
+                                harness: hid,
+                            });
+                            cx.notify();
+                        }))
+                        .child(format!("{dot} {label}")),
+                );
+            }
+            provider_rows = provider_rows.child(
                 div()
-                    .id(("pop-fleet-h", idx))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.0))
-                    .bg(c(if selected { t.ok_soft } else { t.surface }))
-                    .hover(|s| s.bg(hover_bg(t)))
-                    .border_1()
-                    .border_color(c(if selected { t.ok } else { t.line }))
-                    .text_xs()
-                    .text_color(c(if selected { t.ok } else { t.text_2 }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.fleet_harness = hid;
-                        let _ = this.cmd_tx.send(DaemonCommand::SelectFleetHarness(hid));
-                        cx.notify();
-                    }))
-                    .child(h.title.clone()),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c(t.text_2))
+                            .child(prov_label),
+                    )
+                    .child(chips),
             );
         }
 
-        let pop_w = (viewport_w - 32.0).clamp(260.0, 340.0);
-        let max_h = (viewport_h - 110.0).clamp(180.0, 440.0);
+        let pop_w = (viewport_w - 32.0).clamp(300.0, 390.0);
+        let max_h = (viewport_h - 110.0).clamp(220.0, 500.0);
         div()
             .id("harness-popover-card")
             .absolute()
@@ -1479,7 +1552,7 @@ impl GoodVibesDesktop {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(t.text_2))
-                    .child("Session Harness (mid-thread handoff)"),
+                    .child("Session Harness Override"),
             )
             .child(session_rows)
             .child(
@@ -1495,9 +1568,15 @@ impl GoodVibesDesktop {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(t.text_2))
-                            .child("Fleet & Contract Worker Harness (agents.harness)"),
+                            .child("Per-Provider CLI Harnesses (concurrent)"),
                     )
-                    .child(fleet_chips),
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c(t.text_3))
+                            .child("Default is GoodVibes Native. Run OpenAI, Claude, and Gemini subs side by side."),
+                    )
+                    .child(provider_rows),
             )
     }
 

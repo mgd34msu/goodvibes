@@ -24,6 +24,9 @@ import { ConversationManager } from '../core/conversation.js';
 import { effectiveApprovalKind } from '../harnesses/approval-router.js';
 import {
   HOSTED_HARNESS_SELECTION_IDS,
+  assertProviderCompatibleWithHarness,
+  canonicalizeHarnessProviderId,
+  resolveHarnessForProvider,
   type HostedHarnessApprovalRequest,
   type HostedHarnessEvent,
   type HostedHarnessId,
@@ -31,6 +34,7 @@ import {
   type HostedHarnessPermissionMode,
   type HostedHarnessSelectionId,
   type HostedHarnessSession,
+  type ProviderHarnessRoutingMap,
 } from '../harnesses/index.js';
 import { splitModelRegistryKey } from '../providers/registry-helpers.js';
 import { emitAgentAwaitingTool, emitCommunicationConsumed } from '../runtime/emitters/index.js';
@@ -110,26 +114,30 @@ function isHostedHarnessSelection(value: unknown): value is HostedHarnessSelecti
 
 /**
  * Resolve which execution harness should run `record`:
- * 1. Explicit `record.harness` override (when set)
- * 2. `agents.harness` config (`'inherit'` defers to `provider.harness`)
- * 3. `'native'`
+ * 1. Explicit `record.harness` override (validated for cross-provider safety)
+ * 2. Per-provider routing map `provider.harnesses[provider]` (concurrent multi-harness)
+ * 3. Legacy `agents.harness` / `provider.harness` ONLY when compatible with `record`'s provider
+ * 4. `'native'` (GoodVibes Native)
  */
 export function resolveWorkerHarness(
-  record: Pick<AgentRecord, 'harness'>,
+  record: Pick<AgentRecord, 'harness' | 'provider' | 'model'>,
   configManager?: Pick<ConfigManager, 'get'> | null,
 ): HostedHarnessSelectionId {
-  if (record.harness && isHostedHarnessSelection(record.harness)) {
-    return record.harness;
-  }
-  const agentsHarness = configManager?.get('agents.harness') as AgentWorkerHarnessSetting | undefined;
-  if (agentsHarness && agentsHarness !== 'inherit' && isHostedHarnessSelection(agentsHarness)) {
-    return agentsHarness;
-  }
-  const sessionHarness = configManager?.get('provider.harness');
-  if (isHostedHarnessSelection(sessionHarness)) {
-    return sessionHarness;
-  }
-  return 'native';
+  const explicitHarness = record.harness && isHostedHarnessSelection(record.harness)
+    ? record.harness
+    : undefined;
+  const providerHarnesses = configManager?.get('provider.harnesses') as ProviderHarnessRoutingMap | undefined;
+  const legacyAgentsHarness = configManager?.get('agents.harness') as AgentWorkerHarnessSetting | undefined;
+  const legacySessionHarness = configManager?.get('provider.harness') as string | undefined;
+
+  return resolveHarnessForProvider({
+    ...(record.provider !== undefined ? { provider: record.provider } : {}),
+    ...(record.model !== undefined ? { model: record.model } : {}),
+    ...(explicitHarness !== undefined ? { explicitHarness } : {}),
+    ...(providerHarnesses !== undefined ? { providerHarnesses } : {}),
+    ...(legacyAgentsHarness !== undefined ? { legacyAgentsHarness } : {}),
+    ...(legacySessionHarness !== undefined ? { legacySessionHarness } : {}),
+  });
 }
 
 /** True when `record.tools` grants no write or shell-execution capability (fail-closed on empty tools). */
@@ -149,12 +157,15 @@ function recordAllowsWrite(record: Pick<AgentRecord, 'tools' | 'contractRole'>):
   return record.tools.some((tool) => WRITE_TOOL_NAMES.has(tool) || EXEC_TOOL_NAMES.has(tool));
 }
 
+const SAFE_HOSTED_MODEL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+
 /**
  * Resolve a model id to pass to a hosted CLI harness, or `undefined` to let
  * the CLI use its own configured subscription default model.
  *
- * Prevents forwarding foreign-provider or gateway/cloud-delimited model IDs
- * (`/` or `@` syntax, e.g. `openrouter:openai/gpt-5-codex` or Vertex `@` dates)
+ * Prevents forwarding foreign-provider models, conflicting provider/model
+ * pairs, CLI flags (`--bare`, etc.), gateway/cloud-delimited model IDs
+ * (`/` or `@` syntax, e.g. `openrouter:openai/gpt-5-codex` or Vertex `@` dates),
  * or synthetic `'default'` placeholders to vendor CLIs.
  */
 export function resolveModelForHostedHarness(
@@ -167,37 +178,50 @@ export function resolveModelForHostedHarness(
   const parsed = separatorIndex > 0 && separatorIndex < rawModel.length - 1
     ? splitModelRegistryKey(rawModel)
     : { providerId: undefined, resolvedModelId: rawModel };
-  const providerId = (record.provider ?? parsed.providerId)?.trim().toLowerCase();
+  const explicitProvider = canonicalizeHarnessProviderId(record.provider);
+  const prefixProvider = canonicalizeHarnessProviderId(parsed.providerId);
+  // Never forward a model when explicit provider and model prefix disagree.
+  if (explicitProvider && prefixProvider && explicitProvider !== prefixProvider) {
+    return undefined;
+  }
+  const providerId = explicitProvider ?? prefixProvider;
   const bareModel = parsed.resolvedModelId.trim();
   if (!bareModel) return undefined;
   const lowerBare = bareModel.toLowerCase();
-  if (lowerBare === 'default' || bareModel.includes('/') || bareModel.includes('@')) {
+  if (
+    lowerBare === 'default'
+    || bareModel.includes('/')
+    || bareModel.includes('@')
+    || !SAFE_HOSTED_MODEL_ID_RE.test(bareModel)
+  ) {
     return undefined;
   }
 
   switch (harnessId) {
     case 'claude-code':
       if (
-        (!providerId || providerId === 'anthropic' || providerId === 'claude-code')
-        && (providerId === 'anthropic' || lowerBare.startsWith('claude'))
+        (!providerId || providerId === 'anthropic')
+        && /^(?:claude|sonnet|opus|haiku)(?:[-._]|$)/i.test(lowerBare)
       ) {
         return bareModel;
       }
       return undefined;
     case 'codex':
       if (
-        (!providerId || providerId === 'openai' || providerId === 'openai-codex' || providerId === 'codex')
-        && (
-          providerId === 'openai'
-          || providerId === 'openai-codex'
-          || /^(gpt-|o[134])/.test(lowerBare)
-          || lowerBare.includes('codex')
-        )
+        (!providerId || providerId === 'openai')
+        && (/^(?:gpt-|o[1-9](?:[-._]|$)|chatgpt-)/i.test(lowerBare) || lowerBare.includes('codex'))
       ) {
         return bareModel;
       }
       return undefined;
     case 'antigravity':
+      if (
+        (!providerId || providerId === 'google')
+        && /^gemini(?:[-._]|$)/i.test(lowerBare)
+      ) {
+        return bareModel;
+      }
+      return undefined;
     case 'opencode':
     case 'acp':
       return undefined;
@@ -353,6 +377,9 @@ export async function runHostedHarnessAgentTask(
   harnessId: HostedHarnessId,
   hostedHarnesses: HostedHarnessManager,
 ): Promise<void> {
+  // Enforce hard cross-provider compatibility BEFORE transitioning record status to 'running'.
+  assertProviderCompatibleWithHarness(harnessId, record.provider, record.model);
+
   const signal = context.getCancellationSignal?.(record.id);
 
   // Already cancelled before start (mirroring orchestrator-runner.ts): do not double-emit AGENT_CANCELLED.

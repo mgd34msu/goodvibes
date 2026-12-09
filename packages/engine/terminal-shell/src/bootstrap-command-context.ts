@@ -340,7 +340,7 @@ export function projectAgentToolDependencies<
       readonly sandboxEscalationHandler: unknown;
       readonly onSandboxedRun: unknown;
       readonly agentManager: unknown;
-      readonly hostedHarnesses?: unknown;
+      readonly hostedHarnesses?: import('@goodvibes/engine/platform/platform/harnesses').HostedHarnessManager | undefined;
       readonly execPromptAnswerHandler: unknown;
       readonly localhostFetchApproval: unknown;
       readonly workingDirectory: unknown;
@@ -420,7 +420,7 @@ export function projectAgentToolDependencies<
     sandboxEscalationHandler: Input['services']['sandboxEscalationHandler'];
     onSandboxedRun: Input['services']['onSandboxedRun'];
     agentManager: Input['services']['agentManager'];
-    hostedHarnesses?: Input['services']['hostedHarnesses'];
+    hostedHarnesses?: import('@goodvibes/engine/platform/platform/harnesses').HostedHarnessManager | undefined;
     execPromptAnswerHandler: Input['services']['execPromptAnswerHandler'];
     localhostFetchApproval: Input['services']['localhostFetchApproval'];
     fileCache: Input['fileCache'];

@@ -74,7 +74,7 @@ impl DaemonClient {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(25))
-            .user_agent("GoodVibes-Desktop-Rust/0.1.0")
+            .user_agent(concat!("GoodVibes-Desktop-Rust/", env!("CARGO_PKG_VERSION")))
             .build()?;
         // Dedicated SSE client with TCP keepalive and idle read timeout so
         // half-open sockets reconnect cleanly instead of hanging forever.
@@ -83,7 +83,7 @@ impl DaemonClient {
             .connect_timeout(Duration::from_secs(5))
             .tcp_keepalive(Duration::from_secs(30))
             .read_timeout(Duration::from_secs(90))
-            .user_agent("GoodVibes-Desktop-Rust/0.1.0")
+            .user_agent(concat!("GoodVibes-Desktop-Rust/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
             http,
@@ -405,8 +405,11 @@ impl DaemonClient {
         .await
     }
 
-    pub async fn set_worker_harness(&self, harness: &str) -> Result<Value, DaemonClientError> {
-        self.config_set("agents.harness", json!(harness)).await
+    pub async fn set_provider_harnesses(
+        &self,
+        harnesses: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Value, DaemonClientError> {
+        self.config_set("provider.harnesses", json!(harnesses)).await
     }
 
     // ── Fleet & Work ───────────────────────────────────────────────────────

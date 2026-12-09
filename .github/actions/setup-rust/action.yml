@@ -1,0 +1,30 @@
+name: Setup Rust toolchain and cache
+description: Ensure stable Rust (edition 2024) + clippy is installed via rustup and restore/save Cargo caches.
+
+runs:
+  using: composite
+  steps:
+    - name: Ensure Rust stable toolchain + clippy
+      shell: bash
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.cargo/bin:$PATH"
+        if ! command -v rustup >/dev/null 2>&1; then
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+        fi
+        rustup toolchain install stable --profile minimal --component clippy
+        rustup default stable
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        rustc --version
+        cargo --version
+    - name: Cache Cargo registry and desktop build target
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          products/desktop/target
+        key: ${{ runner.os }}-${{ runner.arch }}-desktop-cargo-${{ hashFiles('products/desktop/Cargo.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-${{ runner.arch }}-desktop-cargo-

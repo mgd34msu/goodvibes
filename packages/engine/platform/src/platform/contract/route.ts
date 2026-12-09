@@ -58,23 +58,33 @@ export interface ContractSelectorOptions {
   readonly catalogSettled?: (() => Promise<void>) | undefined;
   /** Optional reader for the owner-configured cross-provider subagent model pool (`agents.modelPool`). */
   readonly getModelPool?: (() => AgentModelPoolSettings | undefined) | undefined;
-  /** Optional reader for the effective worker harness (`agents.harness` / `provider.harness`). */
-  readonly getWorkerHarness?: (() => HostedHarnessSelectionId) | undefined;
+  /** Optional reader for the effective worker harness for a target model/provider (`provider.harnesses` / legacy `agents.harness` / `provider.harness`). */
+  readonly getWorkerHarness?: ((target?: { readonly provider?: string | undefined; readonly model?: string | undefined }) => HostedHarnessSelectionId) | undefined;
 }
 
 export function createRoutePlannerContractSelector(planner: ContractRoutePlanner, options: ContractSelectorOptions = {}): ContractRouteSelector {
   return async (request) => {
     request.signal?.throwIfAborted();
-    const workerHarness = options.getWorkerHarness?.() ?? 'native';
-    if (workerHarness !== 'native') {
-      let selectedModel = request.contract.selectedModel;
-      if (selectedModel === undefined) {
-        try {
-          selectedModel = options.getSelectedModel?.();
-        } catch {
-          selectedModel = undefined;
-        }
+    let selectedModel = request.contract.selectedModel;
+    if (selectedModel === undefined) {
+      try {
+        selectedModel = options.getSelectedModel?.();
+      } catch {
+        selectedModel = undefined;
       }
+    }
+    const modelPool = options.getModelPool?.();
+    const hasMultiProviderPool = Boolean(modelPool?.enabled && modelPool.entries.length > 0);
+    const workerHarness = options.getWorkerHarness?.(
+      selectedModel
+        ? { provider: selectedModel.provider, model: selectedModel.registryKey }
+        : undefined,
+    ) ?? 'native';
+    // When a multi-provider modelPool is enabled, let the route planner choose
+    // each unit's provider/model first so AgentOrchestrator can route each unit
+    // concurrently to its own provider's harness (e.g. OpenAI->Native,
+    // Anthropic->Claude Code, Google->Antigravity).
+    if (workerHarness !== 'native' && !hasMultiProviderPool) {
       const compatModel = selectedModel
         ? resolveModelForHostedHarness(workerHarness, {
             provider: selectedModel.provider,
@@ -89,7 +99,6 @@ export function createRoutePlannerContractSelector(planner: ContractRoutePlanner
     }
     await options.catalogSettled?.();
     request.signal?.throwIfAborted();
-    const modelPool = options.getModelPool?.();
     const planned = await planner.planRoute({ purpose: routingPurpose(request), brief: briefFor(request),
       selectedModel: request.contract.selectedModel ?? options.getSelectedModel?.(),
       ...(modelPool ? { modelPool } : {}),

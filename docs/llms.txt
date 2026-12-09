@@ -5,7 +5,7 @@
 ## Quick start & seekable index
 
 - [Compact agent reference](llms-compact.txt): overview, retrieval contract, and section map in under 15k tokens (41959 bytes).
-- [Seekable heading & byte-offset index](llms-index.json): JSON map of every heading in `llms-full.txt` with exact `byteStart`/`byteEnd`, token estimate, and `normative` flag (52636 bytes).
+- [Seekable heading & byte-offset index](llms-index.json): JSON map of every heading in `llms-full.txt` with exact `byteStart`/`byteEnd`, token estimate, and `normative` flag (52637 bytes).
 
 ## Parts
 
@@ -21,4 +21,4 @@
 
 ## Everything in one file (seekable corpus)
 
-- [GoodVibes, complete](llms-full.txt): every part above in one file, with the generated lists filled in (3167749 bytes — seek via `llms-index.json` or `goodvibes docs <topic>`).
+- [GoodVibes, complete](llms-full.txt): every part above in one file, with the generated lists filled in (3169410 bytes — seek via `llms-index.json` or `goodvibes docs <topic>`).

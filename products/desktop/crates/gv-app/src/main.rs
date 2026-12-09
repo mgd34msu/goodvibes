@@ -226,8 +226,8 @@ impl GoodVibesDesktop {
                 if let Some(active) = core.active_harness {
                     self.state.session_harness = active;
                 }
-                if let Some(fh) = core.fleet_harness {
-                    self.state.fleet_harness = fh;
+                if let Some(ph) = core.provider_harnesses {
+                    self.state.provider_harnesses = ph;
                 }
                 if let Some(pm) = core.permission_mode {
                     self.state.permission_mode = pm;
@@ -345,6 +345,12 @@ impl GoodVibesDesktop {
             }
             DaemonUpdate::ConfigInspected(text) => {
                 self.state.config_inspect_result = Some(text);
+            }
+            DaemonUpdate::ProviderHarnessesUpdated(map) => {
+                self.state.provider_harnesses = map;
+            }
+            DaemonUpdate::SessionHarnessSynced(harness) => {
+                self.state.session_harness = harness;
             }
             DaemonUpdate::RewindPlanned(plan) => {
                 self.state.pending_rewind_plan = Some(plan);
@@ -1407,6 +1413,21 @@ fn format_unix_rfc3339(secs: u64) -> String {
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!("goodvibes-desktop {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some("--help" | "-h") => {
+            println!(
+                "GoodVibes Desktop {}\n\nUsage: goodvibes-desktop [--version | --help]",
+                env!("CARGO_PKG_VERSION")
+            );
+            return;
+        }
+        _ => {}
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

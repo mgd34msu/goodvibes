@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.11.0] - 2026-12-09
+
+### Added
+
+- **GoodVibes Desktop (`goodvibes-desktop`, native Rust + GPUI app):**
+  Shipped the native Rust + GPUI desktop client (`products/desktop/`, built and published alongside `goodvibes-daemon`, `goodvibes`, `goodvibes-agent`, and WebUI for `linux-x64`, `linux-arm64`, `darwin-x64`, and `darwin-arm64`) with full WebUI visual and feature parity: 89 contract-verified daemon operator RPCs, dual-lane SSE streaming, Markdown + monospace syntax-highlighted code blocks, searchable 10,700+ model/effort picker, live Fleet Process Tree, Git Diff + Checkpoints + Rewind, Approvals, embedded PTY terminal, Work/Library/Personal/Places views, `Ctrl+K` Command Palette, 12-topic Settings dialog, and per-provider concurrent CLI harness controls.
+- **Direct Claude Code CLI subscription harness (`claude-cli`) & concurrent per-provider harness routing (`provider.harnesses`):**
+  Replaced `@anthropic-ai/claude-agent-sdk` (API-key SDK) with a direct bidirectional NDJSON stdio adapter (`claude-cli`) that drives the user's locally installed `claude` CLI binary directly (`--print --output-format stream-json --input-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio --max-turns <n>`, never `--bare`), stripping `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, and nested host variables so the user's Claude subscription sign-in (`claude auth login`) owns authentication. Added daemon-owned `provider.harnesses` so operators can run multiple subscriptions concurrently in the same workspace and fleet (for example OpenAI in GoodVibes Native, Claude in Claude Code CLI, and Gemini in Antigravity `agy acp`) with GoodVibes Native always as the default and hard cross-provider refusal guards (`CrossProviderHarnessMismatchError`) blocking any mismatched vendor routing.
+
 ## [3.10.1] - 2026-12-06
 
 ### Fixed

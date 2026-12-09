@@ -238,6 +238,7 @@ export const PRODUCT_PROGRAM_SPAWN_FILES: ReadonlySet<string> = new Set([
   'platform/git/service.ts',
   'platform/google/gcloud.ts',
   'platform/harnesses/acp-bridge-adapter.ts', // fixed vendor binary: official ACP CLI harnesses (agy acp, opencode acp, claude-code-acp)
+  'platform/harnesses/claude-adapter.ts', // fixed vendor binary: direct claude CLI NDJSON stdio (user subscription sign-in)
   'platform/harnesses/codex-adapter.ts', // fixed vendor binary: official codex app-server stdio JSON-RPC
   'platform/intelligence/lsp/binary-downloader.ts',
   'platform/intelligence/lsp/client.ts',

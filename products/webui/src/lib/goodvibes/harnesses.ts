@@ -12,7 +12,7 @@ export type HostedHarnessSelectionId =
 
 export type HostedHarnessTransport =
   | 'native'
-  | 'claude-agent-sdk'
+  | 'claude-cli'
   | 'codex-app-server'
   | 'opencode-http'
   | 'acp';
@@ -43,7 +43,7 @@ export interface HarnessesSelectResult {
 /** Static baseline used before the first `harnesses.list` response lands. */
 export const DEFAULT_HARNESS_OPTIONS: readonly HarnessOptionRecord[] = [
   { id: 'native', title: 'GoodVibes Native', transport: 'native', available: true },
-  { id: 'claude-code', title: 'Claude Code', transport: 'claude-agent-sdk', available: false },
+  { id: 'claude-code', title: 'Claude Code', transport: 'claude-cli', available: false },
   { id: 'codex', title: 'Codex', transport: 'codex-app-server', available: false },
   { id: 'antigravity', title: 'Antigravity (agy)', transport: 'acp', available: false },
   { id: 'opencode', title: 'OpenCode', transport: 'opencode-http', available: false },

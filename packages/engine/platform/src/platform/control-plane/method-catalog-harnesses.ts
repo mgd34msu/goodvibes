@@ -22,7 +22,7 @@ const HARNESS_SELECTION_SCHEMA = stringEnumSchema(HOSTED_HARNESS_SELECTION_IDS);
 
 const HARNESS_TRANSPORT_SCHEMA = stringEnumSchema([
   'native',
-  'claude-agent-sdk',
+  'claude-cli',
   'codex-app-server',
   'opencode-http',
   'acp',

@@ -29,6 +29,7 @@ import {
   normalizeHarnessApprovalRequestArgs,
 } from '../harnesses/approval-router.js';
 import {
+  assertProviderCompatibleWithHarness,
   createHostedHarnessApprovalHandler,
   type HostedHarnessApprovalDecision,
   type HostedHarnessApprovalHandler,
@@ -40,6 +41,7 @@ import {
   type HostedHarnessSelectionId,
   type HostedHarnessSession,
 } from '../harnesses/index.js';
+import { resolveModelForHostedHarness } from '../agents/harness-agent-runner.js';
 import {
   decideInProject,
   type PermissionCategory,
@@ -323,12 +325,30 @@ export interface HostedSessionHarnessBridgeDeps {
   readonly sandboxEnabled?: (() => unknown) | undefined;
   readonly hostedHarnesses?: HostedHarnessManager | undefined;
   readonly initialHarness?: HostedHarnessSelectionId | undefined;
+  /**
+   * Per-provider harness resolver consulted when the session has no explicit
+   * non-native override (enables automatic concurrent routing from
+   * `provider.harnesses`, e.g. `openai -> native`, `anthropic -> claude-code`,
+   * `google -> antigravity`, based on the session's active model).
+   */
+  readonly resolveProviderHarness?: (() => {
+    readonly harness: HostedHarnessSelectionId;
+    readonly provider?: string | undefined;
+    readonly model?: string | undefined;
+  }) | undefined;
 }
 
 export class HostedSessionHarnessBridge {
-  private selectedHarness: HostedHarnessSelectionId;
+  /**
+   * Explicit per-session override:
+   * - `null`: follow per-provider concurrent routing (`provider.harnesses`, defaulting to `'native'`).
+   * - `'native'`: explicitly pinned to GoodVibes Native (overrides `provider.harnesses` for this session).
+   * - `<harnessId>`: explicitly pinned to that hosted CLI harness (validated for cross-provider safety).
+   */
+  private selectedHarness: HostedHarnessSelectionId | null;
   private activeSession: HostedHarnessSession | null = null;
   private activeSessionHarness: HostedHarnessId | null = null;
+  private activeSessionModel: string | undefined = undefined;
   /** True after a new harness session starts until its first turn succeeds, so failed/cancelled Turn 1 retries still receive prior context. */
   private needsHandoff = false;
   private pendingStart: Promise<void> | null = null;
@@ -342,21 +362,88 @@ export class HostedSessionHarnessBridge {
   private disposalPromise: Promise<void> | null = null;
 
   constructor(private readonly deps: HostedSessionHarnessBridgeDeps) {
-    this.selectedHarness = deps.initialHarness ?? 'native';
+    this.selectedHarness = deps.initialHarness && deps.initialHarness !== 'native'
+      ? deps.initialHarness
+      : null;
   }
 
   getHarness(): HostedHarnessSelectionId {
-    return this.selectedHarness;
+    return this.effectiveHarness();
+  }
+
+  /**
+   * Resolve the effective harness + compatible model for the next turn.
+   * - Explicit `'native'` pin always runs GoodVibes Native.
+   * - Explicit hosted harness pin validates cross-provider compatibility
+   *   (refusing foreign models instead of cross-routing).
+   * - Otherwise (`null`) follows `provider.harnesses` for the active model.
+   */
+  resolveEffectiveTarget(): {
+    readonly harness: HostedHarnessSelectionId;
+    readonly model?: string | undefined;
+  } {
+    const providerRoute = this.deps.resolveProviderHarness?.();
+    if (this.selectedHarness === 'native') {
+      return { harness: 'native' };
+    }
+    if (this.selectedHarness !== null) {
+      if (providerRoute) {
+        assertProviderCompatibleWithHarness(this.selectedHarness, providerRoute.provider, providerRoute.model);
+      }
+      const compatibleModel = providerRoute
+        ? resolveModelForHostedHarness(this.selectedHarness, {
+            provider: providerRoute.provider,
+            model: providerRoute.model,
+          })
+        : undefined;
+      return {
+        harness: this.selectedHarness,
+        ...(compatibleModel !== undefined ? { model: compatibleModel } : {}),
+      };
+    }
+    if (providerRoute && providerRoute.harness !== 'native') {
+      const compatibleModel = resolveModelForHostedHarness(providerRoute.harness, {
+        provider: providerRoute.provider,
+        model: providerRoute.model,
+      });
+      return {
+        harness: providerRoute.harness,
+        ...(compatibleModel !== undefined ? { model: compatibleModel } : {}),
+      };
+    }
+    return { harness: 'native' };
+  }
+
+  effectiveHarness(): HostedHarnessSelectionId {
+    return this.resolveEffectiveTarget().harness;
   }
 
   isRunning(): boolean {
     return this.running;
   }
 
+  /** Stop any lingering hosted CLI child when a turn runs on GoodVibes Native so no process leaks and later CLI turns get a fresh handoff. */
+  async releaseIfActive(): Promise<void> {
+    if (this.pendingStart) {
+      await this.pendingStart.catch(() => {});
+    }
+    if (this.activeSession) {
+      await this.stopActiveSession();
+    }
+  }
+
   async setHarness(next: HostedHarnessSelectionId): Promise<void> {
     if (this.disposed) return;
-    if (this.selectedHarness === next) return;
+    if (next !== 'native') {
+      const providerRoute = this.deps.resolveProviderHarness?.();
+      if (providerRoute) {
+        assertProviderCompatibleWithHarness(next, providerRoute.provider, providerRoute.model);
+      }
+    }
     this.selectedHarness = next;
+    if (this.pendingStart) {
+      await this.pendingStart.catch(() => {});
+    }
     if (this.activeSession && (next === 'native' || this.activeSessionHarness !== next)) {
       await this.stopActiveSession();
     }
@@ -366,6 +453,7 @@ export class HostedSessionHarnessBridge {
     const session = this.activeSession;
     this.activeSession = null;
     this.activeSessionHarness = null;
+    this.activeSessionModel = undefined;
     this.needsHandoff = false;
     if (session) {
       await session.stop().catch(() => {});
@@ -374,11 +462,16 @@ export class HostedSessionHarnessBridge {
 
   private async ensureHarnessSession(
     harnessId: HostedHarnessId,
+    model?: string | undefined,
   ): Promise<HostedHarnessSession> {
-    if (this.disposed || this.selectedHarness !== harnessId) {
+    if (this.disposed || this.effectiveHarness() !== harnessId) {
       throw new Error(`Hosted session ${this.deps.sessionId} changed state before harness "${harnessId}" could start.`);
     }
-    if (this.activeSession && this.activeSessionHarness === harnessId) {
+    if (
+      this.activeSession
+      && this.activeSessionHarness === harnessId
+      && this.activeSessionModel === model
+    ) {
       const snap = this.activeSession.snapshot();
       if (snap.state !== 'stopped' && snap.state !== 'failed') {
         return this.activeSession;
@@ -420,9 +513,10 @@ export class HostedSessionHarnessBridge {
         title: `Session ${this.deps.sessionId} (${harnessId})`,
         approvalMode: 'interactive',
         permissionMode: this.deps.getPermissionMode(),
+        ...(model !== undefined ? { model } : {}),
         approvalHandler,
       });
-      if (this.disposed || this.selectedHarness !== harnessId) {
+      if (this.disposed || this.effectiveHarness() !== harnessId) {
         await session.stop().catch(() => {});
         throw new Error(
           this.disposed
@@ -439,6 +533,7 @@ export class HostedSessionHarnessBridge {
       const session = await startAndGuard;
       this.activeSession = session;
       this.activeSessionHarness = harnessId;
+      this.activeSessionModel = model;
       this.needsHandoff = true;
       return session;
     } finally {
@@ -471,7 +566,8 @@ export class HostedSessionHarnessBridge {
     if (this.running) {
       throw new Error(`Hosted session ${this.deps.sessionId} already has a harness turn in flight.`);
     }
-    const harnessId = this.selectedHarness;
+    const target = this.resolveEffectiveTarget();
+    const harnessId = target.harness;
     if (harnessId === 'native') {
       throw new Error('HostedSessionHarnessBridge.runTurn called while harness is set to native.');
     }
@@ -509,7 +605,7 @@ export class HostedSessionHarnessBridge {
     const openSyntheticToolCalls = new Map<string, string[]>();
     let unsubscribe: (() => void) | null = null;
     try {
-      const session = await this.ensureHarnessSession(harnessId);
+      const session = await this.ensureHarnessSession(harnessId, target.model);
       if (this.cancelRequested || turnAbort.signal.aborted) {
         emitStreamEnd(this.deps.runtimeBus, ctx, { turnId });
         emitTurnCancel(this.deps.runtimeBus, ctx, { turnId, stopReason: 'cancelled', reason: 'Cancelled by operator' });

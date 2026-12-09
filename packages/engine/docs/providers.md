@@ -180,21 +180,26 @@ orchestration dollar budgets all compute from this same resolver.
   `30` min), `behavior.budgetAlertUsd`, consecutive miss-streak auto-disable,
   and Anthropic `budget_tokens` replayability checks.
 
-## Native CLI harness hosting (`provider.harness` and `agents.harness`)
+## Native CLI harness hosting (`provider.harnesses`)
 
-Interactive sessions default to `provider.harness = 'native'` (GoodVibes's
-built-in orchestrator), or can host locally installed CLI harnesses using the
-user's own sign-in: `claude-code` (bundled `@anthropic-ai/claude-agent-sdk`),
-`codex` (`codex app-server`), `opencode` (managed loopback `opencode serve`
-with `opencode acp` fallback), `antigravity` (`agy` via ACP), and generic `acp`
-CLIs. Switching harnesses mid-thread hands off prior conversation context into
-the new harness session. Fleet subagents and contract units follow
-`agents.harness` (default `'inherit'` follows `provider.harness`, or explicitly
-targets `'native'`, `'claude-code'`, `'codex'`, `'antigravity'`, `'opencode'`,
-or `'acp'`) so parallel worktree fan-outs can execute directly on any hosted
-CLI subscription. Harness adapters never harvest vendor credentials or MITM
-traffic, expose `harnesses.list` and `harnesses.select` on the daemon, and
-bridge approvals into GoodVibes's `PermissionManager` / `ApprovalBroker`.
+GoodVibes Native (`'native'`) is always the default for interactive sessions,
+fleet subagents, and contract workers. To run multiple vendor subscriptions
+concurrently in the same workspace or fleet — for example OpenAI models in
+GoodVibes Native, Claude models in Claude Code CLI, and Gemini models in
+Antigravity — map each provider in `provider.harnesses` (such as
+`{ openai: 'native', anthropic: 'claude-code', google: 'antigravity' }`).
+Supported locally installed CLI harnesses use the user's own sign-in directly
+without API-key SDK wrappers: `claude-code` (direct `claude` CLI NDJSON stdio
+with `--permission-prompt-tool stdio`, never `--bare`, with `ANTHROPIC_API_KEY`
+stripped so subscription auth is used), `codex` (`codex app-server`),
+`antigravity` (`agy acp`), `opencode` (managed loopback `opencode serve` with
+`opencode acp` fallback), and generic `acp` CLIs. Cross-provider routing is
+refused (`claude-code` only accepts Anthropic models, `codex` only accepts
+OpenAI models, `antigravity` only accepts Google/Gemini models) so vendor
+subscriptions are never cross-routed. Harness adapters never harvest vendor
+credentials or MITM traffic, expose `harnesses.list` and `harnesses.select` on
+the daemon, and bridge approvals into GoodVibes's `PermissionManager` /
+`ApprovalBroker`.
 
 ## Which model answered (response identity)
 

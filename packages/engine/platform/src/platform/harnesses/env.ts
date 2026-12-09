@@ -39,11 +39,22 @@ export const CLAUDE_HOST_SESSION_ENV_VARS = [
 
 /**
  * Variables that could redirect official vendor CLI API traffic through an
- * unauthorized proxy or MITM endpoint. Stripped unconditionally for hosted
- * Claude Code sessions.
+ * unauthorized proxy or MITM endpoint. Stripped unconditionally for all hosted
+ * harnesses.
  */
 export const FORBIDDEN_CLAUDE_PROXY_ENV_VARS = [
   'ANTHROPIC_BASE_URL',
+] as const;
+
+/**
+ * Anthropic API/Bearer token variables stripped inside `sanitizeClaudeHostEnvironment`
+ * (`claude-code` and `acp`) so the hosted `claude` CLI always uses the user's
+ * Claude Code subscription sign-in (`claude auth login`) rather than accidentally
+ * billing an API key. Multi-provider harnesses like `opencode` keep their own env.
+ */
+export const FORBIDDEN_CLAUDE_SUBSCRIPTION_AUTH_ENV_VARS = [
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
 ] as const;
 
 export interface SanitizeClaudeEnvOptions {
@@ -72,14 +83,19 @@ const STRIPPED_ENV_VAR_NAMES_UPPER: ReadonlySet<string> = new Set(
   [...CLAUDE_HOST_SESSION_ENV_VARS, ...FORBIDDEN_CLAUDE_PROXY_ENV_VARS].map((name) => name.toUpperCase()),
 );
 
+const STRIPPED_CLAUDE_AUTH_ENV_VAR_NAMES_UPPER: ReadonlySet<string> = new Set(
+  FORBIDDEN_CLAUDE_SUBSCRIPTION_AUTH_ENV_VARS.map((name) => name.toUpperCase()),
+);
+
 /**
  * Strip all nested host-session variables and forbidden proxy override
  * variables case-insensitively so Windows case-variant env keys (e.g.
  * `anthropic_base_url`, `ClaudeCode`) can never slip through.
  */
-function stripForbiddenEnvVars(env: Record<string, string>): void {
+function stripForbiddenEnvVars(env: Record<string, string>, stripClaudeAuth = false): void {
   for (const key of Object.keys(env)) {
-    if (STRIPPED_ENV_VAR_NAMES_UPPER.has(key.toUpperCase())) {
+    const upper = key.toUpperCase();
+    if (STRIPPED_ENV_VAR_NAMES_UPPER.has(upper) || (stripClaudeAuth && STRIPPED_CLAUDE_AUTH_ENV_VAR_NAMES_UPPER.has(upper))) {
       delete env[key];
     }
   }
@@ -94,15 +110,16 @@ function deleteEnvKeyCaseInsensitive(env: Record<string, string>, targetUpper: s
 }
 
 /**
- * Build a ToS-safe environment for hosting Claude Code via the official
- * `@anthropic-ai/claude-agent-sdk` or Claude-backed ACP adapters (e.g.
- * `claude-code-acp`).
+ * Build a ToS-safe environment for hosting the user's installed `claude` CLI
+ * binary directly (or Claude-backed ACP adapters such as `claude-code-acp`).
  *
  * - Strips all 13 nested host-session variables (`CLAUDECODE`, etc. + `ELECTRON_RUN_AS_NODE`)
  *   case-insensitively.
- * - Strips `ANTHROPIC_BASE_URL` (from both inherited env and `extraEnv`,
- *   case-insensitively) to forbid API proxying/MITM.
- * - Preserves `HOME` verbatim so macOS Keychain and vendor CLI login work.
+ * - Strips `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` (from both inherited env
+ *   and `extraEnv`, case-insensitively) so the CLI never proxies traffic and
+ *   always uses the user's Claude Code subscription sign-in (`claude auth login`)
+ *   rather than accidentally burning API credits.
+ * - Preserves `HOME` verbatim so Keychain and vendor CLI login work.
  * - Preserves inherited `CLAUDE_CONFIG_DIR` or applies `options.claudeConfigDir`.
  * - Sets `CLAUDE_CODE_ENTRYPOINT` to `'goodvibes'`.
  */
@@ -125,7 +142,7 @@ export function sanitizeClaudeHostEnvironment(
     }
   }
 
-  stripForbiddenEnvVars(env);
+  stripForbiddenEnvVars(env, true);
 
   if (originalHome !== undefined) {
     env['HOME'] = originalHome;
@@ -175,7 +192,7 @@ export function sanitizeHarnessEnvironment(
     }
   }
 
-  stripForbiddenEnvVars(env);
+  stripForbiddenEnvVars(env, true);
 
   if (originalHome !== undefined) {
     env['HOME'] = originalHome;

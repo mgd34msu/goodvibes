@@ -28,7 +28,7 @@ export const KNOWN_HOSTED_HARNESSES: readonly KnownHostedHarnessSpec[] = [
     id: 'claude-code',
     agentId: 'claude-code',
     title: 'Claude Code',
-    transport: 'claude-agent-sdk',
+    transport: 'claude-cli',
     candidates: [{ binary: 'claude', args: [] }],
   },
   {
@@ -152,7 +152,7 @@ function formatSanitizedServerOrigin(rawUrl: string): string | null {
 
 function normalizeBinaryName(binaryPath: string): string {
   const base = basename(binaryPath.replace(/\\/g, '/')).toLowerCase();
-  return base.replace(/\.(exe|cmd)$/i, '');
+  return base.replace(/\.(exe|cmd|bat)$/i, '');
 }
 
 function matchCandidateArgs(

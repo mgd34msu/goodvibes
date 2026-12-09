@@ -5,7 +5,14 @@
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { readFallbackVersion, VERSION_FALLBACKS, VERSIONED_WORKSPACES } from './version-carriers.ts';
+import {
+  DESKTOP_CARGO_CARRIER,
+  readCargoLockCrateVersion,
+  readCargoWorkspaceVersion,
+  readFallbackVersion,
+  VERSION_FALLBACKS,
+  VERSIONED_WORKSPACES,
+} from './version-carriers.ts';
 
 const ENGINE_ROOT = process.env.WORKSPACE_ROOT ?? resolve(import.meta.dir, '../../..');
 
@@ -40,6 +47,27 @@ for (const pkg of VERSIONED_WORKSPACES) {
 for (const fallback of VERSION_FALLBACKS) {
   const declared = readFallbackVersion(readFileSync(resolve(ENGINE_ROOT, fallback.path), 'utf8'), fallback.declaration) ?? '(missing)';
   results.push({ path: fallback.path, name: fallback.path, version: declared, ok: declared === rootVersion });
+}
+
+const cargoManifestVersion = readCargoWorkspaceVersion(
+  readFileSync(resolve(ENGINE_ROOT, DESKTOP_CARGO_CARRIER.manifestPath), 'utf8'),
+) ?? '(missing)';
+results.push({
+  path: DESKTOP_CARGO_CARRIER.manifestPath,
+  name: DESKTOP_CARGO_CARRIER.manifestPath,
+  version: cargoManifestVersion,
+  ok: cargoManifestVersion === rootVersion,
+});
+
+const cargoLockSource = readFileSync(resolve(ENGINE_ROOT, DESKTOP_CARGO_CARRIER.lockPath), 'utf8');
+for (const crateName of DESKTOP_CARGO_CARRIER.workspaceCrates) {
+  const locked = readCargoLockCrateVersion(cargoLockSource, crateName) ?? '(missing)';
+  results.push({
+    path: `${DESKTOP_CARGO_CARRIER.lockPath}#${crateName}`,
+    name: `${DESKTOP_CARGO_CARRIER.lockPath} (${crateName})`,
+    version: locked,
+    ok: locked === rootVersion,
+  });
 }
 
 const diverged = results.filter((r) => !r.ok);

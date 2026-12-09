@@ -24,8 +24,13 @@ const nativeBuildHelper = fileURLToPath(import.meta.url) === join(root, '.github
   : new URL('./build-native-ci.ts', import.meta.url);
 const { prepareNativeBuildAssets, probeInstalledNativeBuildAssets } = await import(nativeBuildHelper.href);
 const { runNativeBuildCommand } = await import(new URL('./native-execution-process.mjs', nativeBuildHelper).href);
-const runBuild = async (command, args, cwd = root) => {
-  const result = await runNativeBuildCommand(command, args, { cwd, timeoutMs: 300_000, signal: controller.signal });
+const runBuild = async (command, args, cwd = root, timeoutMs = 300_000, env = undefined) => {
+  const result = await runNativeBuildCommand(command, args, {
+    cwd,
+    timeoutMs,
+    signal: controller.signal,
+    ...(env ? { env } : {}),
+  });
   assert.equal(result.exitCode, 0, 'Suite native build command failed');
   controller.signal.throwIfAborted();
 };
@@ -160,6 +165,29 @@ try {
     releaseStage.assertCurrent();
     run('tar', ['-czf', join(releaseStage.path, archive), '-C', addonStage, addonRelative]);
     publishArchive(archive);
+
+    // Build and package the native Rust + GPUI desktop app for this platform target.
+    const desktopDir = join(root, 'products/desktop');
+    const desktopEnv = platform === 'darwin'
+      ? { ...process.env, MACOSX_DEPLOYMENT_TARGET: '13.0' }
+      : undefined;
+    await runBuild(
+      'cargo',
+      ['build', '--release', '--locked', '--bin', 'goodvibes-desktop'],
+      desktopDir,
+      1_200_000,
+      desktopEnv,
+    );
+    const desktopBinary = join(desktopDir, 'target/release/goodvibes-desktop');
+    if (platform === 'darwin') {
+      try {
+        run('codesign', ['--verify', '--strict', desktopBinary]);
+      } catch {
+        run('codesign', ['--force', '--sign', '-', desktopBinary]);
+      }
+    }
+    assert.equal(run(desktopBinary, ['--version']), `goodvibes-desktop ${tag.slice(1)}`);
+    put(desktopBinary, `goodvibes-desktop-${suffix}`);
   }
   if (!nativeMembersOnly && target === 'linux-x64') {
     await runBuild('bun', ['run', 'build'], join(root, 'products/webui'));

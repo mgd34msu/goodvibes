@@ -1,26 +1,35 @@
 /**
- * Official Claude Code hosted harness adapter via `@anthropic-ai/claude-agent-sdk`.
+ * Direct Claude Code CLI hosted harness adapter (`claude-cli`).
  *
- * Anti-ban guardrails enforced unconditionally:
- * - Lazy dynamic import of `@anthropic-ai/claude-agent-sdk` (optional package);
- *   when absent, returns a structured setup error naming
- *   `npm install @anthropic-ai/claude-agent-sdk` and NEVER falls back to an
- *   `ANTHROPIC_BASE_URL` proxy.
+ * Drives the user's locally installed `claude` CLI binary directly over its
+ * native bidirectional NDJSON stdio protocol:
+ *   `claude --print --output-format stream-json --input-format stream-json
+ *           --verbose --include-partial-messages --permission-prompt-tool stdio`
+ *
+ * Subscription & anti-ban guardrails enforced unconditionally:
+ * - Drives the unmodified `claude` CLI binary directly — NEVER uses
+ *   `@anthropic-ai/claude-agent-sdk` (API-key SDK) and NEVER passes `--bare`
+ *   (which disables OAuth/keychain subscription sign-in).
  * - NEVER reads or extracts `~/.claude/.credentials.json` or Keychain tokens;
- *   the user's own `claude` binary and login state own authentication.
- * - Preserves `systemPrompt: { type: 'preset', preset: 'claude_code', append }`
- *   with a concise workspace + MCP context append only.
+ *   the user's own `claude auth login` state owns authentication.
  * - Sanitizes process environment via `sanitizeClaudeHostEnvironment()` so
  *   nested `CLAUDECODE` / session / `ELECTRON_RUN_AS_NODE` / `ANTHROPIC_BASE_URL`
- *   variables are stripped, `HOME` is untouched, `CLAUDE_CONFIG_DIR` is preserved,
- *   and `CLAUDE_CODE_ENTRYPOINT` is honestly set to `'goodvibes'`.
- * - Bridges `canUseTool` to GoodVibes's unified `HostedHarnessApprovalHandler`.
+ *   and `ANTHROPIC_API_KEY` variables are stripped, `HOME` is untouched,
+ *   `CLAUDE_CONFIG_DIR` is preserved, and `CLAUDE_CODE_ENTRYPOINT` is honestly
+ *   set to `'goodvibes'`.
+ * - Appends only concise workspace + MCP context via `--append-system-prompt`
+ *   without replacing Claude Code's built-in system prompt.
+ * - Bridges stdio `control_request` (`can_use_tool`) prompts to GoodVibes's
+ *   unified `HostedHarnessApprovalHandler` and writes `control_response` back
+ *   to `stdin`.
  * - Respects vendor 429/quota errors with zero aggressive retry loops and
  *   enforces bounded `maxTurns`.
  */
 import { randomUUID } from 'node:crypto';
+import { MAX_ACP_NDJSON_LINE_CHARS, stopAcpChild } from '../acp/protocol.js';
+import { spawnContained, type ContainedProcess } from '../runtime/sandbox/contained-spawn.js';
 import { summarizeError } from '../utils/error-display.js';
-import { loadOptionalDependency } from '../utils/optional-dependency.js';
+import { drainStderrTail } from '../utils/stderr-tail.js';
 import { formatHarnessCommandValue } from './approval-router.js';
 import {
   buildConciseHarnessAppendPrompt,
@@ -46,52 +55,24 @@ import {
   type HostedHarnessTurnResult,
 } from './types.js';
 
-export const CLAUDE_AGENT_SDK_PACKAGE = '@anthropic-ai/claude-agent-sdk';
-export const CLAUDE_SDK_INSTALL_HINT = `Install Anthropic's official Agent SDK with \`npm install ${CLAUDE_AGENT_SDK_PACKAGE}\` to host Claude Code safely.`;
+export type ClaudeCliSpawnFn = (
+  cmd: string[],
+  opts: { readonly cwd: string; readonly env: Record<string, string> },
+) => ReturnType<typeof Bun.spawn> | ContainedProcess;
 
-export type ClaudeSdkPermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions';
-
-export type ClaudeSdkPermissionResult =
-  | { readonly behavior: 'allow'; readonly updatedInput: Record<string, unknown> }
-  | { readonly behavior: 'deny'; readonly message: string; readonly interrupt?: boolean | undefined };
-
-export interface ClaudeSdkCanUseToolContext {
-  readonly signal: AbortSignal;
-  readonly toolUseID?: string | undefined;
-  readonly decisionReason?: string | undefined;
+export interface ClaudeAdapterDeps {
+  /** Injectable spawn seam for deterministic stdio protocol tests. */
+  readonly spawn?: ClaudeCliSpawnFn | undefined;
+  readonly baseEnv?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly now?: (() => number) | undefined;
 }
 
-export type ClaudeSdkCanUseTool = (
-  toolName: string,
-  input: Record<string, unknown>,
-  options: ClaudeSdkCanUseToolContext,
-) => Promise<ClaudeSdkPermissionResult>;
-
-export interface ClaudeSdkSystemPromptPreset {
-  readonly type: 'preset';
-  readonly preset: 'claude_code';
-  readonly append?: string | undefined;
-}
-
-export interface ClaudeSdkQueryOptions {
-  readonly pathToClaudeCodeExecutable: string;
-  readonly cwd: string;
-  readonly env: Record<string, string>;
-  readonly systemPrompt: ClaudeSdkSystemPromptPreset;
-  readonly permissionMode: ClaudeSdkPermissionMode;
-  readonly canUseTool?: ClaudeSdkCanUseTool | undefined;
-  readonly mcpServers?: Readonly<Record<string, HostedHarnessMcpServerSpec>> | undefined;
-  readonly includePartialMessages: true;
-  readonly maxTurns: number;
-  readonly model?: string | undefined;
-  readonly resume?: string | undefined;
-  readonly abortController?: AbortController | undefined;
-}
-
-export interface ClaudeSdkMessage {
+export interface ClaudeCliMessage {
   readonly type: string;
   readonly subtype?: string | undefined;
   readonly session_id?: string | undefined;
+  readonly request_id?: string | undefined;
+  readonly request?: Readonly<Record<string, unknown>> | undefined;
   readonly event?: Readonly<Record<string, unknown>> | undefined;
   readonly message?: Readonly<Record<string, unknown>> | undefined;
   readonly result?: string | undefined;
@@ -101,97 +82,153 @@ export interface ClaudeSdkMessage {
   readonly errors?: readonly string[] | undefined;
 }
 
-export interface ClaudeSdkQueryHandle extends AsyncIterable<ClaudeSdkMessage> {
-  interrupt?: (() => Promise<void>) | undefined;
-  close?: (() => void) | undefined;
+export interface ClaudeCliLaunchSpec {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env: Record<string, string>;
 }
 
-export interface ClaudeAgentSdkModule {
-  readonly query: (input: {
-    readonly prompt: string;
-    readonly options: ClaudeSdkQueryOptions;
-  }) => ClaudeSdkQueryHandle;
+const PROGRESS_TAIL_CHARS = 400;
+const OUTPUT_CAP_CHARS = 64_000;
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
 }
 
-export interface ClaudeAdapterDeps {
-  /** Injectable SDK loader for deterministic testing (defaults to lazy dynamic import). */
-  readonly loadSdk?: (() => Promise<ClaudeAgentSdkModule>) | undefined;
-  readonly baseEnv?: Readonly<Record<string, string | undefined>> | undefined;
-  readonly now?: (() => number) | undefined;
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
-export class ClaudeSdkUnavailableError extends Error {
-  override readonly name = 'ClaudeSdkUnavailableError';
-  readonly packageName = CLAUDE_AGENT_SDK_PACKAGE;
-  readonly installCommand = `npm install ${CLAUDE_AGENT_SDK_PACKAGE}`;
-}
-
-function isClaudeAgentSdkModule(candidate: unknown): candidate is ClaudeAgentSdkModule {
-  if (!candidate || typeof candidate !== 'object') return false;
-  return typeof (candidate as { query?: unknown }).query === 'function';
+function capTurnOutput(text: string): string {
+  if (text.length <= OUTPUT_CAP_CHARS) return text;
+  return `${text.slice(0, OUTPUT_CAP_CHARS)}\n[output truncated at ${OUTPUT_CAP_CHARS} characters]`;
 }
 
 /**
- * Lazy-load `@anthropic-ai/claude-agent-sdk` via a static module specifier so
- * compiled binaries bundle it out of the box without adding it to the startup
- * graph. Throws `ClaudeSdkUnavailableError` naming
- * `npm install @anthropic-ai/claude-agent-sdk` if the package is unavailable.
+ * Map GoodVibes's active permission mode onto the `claude` CLI `--permission-mode`
+ * flag, or `undefined` to leave the CLI in its default prompted mode (where
+ * `--permission-prompt-tool stdio` routes every privileged tool call through
+ * GoodVibes's `HostedHarnessApprovalHandler`).
  */
-export async function loadClaudeAgentSdk(
-  importer?: () => Promise<unknown>,
-): Promise<ClaudeAgentSdkModule> {
-  let loadedModule: unknown;
-  if (importer) {
-    try {
-      loadedModule = await importer();
-    } catch (error) {
-      const detail = summarizeError(error);
-      throw new ClaudeSdkUnavailableError(
-        `${CLAUDE_AGENT_SDK_PACKAGE} is not installed (${detail}). ${CLAUDE_SDK_INSTALL_HINT}`,
-      );
-    }
-  } else {
-    const loaded = await loadOptionalDependency<unknown>(
-      CLAUDE_AGENT_SDK_PACKAGE,
-      () => import('@anthropic-ai/claude-agent-sdk'),
-    );
-    if (!loaded.available) {
-      const detail = loaded.reason ? ` (${loaded.reason})` : '';
-      throw new ClaudeSdkUnavailableError(
-        `${CLAUDE_AGENT_SDK_PACKAGE} is not installed${detail}. ${CLAUDE_SDK_INSTALL_HINT}`,
-      );
-    }
-    loadedModule = loaded.module;
-  }
-  if (!isClaudeAgentSdkModule(loadedModule)) {
-    throw new ClaudeSdkUnavailableError(
-      `${CLAUDE_AGENT_SDK_PACKAGE} loaded but did not export a valid query() function. ${CLAUDE_SDK_INSTALL_HINT}`,
-    );
-  }
-  return loadedModule;
+export function mapPermissionModeToClaudeCli(
+  mode: HostedHarnessPermissionMode | undefined,
+): 'plan' | undefined {
+  return mode === 'plan' ? 'plan' : undefined;
 }
 
-/** Map GoodVibes's active permission mode onto the Claude Agent SDK permissionMode. */
-export function mapPermissionModeToClaudeSdk(
-  mode: HostedHarnessPermissionMode | undefined,
-): ClaudeSdkPermissionMode {
-  switch (mode) {
-    case 'plan':
-      return 'plan';
-    case 'ask-me':
-    case 'jev-decides':
-    case 'yolo':
-    case 'just-vibes':
-    default:
-      // Keep `default` so every privileged tool invocation passes through our
-      // `canUseTool` bridge and respects GoodVibes's live mode + policy denials.
-      return 'default';
+function formatClaudeMcpConfigJson(
+  mcpServers: Readonly<Record<string, HostedHarnessMcpServerSpec>> | undefined,
+): string | undefined {
+  if (!mcpServers) return undefined;
+  const entries = Object.entries(mcpServers);
+  if (entries.length === 0) return undefined;
+  const normalized: Record<string, Record<string, unknown>> = {};
+  for (const [name, spec] of entries) {
+    if (spec.type === 'stdio') {
+      normalized[name] = {
+        command: spec.command,
+        ...(spec.args !== undefined ? { args: [...spec.args] } : {}),
+        ...(spec.env !== undefined ? { env: { ...spec.env } } : {}),
+      };
+    } else {
+      normalized[name] = {
+        type: spec.type,
+        url: spec.url,
+        ...(spec.headers !== undefined ? { headers: { ...spec.headers } } : {}),
+      };
+    }
   }
+  return JSON.stringify({ mcpServers: normalized });
+}
+
+/**
+ * Construct ToS-safe direct `claude` CLI launch arguments and sanitized env.
+ *
+ * Always uses `--print --output-format stream-json --input-format stream-json
+ * --verbose --include-partial-messages --permission-prompt-tool stdio`, NEVER
+ * passes `--bare`, strips `ANTHROPIC_API_KEY` / `ANTHROPIC_BASE_URL` / nested
+ * host session vars, and preserves `HOME` + `CLAUDE_CONFIG_DIR` so the user's
+ * own Claude subscription sign-in owns authentication.
+ */
+export function buildClaudeCliLaunchSpec(input: {
+  readonly harness: DiscoveredHostedHarness;
+  readonly options: HostedHarnessStartOptions;
+  readonly baseEnv?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly resume?: string | undefined;
+}): ClaudeCliLaunchSpec {
+  const env = sanitizeClaudeHostEnvironment(input.baseEnv ?? process.env, {
+    ...(input.options.claudeConfigDir !== undefined ? { claudeConfigDir: input.options.claudeConfigDir } : {}),
+    ...(input.options.env !== undefined ? { extraEnv: input.options.env } : {}),
+  });
+
+  const approvalMode = input.options.approvalMode ?? 'interactive';
+  const defaultMaxTurns = approvalMode === 'autonomous'
+    ? DEFAULT_AUTONOMOUS_MAX_TURNS
+    : DEFAULT_INTERACTIVE_MAX_TURNS;
+  const maxTurns = Math.max(1, input.options.maxTurns ?? defaultMaxTurns);
+
+  const args: string[] = [
+    '--print',
+    '--output-format', 'stream-json',
+    '--input-format', 'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+    '--permission-prompt-tool', 'stdio',
+    '--max-turns', String(maxTurns),
+  ];
+
+  const permissionMode = mapPermissionModeToClaudeCli(input.options.permissionMode);
+  if (permissionMode !== undefined) {
+    args.push('--permission-mode', permissionMode);
+  }
+
+  const mcpServerNames = input.options.mcpServers ? Object.keys(input.options.mcpServers) : undefined;
+  const append = buildConciseHarnessAppendPrompt({
+    cwd: input.options.cwd,
+    ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
+    ...(input.options.systemPromptAppend !== undefined ? { extraAppend: input.options.systemPromptAppend } : {}),
+  });
+  if (append) {
+    args.push('--append-system-prompt', append);
+  }
+
+  const mcpConfigJson = formatClaudeMcpConfigJson(input.options.mcpServers);
+  if (mcpConfigJson) {
+    args.push('--mcp-config', mcpConfigJson);
+  }
+
+  const trimmedModel = input.options.model?.trim();
+  if (trimmedModel && !trimmedModel.startsWith('-')) {
+    args.push('--model', trimmedModel);
+  }
+
+  const trimmedResume = input.resume?.trim();
+  if (trimmedResume && !trimmedResume.startsWith('-')) {
+    args.push('--resume', trimmedResume);
+  }
+
+  return {
+    command: input.harness.binaryPath,
+    args,
+    cwd: input.options.cwd,
+    env,
+  };
 }
 
 function classifyClaudeToolKind(toolName: string): HostedHarnessApprovalKind {
   const lower = toolName.trim().toLowerCase();
-  if (lower === 'bash' || lower === 'shell' || lower === 'exec' || lower.includes('command')) {
+  if (
+    lower === 'bash'
+    || lower === 'shell'
+    || lower === 'exec'
+    || lower === 'powershell'
+    || lower === 'pwsh'
+    || lower === 'terminal'
+    || lower.includes('command')
+  ) {
     return 'command';
   }
   if (lower === 'edit' || lower === 'write' || lower === 'multiedit' || lower === 'notebookedit') {
@@ -214,85 +251,25 @@ function summarizeClaudeToolRequest(toolName: string, input: Readonly<Record<str
   return `Tool request: ${toolName}`;
 }
 
-/**
- * Construct ToS-safe `@anthropic-ai/claude-agent-sdk` `query()` options.
- * Always preserves `{ type: 'preset', preset: 'claude_code' }`, strips
- * forbidden host/proxy env vars, identifies as `CLAUDE_CODE_ENTRYPOINT=goodvibes`,
- * and bounds `maxTurns`.
- */
-export function buildClaudeQueryOptions(input: {
-  readonly harness: DiscoveredHostedHarness;
-  readonly options: HostedHarnessStartOptions;
-  readonly baseEnv?: Readonly<Record<string, string | undefined>> | undefined;
-  readonly canUseTool?: ClaudeSdkCanUseTool | undefined;
-  readonly resume?: string | undefined;
-  readonly abortController?: AbortController | undefined;
-}): ClaudeSdkQueryOptions {
-  const approvalMode = input.options.approvalMode ?? 'interactive';
-  const defaultMaxTurns = approvalMode === 'autonomous'
-    ? DEFAULT_AUTONOMOUS_MAX_TURNS
-    : DEFAULT_INTERACTIVE_MAX_TURNS;
-  const maxTurns = Math.max(1, input.options.maxTurns ?? defaultMaxTurns);
-  const env = sanitizeClaudeHostEnvironment(input.baseEnv ?? process.env, {
-    ...(input.options.claudeConfigDir !== undefined ? { claudeConfigDir: input.options.claudeConfigDir } : {}),
-    ...(input.options.env !== undefined ? { extraEnv: input.options.env } : {}),
-  });
-  const mcpServerNames = input.options.mcpServers ? Object.keys(input.options.mcpServers) : undefined;
-  const append = buildConciseHarnessAppendPrompt({
-    cwd: input.options.cwd,
-    ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
-    ...(input.options.systemPromptAppend !== undefined ? { extraAppend: input.options.systemPromptAppend } : {}),
-  });
-
-  return {
-    pathToClaudeCodeExecutable: input.harness.binaryPath,
-    cwd: input.options.cwd,
-    env,
-    systemPrompt: {
-      type: 'preset',
-      preset: 'claude_code',
-      ...(append ? { append } : {}),
-    },
-    permissionMode: mapPermissionModeToClaudeSdk(input.options.permissionMode),
-    ...(input.canUseTool !== undefined ? { canUseTool: input.canUseTool } : {}),
-    ...(input.options.mcpServers !== undefined ? { mcpServers: input.options.mcpServers } : {}),
-    includePartialMessages: true,
-    maxTurns,
-    ...(input.options.model !== undefined ? { model: input.options.model } : {}),
-    ...(input.resume !== undefined ? { resume: input.resume } : {}),
-    ...(input.abortController !== undefined ? { abortController: input.abortController } : {}),
-  };
-}
-
-const PROGRESS_TAIL_CHARS = 400;
-const OUTPUT_CAP_CHARS = 64_000;
-
-function capTurnOutput(text: string): string {
-  if (text.length <= OUTPUT_CAP_CHARS) return text;
-  return `${text.slice(0, OUTPUT_CAP_CHARS)}\n[output truncated at ${OUTPUT_CAP_CHARS} characters]`;
-}
-
-function extractStreamTextDelta(message: ClaudeSdkMessage): string | null {
+function extractStreamTextDelta(message: ClaudeCliMessage): string | null {
   if (message.type !== 'stream_event' || !message.event) return null;
-  const eventType = message.event['type'];
-  if (eventType !== 'content_block_delta') return null;
-  const delta = message.event['delta'];
-  if (!delta || typeof delta !== 'object') return null;
-  const record = delta as Record<string, unknown>;
-  if (record['type'] === 'text_delta' && typeof record['text'] === 'string') {
-    return record['text'];
+  if (message.event['type'] !== 'content_block_delta') return null;
+  const delta = asRecord(message.event['delta']);
+  if (!delta) return null;
+  if (delta['type'] === 'text_delta' && typeof delta['text'] === 'string') {
+    return delta['text'];
   }
   return null;
 }
 
-function extractAssistantText(message: ClaudeSdkMessage): string | null {
+function extractAssistantText(message: ClaudeCliMessage): string | null {
   if (message.type !== 'assistant' || !message.message) return null;
   const content = message.message['content'];
   if (!Array.isArray(content)) return null;
   let out = '';
   for (const block of content) {
-    if (!block || typeof block !== 'object') continue;
-    const rec = block as Record<string, unknown>;
+    const rec = asRecord(block);
+    if (!rec) continue;
     if (rec['type'] === 'text' && typeof rec['text'] === 'string') {
       out += rec['text'];
     }
@@ -300,10 +277,22 @@ function extractAssistantText(message: ClaudeSdkMessage): string | null {
   return out || null;
 }
 
+interface ActiveTurnState {
+  readonly turnId: string;
+  streamedText: string;
+  streamedTruncated: boolean;
+  finalText: string;
+  rateLimitEmitted: boolean;
+  readonly openToolCalls: Map<string, string>;
+  readonly abortController: AbortController;
+  resolve: (result: HostedHarnessTurnResult) => void;
+  reject: (error: Error) => void;
+}
+
 export class ClaudeHarnessSession implements HostedHarnessSession {
   readonly id: string;
   readonly harnessId = 'claude-code' as const;
-  readonly transport = 'claude-agent-sdk' as const;
+  readonly transport = 'claude-cli' as const;
 
   private state: HostedHarnessSessionState = 'starting';
   private readonly startedAt: number;
@@ -315,9 +304,12 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
   private readonly pendingApprovals = new Map<string, HostedHarnessApprovalRequest>();
   private approvalSeq = 0;
   private error: { readonly stage: HostedHarnessErrorStage; readonly message: string } | undefined;
-  private sdk: ClaudeAgentSdkModule | null = null;
-  private activeQuery: ClaudeSdkQueryHandle | null = null;
-  private activeTurnAbort: AbortController | null = null;
+
+  private child: ReturnType<typeof Bun.spawn> | ContainedProcess | null = null;
+  private stdinSink: import('bun').FileSink | null = null;
+  private stderrTail: { tail(): string } | null = null;
+  private activeTurn: ActiveTurnState | null = null;
+  private readonly lifetime = new AbortController();
   private readonly listeners = new Set<(event: HostedHarnessEvent) => void>();
   private readonly now: () => number;
   private readonly maxTurns: number;
@@ -338,7 +330,7 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
     );
     this.approvalHandler = options.approvalHandler ?? (async () => ({
       approved: false,
-      reason: 'No approval handler configured for Claude Code harness session.',
+      reason: 'No approval handler configured for Claude Code CLI harness session.',
     }));
     if (options.onEvent) {
       this.listeners.add(options.onEvent);
@@ -346,9 +338,55 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
   }
 
   async initialize(): Promise<void> {
+    const launch = buildClaudeCliLaunchSpec({
+      harness: this.harness,
+      options: this.options,
+      ...(this.deps.baseEnv !== undefined ? { baseEnv: this.deps.baseEnv } : {}),
+    });
+
+    const spawnFn: ClaudeCliSpawnFn = this.deps.spawn ?? ((cmd, opts) =>
+      spawnContained({
+        argv: cmd,
+        cwd: opts.cwd,
+        env: opts.env,
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        origin: 'project',
+        sandboxPolicy: 'host',
+        containment: {
+          boundary: 'host-allowed',
+          network: 'on',
+          writable: [opts.cwd],
+          reason: 'Direct Claude Code CLI stdio harness (user subscription sign-in)',
+        },
+      }));
+
     try {
-      const loader = this.deps.loadSdk ?? loadClaudeAgentSdk;
-      this.sdk = await loader();
+      const cmd = [launch.command, ...launch.args];
+      this.child = spawnFn(cmd, { cwd: launch.cwd, env: launch.env });
+      const ownedChild = this.child;
+      if (!ownedChild.stdin || !ownedChild.stdout) {
+        throw new Error('Claude Code CLI stdio pipes were not available');
+      }
+      this.stdinSink = ownedChild.stdin as import('bun').FileSink;
+      this.stderrTail = drainStderrTail(ownedChild.stderr);
+      const stdoutDone = this.startStdoutReader(ownedChild.stdout as unknown as ReadableStream<Uint8Array>);
+      void ownedChild.exited.then(async (code) => {
+        await stdoutDone;
+        if (this.child !== ownedChild || this.lifetime.signal.aborted) return;
+        const stderr = this.stderrTail?.tail();
+        const message = stderr
+          ? `Claude Code CLI exited (code ${code}): ${stderr}`
+          : `Claude Code CLI exited unexpectedly (code ${code})`;
+        this.failSession('turn', message);
+      }, async () => {
+        await stdoutDone;
+        if (this.child === ownedChild && !this.lifetime.signal.aborted) {
+          this.failSession('turn', 'Claude Code CLI exited unexpectedly');
+        }
+      });
+
       this.state = 'idle';
       this.emit({
         type: 'session.started',
@@ -360,15 +398,16 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
       const message = summarizeError(error);
       this.state = 'failed';
       this.completedAt = this.now();
-      this.error = { stage: 'setup', message };
+      this.error = { stage: 'spawn', message };
       this.emit({
         type: 'session.error',
         sessionId: this.id,
         harnessId: this.harnessId,
         at: this.now(),
-        stage: 'setup',
+        stage: 'spawn',
         message,
       });
+      await this.terminateChild();
       throw error;
     }
   }
@@ -405,10 +444,6 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
     };
   }
 
-  private isStopped(): boolean {
-    return this.state === 'stopped';
-  }
-
   private emit(event: HostedHarnessEvent): void {
     for (const listener of this.listeners) {
       try {
@@ -419,90 +454,477 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
     }
   }
 
-  private createCanUseTool(): ClaudeSdkCanUseTool {
-    return async (
-      toolName: string,
-      toolInput: Record<string, unknown>,
-      callbackOptions: ClaudeSdkCanUseToolContext,
-    ): Promise<ClaudeSdkPermissionResult> => {
-      const requestId = callbackOptions.toolUseID ?? `claude-perm-${randomUUID().slice(0, 8)}`;
-      const request: HostedHarnessApprovalRequest = {
-        requestId,
-        sessionId: this.id,
-        harnessId: this.harnessId,
-        kind: classifyClaudeToolKind(toolName),
-        toolName,
-        summary: summarizeClaudeToolRequest(toolName, toolInput),
-        input: toolInput,
-        cwd: this.options.cwd,
-        ...(callbackOptions.decisionReason !== undefined ? { reason: callbackOptions.decisionReason } : {}),
-      };
-      const approvalKey = `${requestId}:${++this.approvalSeq}`;
-      this.pendingApprovals.set(approvalKey, request);
-      if (this.state === 'running') {
-        this.state = 'awaiting-approval';
-      }
-      this.emit({
-        type: 'approval.requested',
-        sessionId: this.id,
-        harnessId: this.harnessId,
-        at: this.now(),
-        request,
-      });
+  private writeJsonLine(payload: Record<string, unknown>): void {
+    if (!this.stdinSink) {
+      throw new Error('Claude Code CLI stdin is closed.');
+    }
+    this.stdinSink.write(`${JSON.stringify(payload)}\n`);
+    void Promise.resolve(this.stdinSink.flush?.()).catch(() => {
+      // Surface broken-pipe teardown via exited/failSession instead of unhandled rejection.
+    });
+  }
 
-      let decision: HostedHarnessApprovalDecision;
+  private startStdoutReader(stdout: ReadableStream<Uint8Array>): Promise<void> {
+    const reader = stdout.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    const processLine = (line: string): void => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let parsed: unknown;
       try {
-        decision = await this.approvalHandler(request, callbackOptions.signal);
-      } catch (error) {
-        decision = { approved: false, reason: summarizeError(error) };
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      const msg = asRecord(parsed) as ClaudeCliMessage | null;
+      if (!msg || typeof msg.type !== 'string') return;
+      this.handleCliMessage(msg);
+    };
+
+    return (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          buffer += decoder.decode(value, { stream: true });
+
+          let newlineIndex = buffer.indexOf('\n');
+          while (newlineIndex >= 0) {
+            const line = buffer.slice(0, newlineIndex);
+            buffer = buffer.slice(newlineIndex + 1);
+            if (line.length > MAX_ACP_NDJSON_LINE_CHARS) {
+              buffer = '';
+              this.failSession('turn', `Claude Code CLI emitted an oversized NDJSON frame (> ${MAX_ACP_NDJSON_LINE_CHARS} chars).`);
+              return;
+            }
+            processLine(line);
+            newlineIndex = buffer.indexOf('\n');
+          }
+
+          if (buffer.length > MAX_ACP_NDJSON_LINE_CHARS) {
+            buffer = '';
+            this.failSession('turn', `Claude Code CLI emitted an oversized NDJSON frame (> ${MAX_ACP_NDJSON_LINE_CHARS} chars).`);
+            return;
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim().length > 0 && buffer.length <= MAX_ACP_NDJSON_LINE_CHARS) {
+          processLine(buffer);
+        }
+        if (this.activeTurn && !this.lifetime.signal.aborted) {
+          const stderr = this.stderrTail?.tail();
+          const detail = stderr
+            ? `Claude Code CLI stdout closed before completing the turn: ${stderr}`
+            : 'Claude Code CLI stdout closed before completing the turn.';
+          this.failSession('turn', detail);
+        }
+      } catch {
+        // Stream closed during teardown.
       } finally {
-        this.pendingApprovals.delete(approvalKey);
-        if (this.pendingApprovals.size === 0 && this.state === 'awaiting-approval') {
-          this.state = 'running';
+        try { reader.releaseLock(); } catch { /* ignore */ }
+      }
+    })();
+  }
+
+  private handleCliMessage(message: ClaudeCliMessage): void {
+    if (typeof message.session_id === 'string' && message.session_id.trim()) {
+      this.threadId = message.session_id.trim();
+    }
+
+    if (message.type === 'control_request') {
+      void this.handleControlRequest(message);
+      return;
+    }
+
+    const turn = this.activeTurn;
+    if (!turn) return;
+
+    if (message.type === 'stream_event' && message.event?.['type'] === 'content_block_start') {
+      const block = asRecord(message.event['content_block']);
+      if (block && block['type'] === 'tool_use') {
+        const toolName = asString(block['name']) ?? 'tool';
+        const toolCallId = asString(block['id']);
+        const inputObj = asRecord(block['input']);
+        const summary = inputObj ? summarizeClaudeToolRequest(toolName, inputObj) : toolName;
+        if (toolCallId) {
+          turn.openToolCalls.set(toolCallId, toolName);
+        }
+        this.emit({
+          type: 'tool.started',
+          sessionId: this.id,
+          harnessId: this.harnessId,
+          at: this.now(),
+          toolName,
+          ...(toolCallId !== undefined ? { toolCallId } : {}),
+          summary,
+        });
+        return;
+      }
+    }
+
+    if (message.type === 'user' && message.message && typeof message.message === 'object') {
+      const content = message.message['content'];
+      if (Array.isArray(content)) {
+        for (const rawBlock of content) {
+          const block = asRecord(rawBlock);
+          if (!block || block['type'] !== 'tool_result') continue;
+          const toolCallId = asString(block['tool_use_id']);
+          const toolName = (toolCallId ? turn.openToolCalls.get(toolCallId) : undefined) ?? 'tool';
+          if (toolCallId) turn.openToolCalls.delete(toolCallId);
+          const isErr = block['is_error'] === true;
+          this.emit({
+            type: 'tool.completed',
+            sessionId: this.id,
+            harnessId: this.harnessId,
+            at: this.now(),
+            toolName,
+            ...(toolCallId !== undefined ? { toolCallId } : {}),
+            ok: !isErr,
+          });
         }
       }
+      return;
+    }
 
+    const delta = extractStreamTextDelta(message);
+    if (delta) {
+      if (!turn.streamedTruncated) {
+        const room = OUTPUT_CAP_CHARS - turn.streamedText.length;
+        if (room <= 0) {
+          turn.streamedTruncated = true;
+        } else if (delta.length <= room) {
+          turn.streamedText += delta;
+        } else {
+          turn.streamedText += delta.slice(0, room);
+          turn.streamedTruncated = true;
+        }
+      }
+      this.progress = ((this.progress ?? '') + delta).slice(-PROGRESS_TAIL_CHARS);
+      this.progressAt = this.now();
       this.emit({
-        type: 'approval.resolved',
+        type: 'text.delta',
         sessionId: this.id,
         harnessId: this.harnessId,
         at: this.now(),
-        requestId,
-        decision,
+        text: delta,
       });
+      return;
+    }
 
-      if (decision.approved) {
-        return {
-          behavior: 'allow',
-          updatedInput: decision.updatedInput ? { ...decision.updatedInput } : toolInput,
-        };
+    if (message.type === 'assistant') {
+      const content = message.message?.['content'];
+      if (Array.isArray(content)) {
+        for (const rawBlock of content) {
+          const block = asRecord(rawBlock);
+          if (!block || block['type'] !== 'tool_use') continue;
+          const toolName = asString(block['name']) ?? 'tool';
+          const toolCallId = asString(block['id']);
+          if (toolCallId && !turn.openToolCalls.has(toolCallId)) {
+            const inputObj = asRecord(block['input']);
+            const summary = inputObj ? summarizeClaudeToolRequest(toolName, inputObj) : toolName;
+            turn.openToolCalls.set(toolCallId, toolName);
+            this.emit({
+              type: 'tool.started',
+              sessionId: this.id,
+              harnessId: this.harnessId,
+              at: this.now(),
+              toolName,
+              toolCallId,
+              summary,
+            });
+          }
+        }
       }
-      return {
-        behavior: 'deny',
-        message: decision.reason ?? 'Tool call was denied by GoodVibes approval policy.',
-      };
+      const assistantText = extractAssistantText(message);
+      if (assistantText && !turn.streamedText) {
+        turn.finalText = capTurnOutput(assistantText);
+        this.progress = assistantText.slice(-PROGRESS_TAIL_CHARS);
+        this.progressAt = this.now();
+      }
+      return;
+    }
+
+    if (message.type === 'result') {
+      if (message.usage || message.total_cost_usd !== undefined) {
+        const inputTokens = typeof message.usage?.['input_tokens'] === 'number'
+          ? message.usage['input_tokens']
+          : undefined;
+        const outputTokens = typeof message.usage?.['output_tokens'] === 'number'
+          ? message.usage['output_tokens']
+          : undefined;
+        const cacheReadTokens = typeof message.usage?.['cache_read_input_tokens'] === 'number'
+          ? message.usage['cache_read_input_tokens']
+          : undefined;
+        this.emit({
+          type: 'usage.updated',
+          sessionId: this.id,
+          harnessId: this.harnessId,
+          at: this.now(),
+          ...(inputTokens !== undefined ? { inputTokens } : {}),
+          ...(outputTokens !== undefined ? { outputTokens } : {}),
+          ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+          ...(message.total_cost_usd !== undefined ? { costUsd: message.total_cost_usd } : {}),
+        });
+      }
+
+      // Flush any tool_use blocks that completed without an explicit user tool_result block.
+      for (const [toolCallId, toolName] of turn.openToolCalls) {
+        this.emit({
+          type: 'tool.completed',
+          sessionId: this.id,
+          harnessId: this.harnessId,
+          at: this.now(),
+          toolName,
+          toolCallId,
+          ok: message.is_error !== true,
+        });
+      }
+      turn.openToolCalls.clear();
+
+      if (message.is_error === true) {
+        const errorMessage = (message.errors && message.errors.length > 0)
+          ? message.errors.join('; ')
+          : (message.result ?? 'Claude Code turn failed.');
+        if (isRateLimitOrQuotaError(errorMessage) && !turn.rateLimitEmitted) {
+          turn.rateLimitEmitted = true;
+          this.emit({
+            type: 'rate.limited',
+            sessionId: this.id,
+            harnessId: this.harnessId,
+            at: this.now(),
+            message: errorMessage,
+          });
+        }
+        turn.abortController.abort();
+        this.activeTurn = null;
+        this.pendingApprovals.clear();
+        if (this.state !== 'stopped') {
+          this.state = 'idle';
+          this.error = { stage: 'turn', message: errorMessage };
+          this.emit({
+            type: 'session.error',
+            sessionId: this.id,
+            harnessId: this.harnessId,
+            at: this.now(),
+            stage: 'turn',
+            message: errorMessage,
+          });
+        }
+        turn.reject(new Error(errorMessage));
+        return;
+      }
+
+      if (typeof message.result === 'string' && message.result.length > 0) {
+        turn.finalText = capTurnOutput(message.result);
+      }
+      const output = turn.streamedText
+        ? (turn.streamedTruncated
+            ? `${turn.streamedText}\n[output truncated at ${OUTPUT_CAP_CHARS} characters]`
+            : turn.streamedText)
+        : turn.finalText;
+      const stopReason = message.subtype ?? 'end_turn';
+
+      turn.abortController.abort();
+      this.activeTurn = null;
+      this.pendingApprovals.clear();
+      if (this.state !== 'stopped') {
+        this.state = 'idle';
+      }
+      this.emit({
+        type: 'turn.completed',
+        sessionId: this.id,
+        harnessId: this.harnessId,
+        at: this.now(),
+        turnId: turn.turnId,
+        output,
+        stopReason,
+      });
+      turn.resolve({ output, turnId: turn.turnId, stopReason });
+    }
+  }
+
+  private async handleControlRequest(message: ClaudeCliMessage): Promise<void> {
+    if (this.lifetime.signal.aborted || this.state === 'stopped' || this.state === 'failed') {
+      return;
+    }
+    const requestId = asString(message.request_id);
+    const req = asRecord(message.request);
+    if (!requestId || !req) return;
+
+    const subtype = asString(req['subtype']);
+    if (subtype !== 'can_use_tool') {
+      try {
+        this.writeJsonLine({
+          type: 'control_response',
+          response: {
+            subtype: 'error',
+            request_id: requestId,
+            error: `Unsupported control_request subtype: ${subtype ?? 'unknown'}`,
+          },
+        });
+      } catch {
+        // Ignore write failures during teardown.
+      }
+      return;
+    }
+
+    const activeTurn = this.activeTurn;
+    if (!activeTurn) {
+      // Fail closed on unsolicited tool requests arriving outside an active turn.
+      try {
+        this.writeJsonLine({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: requestId,
+            response: {
+              behavior: 'deny',
+              message: 'Tool call refused: no active turn.',
+            },
+          },
+        });
+      } catch {
+        // Ignore write failures during teardown.
+      }
+      return;
+    }
+
+    const toolName = asString(req['tool_name']) ?? 'tool';
+    const rawInput = asRecord(req['input']) ?? {};
+    const toolUseId = asString(req['tool_use_id']) ?? requestId;
+    const decisionReason = asString(req['decision_reason']);
+
+    const request: HostedHarnessApprovalRequest = {
+      requestId: toolUseId,
+      sessionId: this.id,
+      harnessId: this.harnessId,
+      kind: classifyClaudeToolKind(toolName),
+      toolName,
+      summary: summarizeClaudeToolRequest(toolName, rawInput),
+      input: rawInput,
+      cwd: this.options.cwd,
+      ...(decisionReason !== undefined ? { reason: decisionReason } : {}),
     };
+
+    const approvalKey = `${requestId}:${++this.approvalSeq}`;
+    this.pendingApprovals.set(approvalKey, request);
+    if (this.state === 'running') {
+      this.state = 'awaiting-approval';
+    }
+    this.emit({
+      type: 'approval.requested',
+      sessionId: this.id,
+      harnessId: this.harnessId,
+      at: this.now(),
+      request,
+    });
+
+    const signal = AbortSignal.any([this.lifetime.signal, activeTurn.abortController.signal]);
+
+    let decision: HostedHarnessApprovalDecision;
+    try {
+      decision = await this.approvalHandler(request, signal);
+    } catch (error) {
+      decision = { approved: false, reason: summarizeError(error) };
+    } finally {
+      this.pendingApprovals.delete(approvalKey);
+      if (this.pendingApprovals.size === 0 && this.state === 'awaiting-approval') {
+        this.state = 'running';
+      }
+    }
+
+    // Never allow a tool call after the turn was interrupted, finished, or swapped.
+    if (signal.aborted || this.activeTurn !== activeTurn) {
+      decision = { approved: false, reason: 'Turn was interrupted or ended before approval completed.' };
+    }
+
+    this.emit({
+      type: 'approval.resolved',
+      sessionId: this.id,
+      harnessId: this.harnessId,
+      at: this.now(),
+      requestId: toolUseId,
+      decision,
+    });
+
+    if (this.lifetime.signal.aborted || !this.stdinSink) return;
+
+    const payload = decision.approved
+      ? {
+          behavior: 'allow',
+          updatedInput: decision.updatedInput ? { ...decision.updatedInput } : rawInput,
+        }
+      : {
+          behavior: 'deny',
+          message: decision.reason ?? 'Tool call was denied by GoodVibes approval policy.',
+        };
+
+    try {
+      this.writeJsonLine({
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: requestId,
+          response: payload,
+        },
+      });
+    } catch {
+      // Child closed before response could be written.
+    }
+  }
+
+  private failSession(stage: HostedHarnessErrorStage, message: string): void {
+    const turn = this.activeTurn;
+    this.activeTurn = null;
+    this.pendingApprovals.clear();
+    turn?.abortController.abort();
+    this.lifetime.abort();
+    if (turn && isRateLimitOrQuotaError(message) && !turn.rateLimitEmitted) {
+      turn.rateLimitEmitted = true;
+      this.emit({
+        type: 'rate.limited',
+        sessionId: this.id,
+        harnessId: this.harnessId,
+        at: this.now(),
+        message,
+      });
+    }
+    if (this.state !== 'stopped' && this.state !== 'failed') {
+      this.state = 'failed';
+      this.completedAt = this.now();
+      this.error = { stage, message };
+      this.emit({
+        type: 'session.error',
+        sessionId: this.id,
+        harnessId: this.harnessId,
+        at: this.now(),
+        stage,
+        message,
+      });
+    }
+    turn?.reject(new Error(message));
   }
 
   async prompt(text: string): Promise<HostedHarnessTurnResult> {
-    if (!this.sdk) {
-      throw new Error('Claude Code harness session is not initialized.');
+    if (!this.child || !this.stdinSink) {
+      throw new Error('Claude Code CLI harness session is not initialized.');
     }
     if (this.state === 'stopped' || this.state === 'failed') {
-      throw new Error(`Claude Code harness session is ${this.state}.`);
+      throw new Error(`Claude Code CLI harness session is ${this.state}.`);
     }
-    if (this.activeQuery) {
-      throw new Error('Claude Code harness session already has an active turn.');
+    if (this.activeTurn) {
+      throw new Error('Claude Code CLI harness session already has an active turn.');
     }
     if (this.turnCount >= this.maxTurns) {
-      throw new Error(`Claude Code harness session reached its maxTurns cap (${this.maxTurns}).`);
+      throw new Error(`Claude Code CLI harness session reached its maxTurns cap (${this.maxTurns}).`);
     }
 
     this.turnCount += 1;
-    const remainingTurns = Math.max(1, this.maxTurns - this.turnCount + 1);
     const turnId = `claude-turn-${this.turnCount}`;
     const abortController = new AbortController();
-    this.activeTurnAbort = abortController;
     this.state = 'running';
     this.emit({
       type: 'turn.started',
@@ -513,241 +935,45 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
       prompt: text,
     });
 
-    const queryOptions = buildClaudeQueryOptions({
-      harness: this.harness,
-      options: { ...this.options, maxTurns: remainingTurns },
-      ...(this.deps.baseEnv !== undefined ? { baseEnv: this.deps.baseEnv } : {}),
-      canUseTool: this.createCanUseTool(),
-      ...(this.threadId !== undefined ? { resume: this.threadId } : {}),
-      abortController,
-    });
-
-    let streamedText = '';
-    let streamedTruncated = false;
-    let finalText = '';
-    let stopReason: string | undefined;
-    let rateLimitEmitted = false;
-    const openToolCalls = new Map<string, string>();
-
-    const queryHandle = this.sdk.query({ prompt: text, options: queryOptions });
-    this.activeQuery = queryHandle;
-
-    try {
-      for await (const message of queryHandle) {
-        if (typeof message.session_id === 'string' && message.session_id.trim()) {
-          this.threadId = message.session_id.trim();
-        }
-
-        if (message.type === 'stream_event' && message.event?.['type'] === 'content_block_start') {
-          const block = message.event['content_block'];
-          if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'tool_use') {
-            const toolName = typeof (block as { name?: unknown }).name === 'string'
-              ? (block as { name: string }).name
-              : 'tool';
-            const toolCallId = typeof (block as { id?: unknown }).id === 'string'
-              ? (block as { id: string }).id
-              : undefined;
-            const inputObj = (block as { input?: unknown }).input;
-            const summary = inputObj && typeof inputObj === 'object' && !Array.isArray(inputObj)
-              ? summarizeClaudeToolRequest(toolName, inputObj as Readonly<Record<string, unknown>>)
-              : toolName;
-            if (toolCallId) {
-              openToolCalls.set(toolCallId, toolName);
-            }
-            this.emit({
-              type: 'tool.started',
-              sessionId: this.id,
-              harnessId: this.harnessId,
-              at: this.now(),
-              toolName,
-              ...(toolCallId !== undefined ? { toolCallId } : {}),
-              summary,
-            });
-            continue;
-          }
-        }
-
-        if (message.type === 'user' && message.message && typeof message.message === 'object') {
-          const content = (message.message as { content?: unknown }).content;
-          if (Array.isArray(content)) {
-            for (const block of content) {
-              if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'tool_result') {
-                const toolCallId = typeof (block as { tool_use_id?: unknown }).tool_use_id === 'string'
-                  ? (block as { tool_use_id: string }).tool_use_id
-                  : undefined;
-                const toolName = (toolCallId ? openToolCalls.get(toolCallId) : undefined) ?? 'tool';
-                if (toolCallId) openToolCalls.delete(toolCallId);
-                const isErr = (block as { is_error?: unknown }).is_error === true;
-                this.emit({
-                  type: 'tool.completed',
-                  sessionId: this.id,
-                  harnessId: this.harnessId,
-                  at: this.now(),
-                  toolName,
-                  ...(toolCallId !== undefined ? { toolCallId } : {}),
-                  ok: !isErr,
-                });
-              }
-            }
-          }
-        }
-
-        const delta = extractStreamTextDelta(message);
-        if (delta) {
-          if (!streamedTruncated) {
-            const room = OUTPUT_CAP_CHARS - streamedText.length;
-            if (room <= 0) {
-              streamedTruncated = true;
-            } else if (delta.length <= room) {
-              streamedText += delta;
-            } else {
-              streamedText += delta.slice(0, room);
-              streamedTruncated = true;
-            }
-          }
-          this.progress = ((this.progress ?? '') + delta).slice(-PROGRESS_TAIL_CHARS);
-          this.progressAt = this.now();
-          this.emit({
-            type: 'text.delta',
-            sessionId: this.id,
-            harnessId: this.harnessId,
-            at: this.now(),
-            text: delta,
-          });
-          continue;
-        }
-
-        if (message.type === 'assistant') {
-          const assistantText = extractAssistantText(message);
-          if (assistantText && !streamedText) {
-            finalText = capTurnOutput(assistantText);
-            this.progress = assistantText.slice(-PROGRESS_TAIL_CHARS);
-            this.progressAt = this.now();
-          }
-          continue;
-        }
-
-        if (message.type === 'result') {
-          if (message.usage || message.total_cost_usd !== undefined) {
-            const inputTokens = typeof message.usage?.['input_tokens'] === 'number'
-              ? message.usage['input_tokens']
-              : undefined;
-            const outputTokens = typeof message.usage?.['output_tokens'] === 'number'
-              ? message.usage['output_tokens']
-              : undefined;
-            const cacheReadTokens = typeof message.usage?.['cache_read_input_tokens'] === 'number'
-              ? message.usage['cache_read_input_tokens']
-              : undefined;
-            this.emit({
-              type: 'usage.updated',
-              sessionId: this.id,
-              harnessId: this.harnessId,
-              at: this.now(),
-              ...(inputTokens !== undefined ? { inputTokens } : {}),
-              ...(outputTokens !== undefined ? { outputTokens } : {}),
-              ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
-              ...(message.total_cost_usd !== undefined ? { costUsd: message.total_cost_usd } : {}),
-            });
-          }
-
-          if (message.is_error === true) {
-            const errorMessage = (message.errors && message.errors.length > 0)
-              ? message.errors.join('; ')
-              : (message.result ?? 'Claude Code turn failed.');
-            if (isRateLimitOrQuotaError(errorMessage) && !rateLimitEmitted) {
-              rateLimitEmitted = true;
-              this.emit({
-                type: 'rate.limited',
-                sessionId: this.id,
-                harnessId: this.harnessId,
-                at: this.now(),
-                message: errorMessage,
-              });
-            }
-            throw new Error(errorMessage);
-          }
-
-          if (typeof message.result === 'string' && message.result.length > 0) {
-            finalText = capTurnOutput(message.result);
-          }
-          stopReason = message.subtype ?? 'end_turn';
-        }
-      }
-
-      // Flush any tool_use blocks that completed without an explicit user tool_result block.
-      for (const [toolCallId, toolName] of openToolCalls) {
-        this.emit({
-          type: 'tool.completed',
-          sessionId: this.id,
-          harnessId: this.harnessId,
-          at: this.now(),
-          toolName,
-          toolCallId,
-          ok: true,
-        });
-      }
-      openToolCalls.clear();
-
-      const output = streamedText
-        ? (streamedTruncated ? `${streamedText}\n[output truncated at ${OUTPUT_CAP_CHARS} characters]` : streamedText)
-        : finalText;
-      if (!this.isStopped()) {
-        this.state = 'idle';
-      }
-      this.emit({
-        type: 'turn.completed',
-        sessionId: this.id,
-        harnessId: this.harnessId,
-        at: this.now(),
+    return await new Promise<HostedHarnessTurnResult>((resolve, reject) => {
+      const turn: ActiveTurnState = {
         turnId,
-        output,
-        ...(stopReason !== undefined ? { stopReason } : {}),
-      });
-      return { output, turnId, ...(stopReason !== undefined ? { stopReason } : {}) };
-    } catch (error) {
-      const message = summarizeError(error);
-      if (isRateLimitOrQuotaError(message) && !rateLimitEmitted) {
-        rateLimitEmitted = true;
-        this.emit({
-          type: 'rate.limited',
-          sessionId: this.id,
-          harnessId: this.harnessId,
-          at: this.now(),
-          message,
+        streamedText: '',
+        streamedTruncated: false,
+        finalText: '',
+        rateLimitEmitted: false,
+        openToolCalls: new Map<string, string>(),
+        abortController,
+        resolve,
+        reject,
+      };
+      this.activeTurn = turn;
+      try {
+        this.writeJsonLine({
+          type: 'user',
+          message: { role: 'user', content: text },
         });
+      } catch (error) {
+        this.turnCount = Math.max(0, this.turnCount - 1);
+        const message = summarizeError(error);
+        this.failSession('turn', message);
+        reject(error instanceof Error ? error : new Error(message));
       }
-      if (!this.isStopped()) {
-        this.state = 'idle';
-        this.error = { stage: 'turn', message };
-        this.emit({
-          type: 'session.error',
-          sessionId: this.id,
-          harnessId: this.harnessId,
-          at: this.now(),
-          stage: 'turn',
-          message,
-        });
-      }
-      throw error;
-    } finally {
-      this.activeQuery = null;
-      this.activeTurnAbort = null;
-      this.pendingApprovals.clear();
-    }
+    });
   }
 
   steer(text: string): { readonly queued: true } | { readonly queued: false; readonly reason: string } {
-    if (!this.sdk || this.state === 'starting') {
-      return { queued: false, reason: 'Claude Code harness session has not finished starting.' };
+    if (!this.child || this.state === 'starting') {
+      return { queued: false, reason: 'Claude Code CLI harness session has not finished starting.' };
     }
     if (this.state === 'stopped' || this.state === 'failed') {
-      return { queued: false, reason: `Claude Code harness session is ${this.state}.` };
+      return { queued: false, reason: `Claude Code CLI harness session is ${this.state}.` };
     }
-    if (this.activeQuery) {
-      return { queued: false, reason: 'Claude Code harness session already has an active turn.' };
+    if (this.activeTurn) {
+      return { queued: false, reason: 'Claude Code CLI harness session already has an active turn.' };
     }
     if (this.turnCount >= this.maxTurns) {
-      return { queued: false, reason: `Claude Code harness session reached its maxTurns cap (${this.maxTurns}).` };
+      return { queued: false, reason: `Claude Code CLI harness session reached its maxTurns cap (${this.maxTurns}).` };
     }
     void this.prompt(text).catch(() => {
       // Failure is already recorded on session state and emitted via session.error.
@@ -756,34 +982,57 @@ export class ClaudeHarnessSession implements HostedHarnessSession {
   }
 
   async interrupt(): Promise<boolean> {
-    if (!this.activeQuery && !this.activeTurnAbort) return false;
+    if (!this.activeTurn) return false;
+    this.activeTurn.abortController.abort();
     try {
-      await this.activeQuery?.interrupt?.();
-    } catch {
-      // Fall back to abort controller below.
+      this.writeJsonLine({
+        type: 'control_request',
+        request_id: `gv-int-${randomUUID().slice(0, 8)}`,
+        request: { subtype: 'interrupt' },
+      });
+    } catch (error) {
+      this.failSession('turn', summarizeError(error));
     }
-    this.activeTurnAbort?.abort();
     return true;
+  }
+
+  private async terminateChild(): Promise<void> {
+    const child = this.child;
+    const sink = this.stdinSink;
+    this.child = null;
+    this.stdinSink = null;
+    try {
+      sink?.end?.();
+    } catch {
+      // Best-effort stdin close.
+    }
+    if (child) {
+      await stopAcpChild(child as ReturnType<typeof Bun.spawn>).catch(() => {});
+    }
   }
 
   async stop(): Promise<void> {
     if (this.state === 'stopped') return;
     this.state = 'stopped';
     this.completedAt = this.now();
+    this.lifetime.abort();
+    const pendingTurn = this.activeTurn;
+    this.activeTurn = null;
     this.pendingApprovals.clear();
-    try {
-      await this.activeQuery?.interrupt?.();
-    } catch {
-      // Best-effort interrupt during stop.
+    if (pendingTurn) {
+      pendingTurn.abortController.abort();
+      try {
+        this.writeJsonLine({
+          type: 'control_request',
+          request_id: `gv-stop-${randomUUID().slice(0, 8)}`,
+          request: { subtype: 'interrupt' },
+        });
+      } catch {
+        // Ignore write failures during stop.
+      }
+      pendingTurn.reject(new Error('Claude Code CLI harness session was stopped.'));
     }
-    this.activeTurnAbort?.abort();
-    try {
-      this.activeQuery?.close?.();
-    } catch {
-      // Best-effort close.
-    }
-    this.activeQuery = null;
-    this.activeTurnAbort = null;
+    await this.terminateChild();
     this.emit({
       type: 'session.stopped',
       sessionId: this.id,

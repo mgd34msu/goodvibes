@@ -324,7 +324,7 @@ impl GoodVibesDesktop {
                                             .text_color(c(t.text_2))
                                             .child(format!(
                                                 "Running via {}…",
-                                                self.state.session_harness.display_name()
+                                                self.state.effective_chat_harness().display_name()
                                             )),
                                     )
                                     .child(
@@ -638,7 +638,7 @@ impl GoodVibesDesktop {
             self.active_input == ActiveInput::Composer,
         );
         let has_draft = !self.composer_buf.value.trim().is_empty();
-        let harness_label = match self.state.session_harness {
+        let harness_label = match self.state.effective_chat_harness() {
             gv_protocol::HarnessSelectionId::Native => "Native",
             gv_protocol::HarnessSelectionId::ClaudeCode => "Claude",
             gv_protocol::HarnessSelectionId::Codex => "Codex",
@@ -663,7 +663,7 @@ impl GoodVibesDesktop {
             let slash_cmds = [
                 ("/new", "Start a new chat thread"),
                 ("/model", "Switch model & reasoning effort"),
-                ("/harness", "Switch active session or fleet harness"),
+                ("/harness", "Switch session or per-provider CLI harness"),
                 ("/fleet", "Toggle Fleet drawer"),
                 ("/diff", "Toggle Git Diff & Rewind drawer"),
                 ("/terminal", "Toggle Embedded PTY terminal"),

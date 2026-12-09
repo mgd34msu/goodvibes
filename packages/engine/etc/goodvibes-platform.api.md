@@ -2282,7 +2282,7 @@ export { forSession as forSessionRuntime }
 // @public (undocumented)
 export const FOUNDATION_METADATA: {
     readonly productId: "goodvibes";
-    readonly productVersion: "3.10.1";
+    readonly productVersion: "3.11.0";
     readonly operatorMethodCount: 689;
     readonly operatorEventCount: 37;
     readonly peerEndpointCount: 6;
@@ -23902,7 +23902,7 @@ export interface OperatorMethodOutputMap {
         harnesses: readonly ({
             id: "acp" | "antigravity" | "claude-code" | "codex" | "native" | "opencode";
             title: string;
-            transport: "acp" | "claude-agent-sdk" | "codex-app-server" | "native" | "opencode-http";
+            transport: "acp" | "claude-cli" | "codex-app-server" | "native" | "opencode-http";
             available: boolean;
             binaryPath?: string;
             setupNote?: string;

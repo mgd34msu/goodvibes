@@ -552,18 +552,11 @@ impl DesktopState {
         }
         let panel_w = self.right_panel.width_px();
         if panel_w >= layout::AUTO_COLLAPSE_PANEL_THRESHOLD_PX {
-            if self.sidebar_pinned
+            return !(self.sidebar_pinned
                 && window_width_px
-                    >= layout::SIDEBAR_WIDTH_PX + layout::AUTO_COLLAPSE_PINNED_MIN_REMAINING_PX
-            {
-                return false;
-            }
-            return true;
+                    >= layout::SIDEBAR_WIDTH_PX + layout::AUTO_COLLAPSE_PINNED_MIN_REMAINING_PX);
         }
-        if window_width_px < 900.0 && !self.sidebar_pinned {
-            return true;
-        }
-        false
+        window_width_px < 900.0 && !self.sidebar_pinned
     }
 
     pub fn active_fleet_count(&self) -> usize {

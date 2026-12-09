@@ -7,22 +7,45 @@ use serde_json::Value;
 /// Every daemon operator method ID invoked by `gv-client`. Verified in
 /// `tests/contract_conformance.rs` against `operator-openapi.json`.
 pub const DESKTOP_CONTRACT_METHODS: &[&str] = &[
+    "accounts.snapshot",
     "approvals.approve",
     "approvals.deny",
     "approvals.list",
+    "automation.jobs.list",
+    "calendar.events.create",
+    "calendar.events.list",
     "capabilities.find",
+    "capabilities.list",
+    "capabilities.run",
+    "checkin.config.get",
+    "checkin.receipts.list",
+    "checkin.run",
+    "checkpoints.create",
+    "checkpoints.diff",
     "checkpoints.list",
+    "checkpoints.restore",
+    "checkpoints.restorePreview",
     "checkpoints.revertHunk",
     "checkpoints.revertHunkPreview",
+    "ci.watches.list",
+    "ci.watches.run",
     "companion.chat.messages.create",
     "companion.chat.messages.list",
+    "companion.chat.messages.retry",
+    "companion.chat.messages.search",
     "companion.chat.messages.steer",
+    "companion.chat.queuedMessages.list",
     "companion.chat.sessions.create",
+    "companion.chat.sessions.delete",
     "companion.chat.sessions.get",
     "companion.chat.sessions.list",
+    "companion.chat.sessions.update",
     "companion.chat.turns.cancel",
     "config.get",
     "config.set",
+    "email.inbox.list",
+    "email.inbox.read",
+    "fleet.archiveFinished",
     "fleet.clean",
     "fleet.interrupt",
     "fleet.snapshot",
@@ -30,20 +53,48 @@ pub const DESKTOP_CONTRACT_METHODS: &[&str] = &[
     "fleet.stop",
     "harnesses.list",
     "harnesses.select",
+    "knowledge.ask",
+    "knowledge.ingest.url",
+    "knowledge.nodes.list",
+    "knowledge.search",
+    "knowledge.status",
     "mcp.servers.list",
     "mcp.servers.reload",
+    "mcp.servers.tools.block",
     "mcp.servers.tools.repin",
+    "mcp.servers.tools.unblock",
     "mcp.tools.drifted.list",
     "mcp.tools.list",
+    "memory.records.add",
+    "memory.records.delete",
     "memory.records.list",
     "memory.records.search",
     "models.current.get",
     "models.current.set",
     "models.list",
+    "models.refresh",
+    "occasions.acknowledge",
+    "occasions.list",
+    "power.keepAwake.set",
+    "power.status.get",
+    "principals.list",
+    "remote.pair.requests.approve",
+    "remote.pair.requests.list",
+    "remote.pair.requests.reject",
+    "remote.peers.disconnect",
+    "remote.peers.list",
+    "review.snapshot",
     "rewind.apply",
     "rewind.plan",
+    "routes.snapshot",
+    "runtime.metrics.get",
+    "security.settings",
+    "voice.status",
     "work.list",
+    "work.plan.approve",
+    "work.plan.discard",
     "workspaces.projects.list",
+    "worktrees.setup.run",
     "worktrees.snapshot",
 ];
 
@@ -285,13 +336,17 @@ impl ModelsListResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CurrentModelResponse {
-    /// Canonical daemon returns `{ model: { registryKey, provider, id } | null, configured }`.
+    /// Canonical daemon returns `{ model: { registryKey, provider, id } | null, configured, configuredVia, effort }`.
     #[serde(default)]
     pub model: Option<Value>,
     #[serde(default)]
     pub registry_key: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub configured_via: Option<String>,
     #[serde(default, alias = "effort")]
     pub reasoning_effort: Option<String>,
 }
@@ -458,6 +513,8 @@ pub struct ApprovalRequestBody {
 #[serde(rename_all = "camelCase")]
 pub struct PendingApproval {
     pub id: String,
+    #[serde(default)]
+    pub status: Option<String>,
     #[serde(default)]
     pub revision: u64,
     #[serde(default)]
@@ -741,6 +798,642 @@ pub struct DetachedDaemonFile {
     pub host: Option<String>,
     #[serde(default)]
     pub url: Option<String>,
+}
+
+/// Work item returned by `work.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkItem {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub criteria: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkListResponse {
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub works: Vec<WorkItem>,
+}
+
+/// MCP tool catalog item returned by `mcp.tools.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolEntry {
+    #[serde(default)]
+    pub qualified_name: String,
+    #[serde(default)]
+    pub server_name: String,
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolsListResponse {
+    #[serde(default)]
+    pub tools: Vec<McpToolEntry>,
+}
+
+/// Knowledge spine status & node rows (`knowledge.status`, `knowledge.nodes.list`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeStatus {
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub source_count: usize,
+    #[serde(default)]
+    pub node_count: usize,
+    #[serde(default)]
+    pub edge_count: usize,
+    #[serde(default)]
+    pub issue_count: usize,
+    #[serde(default)]
+    pub candidate_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeNodeItem {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub confidence: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeNodesListResponse {
+    #[serde(default)]
+    pub items: Vec<KnowledgeNodeItem>,
+    #[serde(default)]
+    pub nodes: Vec<KnowledgeNodeItem>,
+}
+
+impl KnowledgeNodesListResponse {
+    pub fn into_nodes(self) -> Vec<KnowledgeNodeItem> {
+        if !self.items.is_empty() {
+            self.items
+        } else {
+            self.nodes
+        }
+    }
+}
+
+/// Review snapshot returned by `review.snapshot`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewSnapshot {
+    #[serde(default)]
+    pub sessions: usize,
+    #[serde(default)]
+    pub tasks: usize,
+    #[serde(default)]
+    pub pending_approvals: usize,
+    #[serde(default)]
+    pub remote_contracts: usize,
+    #[serde(default)]
+    pub panels: usize,
+}
+
+/// Calendar event returned by `calendar.events.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEventItem {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub start: String,
+    #[serde(default)]
+    pub end: String,
+    #[serde(default)]
+    pub all_day: bool,
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarEventsListResponse {
+    #[serde(default)]
+    pub events: Vec<CalendarEventItem>,
+}
+
+/// Email inbox message returned by `email.inbox.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailInboxMessage {
+    #[serde(default)]
+    pub uid: u64,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub body_preview: String,
+    #[serde(default)]
+    pub triage_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailInboxListResponse {
+    #[serde(default)]
+    pub messages: Vec<EmailInboxMessage>,
+    #[serde(default)]
+    pub total: usize,
+}
+
+/// Tracked occasion returned by `occasions.list`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OccasionInner {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub person: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub recurrence: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OccasionItem {
+    #[serde(default)]
+    pub occasion: OccasionInner,
+    #[serde(default)]
+    pub next_occurrence: Option<String>,
+    #[serde(default)]
+    pub days_until: Option<i64>,
+    #[serde(default)]
+    pub in_lead_window: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OccasionsListResponse {
+    #[serde(default)]
+    pub occasions: Vec<OccasionItem>,
+}
+
+/// Check-in receipt returned by `checkin.receipts.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckinReceipt {
+    pub id: String,
+    #[serde(default)]
+    pub ran_at: u64,
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub briefing_summary: String,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckinReceiptsResponse {
+    #[serde(default)]
+    pub receipts: Vec<CheckinReceipt>,
+}
+
+/// CI Watch row returned by `ci.watches.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CiWatchItem {
+    pub id: String,
+    #[serde(default)]
+    pub repo: String,
+    #[serde(default)]
+    pub r#ref: Option<String>,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
+    #[serde(default)]
+    pub last_overall: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CiWatchesListResponse {
+    #[serde(default)]
+    pub watches: Vec<CiWatchItem>,
+}
+
+/// Capability catalog item (`capabilities.list` / `capabilities.find`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityItem {
+    pub id: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default, alias = "sentence")]
+    pub does: String,
+    #[serde(default)]
+    pub runs_in: String,
+    #[serde(default)]
+    pub risk: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilitiesListResponse {
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityItem>,
+}
+
+/// Remote peers & pairing requests (`remote.peers.list`, `remote.pair.requests.list`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePeerItem {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePeersListResponse {
+    #[serde(default)]
+    pub peers: Vec<RemotePeerItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePairRequestItem {
+    pub id: String,
+    #[serde(default)]
+    pub peer_kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub challenge_preview: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePairRequestsResponse {
+    #[serde(default)]
+    pub requests: Vec<RemotePairRequestItem>,
+}
+
+/// Channel route bindings (`routes.snapshot`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteBindingItem {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub surface_kind: String,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutesSnapshotResponse {
+    #[serde(default)]
+    pub total_bindings: usize,
+    #[serde(default)]
+    pub active_bindings: usize,
+    #[serde(default)]
+    pub bindings: Vec<RouteBindingItem>,
+}
+
+/// Security posture settings (`security.settings`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecuritySettingItem {
+    pub key: String,
+    #[serde(default)]
+    pub current_state: String,
+    #[serde(default)]
+    pub default_state: String,
+    #[serde(default)]
+    pub insecure: bool,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecuritySettingsResponse {
+    #[serde(default)]
+    pub settings: Vec<SecuritySettingItem>,
+}
+
+/// Provider accounts & subscription status (`accounts.snapshot`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProviderEntry {
+    pub provider_id: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default)]
+    pub model_count: usize,
+    #[serde(default)]
+    pub active_route: String,
+    #[serde(default)]
+    pub auth_freshness: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountsSnapshotResponse {
+    #[serde(default)]
+    pub providers: Vec<AccountProviderEntry>,
+    #[serde(default)]
+    pub configured_count: usize,
+    #[serde(default)]
+    pub issue_count: usize,
+}
+
+/// Principals list (`principals.list`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrincipalItem {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrincipalsListResponse {
+    #[serde(default)]
+    pub principals: Vec<PrincipalItem>,
+}
+
+/// Automation job rows (`automation.jobs.list`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationJobItem {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationJobsListResponse {
+    #[serde(default)]
+    pub items: Vec<AutomationJobItem>,
+}
+
+/// Power & voice status (`power.status.get`, `voice.status`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerKeepAwake {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub held: bool,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerStatusResponse {
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub keep_awake: PowerKeepAwake,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceStatusResponse {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub provider_count: usize,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// Full message body returned by `email.inbox.read`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailReadResponse {
+    #[serde(default)]
+    pub uid: u64,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub date: String,
+    #[serde(default, alias = "bodyText", alias = "text", alias = "content")]
+    pub body: String,
+}
+
+/// Search hit returned by `companion.chat.messages.search`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSearchHit {
+    pub session_id: String,
+    #[serde(default)]
+    pub session_title: String,
+    #[serde(default)]
+    pub message_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub snippet: String,
+    #[serde(default)]
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSearchResponse {
+    #[serde(default)]
+    pub items: Vec<ChatSearchHit>,
+    #[serde(default)]
+    pub total: usize,
+}
+
+/// Queued message item returned by `companion.chat.queuedMessages.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessageItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, alias = "text", alias = "content")]
+    pub body: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessagesListResponse {
+    #[serde(default, alias = "messages")]
+    pub items: Vec<QueuedMessageItem>,
+}
+
+/// Nested preview payload returned by `checkpoints.restorePreview`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointRestorePreviewBody {
+    #[serde(default)]
+    pub checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub affected_path_count: usize,
+    #[serde(default)]
+    pub affected_path_sample: Vec<String>,
+    #[serde(default)]
+    pub stat: Option<String>,
+}
+
+/// Checkpoint restore preview returned by `checkpoints.restorePreview`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointRestorePreviewResponse {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default, alias = "confirmToken")]
+    pub confirm_token: Option<String>,
+    #[serde(default)]
+    pub preview: Option<CheckpointRestorePreviewBody>,
+    #[serde(default)]
+    pub affected_paths: Vec<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+impl CheckpointRestorePreviewResponse {
+    pub fn resolved_token(&self) -> Option<&str> {
+        self.confirm_token
+            .as_deref()
+            .or(self.token.as_deref())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn display_summary(&self) -> String {
+        if let Some(p) = &self.preview {
+            if let Some(stat) = p.stat.as_deref().filter(|s| !s.is_empty()) {
+                return format!("{} file(s) affected · {stat}", p.affected_path_count);
+            }
+            if p.affected_path_count > 0 {
+                return format!("{} file(s) affected", p.affected_path_count);
+            }
+        }
+        if !self.affected_paths.is_empty() {
+            return format!("{} file(s) affected", self.affected_paths.len());
+        }
+        self.summary
+            .clone()
+            .unwrap_or_else(|| "Restore checkpoint with automatic safety snapshot".into())
+    }
+}
+
+/// Daemon runtime metrics snapshot (`runtime.metrics.get`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeMetricsSummary {
+    pub llm_started: u64,
+    pub llm_success: u64,
+    pub llm_error: u64,
+    pub jev_decisions: u64,
+    pub sandbox_executions: u64,
+    pub http_2xx: u64,
+}
+
+impl RuntimeMetricsSummary {
+    pub fn from_value(v: &Value) -> Self {
+        let c = v.get("counters").unwrap_or(v);
+        Self {
+            llm_started: c
+                .get("llm.requests.started")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            llm_success: c
+                .get("llm.requests.total")
+                .and_then(|x| x.get("success"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            llm_error: c
+                .get("llm.requests.total")
+                .and_then(|x| x.get("error"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            jev_decisions: c
+                .get("jev.decisions.total")
+                .and_then(|x| x.get("total"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            sandbox_executions: c
+                .get("sandbox.executions.total")
+                .and_then(|x| x.get("total"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            http_2xx: c
+                .get("http.requests.total")
+                .and_then(|x| x.get("2xx"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        }
+    }
 }
 
 /// Chat message rendered in the reading column.

@@ -120,10 +120,10 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
             let mut parts = rest.split_whitespace();
             let a_path = parts
                 .next()
-                .map(|s| s.strip_prefix("a/").unwrap_or(s).to_string());
+                .map(|s| strip_git_diff_prefix(s).to_string());
             let b_path = parts
                 .next()
-                .map(|s| s.strip_prefix("b/").unwrap_or(s).to_string())
+                .map(|s| strip_git_diff_prefix(s).to_string())
                 .unwrap_or_else(|| a_path.clone().unwrap_or_default());
             current_file = Some(DiffFile {
                 path: b_path,
@@ -140,10 +140,11 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
         if current_hunk.is_none()
             && (line.starts_with("--- ") || line.starts_with("+++ ") || line.starts_with("index "))
         {
-            if let Some(b_path) = line.strip_prefix("+++ b/")
+            if let Some(raw_b) = line.strip_prefix("+++ ")
+                && raw_b != "/dev/null"
                 && let Some(file) = current_file.as_mut()
             {
-                file.path = b_path.to_string();
+                file.path = strip_git_diff_prefix(raw_b).to_string();
             }
             continue;
         }
@@ -205,6 +206,15 @@ pub fn parse_unified_diff(raw: &str) -> Vec<DiffFile> {
 
     flush_file(&mut files, &mut current_file, &mut current_hunk);
     files
+}
+
+fn strip_git_diff_prefix(raw: &str) -> &str {
+    for prefix in ["a/", "b/", "i/", "w/", "c/", "o/"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            return rest;
+        }
+    }
+    raw
 }
 
 fn parse_hunk_range(spec: &str) -> Option<(u32, u32)> {
@@ -288,6 +298,7 @@ pub fn load_local_git_diff(repo_dir: &Path) -> Result<Vec<DiffFile>, String> {
             "-c",
             "core.fsmonitor=false",
             "diff",
+            "--no-prefix",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",

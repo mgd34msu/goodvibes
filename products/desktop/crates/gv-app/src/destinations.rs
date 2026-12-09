@@ -1,0 +1,3088 @@
+//! Full GoodVibes Destinations matching WebUI's navigation map:
+//! - Work (`All` | `Sessions` | `Agents` | `Processes` | `Approvals` | `Checkpoints`)
+//! - Library (`Memory` | `Knowledge` | `Review`)
+//! - Personal (`Calendar` | `Mail` | `Occasions` | `Check-ins`)
+//! - Places (`MCP Workbench` | `Capabilities` | `Worktrees` | `Devices & Remote`)
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Stateful,
+    StatefulInteractiveElement, Styled, div, px,
+};
+use gv_state::{LibraryTab, NavSection, PersonalTab, PlacesTab, RightPanel, WorkTab};
+use gv_theme::{ThemeTokens, glyphs};
+
+use crate::daemon_worker::DaemonCommand;
+use crate::views::{c, empty_state, hover_bg, stat_tile};
+use crate::{ActiveInput, GoodVibesDesktop};
+
+fn format_elapsed_ms(ms: u64) -> String {
+    let secs = ms / 1000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+impl GoodVibesDesktop {
+    // ═══════════════════════════════════════════════════════════════════════
+    // WORK (All / Sessions / Agents / Processes / Approvals / Checkpoints)
+    // ═══════════════════════════════════════════════════════════════════════
+    pub(crate) fn render_work_view(&self, t: ThemeTokens, main_w: f32, cx: &mut Context<Self>) -> Div {
+        let mut tabs = div()
+            .p_1()
+            .rounded(px(10.0))
+            .bg(c(t.surface))
+            .border_1()
+            .border_color(c(t.line))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1();
+        for (idx, tab) in WorkTab::ALL.into_iter().enumerate() {
+            let active = self.state.work_tab == tab;
+            tabs = tabs.child(
+                div()
+                    .id(("work-tab", idx))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(7.0))
+                    .bg(c(if active { t.surface_2 } else { t.surface }))
+                    .hover(|s| s.bg(hover_bg(t)))
+                    .text_xs()
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(c(if active { t.text } else { t.text_3 }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.work_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(tab.label()),
+            );
+        }
+
+        let body: AnyElement = match self.state.work_tab {
+            WorkTab::All | WorkTab::Sessions | WorkTab::Agents | WorkTab::Processes => {
+                self.render_work_fleet_split(t, main_w, cx).into_any_element()
+            }
+            WorkTab::Approvals => self.render_work_approvals_list(t, cx).into_any_element(),
+            WorkTab::Checkpoints => self.render_work_checkpoints_list(t, cx).into_any_element(),
+        };
+
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(c(t.canvas))
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .child("Work"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(t.text_3))
+                                    .child("What is running for you, and what needs you"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("work-clean-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.surface))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .border_1()
+                                    .border_color(c(t.line_strong))
+                                    .text_xs()
+                                    .text_color(c(t.text_2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        let _ = this.cmd_tx.send(DaemonCommand::CleanFleet);
+                                    }))
+                                    .child("Clean finished"),
+                            )
+                            .child(
+                                div()
+                                    .id("work-new-chat-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.primary_bg))
+                                    .hover(|s| s.opacity(0.9))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.primary_fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_new_chat(window, cx);
+                                    }))
+                                    .child("+ New chat"),
+                            ),
+                    ),
+            )
+            .child(div().flex().child(tabs))
+            .child(body)
+    }
+
+    fn render_work_fleet_split(
+        &self,
+        t: ThemeTokens,
+        main_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let rows = self.state.fleet_tree_rows();
+        let filtered: Vec<_> = rows
+            .into_iter()
+            .filter(|r| match self.state.work_tab {
+                WorkTab::Sessions => r.node.kind.contains("session") || r.node.kind == "hosted",
+                WorkTab::Agents => {
+                    r.node.kind == "agent"
+                        || r.node.kind == "contract"
+                        || r.node.kind == "contract-unit"
+                        || r.node.kind == "attempt-group"
+                }
+                WorkTab::Processes => r.node.kind == "process" || r.node.kind == "shell",
+                _ => true,
+            })
+            .collect();
+
+        let active_selected_id = self
+            .state
+            .selected_fleet_node_id
+            .as_deref()
+            .filter(|id| self.state.fleet_nodes.iter().any(|n| n.id == *id))
+            .or_else(|| self.state.fleet_nodes.first().map(|n| n.id.as_str()));
+
+        let mut left_list = div().flex().flex_col().gap_2();
+        if filtered.is_empty() && self.state.work_items.is_empty() && self.state.ci_watches.is_empty()
+        {
+            left_list = left_list.child(empty_state(
+                t,
+                "Nothing running right now",
+                "Active contracts, hosted CLI sessions, parallel fleet workers, and CI watches appear here live.",
+            ));
+        } else {
+            for (idx, row) in filtered.iter().enumerate() {
+                let n = &row.node;
+                let selected = active_selected_id == Some(n.id.as_str());
+                let nid = n.id.clone();
+                let (glyph, col) = match n.state.as_str() {
+                    "completed" => (glyphs::SUCCESS, t.ok),
+                    "failed" => (glyphs::FAILURE, t.bad),
+                    "waiting-approval" | "waiting-user" => (glyphs::WARN, t.warn),
+                    _ => (glyphs::ACTIVE, t.accent),
+                };
+                left_list = left_list.child(
+                    div()
+                        .id(("work-node-row", idx))
+                        .ml(px((row.depth as f32) * 14.0))
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(if selected { t.surface_2 } else { t.surface }))
+                        .hover(|s| s.bg(hover_bg(t)))
+                        .border_1()
+                        .border_color(c(if selected { t.accent } else { t.line }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.selected_fleet_node_id = Some(nid.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().text_xs().text_color(c(col)).child(glyph))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(c(t.text))
+                                                .child(n.label.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(t.text_3))
+                                        .child(format!(
+                                            "{} · {} · {}",
+                                            n.kind,
+                                            n.state,
+                                            n.provider.as_deref().unwrap_or("native")
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c(t.text_3))
+                                .child(format_elapsed_ms(n.elapsed_ms)),
+                        ),
+                );
+            }
+
+            if !self.state.work_items.is_empty() {
+                left_list = left_list.child(
+                    div()
+                        .pt_2()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text_3))
+                        .child(format!("WORK PLANS ({})", self.state.work_items.len())),
+                );
+                for (widx, w) in self.state.work_items.iter().enumerate() {
+                    let wid_app = w.id.clone();
+                    let wid_dis = w.id.clone();
+                    let has_plan_actions = matches!(
+                        w.state.as_str(),
+                        "plan-waiting" | "planned" | "draft" | "awaiting-approval" | "pending"
+                    );
+                    left_list = left_list.child(
+                        div()
+                            .p_3()
+                            .rounded(px(10.0))
+                            .bg(c(t.surface))
+                            .border_1()
+                            .border_color(c(t.line))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(t.text))
+                                            .child(w.title.clone()),
+                                    )
+                                    .child(div().text_xs().text_color(c(t.accent)).child(w.state.clone())),
+                            )
+                            .when_some(w.goal.clone(), |el, g| {
+                                el.child(div().text_xs().text_color(c(t.text_3)).child(g))
+                            })
+                            .when(has_plan_actions, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .gap_2()
+                                        .pt_1()
+                                        .child(
+                                            div()
+                                                .id(("work-plan-app", widx))
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.primary_bg))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c(t.primary_fg))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::ApproveWorkPlan(wid_app.clone()),
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("Approve plan"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("work-plan-dis", widx))
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.bad_soft))
+                                                .text_xs()
+                                                .text_color(c(t.bad))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::DiscardWorkPlan(wid_dis.clone()),
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("Discard"),
+                                        ),
+                                )
+                            }),
+                    );
+                }
+            }
+
+            if !self.state.ci_watches.is_empty() {
+                left_list = left_list.child(
+                    div()
+                        .pt_2()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text_3))
+                        .child(format!("CI WATCHES ({})", self.state.ci_watches.len())),
+                );
+                for (cidx, ci) in self.state.ci_watches.iter().enumerate() {
+                    let ci_id = ci.id.clone();
+                    left_list = left_list.child(
+                        div()
+                            .p_3()
+                            .rounded(px(10.0))
+                            .bg(c(t.surface))
+                            .border_1()
+                            .border_color(c(t.line))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c(t.text))
+                                            .child(format!(
+                                                "{} {}",
+                                                ci.repo,
+                                                ci.r#ref.as_deref().unwrap_or("")
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(c(t.text_3))
+                                            .child(
+                                                ci.last_overall
+                                                    .clone()
+                                                    .unwrap_or_else(|| "watching".into()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("ci-watch-run", cidx))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .bg(c(t.surface_2))
+                                    .hover(|s| s.bg(c(t.line_strong)))
+                                    .text_xs()
+                                    .text_color(c(t.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this
+                                            .cmd_tx
+                                            .send(DaemonCommand::RunCiWatch(ci_id.clone()));
+                                        cx.notify();
+                                    }))
+                                    .child("Run now"),
+                            ),
+                    );
+                }
+            }
+        }
+
+        // Right master-detail inspector for selected fleet node
+        let selected_node = self
+            .state
+            .selected_fleet_node_id
+            .as_deref()
+            .and_then(|id| self.state.fleet_nodes.iter().find(|n| n.id == id))
+            .or_else(|| self.state.fleet_nodes.first());
+
+        let stacked = main_w < 780.0;
+        let detail_pane = if let Some(node) = selected_node {
+            let nid_steer = node.id.clone();
+            let nid_int = node.id.clone();
+            let nid_stop = node.id.clone();
+            div()
+                .when(!stacked, |el| el.w(px(340.0)).flex_none())
+                .when(stacked, |el| el.w_full().flex_none())
+                .p_4()
+                .rounded(px(12.0))
+                .bg(c(t.surface))
+                .border_1()
+                .border_color(c(t.line))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child(node.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c(t.text_3))
+                                .child(format!(
+                                    "{} · {} · {}",
+                                    node.kind,
+                                    node.state,
+                                    node.provider.as_deref().unwrap_or("native")
+                                )),
+                        ),
+                )
+                .when(!node.task.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .p_3()
+                            .rounded(px(8.0))
+                            .bg(c(t.code))
+                            .text_xs()
+                            .text_color(c(t.text_2))
+                            .child(node.task.clone()),
+                    )
+                })
+                .when_some(node.current_activity.clone(), |el, act| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(c(t.accent))
+                            .child(format!("Activity: {} · {}", act.kind, act.text)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .when(node.capabilities.steerable, |el| {
+                            el.child(
+                                div()
+                                    .id("work-detail-steer")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.accent_soft))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .border_1()
+                                    .border_color(c(t.accent))
+                                    .text_xs()
+                                    .text_color(c(t.accent))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.steer_target_id = Some(nid_steer.clone());
+                                        this.steer_buf.clear();
+                                        this.active_input = ActiveInput::FleetSteer;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child("Steer"),
+                            )
+                        })
+                        .when(node.capabilities.interruptible, |el| {
+                            el.child(
+                                div()
+                                    .id("work-detail-interrupt")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.warn_soft))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .text_xs()
+                                    .text_color(c(t.warn))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.cmd_tx.send(
+                                            DaemonCommand::InterruptFleetNode(nid_int.clone()),
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child("Interrupt"),
+                            )
+                        })
+                        .when(node.capabilities.killable, |el| {
+                            el.child(
+                                div()
+                                    .id("work-detail-stop")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.bad_soft))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .text_xs()
+                                    .text_color(c(t.bad))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this
+                                            .cmd_tx
+                                            .send(DaemonCommand::StopFleetNode(nid_stop.clone()));
+                                        cx.notify();
+                                    }))
+                                    .child("Stop"),
+                            )
+                        }),
+                )
+                .when(
+                    self.steer_target_id.as_deref() == Some(node.id.as_str()),
+                    |el| {
+                        let (stext, sph) = self.steer_buf.display_with_caret(
+                            "Type steer instruction and press Enter…",
+                            self.active_input == ActiveInput::FleetSteer,
+                        );
+                        el.child(
+                            div()
+                                .id("work-inline-steer-box")
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.code))
+                                .border_1()
+                                .border_color(c(t.accent))
+                                .text_xs()
+                                .text_color(c(if sph { t.text_3 } else { t.text }))
+                                .cursor_text()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.active_input = ActiveInput::FleetSteer;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(stext),
+                        )
+                    },
+                )
+        } else {
+            empty_state(
+                t,
+                "Select an item",
+                "Click any contract, unit, agent, or process to inspect its state and steer or stop it.",
+            )
+            .when(!stacked, |el| el.w(px(340.0)).flex_none())
+            .when(stacked, |el| el.w_full().flex_none())
+        };
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .when(stacked, |el| el.flex_col())
+            .when(!stacked, |el| el.flex_row())
+            .gap_4()
+            .child(
+                div()
+                    .id("work-list-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(left_list),
+            )
+            .child(detail_pane)
+    }
+
+    fn render_work_approvals_list(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut list = div().flex().flex_col().gap_3();
+        if self.state.approvals.is_empty() {
+            list = list.child(empty_state(
+                t,
+                "All caught up",
+                "No pending approvals are waiting for your decision.",
+            ));
+        } else {
+            for (idx, item) in self.state.approvals.iter().enumerate() {
+                let id_once = item.id.clone();
+                let id_always = item.id.clone();
+                let id_deny = item.id.clone();
+                let rev = item.revision;
+                list = list.child(
+                    div()
+                        .p_4()
+                        .rounded(px(12.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.warn))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child(format!("Allow {}?", item.tool_name())),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(8.0))
+                                .bg(c(t.code))
+                                .text_xs()
+                                .text_color(c(t.text_2))
+                                .child(item.display_summary()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(("work-appr-once", idx))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(8.0))
+                                        .bg(c(t.primary_bg))
+                                        .hover(|s| s.opacity(0.9))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(t.primary_fg))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.cmd_tx.send(DaemonCommand::ApproveItem {
+                                                id: id_once.clone(),
+                                                expected_revision: rev,
+                                                remember: false,
+                                            });
+                                        }))
+                                        .child("Yes, once"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("work-appr-always", idx))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(8.0))
+                                        .bg(c(t.surface_2))
+                                        .hover(|s| s.bg(c(t.line_strong)))
+                                        .text_xs()
+                                        .text_color(c(t.text))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.cmd_tx.send(DaemonCommand::ApproveItem {
+                                                id: id_always.clone(),
+                                                expected_revision: rev,
+                                                remember: true,
+                                            });
+                                        }))
+                                        .child("Yes, and remember"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("work-appr-deny", idx))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(8.0))
+                                        .bg(c(t.surface_2))
+                                        .hover(|s| s.bg(c(t.bad_soft)))
+                                        .text_xs()
+                                        .text_color(c(t.text))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.cmd_tx.send(DaemonCommand::DenyItem {
+                                                id: id_deny.clone(),
+                                                expected_revision: rev,
+                                            });
+                                        }))
+                                        .child("No"),
+                                ),
+                        ),
+                );
+            }
+        }
+        div()
+            .id("work-approvals-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .child(list)
+    }
+
+    fn render_work_checkpoints_list(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut list = div().flex().flex_col().gap_2().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pb_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c(t.text_3))
+                        .child(format!("{} checkpoint(s) stored", self.state.checkpoints.len())),
+                )
+                .child(
+                    div()
+                        .id("work-cp-create-btn")
+                        .px_3()
+                        .py_1()
+                        .rounded(px(8.0))
+                        .bg(c(t.primary_bg))
+                        .hover(|s| s.opacity(0.9))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.primary_fg))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            let _ = this.cmd_tx.send(DaemonCommand::CreateCheckpoint {
+                                label: Some("Manual snapshot from Desktop".into()),
+                                session_id: this.state.active_session_id.clone(),
+                            });
+                            cx.notify();
+                        }))
+                        .child("+ Create checkpoint"),
+                ),
+        );
+
+        if let Some(prev) = &self.state.pending_restore_preview {
+            let cid = prev.id.clone();
+            let tok = prev.resolved_token().map(str::to_string);
+            let restore_sid = prev
+                .session_id
+                .clone()
+                .or_else(|| self.state.active_session_id.clone());
+            let files_desc = prev.display_summary();
+            list = list.child(
+                div()
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(t.warn))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.warn))
+                                    .child(format!("Confirm restore of checkpoint {}?", prev.id)),
+                            )
+                            .child(div().text_xs().text_color(c(t.text_2)).child(files_desc)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("work-cp-restore-confirm")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.primary_bg))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.primary_fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.pending_restore_preview = None;
+                                        let _ = this.cmd_tx.send(
+                                            DaemonCommand::ConfirmRestoreCheckpoint {
+                                                id: cid.clone(),
+                                                confirm_token: tok.clone(),
+                                                session_id: restore_sid.clone(),
+                                            },
+                                        );
+                                        cx.notify();
+                                    }))
+                                    .child("Confirm Restore"),
+                            )
+                            .child(
+                                div()
+                                    .id("work-cp-restore-cancel")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.surface_2))
+                                    .text_xs()
+                                    .text_color(c(t.text_2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.pending_restore_preview = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            ),
+                    ),
+            );
+        }
+
+        if let Some(diff_preview) = &self.state.checkpoint_diff_preview {
+            let short_diff: String = diff_preview.chars().take(800).collect();
+            list = list.child(
+                div()
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(c(t.code))
+                    .border_1()
+                    .border_color(c(t.line_strong))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.accent))
+                                    .child("Checkpoint Diff Preview"),
+                            )
+                            .child(
+                                div()
+                                    .id("work-cp-diff-close")
+                                    .px_1p5()
+                                    .text_xs()
+                                    .text_color(c(t.text_3))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.checkpoint_diff_preview = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(c(t.text_2)).child(short_diff)),
+            );
+        }
+
+        if self.state.checkpoints.is_empty() {
+            list = list.child(empty_state(
+                t,
+                "No checkpoints recorded yet",
+                "Click + Create checkpoint above or let GoodVibes record safety snapshots before agent edits.",
+            ));
+        } else {
+            for (idx, cp) in self.state.checkpoints.iter().enumerate() {
+                let selected = self.state.selected_checkpoint_id.as_deref() == Some(cp.id.as_str());
+                let cid = cp.id.clone();
+                let cid_diff = cp.id.clone();
+                let cid_restore = cp.id.clone();
+                let sid = cp.session_id.clone().or_else(|| self.state.active_session_id.clone());
+                let sid_restore = sid.clone();
+                list = list.child(
+                    div()
+                        .id(("work-cp-row", idx))
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(if selected { t.surface_2 } else { t.surface }))
+                        .hover(|s| s.bg(hover_bg(t)))
+                        .border_1()
+                        .border_color(c(if selected { t.accent } else { t.line }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.selected_checkpoint_id = Some(cid.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(t.text))
+                                        .child(if cp.label.is_empty() {
+                                            cp.id.clone()
+                                        } else {
+                                            cp.label.clone()
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(t.text_3))
+                                        .child(format!(
+                                            "{} · {} bytes · {}",
+                                            cp.kind,
+                                            cp.size_bytes,
+                                            cp.commit.chars().take(8).collect::<String>()
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(("work-cp-diff", idx))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(7.0))
+                                        .bg(c(t.surface_2))
+                                        .hover(|s| s.bg(c(t.line_strong)))
+                                        .text_xs()
+                                        .text_color(c(t.text_2))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = this.cmd_tx.send(
+                                                DaemonCommand::LoadCheckpointDiff(cid_diff.clone()),
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("Diff"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("work-cp-restore", idx))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(7.0))
+                                        .bg(c(t.warn_soft))
+                                        .hover(|s| s.bg(c(t.line_strong)))
+                                        .text_xs()
+                                        .text_color(c(t.warn))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = this.cmd_tx.send(
+                                                DaemonCommand::PreviewRestoreCheckpoint {
+                                                    id: cid_restore.clone(),
+                                                    session_id: sid_restore.clone(),
+                                                },
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child("Restore…"),
+                                )
+                                .when_some(sid, |el, session_id| {
+                                    el.child(
+                                        div()
+                                            .id(("work-cp-rewind", idx))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.surface_2))
+                                            .hover(|s| s.bg(c(t.line_strong)))
+                                            .text_xs()
+                                            .text_color(c(t.text))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.state.right_panel = RightPanel::Diff;
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::PreviewRewind {
+                                                        session_id: session_id.clone(),
+                                                        scope: "both".into(),
+                                                    },
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("Rewind"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+        }
+        div()
+            .id("work-cp-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .child(list)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // LIBRARY (Memory / Knowledge / Review)
+    // ═══════════════════════════════════════════════════════════════════════
+    pub(crate) fn render_library_view(&self, t: ThemeTokens, main_w: f32, cx: &mut Context<Self>) -> Div {
+        let mut tabs = div()
+            .p_1()
+            .rounded(px(10.0))
+            .bg(c(t.surface))
+            .border_1()
+            .border_color(c(t.line))
+            .flex()
+            .items_center()
+            .gap_1();
+        for (idx, tab) in LibraryTab::ALL.into_iter().enumerate() {
+            let active = self.state.library_tab == tab;
+            tabs = tabs.child(
+                div()
+                    .id(("lib-tab", idx))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(7.0))
+                    .bg(c(if active { t.surface_2 } else { t.surface }))
+                    .hover(|s| s.bg(hover_bg(t)))
+                    .text_xs()
+                    .text_color(c(if active { t.text } else { t.text_3 }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.library_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(tab.label()),
+            );
+        }
+
+        let body = match self.state.library_tab {
+            LibraryTab::Memory => self.render_library_memory(t, main_w, cx),
+            LibraryTab::Knowledge => self.render_library_knowledge(t, cx),
+            LibraryTab::Review => self.render_library_review(t, cx),
+        };
+
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(c(t.canvas))
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .child("Library"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(t.text_3))
+                                    .child("What GoodVibes remembers and knows"),
+                            ),
+                    )
+                    .when(self.state.library_tab == LibraryTab::Memory, |el| {
+                        el.child(
+                            div()
+                                .id("lib-add-memory-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.primary_bg))
+                                .hover(|s| s.opacity(0.9))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.primary_fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.state.adding_memory_open = !this.state.adding_memory_open;
+                                    if this.state.adding_memory_open {
+                                        this.memory_add_buf.clear();
+                                        this.active_input = ActiveInput::MemoryAdd;
+                                        window.focus(&this.focus_handle, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("+ Add memory"),
+                        )
+                    }),
+            )
+            .child(div().flex().child(tabs))
+            .child(body)
+    }
+
+    fn render_library_memory(&self, t: ThemeTokens, main_w: f32, cx: &mut Context<Self>) -> Div {
+        let (search_text, is_search_ph) = self.memory_search_buf.display_with_caret(
+            "Search memory records and press Enter…",
+            self.active_input == ActiveInput::MemorySearch,
+        );
+
+        let add_form = self.state.adding_memory_open.then(|| {
+            let (add_text, is_add_ph) = self.memory_add_buf.display_with_caret(
+                "Fact, decision, or constraint to remember (press Enter to save)…",
+                self.active_input == ActiveInput::MemoryAdd,
+            );
+            let mut class_chips = div().flex().flex_wrap().gap_1();
+            for (cidx, cls) in [
+                "fact",
+                "decision",
+                "constraint",
+                "architecture",
+                "pattern",
+                "runbook",
+                "risk",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let active = self.state.memory_add_class == cls;
+                let cls_str = cls.to_string();
+                class_chips = class_chips.child(
+                    div()
+                        .id(("mem-cls", cidx))
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(999.0))
+                        .bg(c(if active { t.accent_soft } else { t.code }))
+                        .border_1()
+                        .border_color(c(if active { t.accent } else { t.line }))
+                        .text_xs()
+                        .text_color(c(if active { t.accent } else { t.text_3 }))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.memory_add_class = cls_str.clone();
+                            cx.notify();
+                        }))
+                        .child(cls),
+                );
+            }
+            div()
+                .p_3()
+                .rounded(px(10.0))
+                .bg(c(t.surface))
+                .border_1()
+                .border_color(c(t.accent))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(class_chips)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("memory-add-input")
+                                .flex_1()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.code))
+                                .text_xs()
+                                .text_color(c(if is_add_ph { t.text_3 } else { t.text }))
+                                .cursor_text()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.active_input = ActiveInput::MemoryAdd;
+                                    window.focus(&this.focus_handle, cx);
+                                    cx.notify();
+                                }))
+                                .child(add_text),
+                        )
+                        .child(
+                            div()
+                                .id("memory-add-save")
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.primary_bg))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.primary_fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let summary = std::mem::take(&mut this.memory_add_buf.value);
+                                    this.memory_add_buf.cursor = 0;
+                                    if !summary.trim().is_empty() {
+                                        let _ = this.cmd_tx.send(DaemonCommand::AddMemory {
+                                            cls: this.state.memory_add_class.clone(),
+                                            summary: summary.trim().to_string(),
+                                            detail: None,
+                                        });
+                                    }
+                                    this.state.adding_memory_open = false;
+                                    this.active_input = ActiveInput::Composer;
+                                    cx.notify();
+                                }))
+                                .child("Save"),
+                        ),
+                )
+        });
+
+        let mut list = div().flex().flex_col().gap_2();
+        if self.state.memory_records.is_empty() {
+            list = list.child(empty_state(
+                t,
+                "No memory records found",
+                "Click + Add memory above or let GoodVibes consolidate facts and decisions as you work.",
+            ));
+        } else {
+            for (idx, rec) in self.state.memory_records.iter().enumerate() {
+                let selected = self.state.selected_memory_id.as_deref() == Some(rec.id.as_str());
+                let rid = rec.id.clone();
+                let title = rec
+                    .title
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| rec.id.clone());
+                list = list.child(
+                    div()
+                        .id(("mem-row", idx))
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(if selected { t.surface_2 } else { t.surface }))
+                        .hover(|s| s.bg(hover_bg(t)))
+                        .border_1()
+                        .border_color(c(if selected { t.accent } else { t.line }))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.selected_memory_id = Some(rid.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(t.text))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(t.accent))
+                                        .child(rec.class.clone().unwrap_or_else(|| "fact".into())),
+                                ),
+                        )
+                        .when_some(
+                            rec.content.clone().filter(|s| !s.trim().is_empty()),
+                            |el, body| el.child(div().text_xs().text_color(c(t.text_3)).child(body)),
+                        ),
+                );
+            }
+        }
+
+        let selected_rec = self
+            .state
+            .selected_memory_id
+            .as_deref()
+            .and_then(|id| self.state.memory_records.iter().find(|r| r.id == id))
+            .or_else(|| self.state.memory_records.first());
+
+        let stacked = main_w < 780.0;
+        let detail = if let Some(rec) = selected_rec {
+            let rid_del = rec.id.clone();
+            div()
+                .when(!stacked, |el| el.w(px(340.0)).flex_none())
+                .when(stacked, |el| el.w_full().flex_none())
+                .p_4()
+                .rounded(px(12.0))
+                .bg(c(t.surface))
+                .border_1()
+                .border_color(c(t.line))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.0))
+                                .bg(c(t.accent_soft))
+                                .text_xs()
+                                .text_color(c(t.accent))
+                                .child(rec.class.clone().unwrap_or_else(|| "fact".into())),
+                        )
+                        .child(
+                            div()
+                                .id("mem-delete-btn")
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(c(t.bad_soft))
+                                .hover(|s| s.bg(hover_bg(t)))
+                                .text_xs()
+                                .text_color(c(t.bad))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    let _ = this
+                                        .cmd_tx
+                                        .send(DaemonCommand::DeleteMemory(rid_del.clone()));
+                                }))
+                                .child("Delete"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text))
+                        .child(rec.title.clone().unwrap_or_else(|| rec.id.clone())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(c(t.text_2))
+                        .child(
+                            rec.content
+                                .clone()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| "No extended detail stored.".into()),
+                        ),
+                )
+        } else {
+            empty_state(
+                t,
+                "Memory Detail",
+                "Select a record to inspect its full contents or delete it.",
+            )
+            .when(!stacked, |el| el.w(px(340.0)).flex_none())
+            .when(stacked, |el| el.w_full().flex_none())
+        };
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .id("memory-search-input")
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.0))
+                    .bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(if self.active_input == ActiveInput::MemorySearch {
+                        t.accent
+                    } else {
+                        t.line_strong
+                    }))
+                    .text_xs()
+                    .text_color(c(if is_search_ph { t.text_3 } else { t.text }))
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.active_input = ActiveInput::MemorySearch;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(search_text),
+            )
+            .children(add_form)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .when(stacked, |el| el.flex_col())
+                    .when(!stacked, |el| el.flex_row())
+                    .gap_4()
+                    .child(
+                        div()
+                            .id("lib-memory-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .child(detail),
+            )
+    }
+
+    fn render_library_knowledge(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let stats = self.state.knowledge_status.clone().unwrap_or_default();
+        let (kq, kph) = self.knowledge_query_buf.display_with_caret(
+            "Search knowledge, ask a question ending in ?, or paste https:// URL to ingest…",
+            self.active_input == ActiveInput::KnowledgeQuery,
+        );
+        let mut nodes_list = div().flex().flex_col().gap_2();
+        if let Some(res) = &self.state.knowledge_query_result {
+            let short: String = res.chars().take(900).collect();
+            nodes_list = nodes_list.child(
+                div()
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(c(t.code))
+                    .border_1()
+                    .border_color(c(t.accent))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.accent))
+                                    .child("Knowledge Result"),
+                            )
+                            .child(
+                                div()
+                                    .id("know-res-close")
+                                    .px_1p5()
+                                    .text_xs()
+                                    .text_color(c(t.text_3))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.knowledge_query_result = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(c(t.text_2)).child(short)),
+            );
+        }
+        if self.state.knowledge_nodes.is_empty() {
+            nodes_list = nodes_list.child(empty_state(
+                t,
+                "Knowledge graph is empty",
+                "Paste a URL above to ingest, or search/ask once sources are indexed.",
+            ));
+        } else {
+            for node in &self.state.knowledge_nodes {
+                nodes_list = nodes_list.child(
+                    div()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(t.text))
+                                        .child(node.title.clone()),
+                                )
+                                .child({
+                                    let pct = if node.confidence <= 1.0 {
+                                        (node.confidence * 100.0).clamp(0.0, 100.0)
+                                    } else {
+                                        node.confidence.clamp(0.0, 100.0)
+                                    };
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(t.accent))
+                                        .child(format!("{} · {:.0}%", node.kind, pct))
+                                }),
+                        )
+                        .when_some(node.summary.clone(), |el, s| {
+                            el.child(div().text_xs().text_color(c(t.text_3)).child(s))
+                        }),
+                );
+            }
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("know-query-input")
+                            .flex_1()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.0))
+                            .bg(c(t.surface))
+                            .border_1()
+                            .border_color(c(if self.active_input == ActiveInput::KnowledgeQuery {
+                                t.accent
+                            } else {
+                                t.line_strong
+                            }))
+                            .text_xs()
+                            .text_color(c(if kph { t.text_3 } else { t.text }))
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.active_input = ActiveInput::KnowledgeQuery;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(kq),
+                    )
+                    .child(
+                        div()
+                            .id("know-search-btn")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.0))
+                            .bg(c(t.primary_bg))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.primary_fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let q = this.knowledge_query_buf.value.trim().to_string();
+                                if !q.is_empty() {
+                                    if q.starts_with("http://") || q.starts_with("https://") {
+                                        let _ = this
+                                            .cmd_tx
+                                            .send(DaemonCommand::IngestKnowledgeUrl(q));
+                                    } else if q.ends_with('?') {
+                                        let _ = this.cmd_tx.send(DaemonCommand::AskKnowledge(q));
+                                    } else {
+                                        let _ = this.cmd_tx.send(DaemonCommand::SearchKnowledge(q));
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Run"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(stat_tile(t, "Sources", format!("{}", stats.source_count)))
+                    .child(stat_tile(t, "Nodes", format!("{}", stats.node_count)))
+                    .child(stat_tile(t, "Edges", format!("{}", stats.edge_count)))
+                    .child(stat_tile(t, "Candidates", format!("{}", stats.candidate_count))),
+            )
+            .child(
+                div()
+                    .id("lib-knowledge-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(nodes_list),
+            )
+    }
+
+    fn render_library_review(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let rev = self.state.review_snapshot.clone().unwrap_or_default();
+        let mut drifted_box = div().flex().flex_col().gap_2();
+        if self.state.mcp_drifted.is_empty() {
+            drifted_box = drifted_box.child(empty_state(
+                t,
+                "No drifted tool schemas or review blockers",
+                "MCP tool hashes and daemon review surfaces are clean.",
+            ));
+        } else {
+            for (idx, d) in self.state.mcp_drifted.iter().enumerate() {
+                let srv = d.server.clone();
+                drifted_box = drifted_box.child(
+                    div()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.warn))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c(t.text))
+                                .child(format!("Schema drift · {}:{}", d.server, d.tool_name)),
+                        )
+                        .child(
+                            div()
+                                .id(("rev-repin", idx))
+                                .px_3()
+                                .py_1()
+                                .rounded(px(7.0))
+                                .bg(c(t.primary_bg))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.primary_fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    let _ = this
+                                        .cmd_tx
+                                        .send(DaemonCommand::RepinMcpServer(srv.clone()));
+                                }))
+                                .child("Approve & Repin"),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(stat_tile(t, "Sessions", format!("{}", rev.sessions)))
+                    .child(stat_tile(t, "Tasks", format!("{}", rev.tasks)))
+                    .child(stat_tile(t, "Pending Approvals", format!("{}", rev.pending_approvals)))
+                    .child(stat_tile(t, "Remote Contracts", format!("{}", rev.remote_contracts))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("rev-jump-diff")
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(8.0))
+                            .bg(c(t.surface))
+                            .hover(|s| s.bg(hover_bg(t)))
+                            .border_1()
+                            .border_color(c(t.line_strong))
+                            .text_xs()
+                            .text_color(c(t.text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_panel(RightPanel::Diff, cx);
+                            }))
+                            .child("Inspect Git Diff"),
+                    )
+                    .child(
+                        div()
+                            .id("rev-jump-approvals")
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(8.0))
+                            .bg(c(t.surface))
+                            .hover(|s| s.bg(hover_bg(t)))
+                            .border_1()
+                            .border_color(c(t.line_strong))
+                            .text_xs()
+                            .text_color(c(t.text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.active_section = NavSection::Work;
+                                this.state.work_tab = WorkTab::Approvals;
+                                cx.notify();
+                            }))
+                            .child("Review Pending Approvals"),
+                    ),
+            )
+            .child(drifted_box)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // PERSONAL (Calendar / Mail / Occasions / Check-ins)
+    // ═══════════════════════════════════════════════════════════════════════
+    pub(crate) fn render_personal_view(
+        &self,
+        t: ThemeTokens,
+        main_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let stacked = main_w < 780.0;
+        let mut tabs = div()
+            .p_1()
+            .rounded(px(10.0))
+            .bg(c(t.surface))
+            .border_1()
+            .border_color(c(t.line))
+            .flex()
+            .items_center()
+            .gap_1();
+        for (idx, tab) in PersonalTab::ALL.into_iter().enumerate() {
+            let active = self.state.personal_tab == tab;
+            tabs = tabs.child(
+                div()
+                    .id(("pers-tab", idx))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(7.0))
+                    .bg(c(if active { t.surface_2 } else { t.surface }))
+                    .hover(|s| s.bg(hover_bg(t)))
+                    .text_xs()
+                    .text_color(c(if active { t.text } else { t.text_3 }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.personal_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(tab.label()),
+            );
+        }
+
+        let body: AnyElement = match self.state.personal_tab {
+            PersonalTab::Calendar => {
+                let mut list = div().flex().flex_col().gap_2();
+                if self.state.adding_calendar_open {
+                    let (ctext, cph) = self.calendar_title_buf.display_with_caret(
+                        "Event title (starts in 1h, press Enter to save)…",
+                        self.active_input == ActiveInput::CalendarTitle,
+                    );
+                    list = list.child(
+                        div()
+                            .p_3()
+                            .rounded(px(10.0))
+                            .bg(c(t.surface))
+                            .border_1()
+                            .border_color(c(t.accent))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("cal-title-input")
+                                    .flex_1()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.code))
+                                    .text_xs()
+                                    .text_color(c(if cph { t.text_3 } else { t.text }))
+                                    .cursor_text()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.active_input = ActiveInput::CalendarTitle;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(ctext),
+                            )
+                            .child(
+                                div()
+                                    .id("cal-save-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.primary_bg))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.primary_fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let title = std::mem::take(&mut this.calendar_title_buf.value);
+                                        this.calendar_title_buf.cursor = 0;
+                                        if !title.trim().is_empty() {
+                                            let (start, end) = crate::default_event_iso_window();
+                                            let _ = this.cmd_tx.send(
+                                                DaemonCommand::CreateCalendarEvent {
+                                                    title: title.trim().to_string(),
+                                                    start,
+                                                    end,
+                                                },
+                                            );
+                                        }
+                                        this.state.adding_calendar_open = false;
+                                        this.active_input = ActiveInput::Composer;
+                                        cx.notify();
+                                    }))
+                                    .child("Save"),
+                            ),
+                    );
+                }
+                if self.state.calendar_events.is_empty() {
+                    list = list.child(empty_state(
+                        t,
+                        "No upcoming calendar events",
+                        "Connect a Google or ICS calendar in Settings → Voice, Channels & Mail.",
+                    ));
+                } else {
+                    for ev in &self.state.calendar_events {
+                        list = list.child(
+                            div()
+                                .p_3()
+                                .rounded(px(10.0))
+                                .bg(c(t.surface))
+                                .border_1()
+                                .border_color(c(t.line))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(c(t.text))
+                                                .child(ev.title.clone()),
+                                        )
+                                        .when_some(ev.location.clone(), |el, loc| {
+                                            el.child(div().text_xs().text_color(c(t.text_3)).child(loc))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(t.accent))
+                                        .child(ev.start.clone()),
+                                ),
+                        );
+                    }
+                }
+                div()
+                    .id("pers-cal-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(list)
+                    .into_any_element()
+            }
+            PersonalTab::Mail => {
+                let mut list = div().flex().flex_col().gap_2();
+                if self.state.email_messages.is_empty() {
+                    list = list.child(empty_state(
+                        t,
+                        "Inbox is empty or mail is not configured",
+                        "Configure IMAP/SMTP accounts in Settings to read and triage mail here.",
+                    ));
+                } else {
+                    for (idx, m) in self.state.email_messages.iter().enumerate() {
+                        let selected = self.state.selected_email_uid == Some(m.uid);
+                        let uid = m.uid;
+                        list = list.child(
+                            div()
+                                .id(("mail-row", idx))
+                                .p_3()
+                                .rounded(px(10.0))
+                                .bg(c(if selected { t.surface_2 } else { t.surface }))
+                                .hover(|s| s.bg(hover_bg(t)))
+                                .border_1()
+                                .border_color(c(if selected { t.accent } else { t.line }))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.selected_email_uid = Some(uid);
+                                    this.state.selected_email_body = None;
+                                    let _ = this.cmd_tx.send(DaemonCommand::ReadEmailBody(uid));
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if m.unread {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(c(t.text))
+                                                .child(m.subject.clone()),
+                                        )
+                                        .child(div().text_xs().text_color(c(t.text_3)).child(m.date.clone())),
+                                )
+                                .child(div().text_xs().text_color(c(t.text_3)).child(m.from.clone())),
+                        );
+                    }
+                }
+                let selected_mail = self
+                    .state
+                    .selected_email_uid
+                    .and_then(|u| self.state.email_messages.iter().find(|m| m.uid == u))
+                    .or_else(|| self.state.email_messages.first());
+                let detail = if let Some(m) = selected_mail {
+                    div()
+                        .when(!stacked, |el| el.w(px(340.0)).flex_none())
+                        .when(stacked, |el| el.w_full().flex_none())
+                        .p_4()
+                        .rounded(px(12.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child(m.subject.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c(t.text_3))
+                                .child(format!("From: {} · {}", m.from, m.date)),
+                        )
+                        .child(
+                            div()
+                                .pt_2()
+                                .text_xs()
+                                .text_color(c(t.text_2))
+                                .child(
+                                    self.state
+                                        .selected_email_body
+                                        .as_ref()
+                                        .filter(|b| b.uid == m.uid && !b.body.trim().is_empty())
+                                        .map(|b| b.body.clone())
+                                        .unwrap_or_else(|| m.body_preview.clone()),
+                                ),
+                        )
+                } else {
+                    empty_state(t, "Message preview", "Select a message to read its preview.")
+                        .when(!stacked, |el| el.w(px(340.0)).flex_none())
+                        .when(stacked, |el| el.w_full().flex_none())
+                };
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .when(stacked, |el| el.flex_col())
+                    .when(!stacked, |el| el.flex_row())
+                    .gap_4()
+                    .child(
+                        div()
+                            .id("pers-mail-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .child(list),
+                    )
+                    .child(detail)
+                    .into_any_element()
+            }
+            PersonalTab::Occasions => {
+                let mut list = div().flex().flex_col().gap_2();
+                if self.state.occasions.is_empty() {
+                    list = list.child(empty_state(
+                        t,
+                        "No tracked occasions yet",
+                        "Ask GoodVibes in chat to remember birthdays, anniversaries, or recurring dates.",
+                    ));
+                } else {
+                    for (oidx, o) in self.state.occasions.iter().enumerate() {
+                        let oid = o.occasion.id.clone();
+                        let countdown = o
+                            .days_until
+                            .map(|d| format!("in {d}d"))
+                            .unwrap_or_else(|| "scheduled".into());
+                        list = list.child(
+                            div()
+                                .p_3()
+                                .rounded(px(10.0))
+                                .bg(c(t.surface))
+                                .border_1()
+                                .border_color(c(if o.in_lead_window { t.warn } else { t.line }))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(c(t.text))
+                                                .child(o.occasion.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c(t.text_3))
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    o.occasion.person, o.occasion.recurrence
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c(t.accent))
+                                                .child(countdown),
+                                        )
+                                        .when(!oid.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .id(("occ-ack", oidx))
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(6.0))
+                                                    .bg(c(t.surface_2))
+                                                    .hover(|s| s.bg(c(t.line_strong)))
+                                                    .text_xs()
+                                                    .text_color(c(t.text_2))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = this.cmd_tx.send(
+                                                            DaemonCommand::AcknowledgeOccasion(
+                                                                oid.clone(),
+                                                            ),
+                                                        );
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Acknowledge"),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+                }
+                div()
+                    .id("pers-occ-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(list)
+                    .into_any_element()
+            }
+            PersonalTab::CheckIns => {
+                let mut list = div().flex().flex_col().gap_2();
+                if self.state.checkin_receipts.is_empty() {
+                    list = list.child(empty_state(
+                        t,
+                        "No check-in receipts yet",
+                        "Click \"Run check-in now\" to trigger a proactive daemon briefing.",
+                    ));
+                } else {
+                    for r in &self.state.checkin_receipts {
+                        list = list.child(
+                            div()
+                                .p_3()
+                                .rounded(px(10.0))
+                                .bg(c(t.surface))
+                                .border_1()
+                                .border_color(c(t.line))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(c(t.text))
+                                                .child(format!("{} · {}", r.trigger, r.outcome)),
+                                        )
+                                        .child(div().text_xs().text_color(c(t.text_3)).child(r.id.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(t.text_2))
+                                        .child(r.briefing_summary.clone()),
+                                ),
+                        );
+                    }
+                }
+                div()
+                    .id("pers-checkin-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(list)
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(c(t.canvas))
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .child("Personal"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(t.text_3))
+                                    .child("Your calendar, mail, occasions, and proactive check-ins"),
+                            ),
+                    )
+                    .when(self.state.personal_tab == PersonalTab::Calendar, |el| {
+                        el.child(
+                            div()
+                                .id("pers-add-event-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.primary_bg))
+                                .hover(|s| s.opacity(0.9))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.primary_fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.state.adding_calendar_open =
+                                        !this.state.adding_calendar_open;
+                                    if this.state.adding_calendar_open {
+                                        this.calendar_title_buf.clear();
+                                        this.active_input = ActiveInput::CalendarTitle;
+                                        window.focus(&this.focus_handle, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("+ Add event"),
+                        )
+                    })
+                    .when(self.state.personal_tab == PersonalTab::CheckIns, |el| {
+                        el.child(
+                            div()
+                                .id("run-checkin-now")
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.primary_bg))
+                                .hover(|s| s.opacity(0.9))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.primary_fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    let _ = this.cmd_tx.send(DaemonCommand::RunCheckInNow);
+                                }))
+                                .child("Run check-in now"),
+                        )
+                    }),
+            )
+            .child(div().flex().child(tabs))
+            .child(body)
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // PLACES (MCP Workbench / Capabilities / Worktrees / Devices & Remote)
+    // ═══════════════════════════════════════════════════════════════════════
+    pub(crate) fn render_places_view(
+        &self,
+        t: ThemeTokens,
+        main_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut tabs = div()
+            .p_1()
+            .rounded(px(10.0))
+            .bg(c(t.surface))
+            .border_1()
+            .border_color(c(t.line))
+            .flex()
+            .items_center()
+            .gap_1();
+        for (idx, tab) in PlacesTab::ALL.into_iter().enumerate() {
+            let active = self.state.places_tab == tab;
+            tabs = tabs.child(
+                div()
+                    .id(("places-tab", idx))
+                    .px_3()
+                    .py_1()
+                    .rounded(px(7.0))
+                    .bg(c(if active { t.surface_2 } else { t.surface }))
+                    .hover(|s| s.bg(hover_bg(t)))
+                    .text_xs()
+                    .text_color(c(if active { t.text } else { t.text_3 }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.places_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(tab.label()),
+            );
+        }
+
+        let body: AnyElement = match self.state.places_tab {
+            PlacesTab::Mcp => self.render_places_mcp(t, main_w, cx).into_any_element(),
+            PlacesTab::Capabilities => self.render_places_capabilities(t, cx).into_any_element(),
+            PlacesTab::Worktrees => self.render_places_worktrees(t, cx).into_any_element(),
+            PlacesTab::Devices => self.render_places_devices(t, cx).into_any_element(),
+        };
+
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(c(t.canvas))
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .child("Places"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(t.text_3))
+                                    .child("MCP tool servers, daemon capabilities, worktrees, and paired devices"),
+                            ),
+                    )
+                    .when(self.state.places_tab == PlacesTab::Mcp, |el| {
+                        el.child(
+                            div()
+                                .id("places-reload-mcp")
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.surface))
+                                .hover(|s| s.bg(hover_bg(t)))
+                                .border_1()
+                                .border_color(c(t.line_strong))
+                                .text_xs()
+                                .text_color(c(t.text))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    let _ = this.cmd_tx.send(DaemonCommand::ReloadMcpServers);
+                                }))
+                                .child("↻ Reload MCP servers"),
+                        )
+                    }),
+            )
+            .child(div().flex().child(tabs))
+            .child(body)
+    }
+
+    fn render_places_mcp(&self, t: ThemeTokens, main_w: f32, cx: &mut Context<Self>) -> Div {
+        let stacked = main_w < 780.0;
+        let mut drifted_box = div().flex().flex_col().gap_2();
+        for (idx, d) in self.state.mcp_drifted.iter().enumerate() {
+            let srv = d.server.clone();
+            drifted_box = drifted_box.child(
+                div()
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(t.warn))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(c(t.warn))
+                            .child(format!("Schema drift · {}:{}", d.server, d.tool_name)),
+                    )
+                    .child(
+                        div()
+                            .id(("places-repin", idx))
+                            .px_3()
+                            .py_1()
+                            .rounded(px(7.0))
+                            .bg(c(t.primary_bg))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.primary_fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                let _ = this
+                                    .cmd_tx
+                                    .send(DaemonCommand::RepinMcpServer(srv.clone()));
+                            }))
+                            .child("Approve & Repin"),
+                    ),
+            );
+        }
+
+        let mut servers = div().flex().flex_col().gap_2();
+        if self.state.mcp_servers.is_empty() {
+            servers = servers.child(empty_state(
+                t,
+                "No MCP servers configured",
+                "Add MCP servers in your GoodVibes config and click Reload MCP servers.",
+            ));
+        } else {
+            for (idx, s) in self.state.mcp_servers.iter().enumerate() {
+                let selected = self.state.selected_mcp_server.as_deref() == Some(s.name.as_str());
+                let name = s.name.clone();
+                let healthy = s.is_healthy();
+                servers = servers.child(
+                    div()
+                        .id(("mcp-srv-row", idx))
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(if selected { t.surface_2 } else { t.surface }))
+                        .hover(|st| st.bg(hover_bg(t)))
+                        .border_1()
+                        .border_color(c(if selected { t.accent } else { t.line }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.state.selected_mcp_server = Some(name.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(t.text))
+                                        .child(s.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(t.text_3))
+                                        .child(format!(
+                                            "{} · trust: {}",
+                                            s.transport.as_deref().unwrap_or("stdio"),
+                                            s.trust.as_deref().unwrap_or("constrained")
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.0))
+                                .bg(c(if healthy { t.ok_soft } else { t.bad_soft }))
+                                .text_xs()
+                                .text_color(c(if healthy { t.ok } else { t.bad }))
+                                .child(s.display_status()),
+                        ),
+                );
+            }
+        }
+
+        // Right pane: tools exposed by selected MCP server (or all tools)
+        let selected_name = self
+            .state
+            .selected_mcp_server
+            .as_deref()
+            .or_else(|| self.state.mcp_servers.first().map(|s| s.name.as_str()));
+        let mut tools_list = div().flex().flex_col().gap_2();
+        let matching_tools: Vec<_> = self
+            .state
+            .mcp_tools
+            .iter()
+            .filter(|tool| selected_name.is_none() || selected_name == Some(tool.server_name.as_str()))
+            .collect();
+        if matching_tools.is_empty() {
+            tools_list = tools_list.child(empty_state(
+                t,
+                "MCP Tools",
+                "Select a connected MCP server to inspect its pinned tools.",
+            ));
+        } else {
+            for (tidx, tool) in matching_tools.iter().take(40).enumerate() {
+                let srv_blk = tool.server_name.clone();
+                let tn_blk = tool.tool_name.clone();
+                let srv_unblk = tool.server_name.clone();
+                let tn_unblk = tool.tool_name.clone();
+                tools_list = tools_list.child(
+                    div()
+                        .p_2p5()
+                        .rounded(px(8.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(t.accent))
+                                        .child(tool.qualified_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id(("mcp-tool-blk", tidx))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(5.0))
+                                                .bg(c(t.bad_soft))
+                                                .text_xs()
+                                                .text_color(c(t.bad))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::BlockMcpTool {
+                                                            server_name: srv_blk.clone(),
+                                                            tool_name: tn_blk.clone(),
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("Block"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("mcp-tool-unblk", tidx))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(5.0))
+                                                .bg(c(t.surface_2))
+                                                .text_xs()
+                                                .text_color(c(t.text_2))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::UnblockMcpTool {
+                                                            server_name: srv_unblk.clone(),
+                                                            tool_name: tn_unblk.clone(),
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("Allow"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(c(t.text_3))
+                                .child(tool.description.clone()),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(!self.state.mcp_drifted.is_empty(), |el| el.child(drifted_box))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .when(stacked, |el| el.flex_col())
+                    .when(!stacked, |el| el.flex_row())
+                    .gap_4()
+                    .child(
+                        div()
+                            .id("mcp-servers-scroll")
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .child(servers),
+                    )
+                    .child(
+                        div()
+                            .id("mcp-tools-scroll")
+                            .when(!stacked, |el| el.w(px(340.0)).flex_none())
+                            .when(stacked, |el| el.w_full().flex_1())
+                            .min_h(px(0.0))
+                            .overflow_y_scroll()
+                            .child(tools_list),
+                    ),
+            )
+    }
+
+    fn render_places_capabilities(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let (cap_q, is_ph) = self.cap_search_buf.display_with_caret(
+            "Search capabilities (e.g. \"rewind\", \"worktree\", \"mail\") and press Enter…",
+            self.active_input == ActiveInput::CapabilitySearch,
+        );
+        let mut list = div().flex().flex_col().gap_2();
+        if self.state.capabilities.is_empty() {
+            list = list.child(empty_state(
+                t,
+                "No capabilities loaded",
+                "Press Enter in the search box above to query daemon capabilities.",
+            ));
+        } else {
+            for (cidx, cap) in self.state.capabilities.iter().take(60).enumerate() {
+                let cid_run = cap.id.clone();
+                let cid_chat = cap.id.clone();
+                list = list.child(
+                    div()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(t.text))
+                                        .child(cap.id.clone()),
+                                )
+                                .child(div().text_xs().text_color(c(t.text_3)).child(cap.does.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(6.0))
+                                        .bg(c(t.surface_2))
+                                        .text_xs()
+                                        .text_color(c(t.text_2))
+                                        .child(format!("{} · {}", cap.group, cap.runs_in)),
+                                )
+                                .child(
+                                    div()
+                                        .id(("cap-ask", cidx))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(c(t.surface_2))
+                                        .hover(|s| s.bg(c(t.line_strong)))
+                                        .text_xs()
+                                        .text_color(c(t.text))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.state.active_section = NavSection::Chat;
+                                            this.composer_buf
+                                                .set(format!("Run capability `{cid_chat}`: "));
+                                            this.active_input = ActiveInput::Composer;
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Use"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("cap-run", cidx))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(c(t.accent_soft))
+                                        .hover(|s| s.bg(hover_bg(t)))
+                                        .text_xs()
+                                        .text_color(c(t.accent))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = this.cmd_tx.send(DaemonCommand::RunCapability {
+                                                id: cid_run.clone(),
+                                                working_directory: this
+                                                    .state
+                                                    .active_project
+                                                    .clone(),
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child("Run"),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .id("cap-search-input")
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.0))
+                    .bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(if self.active_input == ActiveInput::CapabilitySearch {
+                        t.accent
+                    } else {
+                        t.line_strong
+                    }))
+                    .text_xs()
+                    .text_color(c(if is_ph { t.text_3 } else { t.text }))
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.active_input = ActiveInput::CapabilitySearch;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    }))
+                    .child(cap_q),
+            )
+            .child(
+                div()
+                    .id("caps-list-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+    }
+
+    fn render_places_worktrees(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut list = div().flex().flex_col().gap_2();
+        for (idx, wt) in self.state.local_worktrees.iter().enumerate() {
+            let active = self.state.active_project.as_deref() == Some(wt.path.as_str());
+            let p_switch = wt.path.clone();
+            let p_diff = wt.path.clone();
+            let p_term = wt.path.clone();
+            let p_setup = wt.path.clone();
+            list = list.child(
+                div()
+                    .id(("places-wt-row", idx))
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(c(if active { t.surface_2 } else { t.surface }))
+                    .border_1()
+                    .border_color(c(if active { t.accent } else { t.line }))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(t.text))
+                                    .child(wt.branch.clone().unwrap_or_else(|| "detached".into())),
+                            )
+                            .child(div().text_xs().text_color(c(t.text_3)).child(wt.path.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id(("wt-use-btn", idx))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.surface_2))
+                                    .hover(|s| s.bg(c(t.line_strong)))
+                                    .text_xs()
+                                    .text_color(c(t.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_active_project(p_switch.clone(), cx);
+                                        this.state.active_section = NavSection::Chat;
+                                        cx.notify();
+                                    }))
+                                    .child("Switch"),
+                            )
+                            .child(
+                                div()
+                                    .id(("wt-diff-btn", idx))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.surface_2))
+                                    .hover(|s| s.bg(c(t.line_strong)))
+                                    .text_xs()
+                                    .text_color(c(t.text_2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_active_project(p_diff.clone(), cx);
+                                        this.state.right_panel = RightPanel::Diff;
+                                        cx.notify();
+                                    }))
+                                    .child("Diff"),
+                            )
+                            .child(
+                                div()
+                                    .id(("wt-term-btn", idx))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.surface_2))
+                                    .hover(|s| s.bg(c(t.line_strong)))
+                                    .text_xs()
+                                    .text_color(c(t.text_2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_active_project(p_term.clone(), cx);
+                                        this.state.right_panel = RightPanel::Terminal;
+                                        this.ensure_pty();
+                                        cx.notify();
+                                    }))
+                                    .child("Terminal"),
+                            )
+                            .child(
+                                div()
+                                    .id(("wt-setup-btn", idx))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.surface_2))
+                                    .hover(|s| s.bg(c(t.line_strong)))
+                                    .text_xs()
+                                    .text_color(c(t.text_2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = this.cmd_tx.send(DaemonCommand::RunWorktreeSetup {
+                                            path: p_setup.clone(),
+                                            project: this.state.active_project.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child("Setup"),
+                            ),
+                    ),
+            );
+        }
+        if self.state.local_worktrees.is_empty() {
+            list = list.child(empty_state(
+                t,
+                "No local git worktrees detected",
+                "Open a git repository from the header project picker to inspect its worktrees.",
+            ));
+        }
+        div()
+            .id("places-wt-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .child(list)
+    }
+
+    fn render_places_devices(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
+        let mut content = div().flex().flex_col().gap_3();
+
+        if !self.state.remote_pair_requests.is_empty() {
+            content = content.child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.warn))
+                    .child(format!(
+                        "PENDING PAIRING REQUESTS ({})",
+                        self.state.remote_pair_requests.len()
+                    )),
+            );
+            for (idx, req) in self.state.remote_pair_requests.iter().enumerate() {
+                let rid_ok = req.id.clone();
+                let rid_no = req.id.clone();
+                content = content.child(
+                    div()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.warn))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(c(t.text))
+                                        .child(format!("{} ({})", req.label, req.peer_kind)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(t.text_3))
+                                        .child(format!("Challenge: {}", req.challenge_preview)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(("pair-ok", idx))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(7.0))
+                                        .bg(c(t.primary_bg))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(t.primary_fg))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.cmd_tx.send(
+                                                DaemonCommand::ApprovePairRequest(rid_ok.clone()),
+                                            );
+                                        }))
+                                        .child("Approve"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("pair-no", idx))
+                                        .px_3()
+                                        .py_1()
+                                        .rounded(px(7.0))
+                                        .bg(c(t.bad_soft))
+                                        .text_xs()
+                                        .text_color(c(t.bad))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.cmd_tx.send(
+                                                DaemonCommand::RejectPairRequest(rid_no.clone()),
+                                            );
+                                        }))
+                                        .child("Reject"),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        if self.state.remote_peers.is_empty() {
+            content = content.child(empty_state(
+                t,
+                "No paired devices or remote nodes",
+                "Run `goodvibes pair` in a terminal to link a phone or remote worker node.",
+            ));
+        } else {
+            for (pidx, peer) in self.state.remote_peers.iter().enumerate() {
+                let connected = peer.status == "connected";
+                let pid = peer.id.clone();
+                content = content.child(
+                    div()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(t.text))
+                                        .child(peer.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(c(t.text_3))
+                                        .child(format!(
+                                            "{} · {}",
+                                            peer.kind,
+                                            peer.platform.as_deref().unwrap_or("device")
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(6.0))
+                                        .bg(c(if connected { t.ok_soft } else { t.surface_2 }))
+                                        .text_xs()
+                                        .text_color(c(if connected { t.ok } else { t.text_3 }))
+                                        .child(peer.status.clone()),
+                                )
+                                .when(connected, |el| {
+                                    el.child(
+                                        div()
+                                            .id(("peer-disc", pidx))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.bad_soft))
+                                            .text_xs()
+                                            .text_color(c(t.bad))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::DisconnectRemotePeer(
+                                                        pid.clone(),
+                                                    ),
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child("Disconnect"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .id("places-dev-scroll")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .child(content)
+    }
+}

@@ -93,6 +93,29 @@ impl TextBuffer {
             return KeyAction::Changed;
         }
 
+        if (mods.control || mods.platform) && key == "a" {
+            self.cursor = 0;
+            return KeyAction::Changed;
+        }
+
+        if (mods.control || mods.platform) && key == "e" {
+            self.cursor = self.value.len();
+            return KeyAction::Changed;
+        }
+
+        if ((mods.control || mods.platform) && key == "w")
+            || ((mods.control || mods.alt) && key == "backspace")
+        {
+            self.ensure_char_boundary();
+            if self.cursor > 0 {
+                let target = self.prev_word_boundary();
+                self.value.drain(target..self.cursor);
+                self.cursor = target;
+                return KeyAction::Changed;
+            }
+            return KeyAction::Ignored;
+        }
+
         if key == "backspace" {
             self.ensure_char_boundary();
             if self.cursor > 0 {
@@ -158,7 +181,7 @@ impl TextBuffer {
     pub fn display_with_caret(&self, placeholder: &str, focused: bool) -> (String, bool) {
         if self.value.is_empty() {
             if focused {
-                return ("│".to_string(), false);
+                return (format!("│ {placeholder}"), true);
             }
             return (placeholder.to_string(), true);
         }
@@ -208,5 +231,84 @@ impl TextBuffer {
             i += 1;
         }
         i
+    }
+
+    fn prev_word_boundary(&self) -> usize {
+        let clamped = self.cursor.min(self.value.len());
+        let prefix = &self.value[..clamped];
+        let trimmed_end = prefix.trim_end_matches(|c: char| c.is_whitespace()).len();
+        let before = &prefix[..trimmed_end];
+        before
+            .rfind(|c: char| c.is_whitespace() || matches!(c, '/' | ':' | '.' | '-' | '_'))
+            .map(|idx| {
+                let ch_len = before[idx..].chars().next().map_or(1, char::len_utf8);
+                if idx + ch_len == trimmed_end {
+                    idx
+                } else {
+                    idx + ch_len
+                }
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Bounded command history for Up/Down recall in the embedded terminal & composer.
+#[derive(Debug, Clone, Default)]
+pub struct CommandHistory {
+    entries: Vec<String>,
+    cursor: Option<usize>,
+    draft: String,
+}
+
+impl CommandHistory {
+    pub fn is_browsing(&self) -> bool {
+        self.cursor.is_some()
+    }
+
+    pub fn reset_cursor(&mut self) {
+        self.cursor = None;
+        self.draft.clear();
+    }
+
+    pub fn push(&mut self, entry: String) {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.entries.last().map(String::as_str) != Some(trimmed) {
+            self.entries.push(trimmed.to_string());
+            if self.entries.len() > 64 {
+                self.entries.remove(0);
+            }
+        }
+        self.cursor = None;
+        self.draft.clear();
+    }
+
+    pub fn up(&mut self, current: &str) -> Option<String> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let next_idx = match self.cursor {
+            None => {
+                self.draft = current.to_string();
+                self.entries.len() - 1
+            }
+            Some(0) => 0,
+            Some(i) => i - 1,
+        };
+        self.cursor = Some(next_idx);
+        self.entries.get(next_idx).cloned()
+    }
+
+    pub fn down(&mut self) -> Option<String> {
+        let idx = self.cursor?;
+        if idx + 1 < self.entries.len() {
+            self.cursor = Some(idx + 1);
+            self.entries.get(idx + 1).cloned()
+        } else {
+            self.cursor = None;
+            Some(std::mem::take(&mut self.draft))
+        }
     }
 }

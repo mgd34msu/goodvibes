@@ -1,22 +1,11 @@
-//! GoodVibes Desktop — Native Rust + GPUI command center for `goodvibes-daemon`.
-//!
-//! Full daily-driver shell matching `products/webui` design language:
-//! - Unified 48px Header (Project/Worktree pill, Daemon + SSE live status,
-//!   Fleet / Diff / Approvals / Terminal drawers, Settings, Command Palette `Ctrl+K`)
-//! - 260px Sidebar with exact 56px auto-collapse rule, Navigation (`Chat`,
-//!   `MCP`, `Library`), Projects & Git Worktrees, Recent Chats + `+ New chat`,
-//!   and live Hosted CLI Harness availability
-//! - Centered 720px Chat canvas with sanitized Markdown + syntax-highlighted
-//!   code blocks, live SSE streaming deltas, inline `AskCard` approvals, and
-//!   interactive keyboard Composer (`HarnessPicker`, `ModelPicker`, `Fleet Harness`)
-//! - Collapsible 440px Right Drawers:
-//!   - Fleet Cockpit / Process Tree (inline `fleet.steer`, `fleet.stop`, `fleet.clean`)
-//!   - Diff Multibuffer (live `git diff`, inline file:line review comments,
-//!     batched "Send N comments to agent")
-//!   - Approvals (`approvals.approve` / `approvals.deny`)
-//!   - Embedded Native PTY Terminal (`portable-pty` + `vte` + "Send output to agent")
+//! GoodVibes Desktop — Native Rust + GPUI (`gpui-ce 0.3.0`) desktop app
+//! with full GoodVibes WebUI visual & feature parity over `goodvibes-daemon`.
 
+mod app_shell;
+mod chat_view;
 mod daemon_worker;
+mod destinations;
+mod drawers_and_modals;
 mod text_input;
 mod views;
 
@@ -25,90 +14,82 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use daemon_worker::{DaemonCommand, DaemonUpdate, spawn_daemon_worker};
-use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Bounds, ClipboardItem, Context, Div, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, div, px, size,
+    App, AppContext, Bounds, ClipboardItem, Context, Div, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, Styled, Window,
+    WindowBounds, WindowOptions, div, px, size,
 };
 use gv_auth::discover_local_daemon;
 use gv_client::DaemonClient;
-use gv_diff::{DiffLineKind, InlineReviewComment, format_review_comments_prompt};
+use gv_diff::InlineReviewComment;
 use gv_protocol::{ChatMessage, ChatRole};
 use gv_pty::EmbeddedPty;
-use gv_state::{DaemonConnectionState, DesktopState, NavSection, RightPanel, SseLaneStatus};
-use gv_theme::{ThemeTokens, glyphs, layout};
-use text_input::{KeyAction, TextBuffer};
+use gv_state::{
+    DaemonConnectionState, DesktopState, NavSection, PersonalTab, PlacesTab, RightPanel,
+    SettingsPage, WorkTab,
+};
+use gv_theme::ThemeTokens;
+use text_input::{CommandHistory, KeyAction, TextBuffer};
 use tokio::sync::mpsc;
-use views::{c, render_markdown_content};
+use views::c;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveInput {
+pub(crate) enum ActiveInput {
     Composer,
     FleetSteer,
     DiffComment,
     Terminal,
     CommandPalette,
+    ModelSearch,
+    RenameSession,
+    SessionSearch,
+    MemorySearch,
+    MemoryAdd,
+    KnowledgeQuery,
+    CalendarTitle,
+    CapabilitySearch,
+    SettingsFilter,
+    SettingsModelSearch,
+    ConfigKey,
+    ConfigValue,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PaletteCommandId {
+pub(crate) enum PaletteCommandId {
     NewChat,
+    GoWork,
+    GoLibrary,
+    GoPersonal,
+    GoPlaces,
+    GoCheckIns,
+    GoDevices,
     Fleet,
     Diff,
     Terminal,
     Approvals,
-    Mcp,
-    Library,
     Settings,
     CycleTheme,
 }
 
 const PALETTE_COMMANDS: &[(PaletteCommandId, &str, &str)] = &[
     (PaletteCommandId::NewChat, "New chat", "Start a new companion thread"),
-    (
-        PaletteCommandId::Fleet,
-        "Fleet Process Tree",
-        "Open live contracts, units, and hosted CLI sessions",
-    ),
-    (
-        PaletteCommandId::Diff,
-        "Diff Multibuffer",
-        "Review uncommitted git diff and add inline comments",
-    ),
-    (
-        PaletteCommandId::Terminal,
-        "Embedded Terminal",
-        "Open native PTY shell in active project/worktree",
-    ),
-    (
-        PaletteCommandId::Approvals,
-        "Approvals",
-        "Review pending approval requests",
-    ),
-    (
-        PaletteCommandId::Mcp,
-        "MCP Workbench",
-        "Inspect MCP servers and drifted tool schemas",
-    ),
-    (
-        PaletteCommandId::Library,
-        "Library & Memory",
-        "Browse daemon memory spine",
-    ),
-    (
-        PaletteCommandId::Settings,
-        "Settings",
-        "Configure theme, permission mode, and harnesses",
-    ),
-    (
-        PaletteCommandId::CycleTheme,
-        "Cycle Theme",
-        "Switch Dark / Light / Neon",
-    ),
+    (PaletteCommandId::GoWork, "Work", "Contracts, agents, sessions, approvals, checkpoints"),
+    (PaletteCommandId::GoLibrary, "Library", "Memory spine, knowledge graph, and review"),
+    (PaletteCommandId::GoPersonal, "Personal", "Calendar, mail, occasions, and check-ins"),
+    (PaletteCommandId::GoPlaces, "Places", "MCP Workbench, capabilities, worktrees, devices"),
+    (PaletteCommandId::GoCheckIns, "Proactive Check-ins", "View receipts and run a check-in now"),
+    (PaletteCommandId::GoDevices, "Devices & Phone Node", "Paired peers and pairing approvals"),
+    (PaletteCommandId::Fleet, "Toggle Fleet Drawer", "Live process tree with steer & stop"),
+    (PaletteCommandId::Diff, "Toggle Diff Drawer", "Git diff multibuffer, inline comments, rewind"),
+    (PaletteCommandId::Terminal, "Toggle Embedded Terminal", "Native PTY shell in active project"),
+    (PaletteCommandId::Approvals, "Toggle Approvals Drawer", "Pending confirmations waiting for you"),
+    (PaletteCommandId::Settings, "Settings", "All 12 GoodVibes settings topics & config editor"),
+    (PaletteCommandId::CycleTheme, "Switch Theme", "Cycle Dark / Light / Neon"),
 ];
 
-fn filtered_palette_commands(query: &str) -> Vec<(PaletteCommandId, &'static str, &'static str)> {
+pub(crate) fn filtered_palette_commands(
+    query: &str,
+) -> Vec<(PaletteCommandId, &'static str, &'static str)> {
     let q = query.trim().to_lowercase();
     PALETTE_COMMANDS
         .iter()
@@ -121,49 +102,63 @@ fn filtered_palette_commands(query: &str) -> Vec<(PaletteCommandId, &'static str
         .collect()
 }
 
-struct GoodVibesDesktop {
-    state: DesktopState,
-    cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
-    focus_handle: FocusHandle,
-    active_input: ActiveInput,
+pub(crate) struct GoodVibesDesktop {
+    pub(crate) state: DesktopState,
+    pub(crate) cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) active_input: ActiveInput,
 
-    composer_buf: TextBuffer,
-    steer_buf: TextBuffer,
-    steer_target_id: Option<String>,
-    diff_comment_buf: TextBuffer,
-    terminal_buf: TextBuffer,
-    palette_buf: TextBuffer,
+    pub(crate) composer_buf: TextBuffer,
+    pub(crate) composer_history: CommandHistory,
+    pub(crate) chat_scroll: ScrollHandle,
+    pub(crate) steer_buf: TextBuffer,
+    pub(crate) steer_target_id: Option<String>,
+    pub(crate) diff_comment_buf: TextBuffer,
+    pub(crate) terminal_buf: TextBuffer,
+    pub(crate) terminal_history: CommandHistory,
+    pub(crate) palette_buf: TextBuffer,
+    pub(crate) model_search_buf: TextBuffer,
+    pub(crate) rename_buf: TextBuffer,
+    pub(crate) session_search_buf: TextBuffer,
+    pub(crate) memory_search_buf: TextBuffer,
+    pub(crate) memory_add_buf: TextBuffer,
+    pub(crate) knowledge_query_buf: TextBuffer,
+    pub(crate) calendar_title_buf: TextBuffer,
+    pub(crate) cap_search_buf: TextBuffer,
+    pub(crate) settings_filter_buf: TextBuffer,
+    pub(crate) settings_model_search_buf: TextBuffer,
+    pub(crate) config_key_buf: TextBuffer,
+    pub(crate) config_val_buf: TextBuffer,
 
-    pty: Option<EmbeddedPty>,
-    pty_lines: Vec<String>,
-    pty_error: Option<String>,
+    pub(crate) pty: Option<EmbeddedPty>,
+    pub(crate) pty_lines: Vec<String>,
+    pub(crate) pty_error: Option<String>,
 }
 
 impl GoodVibesDesktop {
     fn new(
         cx: &mut Context<Self>,
-        mut initial_state: DesktopState,
+        initial_state: DesktopState,
         mut update_rx: mpsc::UnboundedReceiver<DaemonUpdate>,
         cmd_tx: mpsc::UnboundedSender<DaemonCommand>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        initial_state.status_notice = Some("Connecting to local goodvibes-daemon…".into());
 
-        // Async task receiving live daemon snapshots & SSE deltas
+        // Pump daemon snapshots, SSE stream deltas, and RPC notices into GPUI.
         cx.spawn(async move |this, cx| {
             while let Some(update) = update_rx.recv().await {
-                let updated = this.update(cx, |view, cx| {
+                let ok = this.update(cx, |view, cx| {
                     view.apply_update(update);
                     cx.notify();
                 });
-                if updated.is_err() {
+                if ok.is_err() {
                     break;
                 }
             }
         })
         .detach();
 
-        // Lightweight PTY screen refresher while the terminal drawer is open
+        // Refresh embedded PTY scrollback when the terminal drawer is open.
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -193,11 +188,26 @@ impl GoodVibesDesktop {
             focus_handle,
             active_input: ActiveInput::Composer,
             composer_buf: TextBuffer::new(),
+            composer_history: CommandHistory::default(),
+            chat_scroll: ScrollHandle::new(),
             steer_buf: TextBuffer::new(),
             steer_target_id: None,
             diff_comment_buf: TextBuffer::new(),
             terminal_buf: TextBuffer::new(),
+            terminal_history: CommandHistory::default(),
             palette_buf: TextBuffer::new(),
+            model_search_buf: TextBuffer::new(),
+            rename_buf: TextBuffer::new(),
+            session_search_buf: TextBuffer::new(),
+            memory_search_buf: TextBuffer::new(),
+            memory_add_buf: TextBuffer::new(),
+            knowledge_query_buf: TextBuffer::new(),
+            calendar_title_buf: TextBuffer::new(),
+            cap_search_buf: TextBuffer::new(),
+            settings_filter_buf: TextBuffer::new(),
+            settings_model_search_buf: TextBuffer::new(),
+            config_key_buf: TextBuffer::new(),
+            config_val_buf: TextBuffer::new(),
             pty: None,
             pty_lines: Vec::new(),
             pty_error: None,
@@ -206,71 +216,199 @@ impl GoodVibesDesktop {
 
     fn apply_update(&mut self, update: DaemonUpdate) {
         match update {
-            DaemonUpdate::Snapshot {
-                status,
-                harnesses,
-                active_harness,
-                fleet,
-                approvals,
-                projects,
-                sessions,
-                models,
-                current_model,
-                mcp_servers,
-                mcp_drifted,
-                memory_records,
-                checkpoints,
-            } => {
+            DaemonUpdate::CoreSnapshot(core) => {
                 self.state.daemon_connection = DaemonConnectionState::Connected;
-                self.state.daemon_status = Some(status);
+                self.state.daemon_status = Some(core.status);
                 self.state.daemon_error = None;
-                if let Some(list) = harnesses {
+                if let Some(list) = core.harnesses {
                     self.state.harnesses = list;
                 }
-                if let Some(active) = active_harness {
+                if let Some(active) = core.active_harness {
                     self.state.session_harness = active;
                 }
-                if let Some(nodes) = fleet {
+                if let Some(fh) = core.fleet_harness {
+                    self.state.fleet_harness = fh;
+                }
+                if let Some(pm) = core.permission_mode {
+                    self.state.permission_mode = pm;
+                }
+                if let Some(nodes) = core.fleet {
                     self.state.fleet_nodes = nodes;
                 }
-                if let Some(items) = approvals {
+                if let Some(works) = core.work_items {
+                    self.state.work_items = works;
+                }
+                if let Some(items) = core.approvals {
                     self.state.approvals = items;
                 }
-                if let Some(list) = projects {
+                if let Some(list) = core.projects {
                     if self.state.active_project.is_none() {
                         self.state.active_project = list.first().map(|p| p.path.clone());
                     }
                     self.state.projects = list;
                 }
-                if let Some(list) = sessions {
+                if let Some(list) = core.sessions {
                     self.state.sessions = list;
                 }
-                if let Some(list) = models {
+                if let Some(list) = core.models {
                     self.state.models = list;
                 }
-                if let Some(model) = current_model {
+                if let Some(model) = core.current_model {
                     self.state.current_model = Some(model);
                 }
-                if let Some(servers) = mcp_servers {
-                    self.state.mcp_servers = servers;
+                if let Some(route) = core.current_model_route {
+                    self.state.current_model_route = Some(route);
                 }
-                if let Some(drifted) = mcp_drifted {
-                    self.state.mcp_drifted = drifted;
+                if let Some(effort) = core.current_model_effort {
+                    self.state.current_model_effort = Some(effort);
                 }
-                if let Some(records) = memory_records {
-                    self.state.memory_records = records;
-                }
-                if let Some(cps) = checkpoints {
+                if let Some(cps) = core.checkpoints {
                     self.state.checkpoints = cps;
                 }
-                if self.state.status_notice.as_deref()
-                    == Some("Connecting to local goodvibes-daemon…")
-                {
-                    self.state.status_notice = None;
+                if let Some(watches) = core.ci_watches {
+                    self.state.ci_watches = watches;
                 }
+            }
+            DaemonUpdate::ExtendedSnapshot(ext) => {
+                if let Some(s) = ext.mcp_servers {
+                    self.state.mcp_servers = s;
+                }
+                if let Some(t) = ext.mcp_tools {
+                    self.state.mcp_tools = t;
+                }
+                if let Some(d) = ext.mcp_drifted {
+                    self.state.mcp_drifted = d;
+                }
+                if let Some(caps) = ext.capabilities {
+                    self.state.capabilities = caps;
+                }
+                if let Some(m) = ext.memory_records {
+                    self.state.memory_records = m;
+                }
+                if let Some(ks) = ext.knowledge_status {
+                    self.state.knowledge_status = Some(ks);
+                }
+                if let Some(kn) = ext.knowledge_nodes {
+                    self.state.knowledge_nodes = kn;
+                }
+                if let Some(rs) = ext.review_snapshot {
+                    self.state.review_snapshot = Some(rs);
+                }
+                if let Some(cal) = ext.calendar_events {
+                    self.state.calendar_events = cal;
+                }
+                if let Some(mail) = ext.email_messages {
+                    self.state.email_messages = mail;
+                }
+                if let Some(occ) = ext.occasions {
+                    self.state.occasions = occ;
+                }
+                if let Some(rec) = ext.checkin_receipts {
+                    self.state.checkin_receipts = rec;
+                }
+                if let Some(peers) = ext.remote_peers {
+                    self.state.remote_peers = peers;
+                }
+                if let Some(reqs) = ext.remote_pair_requests {
+                    self.state.remote_pair_requests = reqs;
+                }
+                if let Some(sec) = ext.security_settings {
+                    self.state.security_settings = sec;
+                }
+                if let Some(acc) = ext.account_providers {
+                    self.state.account_providers = acc;
+                }
+                if let Some(pr) = ext.principals {
+                    self.state.principals = pr;
+                }
+                if let Some(rt) = ext.route_bindings {
+                    self.state.route_bindings = rt;
+                }
+                if let Some(jobs) = ext.automation_jobs {
+                    self.state.automation_jobs = jobs;
+                }
+                if let Some(pw) = ext.power_status {
+                    self.state.power_status = Some(pw);
+                }
+                if let Some(vs) = ext.voice_status {
+                    self.state.voice_status = Some(vs);
+                }
+                if let Some(rm) = ext.runtime_metrics {
+                    self.state.runtime_metrics = Some(rm);
+                }
+            }
+            DaemonUpdate::MemoryUpdated(records) => {
+                self.state.memory_records = records;
+            }
+            DaemonUpdate::CapabilitiesUpdated(caps) => {
+                self.state.capabilities = caps;
+            }
+            DaemonUpdate::ConfigInspected(text) => {
+                self.state.config_inspect_result = Some(text);
             }
             DaemonUpdate::RewindPlanned(plan) => {
                 self.state.pending_rewind_plan = Some(plan);
+            }
+            DaemonUpdate::HunkRevertPlanned(plan) => {
+                self.state.pending_hunk_revert = Some(plan);
+            }
+            DaemonUpdate::CheckpointDiffLoaded(diff) => {
+                self.state.checkpoint_diff_preview = Some(diff);
+            }
+            DaemonUpdate::CheckpointRestorePlanned(preview) => {
+                self.state.pending_restore_preview = Some(preview);
+            }
+            DaemonUpdate::EmailBodyLoaded(body) => {
+                if self.state.selected_email_uid == Some(body.uid) {
+                    self.state.selected_email_body = Some(body);
+                }
+            }
+            DaemonUpdate::KnowledgeResult(text) => {
+                self.state.knowledge_query_result = Some(text);
+            }
+            DaemonUpdate::ChatSearchResults(hits) => {
+                self.state.session_search_hits = hits;
+            }
+            DaemonUpdate::QueuedMessagesLoaded(items) => {
+                self.state.queued_messages = items;
+            }
+            DaemonUpdate::ToolActivity {
+                session_id,
+                activity,
+            } => {
+                let matches_session = self.matches_active_session(session_id.as_deref());
+                if matches_session {
+                    let is_completion = activity.status != "running";
+                    let updated = if is_completion {
+                        self.state
+                            .live_tool_activities
+                            .iter_mut()
+                            .rev()
+                            .find(|a| {
+                                a.status == "running"
+                                    && match (&a.call_id, &activity.call_id) {
+                                        (Some(x), Some(y)) => x == y,
+                                        _ => a.tool_name == activity.tool_name,
+                                    }
+                            })
+                            .map(|existing| {
+                                existing.status = activity.status.clone();
+                                if activity.detail.is_some() {
+                                    existing.detail = activity.detail.clone();
+                                }
+                            })
+                            .is_some()
+                    } else {
+                        false
+                    };
+                    if !updated {
+                        self.state.live_tool_activities.push(activity);
+                        if self.state.live_tool_activities.len() > 8 {
+                            self.state.live_tool_activities.remove(0);
+                        }
+                    }
+                    self.chat_scroll.scroll_to_bottom();
+                }
             }
             DaemonUpdate::SessionCreated {
                 session_id,
@@ -292,12 +430,31 @@ impl GoodVibesDesktop {
                 }
                 self.state.streaming_assistant = None;
                 self.state.is_turn_in_flight = false;
+                self.state.live_tool_activities.clear();
                 self.state.pending_rewind_plan = None;
+                self.chat_scroll.scroll_to_bottom();
+            }
+            DaemonUpdate::SessionDeleted(deleted_id) => {
+                self.state.sessions.retain(|s| s.id != deleted_id);
+                if self.state.active_session_id.as_deref() == Some(deleted_id.as_str()) {
+                    self.state.active_session_id = None;
+                    self.state.messages.clear();
+                    self.state.streaming_assistant = None;
+                    self.state.is_turn_in_flight = false;
+                    self.state.live_tool_activities.clear();
+                    self.state.queued_messages.clear();
+                    self.state.pending_rewind_plan = None;
+                }
             }
             DaemonUpdate::LocalGitUpdated {
                 diff_files,
                 worktrees,
             } => {
+                if let Some(pending) = &self.state.pending_hunk_revert
+                    && !diff_files.iter().any(|f| f.path == pending.path)
+                {
+                    self.state.pending_hunk_revert = None;
+                }
                 self.state.diff_files = diff_files;
                 self.state.local_worktrees = worktrees;
             }
@@ -305,23 +462,18 @@ impl GoodVibesDesktop {
                 self.state.sse_status = s;
             }
             DaemonUpdate::StreamDelta { session_id, delta } => {
-                let matches_session = session_id.is_none()
-                    || self.state.active_session_id.is_none()
-                    || session_id == self.state.active_session_id;
-                if matches_session {
+                if self.matches_active_session(session_id.as_deref()) {
                     self.state.is_turn_in_flight = true;
                     let buf = self.state.streaming_assistant.get_or_insert_with(String::new);
                     buf.push_str(&delta);
+                    self.chat_scroll.scroll_to_bottom();
                 }
             }
             DaemonUpdate::StreamReset {
                 session_id,
                 accumulated,
             } => {
-                let matches_session = session_id.is_none()
-                    || self.state.active_session_id.is_none()
-                    || session_id == self.state.active_session_id;
-                if matches_session {
+                if self.matches_active_session(session_id.as_deref()) {
                     match accumulated {
                         Some(acc) => {
                             self.state.is_turn_in_flight = true;
@@ -334,10 +486,7 @@ impl GoodVibesDesktop {
                 }
             }
             DaemonUpdate::TurnFinished { session_id, error } => {
-                let matches_session = session_id.is_none()
-                    || self.state.active_session_id.is_none()
-                    || session_id == self.state.active_session_id;
-                if matches_session {
+                if self.matches_active_session(session_id.as_deref()) {
                     if let Some(streamed) = self.state.streaming_assistant.take()
                         && !streamed.trim().is_empty()
                     {
@@ -350,6 +499,8 @@ impl GoodVibesDesktop {
                         });
                     }
                     self.state.is_turn_in_flight = false;
+                    self.state.live_tool_activities.clear();
+                    self.chat_scroll.scroll_to_bottom();
                     if self.state.active_session_id.is_none()
                         && let Some(sid) = session_id
                     {
@@ -370,7 +521,31 @@ impl GoodVibesDesktop {
         }
     }
 
-    fn ensure_pty(&mut self) {
+    pub(crate) fn start_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.close_all_popovers();
+        self.state.active_section = NavSection::Chat;
+        self.state.pending_rewind_plan = None;
+        self.state.renaming_session_id = None;
+        self.active_input = ActiveInput::Composer;
+        window.focus(&self.focus_handle, cx);
+        let _ = self.cmd_tx.send(DaemonCommand::NewChat {
+            project: self.state.active_project.clone(),
+            harness: self.state.session_harness,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.close_all_popovers();
+        self.state.command_palette_open = true;
+        self.state.palette_selected_idx = 0;
+        self.palette_buf.clear();
+        self.active_input = ActiveInput::CommandPalette;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_pty(&mut self) {
         let cwd = self
             .state
             .active_project
@@ -398,12 +573,24 @@ impl GoodVibesDesktop {
         }
     }
 
-    fn switch_active_project(&mut self, path: String, cx: &mut Context<Self>) {
+    fn matches_active_session(&self, event_session_id: Option<&str>) -> bool {
+        match (self.state.active_session_id.as_deref(), event_session_id) {
+            (Some(active), Some(ev)) => active == ev,
+            (Some(_), None) => self.state.is_turn_in_flight,
+            (None, _) => self.state.is_turn_in_flight,
+        }
+    }
+
+    pub(crate) fn switch_active_project(&mut self, path: String, cx: &mut Context<Self>) {
         self.state.active_project = Some(path.clone());
         self.state.commenting_target = None;
         self.diff_comment_buf.clear();
         self.state.review_comments.clear();
+        self.state.expanded_diff_files.clear();
         self.state.pending_rewind_plan = None;
+        self.state.pending_hunk_revert = None;
+        self.state.pending_restore_preview = None;
+        self.state.checkpoint_diff_preview = None;
         if self.active_input == ActiveInput::DiffComment {
             self.active_input = ActiveInput::Composer;
         }
@@ -414,7 +601,7 @@ impl GoodVibesDesktop {
         cx.notify();
     }
 
-    fn toggle_panel(&mut self, panel: RightPanel, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_panel(&mut self, panel: RightPanel, cx: &mut Context<Self>) {
         self.state.right_panel = if self.state.right_panel == panel {
             RightPanel::None
         } else {
@@ -433,7 +620,7 @@ impl GoodVibesDesktop {
                 ActiveInput::Terminal => self.state.right_panel == RightPanel::Terminal,
                 ActiveInput::FleetSteer => self.state.right_panel == RightPanel::Fleet,
                 ActiveInput::DiffComment => self.state.right_panel == RightPanel::Diff,
-                ActiveInput::Composer | ActiveInput::CommandPalette => true,
+                _ => true,
             };
             if !input_still_visible {
                 self.active_input = ActiveInput::Composer;
@@ -442,11 +629,101 @@ impl GoodVibesDesktop {
         cx.notify();
     }
 
-    fn submit_chat_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+    pub(crate) fn submit_chat_prompt(&mut self, text: String, cx: &mut Context<Self>) {
         let trimmed = text.trim().to_string();
         if trimmed.is_empty() {
             return;
         }
+        self.composer_history.push(trimmed.clone());
+
+        // Built-in desktop slash commands for fast keyboard control
+        if trimmed.starts_with('/') {
+            let cmd = trimmed.split_whitespace().next().unwrap_or("");
+            match cmd {
+                "/fleet" => {
+                    self.toggle_panel(RightPanel::Fleet, cx);
+                    return;
+                }
+                "/diff" => {
+                    self.toggle_panel(RightPanel::Diff, cx);
+                    return;
+                }
+                "/terminal" | "/term" => {
+                    self.toggle_panel(RightPanel::Terminal, cx);
+                    return;
+                }
+                "/approvals" => {
+                    self.toggle_panel(RightPanel::Approvals, cx);
+                    return;
+                }
+                "/model" => {
+                    self.state.close_all_popovers();
+                    self.state.model_picker_open = true;
+                    self.state.model_picker_selected_idx = 0;
+                    self.model_search_buf.clear();
+                    self.active_input = ActiveInput::ModelSearch;
+                    cx.notify();
+                    return;
+                }
+                "/harness" => {
+                    self.state.close_all_popovers();
+                    self.state.harness_picker_open = true;
+                    cx.notify();
+                    return;
+                }
+                "/settings" => {
+                    self.state.close_all_popovers();
+                    self.state.settings_open = true;
+                    let _ = self.cmd_tx.send(DaemonCommand::RefreshExtended);
+                    cx.notify();
+                    return;
+                }
+                "/theme" => {
+                    self.state.theme_mode = self.state.theme_mode.next();
+                    self.state.status_notice =
+                        Some(format!("Theme switched to {:?}", self.state.theme_mode));
+                    cx.notify();
+                    return;
+                }
+                "/clear" | "/new" => {
+                    self.state.active_session_id = None;
+                    self.state.messages.clear();
+                    self.state.streaming_assistant = None;
+                    self.state.live_tool_activities.clear();
+                    self.state.is_turn_in_flight = false;
+                    let _ = self.cmd_tx.send(DaemonCommand::NewChat {
+                        project: self.state.active_project.clone(),
+                        harness: self.state.session_harness,
+                    });
+                    cx.notify();
+                    return;
+                }
+                "/refresh" => {
+                    let _ = self.cmd_tx.send(DaemonCommand::RefreshAll {
+                        active_project: self.state.active_project.clone(),
+                        active_session_id: self.state.active_session_id.clone(),
+                    });
+                    self.state.status_notice = Some("Refreshing daemon state…".into());
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if self.state.is_turn_in_flight {
+            // Queue behind the active turn without wiping the in-flight stream or inverting message order.
+            self.state.status_notice = Some("Follow-up queued behind active turn".into());
+            let _ = self.cmd_tx.send(DaemonCommand::SendMessage {
+                session_id: self.state.active_session_id.clone(),
+                project: self.state.active_project.clone(),
+                harness: self.state.session_harness,
+                content: trimmed,
+            });
+            cx.notify();
+            return;
+        }
+
         self.state.messages.push(ChatMessage {
             id: format!("user-{}", self.state.messages.len() + 1),
             role: ChatRole::User,
@@ -455,7 +732,9 @@ impl GoodVibesDesktop {
             tool_summary: None,
         });
         self.state.is_turn_in_flight = true;
+        self.state.live_tool_activities.clear();
         self.state.streaming_assistant = Some(String::new());
+        self.chat_scroll.scroll_to_bottom();
         let _ = self.cmd_tx.send(DaemonCommand::SendMessage {
             session_id: self.state.active_session_id.clone(),
             project: self.state.active_project.clone(),
@@ -465,2644 +744,604 @@ impl GoodVibesDesktop {
         cx.notify();
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn execute_palette_command(
+        &mut self,
+        cmd: PaletteCommandId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.command_palette_open = false;
+        self.active_input = ActiveInput::Composer;
+        match cmd {
+            PaletteCommandId::NewChat => self.start_new_chat(window, cx),
+            PaletteCommandId::GoWork => {
+                self.state.active_section = NavSection::Work;
+                self.state.work_tab = WorkTab::All;
+                let _ = self.cmd_tx.send(DaemonCommand::RefreshExtended);
+            }
+            PaletteCommandId::GoLibrary => {
+                self.state.active_section = NavSection::Library;
+                let _ = self.cmd_tx.send(DaemonCommand::RefreshExtended);
+            }
+            PaletteCommandId::GoPersonal => {
+                self.state.active_section = NavSection::Personal;
+                let _ = self.cmd_tx.send(DaemonCommand::RefreshExtended);
+            }
+            PaletteCommandId::GoPlaces => {
+                self.state.active_section = NavSection::Places;
+                let _ = self.cmd_tx.send(DaemonCommand::RefreshExtended);
+            }
+            PaletteCommandId::GoCheckIns => {
+                self.state.active_section = NavSection::Personal;
+                self.state.personal_tab = PersonalTab::CheckIns;
+                let _ = self.cmd_tx.send(DaemonCommand::RefreshExtended);
+            }
+            PaletteCommandId::GoDevices => {
+                self.state.active_section = NavSection::Places;
+                self.state.places_tab = PlacesTab::Devices;
+                let _ = self.cmd_tx.send(DaemonCommand::RefreshExtended);
+            }
+            PaletteCommandId::Fleet => self.toggle_panel(RightPanel::Fleet, cx),
+            PaletteCommandId::Diff => self.toggle_panel(RightPanel::Diff, cx),
+            PaletteCommandId::Terminal => self.toggle_panel(RightPanel::Terminal, cx),
+            PaletteCommandId::Approvals => self.toggle_panel(RightPanel::Approvals, cx),
+            PaletteCommandId::Settings => {
+                self.state.settings_open = true;
+                self.state.settings_page = SettingsPage::LookAndFeel;
+                let _ = self.cmd_tx.send(DaemonCommand::RefreshExtended);
+            }
+            PaletteCommandId::CycleTheme => self.state.theme_mode = self.state.theme_mode.next(),
+        }
+        cx.notify();
+    }
+
+    fn active_buffer_mut(&mut self) -> (&mut TextBuffer, bool) {
+        match self.active_input {
+            ActiveInput::Composer => (&mut self.composer_buf, true),
+            ActiveInput::FleetSteer => (&mut self.steer_buf, false),
+            ActiveInput::DiffComment => (&mut self.diff_comment_buf, false),
+            ActiveInput::Terminal => (&mut self.terminal_buf, false),
+            ActiveInput::CommandPalette => (&mut self.palette_buf, false),
+            ActiveInput::ModelSearch => (&mut self.model_search_buf, false),
+            ActiveInput::RenameSession => (&mut self.rename_buf, false),
+            ActiveInput::SessionSearch => (&mut self.session_search_buf, false),
+            ActiveInput::MemorySearch => (&mut self.memory_search_buf, false),
+            ActiveInput::MemoryAdd => (&mut self.memory_add_buf, false),
+            ActiveInput::KnowledgeQuery => (&mut self.knowledge_query_buf, false),
+            ActiveInput::CalendarTitle => (&mut self.calendar_title_buf, false),
+            ActiveInput::CapabilitySearch => (&mut self.cap_search_buf, false),
+            ActiveInput::SettingsFilter => (&mut self.settings_filter_buf, false),
+            ActiveInput::SettingsModelSearch => (&mut self.settings_model_search_buf, false),
+            ActiveInput::ConfigKey => (&mut self.config_key_buf, false),
+            ActiveInput::ConfigValue => (&mut self.config_val_buf, false),
+        }
+    }
+
+    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
 
-        // Modal intercept: block keystrokes behind Settings modal; Esc closes it.
+        // Settings modal intercept: block global shortcuts and non-Settings inputs.
         if self.state.settings_open {
             if key == "escape" {
                 self.state.settings_open = false;
+                self.active_input = ActiveInput::Composer;
                 cx.notify();
+                return;
             }
-            return;
+            if !matches!(
+                self.active_input,
+                ActiveInput::SettingsFilter
+                    | ActiveInput::SettingsModelSearch
+                    | ActiveInput::ConfigKey
+                    | ActiveInput::ConfigValue
+            ) {
+                return;
+            }
+        } else if self.state.command_palette_open {
+            if key == "escape" || ((mods.control || mods.platform) && key == "k") {
+                self.state.command_palette_open = false;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+                return;
+            }
+            if self.active_input != ActiveInput::CommandPalette {
+                self.active_input = ActiveInput::CommandPalette;
+            }
+        } else if self.state.has_any_popover() {
+            if key == "escape" {
+                self.state.close_all_popovers();
+                if self.active_input == ActiveInput::ModelSearch {
+                    self.active_input = ActiveInput::Composer;
+                }
+                cx.notify();
+                return;
+            }
+            if !(self.state.model_picker_open && self.active_input == ActiveInput::ModelSearch) {
+                return;
+            }
         }
 
-        // Global shortcuts
-        if (mods.control || mods.platform) && key == "k" {
-            self.state.command_palette_open = !self.state.command_palette_open;
-            if self.state.command_palette_open {
-                self.palette_buf.clear();
-                self.active_input = ActiveInput::CommandPalette;
-            } else {
-                self.active_input = ActiveInput::Composer;
+        // Global shortcuts (only when no modal/popover owns the keyboard)
+        if !self.state.settings_open
+            && !self.state.command_palette_open
+            && !self.state.has_any_popover()
+        {
+            if (mods.control || mods.platform) && key == "k" {
+                self.open_command_palette(window, cx);
+                return;
             }
-            cx.notify();
-            return;
+            if (mods.control || mods.platform) && key == "b" {
+                if self.state.sidebar_collapsed_manual {
+                    self.state.sidebar_collapsed_manual = false;
+                    self.state.sidebar_pinned = true;
+                } else {
+                    self.state.sidebar_pinned = !self.state.sidebar_pinned;
+                }
+                cx.notify();
+                return;
+            }
+            if (mods.control || mods.platform) && mods.shift && key == "t" {
+                self.toggle_panel(RightPanel::Terminal, cx);
+                return;
+            }
         }
-        if (mods.control || mods.platform) && key == "b" {
-            self.state.sidebar_pinned = !self.state.sidebar_pinned;
-            cx.notify();
-            return;
+
+        // Embedded PTY control signals & command history (Up/Down/Ctrl+C/Ctrl+D/Ctrl+L)
+        if self.active_input == ActiveInput::Terminal {
+            if mods.control && !mods.shift && key == "c" {
+                self.ensure_pty();
+                if let Some(pty) = &self.pty {
+                    let _ = pty.write_raw("\x03");
+                }
+                self.terminal_buf.clear();
+                cx.notify();
+                return;
+            }
+            if mods.control && !mods.shift && key == "d" {
+                if let Some(pty) = &self.pty {
+                    let _ = pty.write_raw("\x04");
+                }
+                cx.notify();
+                return;
+            }
+            if mods.control && !mods.shift && key == "l" {
+                if let Some(pty) = &self.pty {
+                    let _ = pty.write_raw("clear\n");
+                }
+                cx.notify();
+                return;
+            }
+            if key == "up" {
+                if let Some(prev) = self.terminal_history.up(&self.terminal_buf.value) {
+                    self.terminal_buf.set(prev);
+                    cx.notify();
+                }
+                return;
+            }
+            if key == "down" {
+                if let Some(next) = self.terminal_history.down() {
+                    self.terminal_buf.set(next);
+                    cx.notify();
+                }
+                return;
+            }
         }
-        if (mods.control || mods.platform) && mods.shift && key == "t" {
-            self.toggle_panel(RightPanel::Terminal, cx);
-            return;
+
+        // Up/Down arrow navigation in Command Palette & Model Picker
+        if self.active_input == ActiveInput::CommandPalette {
+            let count = filtered_palette_commands(&self.palette_buf.value).len();
+            if key == "down" && count > 0 {
+                let cur = self.state.palette_selected_idx.min(count - 1);
+                self.state.palette_selected_idx = (cur + 1) % count;
+                cx.notify();
+                return;
+            }
+            if key == "up" && count > 0 {
+                let cur = self.state.palette_selected_idx.min(count - 1);
+                self.state.palette_selected_idx = if cur == 0 { count - 1 } else { cur - 1 };
+                cx.notify();
+                return;
+            }
         }
-        // Clipboard paste / copy for active text buffer (sanitized)
+        if self.active_input == ActiveInput::ModelSearch {
+            let count = self
+                .state
+                .filtered_and_ranked_models(&self.model_search_buf.value, 40)
+                .len();
+            if key == "down" && count > 0 {
+                let cur = self.state.model_picker_selected_idx.min(count - 1);
+                self.state.model_picker_selected_idx = (cur + 1) % count;
+                cx.notify();
+                return;
+            }
+            if key == "up" && count > 0 {
+                let cur = self.state.model_picker_selected_idx.min(count - 1);
+                self.state.model_picker_selected_idx = if cur == 0 { count - 1 } else { cur - 1 };
+                cx.notify();
+                return;
+            }
+        }
+
+        // Composer Up/Down history when buffer is empty or actively browsing history
+        if self.active_input == ActiveInput::Composer && !self.composer_buf.value.contains('\n') {
+            if key == "up"
+                && (self.composer_buf.value.is_empty() || self.composer_history.is_browsing())
+            {
+                if let Some(prev) = self.composer_history.up(&self.composer_buf.value) {
+                    self.composer_buf.set(prev);
+                    cx.notify();
+                }
+                return;
+            }
+            if key == "down" && self.composer_history.is_browsing() {
+                if let Some(next) = self.composer_history.down() {
+                    self.composer_buf.set(next);
+                    cx.notify();
+                }
+                return;
+            }
+        }
+
+        // Sanitized clipboard paste / copy
         if (mods.control || mods.platform) && !mods.shift && key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let changed = match self.active_input {
-                    ActiveInput::Composer => self.composer_buf.push_sanitized(&text, true),
-                    ActiveInput::FleetSteer => self.steer_buf.push_sanitized(&text, false),
-                    ActiveInput::DiffComment => self.diff_comment_buf.push_sanitized(&text, false),
-                    ActiveInput::Terminal => self.terminal_buf.push_sanitized(&text, false),
-                    ActiveInput::CommandPalette => self.palette_buf.push_sanitized(&text, false),
-                };
-                if changed {
+                let active = self.active_input;
+                let (buf, multiline) = self.active_buffer_mut();
+                if buf.push_sanitized(&text, multiline) {
+                    match active {
+                        ActiveInput::CommandPalette => self.state.palette_selected_idx = 0,
+                        ActiveInput::ModelSearch => self.state.model_picker_selected_idx = 0,
+                        ActiveInput::Composer => self.composer_history.reset_cursor(),
+                        ActiveInput::Terminal => self.terminal_history.reset_cursor(),
+                        _ => {}
+                    }
                     cx.notify();
                 }
             }
             return;
         }
         if (mods.control || mods.platform) && !mods.shift && key == "c" {
-            let current = match self.active_input {
-                ActiveInput::Composer => &self.composer_buf.value,
-                ActiveInput::FleetSteer => &self.steer_buf.value,
-                ActiveInput::DiffComment => &self.diff_comment_buf.value,
-                ActiveInput::Terminal => &self.terminal_buf.value,
-                ActiveInput::CommandPalette => &self.palette_buf.value,
-            };
+            let (buf, _) = self.active_buffer_mut();
+            let current = buf.value.clone();
             if !current.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(current.clone()));
+                cx.write_to_clipboard(ClipboardItem::new_string(current));
             }
             return;
         }
 
-        match self.active_input {
-            ActiveInput::CommandPalette => match self.palette_buf.handle_key_down(event, false) {
-                KeyAction::Escape => {
+        let active = self.active_input;
+        let (buf, multiline) = self.active_buffer_mut();
+        let action = buf.handle_key_down(event, multiline);
+
+        match (active, action) {
+            (ActiveInput::CommandPalette, KeyAction::Changed) => {
+                self.state.palette_selected_idx = 0;
+                cx.notify();
+            }
+            (ActiveInput::ModelSearch, KeyAction::Changed) => {
+                self.state.model_picker_selected_idx = 0;
+                cx.notify();
+            }
+            (ActiveInput::Composer, KeyAction::Changed) => {
+                self.composer_history.reset_cursor();
+                cx.notify();
+            }
+            (ActiveInput::Terminal, KeyAction::Changed) => {
+                self.terminal_history.reset_cursor();
+                cx.notify();
+            }
+            (_, KeyAction::Changed) => cx.notify(),
+            (_, KeyAction::Ignored) => {}
+            (ActiveInput::CommandPalette, KeyAction::Escape) => {
+                self.state.command_palette_open = false;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::CommandPalette, KeyAction::Submit) => {
+                let cmds = filtered_palette_commands(&self.palette_buf.value);
+                let picked = cmds
+                    .get(self.state.palette_selected_idx)
+                    .or_else(|| cmds.first());
+                if let Some((cmd, _, _)) = picked {
+                    self.execute_palette_command(*cmd, window, cx);
+                } else {
                     self.state.command_palette_open = false;
                     self.active_input = ActiveInput::Composer;
                     cx.notify();
                 }
-                KeyAction::Submit => {
-                    self.execute_top_palette_command(cx);
-                }
-                KeyAction::Changed => cx.notify(),
-                KeyAction::Ignored => {}
-            },
-            ActiveInput::Composer => match self.composer_buf.handle_key_down(event, true) {
-                KeyAction::Submit => {
-                    let prompt = std::mem::take(&mut self.composer_buf.value);
-                    self.composer_buf.cursor = 0;
-                    self.submit_chat_prompt(prompt, cx);
-                }
-                KeyAction::Escape => {
-                    self.state.model_picker_open = false;
-                    self.state.settings_open = false;
-                    cx.notify();
-                }
-                KeyAction::Changed => cx.notify(),
-                KeyAction::Ignored => {}
-            },
-            ActiveInput::FleetSteer => match self.steer_buf.handle_key_down(event, false) {
-                KeyAction::Submit => {
-                    if let Some(node_id) = self.steer_target_id.take() {
-                        let text = std::mem::take(&mut self.steer_buf.value);
-                        self.steer_buf.cursor = 0;
-                        if !text.trim().is_empty() {
-                            let _ = self.cmd_tx.send(DaemonCommand::SteerFleetNode {
-                                id: node_id,
-                                text: text.trim().to_string(),
-                            });
-                        }
-                    }
-                    self.active_input = ActiveInput::Composer;
-                    cx.notify();
-                }
-                KeyAction::Escape => {
-                    self.steer_target_id = None;
-                    self.steer_buf.clear();
-                    self.active_input = ActiveInput::Composer;
-                    cx.notify();
-                }
-                KeyAction::Changed => cx.notify(),
-                KeyAction::Ignored => {}
-            },
-            ActiveInput::DiffComment => match self.diff_comment_buf.handle_key_down(event, false) {
-                KeyAction::Submit => {
-                    if let Some((file_path, line_number)) = self.state.commenting_target.take() {
-                        let body = std::mem::take(&mut self.diff_comment_buf.value);
-                        self.diff_comment_buf.cursor = 0;
-                        if !body.trim().is_empty() {
-                            self.state.review_comments.push(InlineReviewComment::new(
-                                file_path,
-                                line_number,
-                                body.trim(),
-                            ));
-                        }
-                    }
-                    self.active_input = ActiveInput::Composer;
-                    cx.notify();
-                }
-                KeyAction::Escape => {
-                    self.state.commenting_target = None;
-                    self.diff_comment_buf.clear();
-                    self.active_input = ActiveInput::Composer;
-                    cx.notify();
-                }
-                KeyAction::Changed => cx.notify(),
-                KeyAction::Ignored => {}
-            },
-            ActiveInput::Terminal => match self.terminal_buf.handle_key_down(event, false) {
-                KeyAction::Submit => {
-                    let cmd = std::mem::take(&mut self.terminal_buf.value);
-                    self.terminal_buf.cursor = 0;
-                    self.ensure_pty();
-                    if let Some(pty) = &self.pty
-                        && let Err(err) = pty.write_command(&cmd)
-                    {
-                        self.pty_error = Some(err);
-                    }
-                    cx.notify();
-                }
-                KeyAction::Escape => {
-                    self.active_input = ActiveInput::Composer;
-                    cx.notify();
-                }
-                KeyAction::Changed => cx.notify(),
-                KeyAction::Ignored => {}
-            },
-        }
-    }
-
-    fn execute_palette_command(&mut self, cmd: PaletteCommandId, cx: &mut Context<Self>) {
-        self.state.command_palette_open = false;
-        self.active_input = ActiveInput::Composer;
-        match cmd {
-            PaletteCommandId::NewChat => {
-                self.state.active_section = NavSection::Chat;
-                self.state.pending_rewind_plan = None;
-                let _ = self.cmd_tx.send(DaemonCommand::NewChat {
-                    project: self.state.active_project.clone(),
-                    harness: self.state.session_harness,
-                });
             }
-            PaletteCommandId::Fleet => self.toggle_panel(RightPanel::Fleet, cx),
-            PaletteCommandId::Diff => self.toggle_panel(RightPanel::Diff, cx),
-            PaletteCommandId::Terminal => self.toggle_panel(RightPanel::Terminal, cx),
-            PaletteCommandId::Approvals => self.toggle_panel(RightPanel::Approvals, cx),
-            PaletteCommandId::Mcp => self.state.active_section = NavSection::Mcp,
-            PaletteCommandId::Library => self.state.active_section = NavSection::Library,
-            PaletteCommandId::Settings => self.state.settings_open = true,
-            PaletteCommandId::CycleTheme => self.state.theme_mode = self.state.theme_mode.next(),
-        }
-        cx.notify();
-    }
-
-    fn execute_top_palette_command(&mut self, cx: &mut Context<Self>) {
-        if let Some((cmd, _, _)) = filtered_palette_commands(&self.palette_buf.value).first() {
-            self.execute_palette_command(*cmd, cx);
-        } else {
-            self.state.command_palette_open = false;
-            self.active_input = ActiveInput::Composer;
-            cx.notify();
-        }
-    }
-
-    fn render_header(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
-        let active_fleet = self.state.active_fleet_count();
-        let attn = self.state.attention_count();
-        let (adds, dels) = self.state.total_diff_stats();
-        let project_label = self
-            .state
-            .active_project
-            .as_deref()
-            .and_then(|p| p.rsplit('/').next())
-            .unwrap_or("No project");
-
-        let (conn_glyph, conn_color, conn_text) = match self.state.daemon_connection {
-            DaemonConnectionState::Connected => {
-                let ver = self
+            (ActiveInput::ModelSearch, KeyAction::Escape) => {
+                self.state.model_picker_open = false;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::ModelSearch, KeyAction::Submit) => {
+                let ranked = self
                     .state
-                    .daemon_status
-                    .as_ref()
-                    .and_then(|s| s.version.as_deref())
-                    .unwrap_or("live");
-                let sse_tag = match self.state.sse_status {
-                    SseLaneStatus::Live => "SSE",
-                    SseLaneStatus::Connecting => "…",
-                    SseLaneStatus::Reconnecting => "reconn",
-                };
-                (glyphs::ACTIVE, t.ok, format!("Daemon {ver} · {sse_tag}"))
+                    .filtered_and_ranked_models(&self.model_search_buf.value, 40);
+                let picked = ranked
+                    .get(self.state.model_picker_selected_idx)
+                    .or_else(|| ranked.first());
+                if let Some(found) = picked {
+                    let qid = found.qualified_id();
+                    self.state.current_model = Some(qid.clone());
+                    let _ = self.cmd_tx.send(DaemonCommand::SelectModel {
+                        registry_key: qid,
+                        effort: self.state.current_model_effort.clone(),
+                    });
+                }
+                self.state.model_picker_open = false;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
             }
-            DaemonConnectionState::Connecting => {
-                (glyphs::PENDING, t.warn, "Connecting…".to_string())
+            (ActiveInput::RenameSession, KeyAction::Escape) => {
+                self.state.renaming_session_id = None;
+                self.rename_buf.clear();
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
             }
-            DaemonConnectionState::Unreachable => {
-                (glyphs::FAILURE, t.bad, "Daemon offline".to_string())
-            }
-        };
-
-        div()
-            .h(px(layout::HEADER_HEIGHT_PX))
-            .w_full()
-            .bg(c(t.sidebar))
-            .border_b_1()
-            .border_color(c(t.line))
-            .px_4()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(t.accent))
-                            .child(format!("{} GoodVibes", glyphs::SPARK)),
-                    )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(7.0))
-                            .bg(c(t.surface))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(t.text_2))
-                            .child(format!("In {project_label}")),
-                    )
-                    .child(
-                        div()
-                            .id("pin-sidebar")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(7.0))
-                            .bg(c(if self.state.sidebar_pinned {
-                                t.accent_soft
-                            } else {
-                                t.surface
-                            }))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(if self.state.sidebar_pinned {
-                                t.accent
-                            } else {
-                                t.text_3
-                            }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.sidebar_pinned = !this.state.sidebar_pinned;
-                                cx.notify();
-                            }))
-                            .child(if self.state.sidebar_pinned { "Pinned" } else { "Pin" }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(999.0))
-                            .bg(c(t.surface))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(conn_color))
-                            .child(format!("{conn_glyph} {conn_text}")),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-fleet")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(7.0))
-                            .bg(c(if self.state.right_panel == RightPanel::Fleet {
-                                t.accent_soft
-                            } else {
-                                t.surface
-                            }))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(if self.state.right_panel == RightPanel::Fleet {
-                                t.accent
-                            } else {
-                                t.text_2
-                            }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_panel(RightPanel::Fleet, cx)
-                            }))
-                            .child(format!("Fleet ({active_fleet})")),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-diff")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(7.0))
-                            .bg(c(if self.state.right_panel == RightPanel::Diff {
-                                t.accent_soft
-                            } else {
-                                t.surface
-                            }))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(if self.state.right_panel == RightPanel::Diff {
-                                t.accent
-                            } else {
-                                t.text_2
-                            }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_panel(RightPanel::Diff, cx)
-                            }))
-                            .child(format!("Diff +{adds}/-{dels}")),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-terminal")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(7.0))
-                            .bg(c(if self.state.right_panel == RightPanel::Terminal {
-                                t.accent_soft
-                            } else {
-                                t.surface
-                            }))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(if self.state.right_panel == RightPanel::Terminal {
-                                t.accent
-                            } else {
-                                t.text_2
-                            }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_panel(RightPanel::Terminal, cx)
-                            }))
-                            .child("Term"),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-approvals")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(7.0))
-                            .bg(c(if self.state.right_panel == RightPanel::Approvals {
-                                t.warn_soft
-                            } else {
-                                t.surface
-                            }))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(if attn > 0 { t.warn } else { t.text_2 }))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_panel(RightPanel::Approvals, cx)
-                            }))
-                            .child(format!("Approvals ({attn})")),
-                    )
-                    .child(
-                        div()
-                            .id("open-settings")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(7.0))
-                            .bg(c(if self.state.settings_open {
-                                t.accent_soft
-                            } else {
-                                t.surface
-                            }))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(t.text_2))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.settings_open = !this.state.settings_open;
-                                cx.notify();
-                            }))
-                            .child("Settings"),
-                    )
-                    .child(
-                        div()
-                            .id("open-palette")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(7.0))
-                            .bg(c(t.surface))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(t.text_3))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.state.command_palette_open = true;
-                                this.palette_buf.clear();
-                                this.active_input = ActiveInput::CommandPalette;
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            }))
-                            .child("Ctrl+K"),
-                    ),
-            )
-    }
-
-    fn render_sidebar(&self, t: ThemeTokens, collapsed: bool, cx: &mut Context<Self>) -> Div {
-        if collapsed {
-            return div()
-                .w(px(layout::SIDEBAR_RAIL_WIDTH_PX))
-                .h_full()
-                .bg(c(t.sidebar))
-                .border_r_1()
-                .border_color(c(t.line))
-                .py_3()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .id("rail-chat")
-                        .text_sm()
-                        .text_color(c(if self.state.active_section == NavSection::Chat {
-                            t.accent
-                        } else {
-                            t.text_3
-                        }))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.active_section = NavSection::Chat;
-                            cx.notify();
-                        }))
-                        .child(glyphs::SPARK),
-                )
-                .child(
-                    div()
-                        .id("rail-mcp")
-                        .text_xs()
-                        .text_color(c(if self.state.active_section == NavSection::Mcp {
-                            t.accent
-                        } else {
-                            t.text_3
-                        }))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.active_section = NavSection::Mcp;
-                            cx.notify();
-                        }))
-                        .child("MCP"),
-                )
-                .child(
-                    div()
-                        .id("rail-lib")
-                        .text_xs()
-                        .text_color(c(if self.state.active_section == NavSection::Library {
-                            t.accent
-                        } else {
-                            t.text_3
-                        }))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.active_section = NavSection::Library;
-                            cx.notify();
-                        }))
-                        .child("Lib"),
-                );
-        }
-
-        // Primary nav buttons
-        let nav_row = |id: &'static str, label: &'static str, section: NavSection| {
-            let active = self.state.active_section == section;
-            div()
-                .id(id)
-                .px_2()
-                .py_1()
-                .rounded(px(7.0))
-                .bg(c(if active { t.surface_2 } else { t.sidebar }))
-                .text_xs()
-                .text_color(c(if active { t.text } else { t.text_2 }))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.state.active_section = section;
-                    cx.notify();
-                }))
-                .child(label)
-        };
-
-        // Projects & local git worktrees
-        let mut projects_box = div().flex().flex_col().gap_1();
-        if self.state.projects.is_empty() && self.state.local_worktrees.is_empty() {
-            projects_box = projects_box.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(c(t.text_3))
-                    .child("No projects reported yet"),
-            );
-        } else {
-            for (idx, project) in self.state.projects.iter().take(5).enumerate() {
-                let name = project
-                    .name
-                    .clone()
-                    .or_else(|| project.path.rsplit('/').next().map(str::to_string))
-                    .unwrap_or_else(|| project.path.clone());
-                let is_active = self.state.active_project.as_deref() == Some(project.path.as_str());
-                let path_clone = project.path.clone();
-                projects_box = projects_box.child(
-                    div()
-                        .id(("project-row", idx))
-                        .px_2()
-                        .py_1()
-                        .rounded(px(7.0))
-                        .bg(c(if is_active { t.surface_2 } else { t.sidebar }))
-                        .text_xs()
-                        .text_color(c(if is_active { t.text } else { t.text_2 }))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switch_active_project(path_clone.clone(), cx);
-                        }))
-                        .child(format!(
-                            "{} {}",
-                            if is_active { glyphs::ACTIVE } else { glyphs::IDLE },
-                            name
-                        )),
-                );
-            }
-            for (idx, wt) in self.state.local_worktrees.iter().take(5).enumerate() {
-                let branch = wt
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| wt.path.rsplit('/').next().unwrap_or("wt").to_string());
-                let is_active = self.state.active_project.as_deref() == Some(wt.path.as_str());
-                let path_clone = wt.path.clone();
-                projects_box = projects_box.child(
-                    div()
-                        .id(("wt-row", idx))
-                        .pl_4()
-                        .pr_2()
-                        .py_1()
-                        .rounded(px(6.0))
-                        .bg(c(if is_active { t.accent_soft } else { t.sidebar }))
-                        .text_xs()
-                        .text_color(c(if is_active { t.accent } else { t.text_3 }))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.switch_active_project(path_clone.clone(), cx);
-                        }))
-                        .child(format!("{} wt/{branch}", glyphs::HANDOFF)),
-                );
-            }
-        }
-
-        // Recent chats
-        let mut sessions_box = div().flex().flex_col().gap_1();
-        for (idx, sess) in self.state.sessions.iter().take(6).enumerate() {
-            let is_active = self.state.active_session_id.as_deref() == Some(sess.id.as_str());
-            let title = sess
-                .title
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| sess.id.clone());
-            let sid = sess.id.clone();
-            sessions_box = sessions_box.child(
-                div()
-                    .id(("sess-row", idx))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(7.0))
-                    .bg(c(if is_active { t.surface_2 } else { t.sidebar }))
-                    .text_xs()
-                    .text_color(c(if is_active { t.text } else { t.text_2 }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.active_section = NavSection::Chat;
-                        this.state.pending_rewind_plan = None;
-                        let _ = this.cmd_tx.send(DaemonCommand::SelectSession {
-                            session_id: sid.clone(),
+            (ActiveInput::RenameSession, KeyAction::Submit) => {
+                if let Some(sid) = self.state.renaming_session_id.take() {
+                    let title = std::mem::take(&mut self.rename_buf.value);
+                    self.rename_buf.cursor = 0;
+                    if !title.trim().is_empty() {
+                        let _ = self.cmd_tx.send(DaemonCommand::RenameSession {
+                            session_id: sid,
+                            title: title.trim().to_string(),
                         });
-                        cx.notify();
-                    }))
-                    .child(title),
-            );
+                    }
+                }
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::SessionSearch, KeyAction::Escape) => {
+                self.session_search_buf.clear();
+                self.state.session_search_hits.clear();
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::SessionSearch, KeyAction::Submit) => {
+                let q = self.session_search_buf.value.clone();
+                let _ = self.cmd_tx.send(DaemonCommand::SearchChatMessages(q));
+                cx.notify();
+            }
+            (ActiveInput::MemorySearch, KeyAction::Escape) => {
+                self.memory_search_buf.clear();
+                let _ = self.cmd_tx.send(DaemonCommand::SearchMemory(String::new()));
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::MemorySearch, KeyAction::Submit) => {
+                let q = self.memory_search_buf.value.clone();
+                let _ = self.cmd_tx.send(DaemonCommand::SearchMemory(q));
+                cx.notify();
+            }
+            (ActiveInput::MemoryAdd, KeyAction::Escape) => {
+                self.state.adding_memory_open = false;
+                self.memory_add_buf.clear();
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::MemoryAdd, KeyAction::Submit) => {
+                let summary = std::mem::take(&mut self.memory_add_buf.value);
+                self.memory_add_buf.cursor = 0;
+                if !summary.trim().is_empty() {
+                    let _ = self.cmd_tx.send(DaemonCommand::AddMemory {
+                        cls: self.state.memory_add_class.clone(),
+                        summary: summary.trim().to_string(),
+                        detail: None,
+                    });
+                }
+                self.state.adding_memory_open = false;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::KnowledgeQuery, KeyAction::Escape) => {
+                self.knowledge_query_buf.clear();
+                self.state.knowledge_query_result = None;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::KnowledgeQuery, KeyAction::Submit) => {
+                let q = self.knowledge_query_buf.value.trim().to_string();
+                if !q.is_empty() {
+                    if q.starts_with("http://") || q.starts_with("https://") {
+                        let _ = self.cmd_tx.send(DaemonCommand::IngestKnowledgeUrl(q));
+                    } else if q.ends_with('?') {
+                        let _ = self.cmd_tx.send(DaemonCommand::AskKnowledge(q));
+                    } else {
+                        let _ = self.cmd_tx.send(DaemonCommand::SearchKnowledge(q));
+                    }
+                }
+                cx.notify();
+            }
+            (ActiveInput::CalendarTitle, KeyAction::Escape) => {
+                self.state.adding_calendar_open = false;
+                self.calendar_title_buf.clear();
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::CalendarTitle, KeyAction::Submit) => {
+                let title = std::mem::take(&mut self.calendar_title_buf.value);
+                self.calendar_title_buf.cursor = 0;
+                if !title.trim().is_empty() {
+                    let (start, end) = default_event_iso_window();
+                    let _ = self.cmd_tx.send(DaemonCommand::CreateCalendarEvent {
+                        title: title.trim().to_string(),
+                        start,
+                        end,
+                    });
+                }
+                self.state.adding_calendar_open = false;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::CapabilitySearch, KeyAction::Escape) => {
+                self.cap_search_buf.clear();
+                let _ = self
+                    .cmd_tx
+                    .send(DaemonCommand::SearchCapabilities(String::new()));
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::CapabilitySearch, KeyAction::Submit) => {
+                let q = self.cap_search_buf.value.clone();
+                let _ = self.cmd_tx.send(DaemonCommand::SearchCapabilities(q));
+                cx.notify();
+            }
+            (ActiveInput::SettingsFilter, KeyAction::Escape) => {
+                self.settings_filter_buf.clear();
+                cx.notify();
+            }
+            (ActiveInput::SettingsFilter, KeyAction::Submit) => {
+                cx.notify();
+            }
+            (ActiveInput::SettingsModelSearch, KeyAction::Escape) => {
+                self.settings_model_search_buf.clear();
+                cx.notify();
+            }
+            (ActiveInput::SettingsModelSearch, KeyAction::Submit) => {
+                if let Some(first) = self
+                    .state
+                    .filtered_and_ranked_models(&self.settings_model_search_buf.value, 1)
+                    .first()
+                {
+                    let qid = first.qualified_id();
+                    self.state.current_model = Some(qid.clone());
+                    let _ = self.cmd_tx.send(DaemonCommand::SelectModel {
+                        registry_key: qid,
+                        effort: self.state.current_model_effort.clone(),
+                    });
+                }
+                cx.notify();
+            }
+            (ActiveInput::ConfigKey | ActiveInput::ConfigValue, KeyAction::Submit) => {
+                let key_str = self.config_key_buf.value.trim().to_string();
+                let val_str = self.config_val_buf.value.trim().to_string();
+                if !key_str.is_empty() {
+                    if val_str.is_empty() {
+                        let _ = self.cmd_tx.send(DaemonCommand::InspectConfigKey(key_str));
+                    } else {
+                        let _ = self.cmd_tx.send(DaemonCommand::SetConfigKey {
+                            key: key_str,
+                            raw_json: val_str,
+                        });
+                    }
+                }
+                cx.notify();
+            }
+            (ActiveInput::ConfigKey | ActiveInput::ConfigValue, KeyAction::Escape) => {
+                self.state.settings_open = false;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::FleetSteer, KeyAction::Submit) => {
+                if let Some(node_id) = self.steer_target_id.take() {
+                    let text = std::mem::take(&mut self.steer_buf.value);
+                    self.steer_buf.cursor = 0;
+                    if !text.trim().is_empty() {
+                        let _ = self.cmd_tx.send(DaemonCommand::SteerFleetNode {
+                            id: node_id,
+                            text: text.trim().to_string(),
+                        });
+                    }
+                }
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::FleetSteer, KeyAction::Escape) => {
+                self.steer_target_id = None;
+                self.steer_buf.clear();
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::DiffComment, KeyAction::Submit) => {
+                if let Some((file_path, line_number)) = self.state.commenting_target.take() {
+                    let body = std::mem::take(&mut self.diff_comment_buf.value);
+                    self.diff_comment_buf.cursor = 0;
+                    if !body.trim().is_empty() {
+                        self.state.review_comments.push(InlineReviewComment::new(
+                            file_path,
+                            line_number,
+                            body.trim(),
+                        ));
+                    }
+                }
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::DiffComment, KeyAction::Escape) => {
+                self.state.commenting_target = None;
+                self.diff_comment_buf.clear();
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::Terminal, KeyAction::Submit) => {
+                let cmd = std::mem::take(&mut self.terminal_buf.value);
+                self.terminal_buf.cursor = 0;
+                self.terminal_history.push(cmd.clone());
+                self.ensure_pty();
+                if let Some(pty) = &self.pty
+                    && let Err(err) = pty.write_command(&cmd)
+                {
+                    self.pty_error = Some(err);
+                }
+                cx.notify();
+            }
+            (ActiveInput::Terminal, KeyAction::Escape) => {
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::Composer, KeyAction::Submit) => {
+                let prompt = std::mem::take(&mut self.composer_buf.value);
+                self.composer_buf.cursor = 0;
+                self.submit_chat_prompt(prompt, cx);
+            }
+            (ActiveInput::Composer, KeyAction::Escape) => {
+                if self.state.has_any_popover() {
+                    self.state.close_all_popovers();
+                } else if self.state.is_turn_in_flight {
+                    if let Some(sid) = self.state.active_session_id.clone() {
+                        let _ = self
+                            .cmd_tx
+                            .send(DaemonCommand::CancelTurn { session_id: sid });
+                    }
+                    self.state.is_turn_in_flight = false;
+                }
+                cx.notify();
+            }
         }
-
-        // Hosted CLI harnesses status
-        let mut harnesses_box = div().flex().flex_col().gap_1();
-        for h in &self.state.harnesses {
-            let dot = if h.available { glyphs::ACTIVE } else { glyphs::IDLE };
-            let color = if h.available { t.ok } else { t.text_3 };
-            harnesses_box = harnesses_box.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .child(div().text_color(c(t.text_2)).child(h.title.clone()))
-                    .child(div().text_color(c(color)).child(dot)),
-            );
-        }
-
-        div()
-            .w(px(layout::SIDEBAR_WIDTH_PX))
-            .h_full()
-            .bg(c(t.sidebar))
-            .border_r_1()
-            .border_color(c(t.line))
-            .p_3()
-            .flex()
-            .flex_col()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .id("new-chat-btn")
-                            .px_3()
-                            .py_2()
-                            .rounded(px(8.0))
-                            .bg(c(t.surface))
-                            .border_1()
-                            .border_color(c(t.line_strong))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(t.text))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.active_section = NavSection::Chat;
-                                this.state.pending_rewind_plan = None;
-                                let _ = this.cmd_tx.send(DaemonCommand::NewChat {
-                                    project: this.state.active_project.clone(),
-                                    harness: this.state.session_harness,
-                                });
-                                cx.notify();
-                            }))
-                            .child("+ New chat"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(nav_row("nav-chat", "✦ Chat & Worktrees", NavSection::Chat))
-                            .child(nav_row("nav-mcp", "◈ MCP Workbench", NavSection::Mcp))
-                            .child(nav_row("nav-lib", "○ Library & Memory", NavSection::Library)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c(t.text_3))
-                                    .child("PROJECTS & WORKTREES"),
-                            )
-                            .child(projects_box),
-                    )
-                    .when(!self.state.sessions.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c(t.text_3))
-                                        .child("RECENT CHATS"),
-                                )
-                                .child(sessions_box),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c(t.text_3))
-                                    .child("HOSTED CLI HARNESSES"),
-                            )
-                            .child(harnesses_box),
-                    ),
-            )
-            .child(
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(c(t.line))
-                    .text_xs()
-                    .text_color(c(t.text_3))
-                    .child(format!(
-                        "{} · {}",
-                        self.state.daemon_url,
-                        if self.state.daemon_authenticated {
-                            "authenticated"
-                        } else {
-                            "unauthenticated"
-                        }
-                    )),
-            )
     }
 
-    fn render_main_content(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
+    fn render_main_content(&self, t: ThemeTokens, main_w: f32, cx: &mut Context<Self>) -> Div {
         match self.state.active_section {
             NavSection::Chat => self.render_chat_column(t, cx),
-            NavSection::Mcp => self.render_mcp_workbench(t, cx),
-            NavSection::Library => self.render_library_view(t),
+            NavSection::Work => self.render_work_view(t, main_w, cx),
+            NavSection::Library => self.render_library_view(t, main_w, cx),
+            NavSection::Personal => self.render_personal_view(t, main_w, cx),
+            NavSection::Places => self.render_places_view(t, main_w, cx),
         }
-    }
-
-    fn render_chat_column(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
-        let mut msg_list = div().flex().flex_col().gap_4().w_full();
-        for msg in &self.state.messages {
-            match msg.role {
-                ChatRole::User => {
-                    msg_list = msg_list.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .max_w(px(540.0))
-                                    .px_4()
-                                    .py_2()
-                                    .rounded(px(14.0))
-                                    .bg(c(t.surface_2))
-                                    .border_1()
-                                    .border_color(c(t.line))
-                                    .text_sm()
-                                    .text_color(c(t.text))
-                                    .child(msg.content.clone()),
-                            ),
-                    );
-                }
-                ChatRole::Assistant | ChatRole::System => {
-                    let harness_tag = msg
-                        .harness
-                        .map(|h| format!(" · {}", h.display_name()))
-                        .unwrap_or_default();
-                    msg_list = msg_list.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .gap_3()
-                            .child(div().text_sm().text_color(c(t.accent)).child(glyphs::SPARK))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(c(t.text_3))
-                                            .child(format!("GoodVibes{harness_tag}")),
-                                    )
-                                    .child(render_markdown_content(&msg.content, t)),
-                            ),
-                    );
-                }
-            }
-        }
-
-        // Live SSE streaming assistant reply
-        if let Some(streaming) = &self.state.streaming_assistant {
-            let display = if streaming.is_empty() {
-                "Thinking…".to_string()
-            } else {
-                streaming.clone()
-            };
-            msg_list = msg_list.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .gap_3()
-                    .child(div().text_sm().text_color(c(t.accent_2)).child(glyphs::ACTIVE))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c(t.accent))
-                                    .child(format!(
-                                        "Streaming · {}",
-                                        self.state.session_harness.display_name()
-                                    )),
-                            )
-                            .child(render_markdown_content(&display, t)),
-                    ),
-            );
-        }
-
-        // Inline AskCard for the first pending approval
-        let inline_ask = self.state.approvals.first().map(|item| {
-            let id_once = item.id.clone();
-            let id_always = item.id.clone();
-            let id_deny = item.id.clone();
-            let rev = item.revision;
-            div()
-                .w_full()
-                .p_3()
-                .rounded(px(12.0))
-                .bg(c(t.surface))
-                .border_1()
-                .border_color(c(t.warn))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c(t.warn))
-                        .child(format!(
-                            "{} Approval needed · {}",
-                            glyphs::WARN,
-                            item.tool_name()
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(c(t.text_2))
-                        .child(item.display_summary()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("inline-approve-once")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(7.0))
-                                .bg(c(t.ok_soft))
-                                .border_1()
-                                .border_color(c(t.ok))
-                                .text_xs()
-                                .text_color(c(t.ok))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    let _ = this.cmd_tx.send(DaemonCommand::ApproveItem {
-                                        id: id_once.clone(),
-                                        expected_revision: rev,
-                                        remember: false,
-                                    });
-                                }))
-                                .child("Yes once"),
-                        )
-                        .child(
-                            div()
-                                .id("inline-approve-always")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(7.0))
-                                .bg(c(t.accent_soft))
-                                .border_1()
-                                .border_color(c(t.accent))
-                                .text_xs()
-                                .text_color(c(t.accent))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    let _ = this.cmd_tx.send(DaemonCommand::ApproveItem {
-                                        id: id_always.clone(),
-                                        expected_revision: rev,
-                                        remember: true,
-                                    });
-                                }))
-                                .child("Always"),
-                        )
-                        .child(
-                            div()
-                                .id("inline-deny")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(7.0))
-                                .bg(c(t.bad_soft))
-                                .border_1()
-                                .border_color(c(t.bad))
-                                .text_xs()
-                                .text_color(c(t.bad))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    let _ = this.cmd_tx.send(DaemonCommand::DenyItem {
-                                        id: id_deny.clone(),
-                                        expected_revision: rev,
-                                    });
-                                }))
-                                .child("No"),
-                        ),
-                )
-        });
-
-        // Session harness selector chips
-        let mut session_chips = div().flex().flex_wrap().gap_1();
-        for (idx, h) in self.state.harnesses.iter().enumerate() {
-            let selected = self.state.session_harness == h.id;
-            let harness_id = h.id;
-            session_chips = session_chips.child(
-                div()
-                    .id(("session-harness", idx))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(7.0))
-                    .bg(c(if selected { t.accent_soft } else { t.surface_2 }))
-                    .border_1()
-                    .border_color(c(if selected { t.accent } else { t.line }))
-                    .text_xs()
-                    .text_color(c(if selected {
-                        t.accent
-                    } else if h.available {
-                        t.text_2
-                    } else {
-                        t.text_3
-                    }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.session_harness = harness_id;
-                        let _ = this.cmd_tx.send(DaemonCommand::SelectSessionHarness {
-                            session_id: this.state.active_session_id.clone(),
-                            harness: harness_id,
-                        });
-                        cx.notify();
-                    }))
-                    .child(h.title.clone()),
-            );
-        }
-
-        // Fleet worker harness selector chips (`agents.harness`)
-        let mut fleet_chips = div().flex().flex_wrap().gap_1();
-        for (idx, h) in self.state.harnesses.iter().enumerate() {
-            let selected = self.state.fleet_harness == h.id;
-            let harness_id = h.id;
-            fleet_chips = fleet_chips.child(
-                div()
-                    .id(("fleet-harness", idx))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(7.0))
-                    .bg(c(if selected { t.ok_soft } else { t.surface_2 }))
-                    .border_1()
-                    .border_color(c(if selected { t.ok } else { t.line }))
-                    .text_xs()
-                    .text_color(c(if selected {
-                        t.ok
-                    } else if h.available {
-                        t.text_2
-                    } else {
-                        t.text_3
-                    }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.fleet_harness = harness_id;
-                        let _ = this.cmd_tx.send(DaemonCommand::SelectFleetHarness(harness_id));
-                        cx.notify();
-                    }))
-                    .child(h.title.clone()),
-            );
-        }
-
-        let (composer_text, is_placeholder) = self.composer_buf.display_with_caret(
-            "Ask anything, paste code, or press Enter to send (Shift+Enter for newline)…",
-            self.active_input == ActiveInput::Composer,
-        );
-
-        let model_label = self
-            .state
-            .current_model
-            .clone()
-            .unwrap_or_else(|| "Model".to_string());
-
-        let notice_bar = self.state.status_notice.as_ref().map(|notice| {
-            div()
-                .w_full()
-                .px_3()
-                .py_2()
-                .rounded(px(8.0))
-                .bg(c(t.info_soft))
-                .border_1()
-                .border_color(c(t.line))
-                .text_xs()
-                .text_color(c(t.info))
-                .child(notice.clone())
-        });
-
-        let error_bar = if self.state.daemon_connection == DaemonConnectionState::Unreachable {
-            let err_text = self
-                .state
-                .daemon_error
-                .clone()
-                .unwrap_or_else(|| "goodvibes-daemon is not responding on localhost.".into());
-            Some(
-                div()
-                    .w_full()
-                    .p_3()
-                    .rounded(px(10.0))
-                    .bg(c(t.bad_soft))
-                    .border_1()
-                    .border_color(c(t.bad))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(t.bad))
-                                    .child(format!(
-                                        "{} Local daemon unreachable (drafts & comments preserved)",
-                                        glyphs::WARN
-                                    )),
-                            )
-                            .child(div().text_xs().text_color(c(t.text_2)).child(err_text)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("start-local-daemon")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(7.0))
-                                    .bg(c(t.accent))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(t.canvas))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        let _ = this.cmd_tx.send(DaemonCommand::StartLocalDaemon);
-                                    }))
-                                    .child("Start local daemon"),
-                            )
-                            .child(
-                                div()
-                                    .id("retry-daemon")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(7.0))
-                                    .bg(c(t.surface))
-                                    .border_1()
-                                    .border_color(c(t.line))
-                                    .text_xs()
-                                    .text_color(c(t.text_2))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        let _ = this.cmd_tx.send(DaemonCommand::RefreshNow {
-                                            active_project: this.state.active_project.clone(),
-                                            active_session_id: this.state.active_session_id.clone(),
-                                        });
-                                    }))
-                                    .child("Retry"),
-                            ),
-                    ),
-            )
-        } else {
-            self.state.daemon_error.as_ref().map(|err| {
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(c(t.bad_soft))
-                    .border_1()
-                    .border_color(c(t.bad))
-                    .text_xs()
-                    .text_color(c(t.bad))
-                    .child(format!("{} {err}", glyphs::WARN))
-            })
-        };
-
-        div()
-            .flex_1()
-            .h_full()
-            .bg(c(t.canvas))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_between()
-            .p_5()
-            .child(
-                div()
-                    .id("chat-scroll-pane")
-                    .w_full()
-                    .max_w(px(layout::READING_COLUMN_MAX_WIDTH_PX))
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .children(error_bar)
-                    .children(notice_bar)
-                    .child(msg_list)
-                    .children(inline_ask),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(layout::READING_COLUMN_MAX_WIDTH_PX))
-                    .p_4()
-                    .rounded(px(18.0))
-                    .bg(c(t.surface))
-                    .border_1()
-                    .border_color(c(if self.active_input == ActiveInput::Composer {
-                        t.accent
-                    } else {
-                        t.line_strong
-                    }))
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .id("composer-input")
-                            .min_h(px(42.0))
-                            .w_full()
-                            .px_3()
-                            .py_2()
-                            .rounded(px(10.0))
-                            .bg(c(t.code))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_sm()
-                            .text_color(c(if is_placeholder { t.text_3 } else { t.text }))
-                            .cursor_text()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.active_input = ActiveInput::Composer;
-                                window.focus(&this.focus_handle, cx);
-                                cx.notify();
-                            }))
-                            .child(composer_text),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id("model-picker-toggle")
-                                            .px_2()
-                                            .py_1()
-                                            .rounded(px(7.0))
-                                            .bg(c(t.surface_2))
-                                            .border_1()
-                                            .border_color(c(t.line))
-                                            .text_xs()
-                                            .text_color(c(t.text_2))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.state.model_picker_open =
-                                                    !this.state.model_picker_open;
-                                                cx.notify();
-                                            }))
-                                            .child(format!("{model_label} ▾")),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .when(
-                                        self.state.is_turn_in_flight
-                                            && self.state.active_session_id.is_some(),
-                                        |el| {
-                                            let sid = self
-                                                .state
-                                                .active_session_id
-                                                .clone()
-                                                .unwrap_or_default();
-                                            el.child(
-                                                div()
-                                                    .id("cancel-turn-btn")
-                                                    .px_3()
-                                                    .py_1()
-                                                    .rounded(px(999.0))
-                                                    .bg(c(t.bad_soft))
-                                                    .border_1()
-                                                    .border_color(c(t.bad))
-                                                    .text_xs()
-                                                    .text_color(c(t.bad))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(move |this, _, _, _| {
-                                                        let _ = this.cmd_tx.send(
-                                                            DaemonCommand::CancelTurn {
-                                                                session_id: sid.clone(),
-                                                            },
-                                                        );
-                                                    }))
-                                                    .child("Stop"),
-                                            )
-                                        },
-                                    )
-                                    .child(
-                                        div()
-                                            .id("send-chat-btn")
-                                            .px_3()
-                                            .py_1()
-                                            .rounded(px(999.0))
-                                            .bg(c(t.primary_bg))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c(t.primary_fg))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let prompt =
-                                                    std::mem::take(&mut this.composer_buf.value);
-                                                this.composer_buf.cursor = 0;
-                                                this.submit_chat_prompt(prompt, cx);
-                                            }))
-                                            .child("Send ↑"),
-                                    ),
-                            ),
-                    )
-                    .when(self.state.model_picker_open, |el| {
-                        let mut list = div()
-                            .p_2()
-                            .rounded(px(8.0))
-                            .bg(c(t.code))
-                            .border_1()
-                            .border_color(c(t.line_strong))
-                            .flex()
-                            .flex_wrap()
-                            .gap_1();
-                        for (idx, m) in self.state.models.iter().take(18).enumerate() {
-                            let qid = m.qualified_id();
-                            let label = m.label();
-                            let active = self.state.current_model.as_deref() == Some(qid.as_str());
-                            list = list.child(
-                                div()
-                                    .id(("pick-model", idx))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(px(6.0))
-                                    .bg(c(if active { t.accent_soft } else { t.surface }))
-                                    .border_1()
-                                    .border_color(c(if active { t.accent } else { t.line }))
-                                    .text_xs()
-                                    .text_color(c(if active { t.accent } else { t.text_2 }))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.current_model = Some(qid.clone());
-                                        this.state.model_picker_open = false;
-                                        let _ = this
-                                            .cmd_tx
-                                            .send(DaemonCommand::SelectModel(qid.clone()));
-                                        cx.notify();
-                                    }))
-                                    .child(label),
-                            );
-                        }
-                        el.child(list)
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c(t.text_3))
-                                    .child("Session Harness (interactive + mid-thread handoff)"),
-                            )
-                            .child(session_chips),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c(t.text_3))
-                                    .child("Fleet & Contract Worker Harness (agents.harness)"),
-                            )
-                            .child(fleet_chips),
-                    ),
-            )
-    }
-
-    fn render_mcp_workbench(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
-        let mut servers_list = div().flex().flex_col().gap_2();
-        if self.state.mcp_servers.is_empty() {
-            servers_list = servers_list.child(
-                div()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(c(t.surface))
-                    .border_1()
-                    .border_color(c(t.line))
-                    .text_xs()
-                    .text_color(c(t.text_3))
-                    .child("No MCP servers configured on daemon."),
-            );
-        } else {
-            for s in &self.state.mcp_servers {
-                servers_list = servers_list.child(
-                    div()
-                        .p_3()
-                        .rounded(px(10.0))
-                        .bg(c(t.surface))
-                        .border_1()
-                        .border_color(c(t.line))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c(t.text))
-                                        .child(s.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(c(t.text_3))
-                                        .child(format!(
-                                            "{} · trust: {}",
-                                            s.transport.as_deref().unwrap_or("stdio"),
-                                            s.trust.as_deref().unwrap_or("constrained")
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(c(if s.is_healthy() { t.ok_soft } else { t.bad_soft }))
-                                .text_xs()
-                                .text_color(c(if s.is_healthy() { t.ok } else { t.bad }))
-                                .child(s.display_status()),
-                        ),
-                );
-            }
-        }
-
-        let mut drifted_list = div().flex().flex_col().gap_2();
-        for (idx, d) in self.state.mcp_drifted.iter().enumerate() {
-            let server_name = d.server.clone();
-            drifted_list = drifted_list.child(
-                div()
-                    .p_3()
-                    .rounded(px(10.0))
-                    .bg(c(t.warn_soft))
-                    .border_1()
-                    .border_color(c(t.warn))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(t.warn))
-                                    .child(format!(
-                                        "{} Schema drift: {}:{}",
-                                        glyphs::WARN,
-                                        d.server,
-                                        d.tool_name
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c(t.text_2))
-                                    .child(d.reason.clone().unwrap_or_else(|| "Tool schema changed".into())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(("repin-mcp", idx))
-                            .px_2()
-                            .py_1()
-                            .rounded(px(7.0))
-                            .bg(c(t.surface))
-                            .border_1()
-                            .border_color(c(t.warn))
-                            .text_xs()
-                            .text_color(c(t.warn))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                let _ = this
-                                    .cmd_tx
-                                    .send(DaemonCommand::RepinMcpServer(server_name.clone()));
-                            }))
-                            .child("Approve & Repin"),
-                    ),
-            );
-        }
-
-        div()
-            .flex_1()
-            .h_full()
-            .bg(c(t.canvas))
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(t.text))
-                    .child("MCP Workbench & Tool Pinning"),
-            )
-            .child(
-                div()
-                    .id("mcp-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when(!self.state.mcp_drifted.is_empty(), |el| {
-                        el.child(drifted_list)
-                    })
-                    .child(servers_list),
-            )
-    }
-
-    fn render_library_view(&self, t: ThemeTokens) -> Div {
-        let mut records = div().flex().flex_col().gap_2();
-        if self.state.memory_records.is_empty() {
-            records = records.child(
-                div()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(c(t.surface))
-                    .border_1()
-                    .border_color(c(t.line))
-                    .text_xs()
-                    .text_color(c(t.text_3))
-                    .child("No memory records loaded from daemon."),
-            );
-        } else {
-            for rec in self.state.memory_records.iter().take(25) {
-                records = records.child(
-                    div()
-                        .p_3()
-                        .rounded(px(10.0))
-                        .bg(c(t.surface))
-                        .border_1()
-                        .border_color(c(t.line))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c(t.accent))
-                                .child(
-                                    rec.title
-                                        .clone()
-                                        .or_else(|| rec.class.clone())
-                                        .unwrap_or_else(|| rec.id.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(c(t.text_2))
-                                .child(rec.content.clone().unwrap_or_default()),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .flex_1()
-            .h_full()
-            .bg(c(t.canvas))
-            .p_6()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(t.text))
-                    .child("Library & Memory Spine"),
-            )
-            .child(
-                div()
-                    .id("library-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .child(records),
-            )
-    }
-
-    fn render_right_drawer(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Option<Div> {
-        match self.state.right_panel {
-            RightPanel::None => None,
-            RightPanel::Fleet => Some(self.render_fleet_drawer(t, cx)),
-            RightPanel::Diff => Some(self.render_diff_drawer(t, cx)),
-            RightPanel::Approvals => Some(self.render_approvals_drawer(t, cx)),
-            RightPanel::Terminal => Some(self.render_terminal_drawer(t, cx)),
-        }
-    }
-
-    fn render_fleet_drawer(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
-        let rows = self.state.fleet_tree_rows();
-        let mut list = div().flex().flex_col().gap_2();
-        if rows.is_empty() {
-            list = list.child(
-                div()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(c(t.surface))
-                    .border_1()
-                    .border_color(c(t.line))
-                    .text_xs()
-                    .text_color(c(t.text_3))
-                    .child("No active fleet contracts, agents, or observed CLI sessions."),
-            );
-        } else {
-            for (idx, row) in rows.iter().take(40).enumerate() {
-                let indent = px((row.depth as f32) * 14.0);
-                let (state_glyph, state_color) = match row.node.state.as_str() {
-                    "done" | "completed" => (glyphs::SUCCESS, t.ok),
-                    "failed" | "killed" | "cancelled" => (glyphs::FAILURE, t.bad),
-                    "awaiting-approval" | "needs-input" => (glyphs::WARN, t.warn),
-                    "idle" | "queued" => (glyphs::IDLE, t.text_3),
-                    _ => (glyphs::ACTIVE, t.accent),
-                };
-                let provider_badge = row
-                    .node
-                    .provider
-                    .clone()
-                    .or_else(|| row.node.model.clone())
-                    .unwrap_or_else(|| row.node.kind.clone());
-                let activity_line = row
-                    .node
-                    .current_activity
-                    .as_ref()
-                    .map(|a| a.text.clone())
-                    .unwrap_or_else(|| row.node.task.clone());
-                let node_id_stop = row.node.id.clone();
-                let node_id_steer = row.node.id.clone();
-                let killable = row.node.capabilities.killable;
-                let steerable = row.node.capabilities.steerable;
-
-                list = list.child(
-                    div()
-                        .ml(indent)
-                        .p_2()
-                        .rounded(px(8.0))
-                        .bg(c(t.surface))
-                        .border_1()
-                        .border_color(c(t.line))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c(t.text))
-                                        .child(format!("{state_glyph} {}", row.node.label)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .px_1()
-                                                .rounded(px(5.0))
-                                                .bg(c(t.surface_2))
-                                                .text_xs()
-                                                .text_color(c(state_color))
-                                                .child(provider_badge),
-                                        )
-                                        .when(steerable, |el| {
-                                            el.child(
-                                                div()
-                                                    .id(("steer-node", idx))
-                                                    .px_1()
-                                                    .rounded(px(5.0))
-                                                    .bg(c(t.accent_soft))
-                                                    .text_xs()
-                                                    .text_color(c(t.accent))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.steer_target_id =
-                                                                Some(node_id_steer.clone());
-                                                            this.steer_buf.clear();
-                                                            this.active_input =
-                                                                ActiveInput::FleetSteer;
-                                                            window.focus(&this.focus_handle, cx);
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child("Steer"),
-                                            )
-                                        })
-                                        .when(killable, |el| {
-                                            el.child(
-                                                div()
-                                                    .id(("stop-node", idx))
-                                                    .px_1()
-                                                    .rounded(px(5.0))
-                                                    .bg(c(t.bad_soft))
-                                                    .text_xs()
-                                                    .text_color(c(t.bad))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(move |this, _, _, _| {
-                                                        let _ = this.cmd_tx.send(
-                                                            DaemonCommand::StopFleetNode(
-                                                                node_id_stop.clone(),
-                                                            ),
-                                                        );
-                                                    }))
-                                                    .child("Stop"),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(c(t.text_3))
-                                .child(activity_line),
-                        ),
-                );
-            }
-        }
-
-        let steer_box = self.steer_target_id.as_ref().map(|target| {
-            let (text, is_ph) = self.steer_buf.display_with_caret(
-                "Type steering instruction and press Enter…",
-                self.active_input == ActiveInput::FleetSteer,
-            );
-            div()
-                .p_2()
-                .rounded(px(8.0))
-                .bg(c(t.surface))
-                .border_1()
-                .border_color(c(t.accent))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(c(t.accent))
-                        .child(format!("Steering {target} (Esc to cancel)")),
-                )
-                .child(
-                    div()
-                        .id("fleet-steer-input")
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.0))
-                        .bg(c(t.code))
-                        .text_xs()
-                        .text_color(c(if is_ph { t.text_3 } else { t.text }))
-                        .cursor_text()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.active_input = ActiveInput::FleetSteer;
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        }))
-                        .child(text),
-                )
-        });
-
-        div()
-            .w(px(layout::FLEET_DRAWER_WIDTH_PX))
-            .h_full()
-            .bg(c(t.sidebar))
-            .border_l_1()
-            .border_color(c(t.line))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(t.text_2))
-                            .child("FLEET PROCESS TREE"),
-                    )
-                    .child(
-                        div()
-                            .id("clean-fleet")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.0))
-                            .bg(c(t.surface))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(t.text_2))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, _| {
-                                let _ = this.cmd_tx.send(DaemonCommand::CleanFleet);
-                            }))
-                            .child("Clean finished"),
-                    ),
-            )
-            .children(steer_box)
-            .child(
-                div()
-                    .id("fleet-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .child(list),
-            )
-    }
-
-    fn render_diff_drawer(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
-        let mut files_col = div().flex().flex_col().gap_3();
-        if self.state.diff_files.is_empty() {
-            files_col = files_col.child(
-                div()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(c(t.surface))
-                    .border_1()
-                    .border_color(c(t.line))
-                    .text_xs()
-                    .text_color(c(t.text_3))
-                    .child("Working tree is clean (no uncommitted diff)."),
-            );
-        } else {
-            for (f_idx, file) in self.state.diff_files.iter().take(12).enumerate() {
-                let mut hunk_box = div()
-                    .p_2()
-                    .rounded(px(8.0))
-                    .bg(c(t.code))
-                    .border_1()
-                    .border_color(c(t.line))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c(t.text))
-                                    .child(file.path.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c(t.ok))
-                                    .child(format!("+{} -{}", file.additions, file.deletions)),
-                            ),
-                    );
-
-                for (h_idx, hunk) in file.hunks.iter().take(4).enumerate() {
-                    hunk_box = hunk_box.child(
-                        div()
-                            .text_xs()
-                            .text_color(c(t.text_3))
-                            .child(hunk.header.clone()),
-                    );
-                    for (l_idx, line) in hunk.lines.iter().take(18).enumerate() {
-                        let (prefix, color) = match line.kind {
-                            DiffLineKind::Add => ("+", t.ok),
-                            DiffLineKind::Remove => ("-", t.bad),
-                            DiffLineKind::Context => (" ", t.text_2),
-                        };
-                        let line_num = line.new_line.or(line.old_line).unwrap_or(1);
-                        let file_path = file.path.clone();
-                        hunk_box = hunk_box.child(
-                            div()
-                                .id(("diff-line", f_idx * 10000 + h_idx * 100 + l_idx))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .text_xs()
-                                .text_color(c(color))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.state.commenting_target =
-                                        Some((file_path.clone(), line_num));
-                                    this.diff_comment_buf.clear();
-                                    this.active_input = ActiveInput::DiffComment;
-                                    window.focus(&this.focus_handle, cx);
-                                    cx.notify();
-                                }))
-                                .child(format!("{line_num:>4} {prefix} {}", line.text)),
-                        );
-                    }
-                }
-                files_col = files_col.child(hunk_box);
-            }
-        }
-
-        let comment_input = self.state.commenting_target.as_ref().map(|(path, ln)| {
-            let (text, is_ph) = self.diff_comment_buf.display_with_caret(
-                "Add review comment and press Enter…",
-                self.active_input == ActiveInput::DiffComment,
-            );
-            div()
-                .p_2()
-                .rounded(px(8.0))
-                .bg(c(t.surface))
-                .border_1()
-                .border_color(c(t.accent))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(c(t.accent))
-                        .child(format!("Comment on {path}:{ln}")),
-                )
-                .child(
-                    div()
-                        .id("diff-comment-input")
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.0))
-                        .bg(c(t.code))
-                        .text_xs()
-                        .text_color(c(if is_ph { t.text_3 } else { t.text }))
-                        .cursor_text()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.active_input = ActiveInput::DiffComment;
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        }))
-                        .child(text),
-                )
-        });
-
-        let rewind_preview = self.state.pending_rewind_plan.as_ref().map(|plan| {
-            let sid = plan.session_id.clone();
-            let scope = plan.scope.clone();
-            let token = plan.token.clone();
-            let files_summary = plan
-                .files
-                .as_ref()
-                .map(|f| format!("{} files", f.affected_file_count))
-                .unwrap_or_else(|| "files n/a".into());
-            let conv_summary = plan
-                .conversation
-                .as_ref()
-                .map(|cv| format!("{} msgs dropped", cv.messages_to_drop))
-                .unwrap_or_else(|| "conversation n/a".into());
-            let warnings = plan.warnings.join(" · ");
-            div()
-                .p_2()
-                .rounded(px(8.0))
-                .bg(c(t.warn_soft))
-                .border_1()
-                .border_color(c(t.warn))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c(t.warn))
-                        .child(format!(
-                            "{} Confirm Rewind ({}) · {files_summary} · {conv_summary}",
-                            glyphs::WARN,
-                            plan.scope
-                        )),
-                )
-                .when(!warnings.is_empty(), |el| {
-                    el.child(div().text_xs().text_color(c(t.text_2)).child(warnings))
-                })
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("confirm-rewind")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(c(t.warn))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(t.canvas))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.pending_rewind_plan = None;
-                                    let _ = this.cmd_tx.send(DaemonCommand::ApplyRewind {
-                                        session_id: sid.clone(),
-                                        scope: scope.clone(),
-                                        confirm_token: token.clone(),
-                                    });
-                                    cx.notify();
-                                }))
-                                .child("Confirm Rewind"),
-                        )
-                        .child(
-                            div()
-                                .id("cancel-rewind")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(c(t.surface))
-                                .border_1()
-                                .border_color(c(t.line))
-                                .text_xs()
-                                .text_color(c(t.text_2))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.pending_rewind_plan = None;
-                                    cx.notify();
-                                }))
-                                .child("Cancel"),
-                        ),
-                )
-        });
-
-        let mut checkpoints_section = div().flex().flex_col().gap_1();
-        if !self.state.checkpoints.is_empty() {
-            checkpoints_section = checkpoints_section.child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(t.text_3))
-                    .child(format!("CHECKPOINTS ({})", self.state.checkpoints.len())),
-            );
-            for cp in self.state.checkpoints.iter().take(4) {
-                checkpoints_section = checkpoints_section.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.0))
-                        .bg(c(t.surface))
-                        .border_1()
-                        .border_color(c(t.line))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .text_color(c(t.text_2))
-                        .child(if cp.label.is_empty() {
-                            cp.id.clone()
-                        } else {
-                            cp.label.clone()
-                        })
-                        .child(
-                            div()
-                                .text_color(c(t.text_3))
-                                .child(cp.kind.clone()),
-                        ),
-                );
-            }
-        }
-
-        let can_rewind = self.state.active_session_id.is_some();
-        let comment_count = self.state.review_comments.len();
-        div()
-            .w(px(layout::FLEET_DRAWER_WIDTH_PX))
-            .h_full()
-            .bg(c(t.sidebar))
-            .border_l_1()
-            .border_color(c(t.line))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(t.text_2))
-                            .child(format!("DIFF MULTIBUFFER ({} files)", self.state.diff_files.len())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .when(can_rewind, |el| {
-                                el.child(
-                                    div()
-                                        .id("preview-rewind-btn")
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(c(t.surface))
-                                        .border_1()
-                                        .border_color(c(t.line))
-                                        .text_xs()
-                                        .text_color(c(t.text_2))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            if let Some(sid) = this.state.active_session_id.clone() {
-                                                let _ = this.cmd_tx.send(DaemonCommand::PreviewRewind {
-                                                    session_id: sid,
-                                                    scope: "both".to_string(),
-                                                });
-                                            }
-                                        }))
-                                        .child("Rewind…"),
-                                )
-                            })
-                            .when(comment_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .id("send-review-comments")
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(7.0))
-                                        .bg(c(t.accent_soft))
-                                        .border_1()
-                                        .border_color(c(t.accent))
-                                        .text_xs()
-                                        .text_color(c(t.accent))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let comments =
-                                                std::mem::take(&mut this.state.review_comments);
-                                            let prompt = format_review_comments_prompt(&comments);
-                                            this.submit_chat_prompt(prompt, cx);
-                                        }))
-                                        .child(format!("Send {comment_count} comments")),
-                                )
-                            }),
-                    ),
-            )
-            .children(rewind_preview)
-            .children(comment_input)
-            .child(
-                div()
-                    .id("diff-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(files_col)
-                    .when(!self.state.checkpoints.is_empty(), |el| {
-                        el.child(checkpoints_section)
-                    }),
-            )
-    }
-
-    fn render_approvals_drawer(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
-        let mut list = div().flex().flex_col().gap_2();
-        if self.state.approvals.is_empty() {
-            list = list.child(
-                div()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(c(t.surface))
-                    .border_1()
-                    .border_color(c(t.line))
-                    .text_xs()
-                    .text_color(c(t.text_3))
-                    .child("No pending approvals."),
-            );
-        } else {
-            for (idx, item) in self.state.approvals.iter().enumerate() {
-                let id_once = item.id.clone();
-                let id_always = item.id.clone();
-                let id_deny = item.id.clone();
-                let rev = item.revision;
-                list = list.child(
-                    div()
-                        .p_3()
-                        .rounded(px(8.0))
-                        .bg(c(t.surface))
-                        .border_1()
-                        .border_color(c(t.warn))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c(t.warn))
-                                .child(format!(
-                                    "{} {}",
-                                    glyphs::WARN,
-                                    item.tool_name()
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(c(t.text_2))
-                                .child(item.display_summary()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .id(("approve-once", idx))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(c(t.ok_soft))
-                                        .text_xs()
-                                        .text_color(c(t.ok))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            let _ = this.cmd_tx.send(DaemonCommand::ApproveItem {
-                                                id: id_once.clone(),
-                                                expected_revision: rev,
-                                                remember: false,
-                                            });
-                                        }))
-                                        .child("Yes once"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("approve-always", idx))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(c(t.accent_soft))
-                                        .text_xs()
-                                        .text_color(c(t.accent))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            let _ = this.cmd_tx.send(DaemonCommand::ApproveItem {
-                                                id: id_always.clone(),
-                                                expected_revision: rev,
-                                                remember: true,
-                                            });
-                                        }))
-                                        .child("Always"),
-                                )
-                                .child(
-                                    div()
-                                        .id(("deny-item", idx))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(c(t.bad_soft))
-                                        .text_xs()
-                                        .text_color(c(t.bad))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, _| {
-                                            let _ = this.cmd_tx.send(DaemonCommand::DenyItem {
-                                                id: id_deny.clone(),
-                                                expected_revision: rev,
-                                            });
-                                        }))
-                                        .child("No"),
-                                ),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .w(px(layout::FLEET_DRAWER_WIDTH_PX))
-            .h_full()
-            .bg(c(t.sidebar))
-            .border_l_1()
-            .border_color(c(t.line))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(t.text_2))
-                    .child("WAITING FOR YOU"),
-            )
-            .child(
-                div()
-                    .id("approvals-scroll")
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scroll()
-                    .child(list),
-            )
-    }
-
-    fn render_terminal_drawer(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
-        let mut lines_box = div()
-            .id("terminal-scroll")
-            .flex_1()
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .w_full()
-            .p_3()
-            .rounded(px(8.0))
-            .bg(c(t.code))
-            .border_1()
-            .border_color(c(t.line))
-            .flex()
-            .flex_col()
-            .gap_1();
-
-        if let Some(err) = &self.pty_error {
-            lines_box = lines_box.child(div().text_xs().text_color(c(t.bad)).child(err.clone()));
-        } else if self.pty_lines.is_empty() {
-            lines_box = lines_box.child(
-                div()
-                    .text_xs()
-                    .text_color(c(t.text_3))
-                    .child("PTY shell starting…"),
-            );
-        } else {
-            for line in self.pty_lines.iter().rev().take(30).rev() {
-                lines_box = lines_box.child(
-                    div()
-                        .text_xs()
-                        .text_color(c(t.text_2))
-                        .child(if line.is_empty() { " ".to_string() } else { line.clone() }),
-                );
-            }
-        }
-
-        let (cmd_text, is_ph) = self.terminal_buf.display_with_caret(
-            "$ Type shell command and press Enter…",
-            self.active_input == ActiveInput::Terminal,
-        );
-
-        div()
-            .w(px(layout::FLEET_DRAWER_WIDTH_PX))
-            .h_full()
-            .bg(c(t.sidebar))
-            .border_l_1()
-            .border_color(c(t.line))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(t.text_2))
-                            .child("EMBEDDED PTY TERMINAL"),
-                    )
-                    .child(
-                        div()
-                            .id("send-pty-to-agent")
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.0))
-                            .bg(c(t.accent_soft))
-                            .border_1()
-                            .border_color(c(t.accent))
-                            .text_xs()
-                            .text_color(c(t.accent))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(pty) = &this.pty {
-                                    let tail = pty.format_tail_for_agent(40);
-                                    this.composer_buf.set(tail);
-                                    this.active_input = ActiveInput::Composer;
-                                    this.state.status_notice =
-                                        Some("Attached terminal output to composer.".into());
-                                    cx.notify();
-                                }
-                            }))
-                            .child("Send output to agent"),
-                    ),
-            )
-            .child(lines_box)
-            .child(
-                div()
-                    .id("pty-input")
-                    .px_3()
-                    .py_2()
-                    .rounded(px(8.0))
-                    .bg(c(t.surface))
-                    .border_1()
-                    .border_color(c(if self.active_input == ActiveInput::Terminal {
-                        t.accent
-                    } else {
-                        t.line
-                    }))
-                    .text_xs()
-                    .text_color(c(if is_ph { t.text_3 } else { t.text }))
-                    .cursor_text()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.active_input = ActiveInput::Terminal;
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    }))
-                    .child(cmd_text),
-            )
-    }
-
-    fn render_command_palette(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.state.command_palette_open {
-            return None;
-        }
-        let (query_text, is_ph) = self.palette_buf.display_with_caret(
-            "Jump to Fleet, Diff, Terminal, MCP, Library, Settings, Theme, New chat…",
-            self.active_input == ActiveInput::CommandPalette,
-        );
-        let commands = filtered_palette_commands(&self.palette_buf.value);
-
-        let mut items = div().flex().flex_col().gap_1();
-        for (idx, (cmd_id, title, desc)) in commands.into_iter().enumerate() {
-            items = items.child(
-                div()
-                    .id(("pal-item", idx))
-                    .px_3()
-                    .py_2()
-                    .rounded(px(7.0))
-                    .bg(c(t.surface))
-                    .border_l_2()
-                    .border_color(c(t.accent))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.execute_palette_command(cmd_id, cx);
-                    }))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_xs().text_color(c(t.text)).child(title))
-                    .child(div().text_xs().text_color(c(t.text_3)).child(desc)),
-            );
-        }
-
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(c(t.scrim))
-                .flex()
-                .items_start()
-                .justify_center()
-                .pt_12()
-                .child(
-                    div()
-                        .w(px(640.0))
-                        .p_4()
-                        .rounded(px(16.0))
-                        .bg(c(t.glass))
-                        .border_1()
-                        .border_color(c(t.line_strong))
-                        .flex()
-                        .flex_col()
-                        .gap_3()
-                        .child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(8.0))
-                                .bg(c(t.code))
-                                .border_1()
-                                .border_color(c(t.accent))
-                                .text_sm()
-                                .text_color(c(if is_ph { t.text_3 } else { t.text }))
-                                .child(query_text),
-                        )
-                        .child(items),
-                ),
-        )
-    }
-
-    fn render_settings_modal(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.state.settings_open {
-            return None;
-        }
-        let modes = ["ask-me", "jev-decides", "yolo", "plan", "just-vibes"];
-        let mut perm_chips = div().flex().flex_wrap().gap_1();
-        for (idx, mode) in modes.iter().enumerate() {
-            let active = self.state.permission_mode == *mode;
-            let m_str = (*mode).to_string();
-            perm_chips = perm_chips.child(
-                div()
-                    .id(("perm-mode", idx))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(7.0))
-                    .bg(c(if active { t.accent_soft } else { t.surface_2 }))
-                    .border_1()
-                    .border_color(c(if active { t.accent } else { t.line }))
-                    .text_xs()
-                    .text_color(c(if active { t.accent } else { t.text_2 }))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.permission_mode = m_str.clone();
-                        let _ = this
-                            .cmd_tx
-                            .send(DaemonCommand::SetPermissionMode(m_str.clone()));
-                        cx.notify();
-                    }))
-                    .child(*mode),
-            );
-        }
-
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(c(t.scrim))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .w(px(620.0))
-                        .p_5()
-                        .rounded(px(16.0))
-                        .bg(c(t.glass))
-                        .border_1()
-                        .border_color(c(t.line_strong))
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c(t.text))
-                                        .child("GoodVibes Desktop Settings"),
-                                )
-                                .child(
-                                    div()
-                                        .id("close-settings")
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(6.0))
-                                        .bg(c(t.surface))
-                                        .text_xs()
-                                        .text_color(c(t.text_2))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.settings_open = false;
-                                            cx.notify();
-                                        }))
-                                        .child("Close"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_xs().text_color(c(t.text_2)).child("Appearance Theme"))
-                                .child(
-                                    div()
-                                        .id("settings-theme-cycle")
-                                        .px_3()
-                                        .py_1()
-                                        .rounded(px(7.0))
-                                        .bg(c(t.surface_2))
-                                        .border_1()
-                                        .border_color(c(t.line))
-                                        .text_xs()
-                                        .text_color(c(t.accent))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.state.theme_mode = this.state.theme_mode.next();
-                                            cx.notify();
-                                        }))
-                                        .child(self.state.theme_mode.label()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(c(t.text_2))
-                                        .child("Permission Mode (permissions.mode)"),
-                                )
-                                .child(perm_chips),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(c(t.text_3))
-                                .child(format!(
-                                    "Daemon: {} · Operator Auth: {}",
-                                    self.state.daemon_url,
-                                    if self.state.daemon_authenticated {
-                                        "loaded from operator-tokens.json / env"
-                                    } else {
-                                        "missing token (set GOODVIBES_DAEMON_TOKEN)"
-                                    }
-                                )),
-                        ),
-                ),
-        )
     }
 }
 
 impl Render for GoodVibesDesktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = ThemeTokens::for_mode(self.state.theme_mode);
-        let width_px: f32 = window.viewport_size().width.into();
+        let vp = window.viewport_size();
+        let width_px: f32 = vp.width.into();
+        let height_px: f32 = vp.height.into();
         let collapsed = self.state.is_sidebar_collapsed(width_px);
+        let sidebar_w = if collapsed {
+            gv_theme::layout::SIDEBAR_RAIL_WIDTH_PX
+        } else {
+            gv_theme::layout::SIDEBAR_WIDTH_PX
+        };
+        let drawer_w = self.state.right_panel.width_px();
+        let main_w = (width_px - sidebar_w - drawer_w).max(280.0);
 
+        // Exact `docs/assets/webui-overview.png` outer geometry:
+        // Full-height Sidebar on the left; right side holds 48px Header + Main Content + optional Drawer.
         div()
             .size_full()
             .relative()
@@ -3111,23 +1350,60 @@ impl Render for GoodVibesDesktop {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .flex()
-            .flex_col()
-            .child(self.render_header(t, cx))
+            .flex_row()
+            .child(self.render_sidebar(t, collapsed, cx))
             .child(
                 div()
                     .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_hidden()
-                    .w_full()
+                    .min_w(px(0.0))
+                    .h_full()
                     .flex()
-                    .flex_row()
-                    .child(self.render_sidebar(t, collapsed, cx))
-                    .child(self.render_main_content(t, cx))
-                    .children(self.render_right_drawer(t, cx)),
+                    .flex_col()
+                    .child(self.render_header(t, width_px - sidebar_w, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .overflow_hidden()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .child(self.render_main_content(t, main_w, cx))
+                            .children(self.render_right_drawer(t, cx)),
+                    ),
             )
-            .children(self.render_command_palette(t, cx))
-            .children(self.render_settings_modal(t, cx))
+            .children(self.render_popovers(t, width_px, height_px, sidebar_w, cx))
+            .children(self.render_command_palette(t, width_px, cx))
+            .children(self.render_settings_modal(t, width_px, height_px, cx))
     }
+}
+
+/// Format an RFC 3339 UTC ISO-8601 window starting +1h from now for +1h duration.
+pub(crate) fn default_event_iso_window() -> (String, String) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    (format_unix_rfc3339(now + 3600), format_unix_rfc3339(now + 7200))
+}
+
+fn format_unix_rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil-from-days algorithm (UTC, valid for all modern epochs).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 fn main() {

@@ -234,6 +234,27 @@ impl EmbeddedPty {
             .map_err(|e| format!("failed to write to PTY: {e}"))
     }
 
+    /// Write raw control bytes or keystrokes directly to the PTY without appending a newline.
+    pub fn write_raw(&self, data: &str) -> Result<(), String> {
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| "PTY writer lock poisoned".to_string())?;
+        guard
+            .write_all(data.as_bytes())
+            .and_then(|_| guard.flush())
+            .map_err(|e| format!("failed to write to PTY: {e}"))
+    }
+
+    /// Clear buffered scrollback lines in the local terminal ring buffer.
+    pub fn clear_scrollback(&self) {
+        if let Ok(mut guard) = self.buffer.lock() {
+            guard.lines.clear();
+            guard.current.clear();
+            guard.cursor_col = 0;
+        }
+    }
+
     pub fn resize(&self, rows: u16, cols: u16) -> Result<(), String> {
         let guard = self
             .master
@@ -274,10 +295,28 @@ fn format_sanitized_tail(cwd: &Path, lines: &[String]) -> String {
     } else {
         &clean
     };
+    let trimmed = clipped.trim();
+    let mut longest_run = 2usize;
+    let mut cur_run = 0usize;
+    for ch in trimmed.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            if cur_run > longest_run {
+                longest_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(longest_run + 1);
+    let safe_cwd: String = cwd
+        .display()
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '`')
+        .collect();
     format!(
-        "Here is the recent terminal output from `{}`:\n```text\n{}\n```\nPlease diagnose or help with this.",
-        cwd.display(),
-        clipped.trim()
+        "Here is the recent terminal output from `{safe_cwd}`:\n{fence}text\n{trimmed}\n{fence}\nPlease diagnose or help with this."
     )
 }
 

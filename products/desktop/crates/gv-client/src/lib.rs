@@ -12,12 +12,20 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use gv_auth::{DiscoveredDaemon, SecretToken};
 use gv_protocol::{
-    ApprovalsListResponse, CheckpointsListResponse, CompanionChatMessagesListResponse,
-    CompanionChatSession, CompanionChatSessionsListResponse, CurrentModelResponse, DaemonStatus,
-    FleetSnapshotResponse, HarnessSelectionId, HarnessesListResponse, HarnessesSelectRequest,
-    HarnessesSelectResponse, InvokeMethodRequest, McpDriftedToolsResponse, McpServersListResponse,
-    MemoryRecordsListResponse, ModelsListResponse, RevertHunkPreviewResponse, RewindApplyResponse,
-    RewindPlanResponse, SseFrame, WorkspacesProjectsListResponse,
+    AccountsSnapshotResponse, ApprovalsListResponse, AutomationJobsListResponse,
+    CalendarEventsListResponse, CapabilitiesListResponse, ChatSearchResponse,
+    CheckinReceiptsResponse, CheckpointRestorePreviewResponse, CheckpointsListResponse,
+    CiWatchesListResponse, CompanionChatMessagesListResponse, CompanionChatSession,
+    CompanionChatSessionsListResponse, CurrentModelResponse, DaemonStatus, EmailInboxListResponse,
+    EmailReadResponse, FleetSnapshotResponse, HarnessSelectionId, HarnessesListResponse,
+    HarnessesSelectRequest, HarnessesSelectResponse, InvokeMethodRequest,
+    KnowledgeNodesListResponse, KnowledgeStatus, McpDriftedToolsResponse, McpServersListResponse,
+    McpToolsListResponse, MemoryRecordsListResponse, ModelsListResponse, OccasionsListResponse,
+    PowerStatusResponse, PrincipalsListResponse, QueuedMessagesListResponse,
+    RemotePairRequestsResponse, RemotePeersListResponse, RevertHunkPreviewResponse, ReviewSnapshot,
+    RewindApplyResponse, RewindPlanResponse, RoutesSnapshotResponse, RuntimeMetricsSummary,
+    SecuritySettingsResponse, SseFrame, VoiceStatusResponse, WorkListResponse,
+    WorkspacesProjectsListResponse,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde::Serialize;
@@ -63,13 +71,18 @@ impl DaemonClient {
 
     pub fn new(base_url: Url, token: Option<SecretToken>) -> Result<Self, DaemonClientError> {
         let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(4))
             .timeout(Duration::from_secs(25))
             .user_agent("GoodVibes-Desktop-Rust/0.1.0")
             .build()?;
-        // Dedicated SSE client with no overall request timeout (long-lived stream).
+        // Dedicated SSE client with TCP keepalive and idle read timeout so
+        // half-open sockets reconnect cleanly instead of hanging forever.
         let sse_http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
+            .tcp_keepalive(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(90))
             .user_agent("GoodVibes-Desktop-Rust/0.1.0")
             .build()?;
         Ok(Self {
@@ -107,8 +120,9 @@ impl DaemonClient {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(token) = &self.token
             && !token.is_empty()
-            && let Ok(val) = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+            && let Ok(mut val) = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
         {
+            val.set_sensitive(true);
             headers.insert(AUTHORIZATION, val);
         }
         if let Some(project) = &self.active_project {
@@ -350,18 +364,35 @@ impl DaemonClient {
     }
 
     pub async fn models_current_set(&self, registry_key: &str) -> Result<Value, DaemonClientError> {
-        self.invoke(
-            "models.current.set",
-            &json!({ "registryKey": registry_key }),
-            true,
-            true,
-        )
-        .await
+        self.models_current_set_with_effort(registry_key, None).await
     }
 
+    pub async fn models_current_set_with_effort(
+        &self,
+        registry_key: &str,
+        effort: Option<&str>,
+    ) -> Result<Value, DaemonClientError> {
+        let mut body = json!({ "registryKey": registry_key });
+        if let Some(eff) = effort {
+            body["effort"] = json!(eff);
+        }
+        self.invoke("models.current.set", &body, true, true).await
+    }
+
+    pub async fn models_refresh(&self) -> Result<Value, DaemonClientError> {
+        self.invoke("models.refresh", &json!({}), true, true).await
+    }
+
+    /// Fetch the entire resolved daemon config tree (`config.get` accepts `{}`).
+    pub async fn config_get_all(&self) -> Result<Value, DaemonClientError> {
+        self.invoke("config.get", &json!({}), false, false).await
+    }
+
+    /// Read a dotted config path (e.g. `"permissions.mode"` or `"agents.harness"`)
+    /// from the resolved daemon config tree returned by `config.get`.
     pub async fn config_get(&self, key: &str) -> Result<Value, DaemonClientError> {
-        self.invoke("config.get", &json!({ "key": key }), false, false)
-            .await
+        let root = self.config_get_all().await?;
+        Ok(lookup_config_path(&root, key))
     }
 
     pub async fn config_set(&self, key: &str, value: Value) -> Result<Value, DaemonClientError> {
@@ -566,6 +597,530 @@ impl DaemonClient {
         };
         self.invoke("worktrees.snapshot", &body, false, false).await
     }
+
+    // ── Chat Session Management & Steering ─────────────────────────────────
+    pub async fn chat_sessions_delete(&self, session_id: &str) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "companion.chat.sessions.delete",
+            &json!({ "sessionId": session_id }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn chat_sessions_rename(
+        &self,
+        session_id: &str,
+        title: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "companion.chat.sessions.update",
+            &json!({ "sessionId": session_id, "title": title }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn chat_messages_steer(
+        &self,
+        session_id: &str,
+        content: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "companion.chat.messages.steer",
+            &json!({ "sessionId": session_id, "content": content }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    // ── Work, Fleet Interrupt, CI Watches & Capabilities ───────────────────
+    pub async fn work_list(&self) -> Result<WorkListResponse, DaemonClientError> {
+        self.invoke("work.list", &json!({}), false, false).await
+    }
+
+    pub async fn fleet_interrupt(&self, node_id: &str) -> Result<Value, DaemonClientError> {
+        self.invoke("fleet.interrupt", &json!({ "id": node_id }), true, true)
+            .await
+    }
+
+    pub async fn ci_watches_list(&self) -> Result<CiWatchesListResponse, DaemonClientError> {
+        self.invoke("ci.watches.list", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn capabilities_list(&self) -> Result<CapabilitiesListResponse, DaemonClientError> {
+        self.invoke("capabilities.list", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn capabilities_find(
+        &self,
+        need: &str,
+    ) -> Result<CapabilitiesListResponse, DaemonClientError> {
+        self.invoke("capabilities.find", &json!({ "need": need }), false, false)
+            .await
+    }
+
+    // ── MCP Tools & Reload ─────────────────────────────────────────────────
+    pub async fn mcp_tools_list(&self) -> Result<McpToolsListResponse, DaemonClientError> {
+        self.invoke("mcp.tools.list", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn mcp_servers_reload(&self) -> Result<Value, DaemonClientError> {
+        self.invoke("mcp.servers.reload", &json!({}), true, true)
+            .await
+    }
+
+    // ── Library: Memory Search/Add/Delete, Knowledge & Review ──────────────
+    pub async fn memory_search(
+        &self,
+        query: &str,
+    ) -> Result<MemoryRecordsListResponse, DaemonClientError> {
+        self.invoke(
+            "memory.records.search",
+            &json!({ "query": query, "limit": 50 }),
+            false,
+            false,
+        )
+        .await
+    }
+
+    pub async fn memory_add(
+        &self,
+        cls: &str,
+        summary: &str,
+        detail: Option<&str>,
+    ) -> Result<Value, DaemonClientError> {
+        let mut body = json!({ "cls": cls, "summary": summary, "scope": "project" });
+        if let Some(d) = detail.filter(|s| !s.trim().is_empty()) {
+            body["detail"] = json!(d);
+        }
+        self.invoke("memory.records.add", &body, true, true).await
+    }
+
+    pub async fn memory_delete(&self, id: &str) -> Result<Value, DaemonClientError> {
+        self.invoke("memory.records.delete", &json!({ "id": id }), true, true)
+            .await
+    }
+
+    pub async fn knowledge_status(&self) -> Result<KnowledgeStatus, DaemonClientError> {
+        self.invoke("knowledge.status", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn knowledge_nodes_list(
+        &self,
+    ) -> Result<KnowledgeNodesListResponse, DaemonClientError> {
+        self.invoke(
+            "knowledge.nodes.list",
+            &json!({ "limit": 50 }),
+            false,
+            false,
+        )
+        .await
+    }
+
+    pub async fn review_snapshot(&self) -> Result<ReviewSnapshot, DaemonClientError> {
+        self.invoke("review.snapshot", &json!({}), false, false)
+            .await
+    }
+
+    // ── Personal: Calendar, Email, Occasions & Check-ins ───────────────────
+    pub async fn calendar_events_list(
+        &self,
+    ) -> Result<CalendarEventsListResponse, DaemonClientError> {
+        self.invoke("calendar.events.list", &json!({ "limit": 30 }), false, false)
+            .await
+    }
+
+    pub async fn email_inbox_list(&self) -> Result<EmailInboxListResponse, DaemonClientError> {
+        self.invoke("email.inbox.list", &json!({ "limit": 30 }), false, false)
+            .await
+    }
+
+    pub async fn occasions_list(&self) -> Result<OccasionsListResponse, DaemonClientError> {
+        self.invoke("occasions.list", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn checkin_receipts_list(
+        &self,
+    ) -> Result<CheckinReceiptsResponse, DaemonClientError> {
+        self.invoke("checkin.receipts.list", &json!({ "limit": 20 }), false, false)
+            .await
+    }
+
+    pub async fn checkin_run(&self) -> Result<Value, DaemonClientError> {
+        self.invoke("checkin.run", &json!({}), true, true).await
+    }
+
+    // ── Devices, Remote Pairing, Channels, Security, Accounts, Automation ──
+    pub async fn remote_peers_list(&self) -> Result<RemotePeersListResponse, DaemonClientError> {
+        self.invoke("remote.peers.list", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn remote_pair_requests_list(
+        &self,
+    ) -> Result<RemotePairRequestsResponse, DaemonClientError> {
+        self.invoke("remote.pair.requests.list", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn remote_pair_approve(&self, request_id: &str) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "remote.pair.requests.approve",
+            &json!({ "requestId": request_id }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn remote_pair_reject(&self, request_id: &str) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "remote.pair.requests.reject",
+            &json!({ "requestId": request_id }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn routes_snapshot(&self) -> Result<RoutesSnapshotResponse, DaemonClientError> {
+        self.invoke("routes.snapshot", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn security_settings(&self) -> Result<SecuritySettingsResponse, DaemonClientError> {
+        self.invoke("security.settings", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn accounts_snapshot(&self) -> Result<AccountsSnapshotResponse, DaemonClientError> {
+        self.invoke("accounts.snapshot", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn principals_list(&self) -> Result<PrincipalsListResponse, DaemonClientError> {
+        self.invoke("principals.list", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn automation_jobs_list(
+        &self,
+    ) -> Result<AutomationJobsListResponse, DaemonClientError> {
+        self.invoke("automation.jobs.list", &json!({ "limit": 30 }), false, false)
+            .await
+    }
+
+    pub async fn power_status_get(&self) -> Result<PowerStatusResponse, DaemonClientError> {
+        self.invoke("power.status.get", &json!({}), false, false)
+            .await
+    }
+
+    pub async fn power_keep_awake_set(&self, enabled: bool) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "power.keepAwake.set",
+            &json!({ "enabled": enabled }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn voice_status(&self) -> Result<VoiceStatusResponse, DaemonClientError> {
+        self.invoke("voice.status", &json!({}), false, false).await
+    }
+
+    // ── Master Plan v2 Extended Interactive RPCs ───────────────────────────
+    pub async fn chat_messages_retry(
+        &self,
+        session_id: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "companion.chat.messages.retry",
+            &json!({ "sessionId": session_id }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn chat_messages_search(
+        &self,
+        query: &str,
+    ) -> Result<ChatSearchResponse, DaemonClientError> {
+        self.invoke(
+            "companion.chat.messages.search",
+            &json!({ "query": query, "limit": 20 }),
+            false,
+            false,
+        )
+        .await
+    }
+
+    pub async fn chat_queued_messages_list(
+        &self,
+        session_id: &str,
+    ) -> Result<QueuedMessagesListResponse, DaemonClientError> {
+        self.invoke(
+            "companion.chat.queuedMessages.list",
+            &json!({ "sessionId": session_id }),
+            false,
+            false,
+        )
+        .await
+    }
+
+    pub async fn checkpoints_create(
+        &self,
+        label: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Value, DaemonClientError> {
+        let mut body = json!({ "kind": "manual" });
+        if let Some(l) = label
+            && !l.trim().is_empty()
+        {
+            body["label"] = json!(l);
+        }
+        if let Some(sid) = session_id {
+            body["sessionId"] = json!(sid);
+        }
+        self.invoke("checkpoints.create", &body, true, true).await
+    }
+
+    pub async fn checkpoints_diff(&self, checkpoint_id: &str) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "checkpoints.diff",
+            &json!({ "a": checkpoint_id }),
+            false,
+            false,
+        )
+        .await
+    }
+
+    pub async fn checkpoints_restore_preview(
+        &self,
+        checkpoint_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<CheckpointRestorePreviewResponse, DaemonClientError> {
+        let mut body = json!({ "id": checkpoint_id });
+        if let Some(sid) = session_id {
+            body["sessionId"] = json!(sid);
+        }
+        let mut resp: CheckpointRestorePreviewResponse = self
+            .invoke("checkpoints.restorePreview", &body, false, false)
+            .await?;
+        if resp.id.is_empty() {
+            resp.id = checkpoint_id.to_string();
+        }
+        if resp.session_id.is_none() {
+            resp.session_id = session_id.map(str::to_string);
+        }
+        Ok(resp)
+    }
+
+    pub async fn checkpoints_restore(
+        &self,
+        checkpoint_id: &str,
+        confirm_token: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Value, DaemonClientError> {
+        let mut body = json!({
+            "id": checkpoint_id,
+            "confirm": true,
+            "safetyCheckpoint": true,
+        });
+        if let Some(tok) = confirm_token {
+            body["confirmToken"] = json!(tok);
+        }
+        if let Some(sid) = session_id {
+            body["sessionId"] = json!(sid);
+        }
+        self.invoke("checkpoints.restore", &body, true, true).await
+    }
+
+    pub async fn fleet_archive_finished(&self) -> Result<Value, DaemonClientError> {
+        self.invoke("fleet.archiveFinished", &json!({}), true, true)
+            .await
+    }
+
+    pub async fn ci_watch_run(&self, watch_id: &str) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "ci.watches.run",
+            &json!({ "watchId": watch_id }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn work_plan_approve(&self, work_id: &str) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "work.plan.approve",
+            &json!({ "work": work_id }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn work_plan_discard(&self, work_id: &str) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "work.plan.discard",
+            &json!({ "work": work_id }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn knowledge_search(&self, query: &str) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "knowledge.search",
+            &json!({ "query": query, "limit": 20 }),
+            false,
+            false,
+        )
+        .await
+    }
+
+    pub async fn knowledge_ask(&self, question: &str) -> Result<Value, DaemonClientError> {
+        self.invoke("knowledge.ask", &json!({ "query": question }), true, false)
+            .await
+    }
+
+    pub async fn knowledge_ingest_url(&self, url: &str) -> Result<Value, DaemonClientError> {
+        self.invoke("knowledge.ingest.url", &json!({ "url": url }), true, true)
+            .await
+    }
+
+    pub async fn email_inbox_read(
+        &self,
+        uid: u64,
+    ) -> Result<EmailReadResponse, DaemonClientError> {
+        let val: Value = self
+            .invoke("email.inbox.read", &json!({ "uid": uid }), false, false)
+            .await?;
+        let inner = val.get("message").cloned().unwrap_or(val);
+        let mut resp: EmailReadResponse =
+            serde_json::from_value(inner).unwrap_or_else(|_| EmailReadResponse {
+                uid,
+                ..Default::default()
+            });
+        if resp.uid == 0 {
+            resp.uid = uid;
+        }
+        Ok(resp)
+    }
+
+    pub async fn calendar_events_create(
+        &self,
+        title: &str,
+        start: &str,
+        end: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "calendar.events.create",
+            &json!({
+                "title": title,
+                "start": start,
+                "end": end,
+                "confirm": true,
+            }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn occasions_acknowledge(
+        &self,
+        occasion_id: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "occasions.acknowledge",
+            &json!({ "occasionId": occasion_id, "source": "explicit" }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn mcp_tool_block(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "mcp.servers.tools.block",
+            &json!({ "serverName": server_name, "toolName": tool_name }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn mcp_tool_unblock(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+    ) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "mcp.servers.tools.unblock",
+            &json!({ "serverName": server_name, "toolName": tool_name }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn worktrees_setup_run(
+        &self,
+        path: &str,
+        project: Option<&str>,
+    ) -> Result<Value, DaemonClientError> {
+        let mut body = json!({ "path": path });
+        if let Some(p) = project {
+            body["project"] = json!(p);
+        }
+        self.invoke("worktrees.setup.run", &body, true, true).await
+    }
+
+    pub async fn remote_peers_disconnect(&self, peer_id: &str) -> Result<Value, DaemonClientError> {
+        self.invoke(
+            "remote.peers.disconnect",
+            &json!({ "peerId": peer_id }),
+            true,
+            true,
+        )
+        .await
+    }
+
+    pub async fn runtime_metrics_get(&self) -> Result<RuntimeMetricsSummary, DaemonClientError> {
+        let val: Value = self
+            .invoke("runtime.metrics.get", &json!({}), false, false)
+            .await?;
+        Ok(RuntimeMetricsSummary::from_value(&val))
+    }
+
+    pub async fn capabilities_run(
+        &self,
+        id: &str,
+        working_directory: Option<&str>,
+    ) -> Result<Value, DaemonClientError> {
+        let mut body = json!({ "id": id });
+        if let Some(wd) = working_directory {
+            body["workingDirectory"] = json!(wd);
+        }
+        self.invoke("capabilities.run", &body, true, true).await
+    }
 }
 
 /// Hard memory cap (2 MiB) per buffered SSE frame / unterminated line to
@@ -677,7 +1232,10 @@ impl SseStreamParser {
             self.event_id = Some(rest.trim().to_string());
         } else if let Some(rest) = line.strip_prefix("data:") {
             let value = rest.strip_prefix(' ').unwrap_or(rest);
-            self.data_bytes = self.data_bytes.saturating_add(value.len());
+            // Charge per-line overhead (32 B) so repeated empty `data:` lines cannot bypass MAX_SSE_BUFFER_BYTES.
+            self.data_bytes = self
+                .data_bytes
+                .saturating_add(value.len().saturating_add(32));
             if self.data_bytes > MAX_SSE_BUFFER_BYTES {
                 self.reset_oversized_frame();
             } else {
@@ -724,6 +1282,24 @@ impl SseStreamParser {
         }
         frames
     }
+}
+
+/// Walk a dotted config path (e.g. `"agents.harness"`) inside `config.get`'s
+/// resolved JSON tree (checking `root["config"]` or `root` directly).
+pub fn lookup_config_path(root: &Value, dotted_key: &str) -> Value {
+    let base = root.get("config").unwrap_or(root);
+    let trimmed = dotted_key.trim();
+    if trimmed.is_empty() {
+        return base.clone();
+    }
+    let mut cur = base;
+    for seg in trimmed.split('.') {
+        match cur.get(seg) {
+            Some(next) => cur = next,
+            None => return Value::Null,
+        }
+    }
+    cur.clone()
 }
 
 fn urlencoding_path(input: &str) -> String {

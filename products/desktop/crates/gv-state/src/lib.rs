@@ -12,7 +12,9 @@ use gv_protocol::{
     AccountProviderEntry, AutomationJobItem, CalendarEventItem, CapabilityItem, ChatMessage,
     ChatSearchHit, CheckinReceipt, CheckpointRestorePreviewResponse, CheckpointSummary,
     CiWatchItem, CompanionChatSession, DaemonStatus, EmailInboxMessage, EmailReadResponse,
-    FleetProcessNode, HarnessCatalogEntry, HarnessSelectionId, KnowledgeNodeItem, KnowledgeStatus,
+    FleetProcessNode, HarnessAuthFlowSnapshot, HarnessAuthStatusResponse, HarnessCatalogEntry,
+    HarnessDiscoveredModel, HarnessSelectionId, HarnessUsageLimitsResponse, KnowledgeNodeItem,
+    KnowledgeStatus,
     McpDriftedTool, McpServerEntry, McpToolEntry, MemoryRecordItem, ModelCatalogItem, OccasionItem,
     PendingApproval, PowerStatusResponse, PrincipalItem, QueuedMessageItem, RemotePairRequestItem,
     RemotePeerItem, RevertHunkPreviewResponse, ReviewSnapshot, RewindPlanResponse,
@@ -140,7 +142,7 @@ impl PlacesTab {
     }
 }
 
-/// Twelve settings pages matching `packages/engine/platform/src/platform/config/setting-topics.ts`.
+/// Thirteen settings pages matching `packages/engine/platform/src/platform/config/setting-topics.ts`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
     LookAndFeel,
@@ -154,11 +156,12 @@ pub enum SettingsPage {
     Account,
     Channels,
     Automation,
+    Payments,
     Daemon,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::LookAndFeel,
         Self::Models,
         Self::DecisionModels,
@@ -170,6 +173,7 @@ impl SettingsPage {
         Self::Account,
         Self::Channels,
         Self::Automation,
+        Self::Payments,
         Self::Daemon,
     ];
 
@@ -186,24 +190,44 @@ impl SettingsPage {
             Self::Account => "Account & People",
             Self::Channels => "Voice, Channels & Mail",
             Self::Automation => "Check-ins & Automation",
+            Self::Payments => "Payments & Spend",
             Self::Daemon => "Network, Devices & Daemon",
+        }
+    }
+
+    pub const fn subtitle(self) -> &'static str {
+        match self {
+            Self::LookAndFeel => "Theme, density, display",
+            Self::Models => "Subscriptions, routing, models",
+            Self::DecisionModels => "Jev judgment & fallbacks",
+            Self::Safety => "Posture, rules, security",
+            Self::Credentials => "API keys & stored secrets",
+            Self::Tools => "Harnesses, MCP, worktrees",
+            Self::Sessions => "History, checkpoints, rewind",
+            Self::Memory => "Index, diagnostics, recall",
+            Self::Account => "Owner profile & principals",
+            Self::Channels => "Voice, mail & messaging",
+            Self::Automation => "Check-ins, jobs, schedules",
+            Self::Payments => "Cards, guardrails, spend",
+            Self::Daemon => "Health, updates, remote",
         }
     }
 
     pub const fn description(self) -> &'static str {
         match self {
-            Self::LookAndFeel => "Theme, density, and sidebar layout preferences.",
-            Self::Models => "Active model, session harness, and provider routing.",
-            Self::DecisionModels => "Jev judgment models, fallbacks, and policy overrides.",
-            Self::Safety => "Approval posture (Ask me / Jev decides / Plan / YOLO) and security checks.",
-            Self::Credentials => "Provider subscriptions, OAuth freshness, and operator token status.",
-            Self::Tools => "Per-provider CLI harnesses (provider.harnesses), MCP servers, and worktrees.",
-            Self::Sessions => "Companion sessions, checkpoints, and rewind retention.",
-            Self::Memory => "Memory spine diagnostics, search, and provenance.",
-            Self::Account => "Operator identity and configured principals.",
-            Self::Channels => "Connected messaging channels, routes, mail, and voice status.",
-            Self::Automation => "Scheduled jobs, proactive check-ins, and CI watches.",
-            Self::Daemon => "Local daemon health, power keep-awake, paired devices, and raw config editor.",
+            Self::LookAndFeel => "Theme, density, code display, and sidebar layout preferences.",
+            Self::Models => "Subscription harnesses, per-provider routing, active model, and API keys.",
+            Self::DecisionModels => "Jev judgment model, backend, policy, and timeout configuration.",
+            Self::Safety => "Approval posture, durable permission rules, and security checks.",
+            Self::Credentials => "Stored secrets, provider credentials, and operator token status.",
+            Self::Tools => "Per-provider CLI harnesses, MCP servers, and worktrees.",
+            Self::Sessions => "Companion sessions, checkpoints, and rewind behavior.",
+            Self::Memory => "Memory index health, vector rebuild, and recall diagnostics.",
+            Self::Account => "Owner profile and configured principals.",
+            Self::Channels => "Voice providers, messaging channel profiles, and routes.",
+            Self::Automation => "Proactive check-in schedule, automation jobs, and schedules.",
+            Self::Payments => "Payment cards, purchase guardrails, and cost attribution.",
+            Self::Daemon => "Daemon health, updates, keep-awake, remote access, and config inspector.",
         }
     }
 }
@@ -267,6 +291,26 @@ pub struct PendingHunkRevert {
     pub preview: RevertHunkPreviewResponse,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmAction {
+    DeleteSession { id: String, title: String },
+    DeleteMemory { id: String },
+    DeleteCredential { key: String },
+    RestoreMemorySnapshot { snapshot: String },
+    DeletePrincipal { id: String, name: String },
+    DeleteAutomationJob { id: String, name: String },
+    RestartDaemonService,
+    DeletePermissionRule { id: String, label: String },
+    DeleteCalendarEvent { id: String, title: String },
+    DeleteEmail { uid: u64, subject: String },
+    RemoveOccasion { id: String, title: String, line: String },
+    RemoveMcpServer { name: String },
+    DiscardWorktree { path: String, project: Option<String> },
+    DeletePairingToken { id: String, name: String },
+    RevokeRelayCode { id: String },
+    DeleteCiWatch { id: String, repo: String },
+}
+
 #[derive(Debug, Clone)]
 pub struct DesktopState {
     pub theme_mode: ThemeMode,
@@ -293,7 +337,57 @@ pub struct DesktopState {
     pub composer_plus_open: bool,
     pub adding_memory_open: bool,
     pub renaming_session_id: Option<String>,
+    pub pending_confirm: Option<ConfirmAction>,
     pub ask_details_expanded: bool,
+    pub denying_approval_id: Option<String>,
+    pub selected_remember_tier: Option<String>,
+    pub show_thinking: bool,
+    pub show_code_line_numbers: bool,
+    pub slash_selected_idx: usize,
+    pub diff_show_all_files: bool,
+    pub rewind_scope: String,
+    pub rewind_undo_snapshot_id: Option<String>,
+    pub completed_tool_activities: Vec<LiveToolActivity>,
+    pub tool_activity_expanded: bool,
+    pub context_usage_pct: Option<f64>,
+    pub context_usage_label: Option<String>,
+    pub pending_attachments: Vec<(String, String)>,
+    pub editing_queued_id: Option<String>,
+    pub editing_message_id: Option<String>,
+    pub session_model_override: Option<String>,
+    pub session_effort_override: Option<String>,
+    pub blocked_mcp_tools: HashSet<String>,
+    pub mcp_server_trust: std::collections::HashMap<String, String>,
+    pub email_uid_validity: Option<u64>,
+    pub capability_result: Option<(String, String)>,
+    pub runtime_tasks: Vec<serde_json::Value>,
+    pub contract_summaries: Vec<serde_json::Value>,
+    pub inbox_questions: Vec<serde_json::Value>,
+    pub work_plan_tasks: Vec<serde_json::Value>,
+    pub new_work_open: bool,
+    pub memory_editing_id: Option<String>,
+    pub memory_review_queue: Vec<MemoryRecordItem>,
+    pub memory_snapshots: Vec<serde_json::Value>,
+    pub consolidation_receipts: Vec<serde_json::Value>,
+    pub knowledge_candidates: Vec<serde_json::Value>,
+    pub selected_knowledge_detail: Option<String>,
+    pub composing_mail_open: bool,
+    pub mail_reply_to: Option<String>,
+    pub checkin_config_json: Option<serde_json::Value>,
+    pub pairing_tokens: Vec<serde_json::Value>,
+    pub relay_codes: Vec<serde_json::Value>,
+    pub permission_rules: Vec<serde_json::Value>,
+    pub credentials_snapshot: Option<serde_json::Value>,
+    pub owner_profile_text: Option<String>,
+    pub memory_vector_stats: Option<String>,
+    pub automation_schedules: Vec<serde_json::Value>,
+    pub daemon_update_info: Option<String>,
+    pub tailscale_info: Option<String>,
+    pub cloudflare_info: Option<String>,
+    pub payment_cards: Vec<serde_json::Value>,
+    pub cost_attribution_summary: Option<String>,
+    pub adding_mcp_open: bool,
+    pub adding_occasion_open: bool,
 
     // Daemon & SSE
     pub daemon_url: String,
@@ -324,9 +418,23 @@ pub struct DesktopState {
     // Harnesses, Models & Permissions
     pub harnesses: Vec<HarnessCatalogEntry>,
     pub session_harness: HarnessSelectionId,
+    /// Whether the user explicitly pinned `session_harness` on a draft chat (before a session ID exists).
+    pub draft_harness_pinned: bool,
+    /// Global default session harness (`provider.harness`), distinct from any active session pin.
+    pub default_harness: HarnessSelectionId,
     /// Per-provider concurrent CLI harness routing (`provider.harnesses`).
     /// GoodVibes Native is always the default for unmapped providers.
     pub provider_harnesses: std::collections::BTreeMap<String, HarnessSelectionId>,
+    /// Live subscription auth status per hosted harness (`claude-code`, `antigravity`).
+    pub harness_auth_status: std::collections::BTreeMap<String, HarnessAuthStatusResponse>,
+    /// Active in-app OAuth flows per hosted harness.
+    pub harness_auth_flows: std::collections::BTreeMap<String, HarnessAuthFlowSnapshot>,
+    /// Live subscription quota windows (5h/weekly/spend) per hosted harness.
+    pub harness_usage: std::collections::BTreeMap<String, HarnessUsageLimitsResponse>,
+    /// Dynamically discovered models & effort/thinking levels per hosted harness.
+    pub harness_models: std::collections::BTreeMap<String, Vec<HarnessDiscoveredModel>>,
+    /// Active one-time code entry target `(harness, flow_id)` in Settings.
+    pub harness_code_target: Option<(HarnessSelectionId, String)>,
     pub permission_mode: String,
     pub models: Vec<ModelCatalogItem>,
     pub current_model: Option<String>,
@@ -339,6 +447,8 @@ pub struct DesktopState {
     // Work, Fleet, Approvals, Checkpoints, CI Watches
     pub fleet_nodes: Vec<FleetProcessNode>,
     pub selected_fleet_node_id: Option<String>,
+    /// Opt-in toggle to show background platform/daemon services (hidden by default).
+    pub show_system_fleet: bool,
     pub work_items: Vec<WorkItem>,
     pub approvals: Vec<PendingApproval>,
     pub ci_watches: Vec<CiWatchItem>,
@@ -419,7 +529,57 @@ impl Default for DesktopState {
             composer_plus_open: false,
             adding_memory_open: false,
             renaming_session_id: None,
+            pending_confirm: None,
             ask_details_expanded: false,
+            denying_approval_id: None,
+            selected_remember_tier: None,
+            show_thinking: true,
+            show_code_line_numbers: false,
+            slash_selected_idx: 0,
+            diff_show_all_files: false,
+            rewind_scope: "both".to_string(),
+            rewind_undo_snapshot_id: None,
+            completed_tool_activities: Vec::new(),
+            tool_activity_expanded: false,
+            context_usage_pct: None,
+            context_usage_label: None,
+            pending_attachments: Vec::new(),
+            editing_queued_id: None,
+            editing_message_id: None,
+            session_model_override: None,
+            session_effort_override: None,
+            blocked_mcp_tools: HashSet::new(),
+            mcp_server_trust: std::collections::HashMap::new(),
+            email_uid_validity: None,
+            capability_result: None,
+            runtime_tasks: Vec::new(),
+            contract_summaries: Vec::new(),
+            inbox_questions: Vec::new(),
+            work_plan_tasks: Vec::new(),
+            new_work_open: false,
+            memory_editing_id: None,
+            memory_review_queue: Vec::new(),
+            memory_snapshots: Vec::new(),
+            consolidation_receipts: Vec::new(),
+            knowledge_candidates: Vec::new(),
+            selected_knowledge_detail: None,
+            composing_mail_open: false,
+            mail_reply_to: None,
+            checkin_config_json: None,
+            pairing_tokens: Vec::new(),
+            relay_codes: Vec::new(),
+            permission_rules: Vec::new(),
+            credentials_snapshot: None,
+            owner_profile_text: None,
+            memory_vector_stats: None,
+            automation_schedules: Vec::new(),
+            daemon_update_info: None,
+            tailscale_info: None,
+            cloudflare_info: None,
+            payment_cards: Vec::new(),
+            cost_attribution_summary: None,
+            adding_mcp_open: false,
+            adding_occasion_open: false,
             daemon_url: "http://127.0.0.1:3421".to_string(),
             daemon_authenticated: false,
             daemon_connection: DaemonConnectionState::Connecting,
@@ -442,7 +602,14 @@ impl Default for DesktopState {
             copied_feedback_id: None,
             harnesses: default_harness_catalog(),
             session_harness: HarnessSelectionId::Native,
+            draft_harness_pinned: false,
+            default_harness: HarnessSelectionId::Native,
             provider_harnesses: std::collections::BTreeMap::new(),
+            harness_auth_status: std::collections::BTreeMap::new(),
+            harness_auth_flows: std::collections::BTreeMap::new(),
+            harness_usage: std::collections::BTreeMap::new(),
+            harness_models: std::collections::BTreeMap::new(),
+            harness_code_target: None,
             permission_mode: "ask-me".into(),
             models: Vec::new(),
             current_model: None,
@@ -453,6 +620,7 @@ impl Default for DesktopState {
             palette_selected_idx: 0,
             fleet_nodes: Vec::new(),
             selected_fleet_node_id: None,
+            show_system_fleet: false,
             work_items: Vec::new(),
             approvals: Vec::new(),
             ci_watches: Vec::new(),
@@ -521,17 +689,23 @@ impl DesktopState {
     /// Effective harness configured for a given provider (defaults to GoodVibes Native).
     pub fn provider_harness(&self, provider: &str) -> HarnessSelectionId {
         let canonical = canonicalize_harness_provider_id(provider);
-        self.provider_harnesses
+        let resolved = self
+            .provider_harnesses
             .get(&canonical)
             .copied()
-            .unwrap_or(HarnessSelectionId::Native)
+            .unwrap_or(HarnessSelectionId::Native);
+        if resolved.is_paused() {
+            HarnessSelectionId::Native
+        } else {
+            resolved
+        }
     }
 
     /// Effective harness that will run the next chat turn:
     /// explicit non-native `session_harness` override wins; otherwise resolves
     /// `provider.harnesses` for the active model's provider, defaulting to Native.
     pub fn effective_chat_harness(&self) -> HarnessSelectionId {
-        if self.session_harness != HarnessSelectionId::Native {
+        if self.session_harness != HarnessSelectionId::Native && !self.session_harness.is_paused() {
             return self.session_harness;
         }
         if let Some(model) = self.current_model.as_deref()
@@ -563,21 +737,61 @@ impl DesktopState {
         self.fleet_nodes
             .iter()
             .filter(|n| {
-                !matches!(
-                    n.state.as_str(),
-                    "completed" | "failed" | "cancelled" | "stopped"
-                )
+                !n.is_system_service()
+                    && !n.is_hidden_background_by_default()
+                    && !n.is_terminal()
+                    && (n.is_running_state() || n.is_open_harness())
             })
             .count()
     }
 
-    pub fn attention_count(&self) -> usize {
-        let fleet_attn = self
-            .fleet_nodes
+    /// Count of background platform services and dormant automations hidden
+    /// from Fleet views by default.
+    pub fn hidden_background_fleet_count(&self) -> usize {
+        self.fleet_nodes
             .iter()
-            .filter(|n| n.needs_attention.is_some())
-            .count();
-        self.approvals.len() + fleet_attn
+            .filter(|n| n.is_hidden_background_by_default())
+            .count()
+    }
+
+    /// Fleet nodes that need operator attention and are not already represented
+    /// by an entry in `self.approvals` (deduplicates approval-backed nodes and
+    /// includes failed/stalled system services).
+    pub fn fleet_attention_nodes(&self) -> Vec<&FleetProcessNode> {
+        let approval_sessions: HashSet<&str> = self
+            .approvals
+            .iter()
+            .filter_map(|a| a.session_id.as_deref())
+            .collect();
+        self.fleet_nodes
+            .iter()
+            .filter(|n| {
+                if n.is_system_service() && matches!(n.state.as_str(), "failed" | "stalled") {
+                    return true;
+                }
+                let Some(attn) = &n.needs_attention else {
+                    return false;
+                };
+                if attn.reason == "approval" {
+                    let node_sid = n
+                        .session_ref
+                        .as_ref()
+                        .and_then(|r| r.session_id.as_deref());
+                    if let Some(sid) = node_sid {
+                        if approval_sessions.contains(sid) {
+                            return false;
+                        }
+                    } else if !self.approvals.is_empty() {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+
+    pub fn attention_count(&self) -> usize {
+        self.approvals.len() + self.fleet_attention_nodes().len()
     }
 
     pub fn total_diff_stats(&self) -> (usize, usize) {
@@ -595,6 +809,25 @@ impl DesktopState {
             "yolo" => "YOLO",
             _ => "Ask me",
         }
+    }
+
+    pub fn clear_session_ephemeral_state(&mut self) {
+        self.editing_message_id = None;
+        self.editing_queued_id = None;
+        self.pending_attachments.clear();
+        self.queued_messages.clear();
+        self.live_tool_activities.clear();
+        self.completed_tool_activities.clear();
+        self.tool_activity_expanded = false;
+        self.streaming_assistant = None;
+        self.context_usage_pct = None;
+        self.context_usage_label = None;
+        self.rewind_undo_snapshot_id = None;
+        self.pending_rewind_plan = None;
+        self.denying_approval_id = None;
+        self.copied_feedback_id = None;
+        self.session_model_override = None;
+        self.session_effort_override = None;
     }
 
     pub fn active_chat_title(&self) -> String {
@@ -690,23 +923,37 @@ impl DesktopState {
         self.filtered_and_ranked_models_with_total(query, limit).0
     }
 
+    /// Build a deterministic hierarchical Fleet Process Tree respecting
+    /// `self.show_system_fleet` (healthy platform/daemon background services
+    /// and dormant automations are hidden by default).
+    pub fn fleet_tree_rows(&self) -> Vec<FleetTreeRow> {
+        self.visible_fleet_tree_rows(self.show_system_fleet)
+    }
+
     /// Build a deterministic hierarchical Fleet Process Tree:
     /// contracts -> attempt groups / units -> agent workers / hosted sessions.
-    pub fn fleet_tree_rows(&self) -> Vec<FleetTreeRow> {
-        let ids: HashSet<&str> = self.fleet_nodes.iter().map(|n| n.id.as_str()).collect();
+    /// When `include_background` is false, healthy background platform services
+    /// and dormant automations are excluded.
+    pub fn visible_fleet_tree_rows(&self, include_background: bool) -> Vec<FleetTreeRow> {
+        let visible_nodes: Vec<&FleetProcessNode> = self
+            .fleet_nodes
+            .iter()
+            .filter(|n| include_background || !n.is_hidden_background_by_default())
+            .collect();
+        let ids: HashSet<&str> = visible_nodes.iter().map(|n| n.id.as_str()).collect();
         let mut children_by_parent: HashMap<Option<&str>, Vec<&FleetProcessNode>> = HashMap::new();
-        for node in &self.fleet_nodes {
+        for node in &visible_nodes {
             let parent_key = node
                 .parent_id
                 .as_deref()
                 .filter(|pid| ids.contains(pid) && *pid != node.id.as_str());
-            children_by_parent.entry(parent_key).or_default().push(node);
+            children_by_parent.entry(parent_key).or_default().push(*node);
         }
         for list in children_by_parent.values_mut() {
             list.sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id)));
         }
 
-        let mut rows = Vec::with_capacity(self.fleet_nodes.len());
+        let mut rows = Vec::with_capacity(visible_nodes.len());
         let mut visited = HashSet::new();
 
         fn visit<'a>(
@@ -741,10 +988,10 @@ impl DesktopState {
         }
 
         visit(None, 0, &children_by_parent, &mut visited, &mut rows);
-        for node in &self.fleet_nodes {
+        for node in &visible_nodes {
             if visited.insert(node.id.as_str()) {
                 rows.push(FleetTreeRow {
-                    node: node.clone(),
+                    node: (*node).clone(),
                     depth: 0,
                     child_count: 0,
                 });
@@ -761,21 +1008,23 @@ pub fn canonicalize_harness_provider_id(raw: &str) -> String {
         "anthropic" | "claude" | "claude-code" => "anthropic".to_string(),
         "openai" | "openai-codex" | "codex" => "openai".to_string(),
         "google" | "gemini" | "google-gemini" | "google-ai" | "antigravity" => "google".to_string(),
+        "meta" | "meta-ai" | "muse" | "muse-code" => "meta".to_string(),
         other => other.to_string(),
     }
 }
 
 pub fn default_harness_catalog() -> Vec<HarnessCatalogEntry> {
-    HarnessSelectionId::ALL
+    HarnessSelectionId::SELECTABLE
         .into_iter()
         .map(|id| HarnessCatalogEntry {
             id,
             title: id.display_name().to_string(),
             transport: match id {
                 HarnessSelectionId::Native => "native",
-                HarnessSelectionId::ClaudeCode => "claude-cli",
+                HarnessSelectionId::ClaudeCode => "claude-agent-sdk",
                 HarnessSelectionId::Codex => "codex-app-server",
                 HarnessSelectionId::Antigravity | HarnessSelectionId::Acp => "acp",
+                HarnessSelectionId::Muse => "muse-msp",
                 HarnessSelectionId::OpenCode => "opencode-http",
             }
             .to_string(),
@@ -814,6 +1063,7 @@ mod tests {
                 FleetProcessNode {
                     id: "agent-1".into(),
                     kind: "agent".into(),
+                    serves: Some("you".into()),
                     parent_id: Some("unit:ctr-1:u1".into()),
                     label: "Engineer (unit)".into(),
                     task: "Implement feature".into(),
@@ -827,10 +1077,13 @@ mod tests {
                     current_activity: None,
                     needs_attention: None,
                     capabilities: Default::default(),
+                    session_ref: None,
+                    observed: None,
                 },
                 FleetProcessNode {
                     id: "contract:ctr-1".into(),
                     kind: "contract".into(),
+                    serves: Some("you".into()),
                     parent_id: None,
                     label: "Refactor auth".into(),
                     task: "Refactor auth".into(),
@@ -844,10 +1097,13 @@ mod tests {
                     current_activity: None,
                     needs_attention: None,
                     capabilities: Default::default(),
+                    session_ref: None,
+                    observed: None,
                 },
                 FleetProcessNode {
                     id: "unit:ctr-1:u1".into(),
                     kind: "contract-unit".into(),
+                    serves: Some("you".into()),
                     parent_id: Some("contract:ctr-1".into()),
                     label: "u1 · OAuth check".into(),
                     task: "OAuth check".into(),
@@ -861,6 +1117,8 @@ mod tests {
                     current_activity: None,
                     needs_attention: None,
                     capabilities: Default::default(),
+                    session_ref: None,
+                    observed: None,
                 },
             ],
             ..Default::default()
@@ -874,6 +1132,157 @@ mod tests {
         assert_eq!(rows[1].depth, 1);
         assert_eq!(rows[2].node.id, "agent-1");
         assert_eq!(rows[2].depth, 2);
+    }
+
+    #[test]
+    fn fleet_hides_healthy_platform_services_by_default_and_keeps_active_work_and_open_harnesses() {
+        let mut state = DesktopState {
+            fleet_nodes: vec![
+                FleetProcessNode {
+                    id: "daemon-heartbeat".into(),
+                    kind: "watcher".into(),
+                    serves: Some("system".into()),
+                    label: "Daemon heartbeat".into(),
+                    state: "idle".into(),
+                    started_at: 1,
+                    ..Default::default()
+                },
+                FleetProcessNode {
+                    id: "ci-watch-poller".into(),
+                    kind: "watcher".into(),
+                    serves: Some("system".into()),
+                    label: "CI watch poller".into(),
+                    state: "idle".into(),
+                    started_at: 2,
+                    ..Default::default()
+                },
+                FleetProcessNode {
+                    id: "code-index:main".into(),
+                    kind: "code-index".into(),
+                    serves: Some("system".into()),
+                    label: "Code index: 120 files".into(),
+                    state: "done".into(),
+                    started_at: 3,
+                    ..Default::default()
+                },
+                FleetProcessNode {
+                    id: "schedule:nightly".into(),
+                    kind: "schedule".into(),
+                    serves: Some("you".into()),
+                    label: "Nightly check".into(),
+                    state: "idle".into(),
+                    started_at: 4,
+                    ..Default::default()
+                },
+                FleetProcessNode {
+                    id: "observed:4242".into(),
+                    kind: "observed-external".into(),
+                    serves: Some("you".into()),
+                    label: "Codex (external)".into(),
+                    state: "idle".into(),
+                    started_at: 5,
+                    ..Default::default()
+                },
+                FleetProcessNode {
+                    id: "acp:hosted-1".into(),
+                    kind: "acp-agent".into(),
+                    serves: Some("you".into()),
+                    label: "Claude Code session".into(),
+                    state: "idle".into(),
+                    started_at: 6,
+                    ..Default::default()
+                },
+                FleetProcessNode {
+                    id: "agent-live".into(),
+                    kind: "agent".into(),
+                    serves: Some("you".into()),
+                    label: "Refactor worker".into(),
+                    state: "awaiting-approval".into(),
+                    started_at: 7,
+                    needs_attention: Some(gv_protocol::FleetAttention {
+                        reason: "approval".into(),
+                        detail: "Allow shell command".into(),
+                    }),
+                    session_ref: Some(gv_protocol::FleetSessionRef {
+                        session_id: Some("sess-1".into()),
+                        agent_id: None,
+                    }),
+                    ..Default::default()
+                },
+                FleetProcessNode {
+                    id: "agent-done".into(),
+                    kind: "agent".into(),
+                    serves: Some("you".into()),
+                    label: "Finished worker".into(),
+                    state: "done".into(),
+                    started_at: 8,
+                    ..Default::default()
+                },
+                FleetProcessNode {
+                    id: "runtime-heartbeat".into(),
+                    kind: "watcher".into(),
+                    serves: Some("system".into()),
+                    label: "Runtime heartbeat".into(),
+                    state: "stalled".into(),
+                    started_at: 9,
+                    ..Default::default()
+                },
+            ],
+            approvals: vec![gv_protocol::PendingApproval {
+                id: "appr-1".into(),
+                status: None,
+                revision: 1,
+                tool: Some("bash".into()),
+                summary: None,
+                risk_level: None,
+                session_id: Some("sess-1".into()),
+                request: None,
+                details: None,
+            }],
+            ..Default::default()
+        };
+
+        // 4 healthy background items hidden by default (daemon-heartbeat, ci-watch-poller, code-index, idle schedule)
+        assert_eq!(state.hidden_background_fleet_count(), 4);
+        // Active count includes open external harness + open hosted ACP harness + live agent,
+        // and excludes healthy system services, stalled system services, idle schedules, and finished ("done") agents.
+        assert_eq!(state.active_fleet_count(), 3);
+        // Attention count = 1 pending approval (deduplicated against agent-live's approval marker)
+        // + 1 stalled system service = 2.
+        assert_eq!(state.fleet_attention_nodes().len(), 1);
+        assert_eq!(state.fleet_attention_nodes()[0].id, "runtime-heartbeat");
+        assert_eq!(state.attention_count(), 2);
+
+        let default_ids: Vec<String> = state
+            .fleet_tree_rows()
+            .into_iter()
+            .map(|r| r.node.id)
+            .collect();
+        assert_eq!(
+            default_ids,
+            vec![
+                "observed:4242",
+                "acp:hosted-1",
+                "agent-live",
+                "agent-done",
+                "runtime-heartbeat"
+            ]
+        );
+
+        // Hosted ACP harness without provider labels honestly as "Hosted harness", not "native"
+        assert_eq!(
+            state
+                .fleet_nodes
+                .iter()
+                .find(|n| n.id == "acp:hosted-1")
+                .unwrap()
+                .display_subtitle(),
+            "Hosted harness"
+        );
+
+        // Opt-in toggle reveals all 9 rows
+        state.show_system_fleet = true;
+        assert_eq!(state.fleet_tree_rows().len(), 9);
     }
 
     #[test]

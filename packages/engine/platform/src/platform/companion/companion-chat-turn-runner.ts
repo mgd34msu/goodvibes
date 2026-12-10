@@ -10,13 +10,18 @@ import { randomUUID } from 'node:crypto';
 import type { ConversationManager } from '../core/conversation.js';
 import { currentExecutionModeOwner, type ExecutionModeOwner } from '../gate/execution-context.js';
 import { effectivePermissionMode, type GatePresetName } from '../gate/presets.js';
-import type {
-  HostedHarnessEvent,
-  HostedHarnessId,
-  HostedHarnessManager,
-  HostedHarnessSelectionId,
-  HostedHarnessSession,
+import {
+  assertProviderCompatibleWithHarness,
+  isHarnessPaused,
+  resolveHarnessForProvider,
+  type HostedHarnessEvent,
+  type HostedHarnessId,
+  type HostedHarnessManager,
+  type HostedHarnessSelectionId,
+  type HostedHarnessSession,
+  type ProviderHarnessRoutingMap,
 } from '../harnesses/index.js';
+import { resolveModelForHostedHarness } from '../agents/harness-agent-runner.js';
 import { createDaemonHostedHarnessApprovalHandler } from '../hosted-sessions/harness-turn-bridge.js';
 import type { ApprovalRaiser, UserPermissionRuleAccess } from '../runtime/permissions/permission-composition.js';
 import { startTurnForOwnerInput } from '../security/turn-boundary.js';
@@ -372,12 +377,19 @@ export class CompanionChatTurnRunner {
       const history = new TurnHistoryWriter(conversation, (name, args) => toolCallActivity(toolRegistry?.definitionOf(name)?.activity, args));
       writer = history;
 
-      // Route the turn through HostedHarnessManager when this chat selected a
-      // non-native hosted CLI harness (e.g. Claude Code, Codex, Antigravity,
-      // OpenCode, ACP), bridging approvals through the daemon's real
-      // PermissionManager and ApprovalBroker.
-      const configuredDefaultHarness = (this.configManager?.get('provider.harness') as HostedHarnessSelectionId | undefined) ?? 'native';
-      const selectedHarness: HostedHarnessSelectionId = session.meta.harness ?? configuredDefaultHarness;
+      // Route the turn through HostedHarnessManager when this chat or the
+      // active model's `provider.harnesses` entry selects a hosted CLI harness
+      // (e.g. Claude Code, Codex, Antigravity, OpenCode, ACP), enforcing strict
+      // cross-provider safety and stopping stale CLI subprocesses on native fallback.
+      const resolvedTarget = this.resolveCompanionHarnessTarget(session.meta, route);
+      const selectedHarness: HostedHarnessSelectionId = resolvedTarget.harness;
+      if (selectedHarness === 'native' && session.harnessSession) {
+        const staleHarness = session.harnessSession;
+        session.harnessSession = null;
+        session.harnessSessionId = null;
+        session.harnessSessionModel = undefined;
+        await staleHarness.stop().catch(() => {});
+      }
       if (selectedHarness !== 'native') {
         if (!turnProject) {
           const placed = await this.placeChat(session, userMsg?.content ?? '', abortSignal);
@@ -431,6 +443,8 @@ export class CompanionChatTurnRunner {
         const harnessOutput = await this.executeHostedHarnessTurn({
           session,
           harnessId: selectedHarness,
+          ...(resolvedTarget.model !== undefined ? { model: resolvedTarget.model } : {}),
+          turnRoute: route,
           promptText: userMsg?.content ?? '',
           turnId,
           cwd: turnProject,
@@ -804,9 +818,69 @@ export class CompanionChatTurnRunner {
     }
   }
 
+  private resolveCompanionHarnessTarget(
+    sessionMeta: CompanionChatSession,
+    turnRoute?: QueuedCompanionTurn['route'],
+  ): {
+    readonly harness: HostedHarnessSelectionId;
+    readonly model?: string | undefined;
+  } {
+    let activeProvider: string | undefined =
+      (typeof turnRoute?.provider === 'string' && turnRoute.provider.trim() ? turnRoute.provider.trim() : undefined)
+      ?? (typeof sessionMeta.provider === 'string' && sessionMeta.provider.trim() ? sessionMeta.provider.trim() : undefined);
+    let activeModel: string | undefined =
+      (typeof turnRoute?.model === 'string' && turnRoute.model.trim() ? turnRoute.model.trim() : undefined)
+      ?? (typeof sessionMeta.model === 'string' && sessionMeta.model.trim() ? sessionMeta.model.trim() : undefined);
+    if (!activeProvider || !activeModel) {
+      try {
+        const current = this.failoverRegistry?.getCurrentModel?.();
+        if (current) {
+          if (!activeProvider) activeProvider = current.provider;
+          if (!activeModel) activeModel = current.registryKey;
+        }
+      } catch {
+        // Fall back to config when no registry model is active.
+      }
+    }
+    if (!activeModel) {
+      const cfgModel = this.configManager?.get('provider.model');
+      if (typeof cfgModel === 'string' && cfgModel.trim()) activeModel = cfgModel.trim();
+    }
+
+    const providerHarnesses = this.configManager?.get('provider.harnesses') as ProviderHarnessRoutingMap | undefined;
+    const legacyDefaultHarness = this.configManager?.get('provider.harness') as HostedHarnessSelectionId | undefined;
+    const explicitHarness = sessionMeta.harness !== undefined
+      ? (isHarnessPaused(sessionMeta.harness) ? 'native' : sessionMeta.harness)
+      : undefined;
+    const resolvedHarness = resolveHarnessForProvider({
+      ...(explicitHarness !== undefined ? { explicitHarness } : {}),
+      ...(providerHarnesses !== undefined ? { providerHarnesses } : {}),
+      ...(legacyDefaultHarness !== undefined ? { legacySessionHarness: legacyDefaultHarness } : {}),
+      ...(activeProvider !== undefined ? { provider: activeProvider } : {}),
+      ...(activeModel !== undefined ? { model: activeModel } : {}),
+    });
+
+    if (resolvedHarness === 'native') {
+      return { harness: 'native' };
+    }
+    if (activeProvider || activeModel) {
+      assertProviderCompatibleWithHarness(resolvedHarness, activeProvider, activeModel);
+    }
+    const compatModel = resolveModelForHostedHarness(resolvedHarness, {
+      provider: activeProvider,
+      model: activeModel,
+    });
+    return {
+      harness: resolvedHarness,
+      ...(compatModel !== undefined ? { model: compatModel } : {}),
+    };
+  }
+
   private async executeHostedHarnessTurn(input: {
     readonly session: InternalSession;
     readonly harnessId: HostedHarnessId;
+    readonly model?: string | undefined;
+    readonly turnRoute?: QueuedCompanionTurn['route'] | undefined;
     readonly promptText: string;
     readonly turnId: string;
     readonly cwd: string;
@@ -818,7 +892,7 @@ export class CompanionChatTurnRunner {
     if (!manager) {
       throw new Error(`Hosted CLI harness "${input.harnessId}" cannot run: no HostedHarnessManager is configured on this daemon.`);
     }
-    const { session, harnessId, promptText, turnId, cwd, abortSignal, publish, onDelta } = input;
+    const { session, harnessId, model, promptText, turnId, cwd, abortSignal, publish, onDelta } = input;
     const sessionId = session.meta.id;
     const readPermissionMode = (): GatePresetName => effectivePermissionMode(
       this.configManager?.get('permissions.mode'),
@@ -833,17 +907,19 @@ export class CompanionChatTurnRunner {
 
     try {
       let harnessSession: HostedHarnessSession | null = session.harnessSession ?? null;
-      if (harnessSession && session.harnessSessionId === harnessId) {
+      if (harnessSession && session.harnessSessionId === harnessId && session.harnessSessionModel === model) {
         const snap = harnessSession.snapshot();
         if (snap.state === 'stopped' || snap.state === 'failed' || snap.cwd !== cwd) {
           session.harnessSession = null;
           session.harnessSessionId = null;
+          session.harnessSessionModel = undefined;
           await harnessSession.stop().catch(() => {});
           harnessSession = null;
         }
       } else if (harnessSession) {
         session.harnessSession = null;
         session.harnessSessionId = null;
+        session.harnessSessionModel = undefined;
         await harnessSession.stop().catch(() => {});
         harnessSession = null;
       }
@@ -891,19 +967,37 @@ export class CompanionChatTurnRunner {
           title: `Chat ${session.meta.title || sessionId} (${harnessId})`,
           approvalMode: 'interactive',
           permissionMode: readPermissionMode(),
+          ...(model !== undefined ? { model } : {}),
           approvalHandler,
         });
 
         const latestMeta = this.store.sessions.get(sessionId)?.meta;
-        const currentHarness: HostedHarnessSelectionId = latestMeta?.harness
-          ?? ((this.configManager?.get('provider.harness') as HostedHarnessSelectionId | undefined) ?? 'native');
-        if (abortSignal.aborted || this.store.disposed || !latestMeta || latestMeta.status === 'closed' || currentHarness !== harnessId) {
+        let currentTarget: { readonly harness: HostedHarnessSelectionId; readonly model?: string | undefined } | null = null;
+        let postStartError: unknown;
+        if (latestMeta && !abortSignal.aborted && !this.store.disposed && latestMeta.status !== 'closed') {
+          try {
+            currentTarget = this.resolveCompanionHarnessTarget(latestMeta, input.turnRoute);
+          } catch (err) {
+            postStartError = err;
+          }
+        }
+        if (
+          abortSignal.aborted
+          || this.store.disposed
+          || !latestMeta
+          || latestMeta.status === 'closed'
+          || postStartError !== undefined
+          || currentTarget?.harness !== harnessId
+          || currentTarget.model !== model
+        ) {
           await started.stop().catch(() => {});
           if (abortSignal.aborted) return '';
+          if (postStartError !== undefined) throw postStartError;
           throw new Error(`Chat session ${sessionId} changed state while starting harness "${harnessId}".`);
         }
         session.harnessSession = started;
         session.harnessSessionId = harnessId;
+        session.harnessSessionModel = model;
         harnessSession = started;
       }
 

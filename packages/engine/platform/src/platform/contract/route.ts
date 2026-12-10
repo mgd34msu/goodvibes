@@ -75,27 +75,35 @@ export function createRoutePlannerContractSelector(planner: ContractRoutePlanner
     }
     const modelPool = options.getModelPool?.();
     const hasMultiProviderPool = Boolean(modelPool?.enabled && modelPool.entries.length > 0);
-    const workerHarness = options.getWorkerHarness?.(
-      selectedModel
-        ? { provider: selectedModel.provider, model: selectedModel.registryKey }
-        : undefined,
-    ) ?? 'native';
     // When a multi-provider modelPool is enabled, let the route planner choose
     // each unit's provider/model first so AgentOrchestrator can route each unit
     // concurrently to its own provider's harness (e.g. OpenAI->Native,
     // Anthropic->Claude Code, Google->Antigravity).
-    if (workerHarness !== 'native' && !hasMultiProviderPool) {
-      const compatModel = selectedModel
-        ? resolveModelForHostedHarness(workerHarness, {
-            provider: selectedModel.provider,
-            model: selectedModel.registryKey,
-          })
-        : undefined;
-      return {
-        provider: workerHarness,
-        model: `${workerHarness}:${compatModel ?? 'default'}`,
-        reason: `Routed to hosted CLI harness ${workerHarness}.`,
-      };
+    if (
+      !hasMultiProviderPool
+      && request.contract.nativeSource === undefined
+      && request.contract.originalSource === undefined
+      && request.contract.inputSnapshot === undefined
+    ) {
+      const workerHarness = options.getWorkerHarness?.(
+        selectedModel
+          ? { provider: selectedModel.provider, model: selectedModel.registryKey }
+          : undefined,
+      ) ?? 'native';
+      if (workerHarness !== 'native') {
+        const compatModel = selectedModel
+          ? resolveModelForHostedHarness(workerHarness, {
+              provider: selectedModel.provider,
+              model: selectedModel.registryKey,
+            })
+          : undefined;
+        return {
+          provider: workerHarness,
+          model: `${workerHarness}:${compatModel ?? 'default'}`,
+          harness: workerHarness,
+          reason: `Routed to hosted CLI harness ${workerHarness}.`,
+        };
+      }
     }
     await options.catalogSettled?.();
     request.signal?.throwIfAborted();

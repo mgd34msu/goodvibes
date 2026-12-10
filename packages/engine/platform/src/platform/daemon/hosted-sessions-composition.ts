@@ -256,6 +256,7 @@ export function composeHostedSessions(input: HostedSessionCompositionInput): Hos
     discover: input.hostedHarnesses
       ? () => input.hostedHarnesses!.discover()
       : () => discoverHostedHarnesses(),
+    ...(input.hostedHarnesses !== undefined ? { providerService: input.hostedHarnesses.providerService } : {}),
     hostedSessions: manager,
     ...(input.companionChat !== undefined ? { companionChat: input.companionChat } : {}),
     defaultHarness: () => config.get('provider.harness'),
@@ -288,6 +289,7 @@ export function composeHostedSessionsForFacade(
         discover: runtimeServices.hostedHarnesses
           ? () => runtimeServices.hostedHarnesses!.discover()
           : () => discoverHostedHarnesses(),
+        ...(runtimeServices.hostedHarnesses !== undefined ? { providerService: runtimeServices.hostedHarnesses.providerService } : {}),
         companionChat,
         defaultHarness: () => configManager.get('provider.harness'),
       });

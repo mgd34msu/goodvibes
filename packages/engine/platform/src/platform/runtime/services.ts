@@ -391,6 +391,8 @@ export interface RuntimeServices {
    */
   readonly repositoryTrust?: WorkspaceTrustManager | undefined;
   /** The permission manager background and hosted runs ask through, behind the trust gate when there is one. */
+  /** Unified manager for ToS-safe hosted CLI harnesses (`claude-code`, `codex`, `antigravity`, `muse`, `opencode`, `acp`). */
+  readonly hostedHarnesses?: import('../harnesses/index.js').HostedHarnessManager | undefined;
   readonly permissionManager?: PermissionManager | undefined;
   /** platform-owned memory governance: samples RSS/heap, sheds caches, pauses jobs, trips on leaks. */
   readonly memoryGovernor: MemoryGovernor;

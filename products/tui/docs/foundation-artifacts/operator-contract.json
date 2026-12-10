@@ -3,7 +3,7 @@
   "product": {
     "id": "goodvibes",
     "surface": "operator",
-    "version": "3.11.0"
+    "version": "3.11.1"
   },
   "auth": {
     "modes": [
@@ -814,6 +814,7 @@
                       "claude-code",
                       "codex",
                       "antigravity",
+                      "muse",
                       "opencode",
                       "acp"
                     ]
@@ -825,8 +826,10 @@
                     "type": "string",
                     "enum": [
                       "native",
+                      "claude-agent-sdk",
                       "claude-cli",
                       "codex-app-server",
+                      "muse-msp",
                       "opencode-http",
                       "acp"
                     ]
@@ -857,6 +860,7 @@
                 "claude-code",
                 "codex",
                 "antigravity",
+                "muse",
                 "opencode",
                 "acp"
               ]
@@ -902,6 +906,7 @@
                 "claude-code",
                 "codex",
                 "antigravity",
+                "muse",
                 "opencode",
                 "acp"
               ]
@@ -926,6 +931,7 @@
                 "claude-code",
                 "codex",
                 "antigravity",
+                "muse",
                 "opencode",
                 "acp"
               ]
@@ -937,6 +943,7 @@
                 "claude-code",
                 "codex",
                 "antigravity",
+                "muse",
                 "opencode",
                 "acp"
               ]
@@ -967,6 +974,11 @@
             "meaning": "sessionId or harness is missing or not one of the supported harness ids."
           },
           {
+            "code": "CROSS_PROVIDER_HARNESS_MISMATCH",
+            "status": 400,
+            "meaning": "The requested CLI harness does not support the session active model provider."
+          },
+          {
             "code": "HARNESS_NOT_AVAILABLE",
             "status": 404,
             "meaning": "The requested CLI harness binary is not installed in PATH or known install directories."
@@ -987,7 +999,7 @@
             "meaning": "The named chat session is closed and cannot change harness."
           },
           {
-            "code": "SESSION_TERMINATED",
+            "code": "HOSTED_SESSION_TERMINATED",
             "status": 409,
             "meaning": "The named hosted session has already ended and cannot change harness."
           }
@@ -147992,6 +148004,744 @@
         "idempotent": true
       },
       {
+        "id": "harnesses.auth.cancel",
+        "title": "Cancel Hosted Harness Sign-In Flow",
+        "description": "Cancel an active in-app OAuth sign-in flow for a hosted CLI harness and terminate its login child process. Admin.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "write:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "antigravity"
+              ]
+            },
+            "flowId": {
+              "type": "string"
+            },
+            "profileId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "cancelled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cancelled"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "harnesses.auth.logout",
+        "title": "Sign Out of Hosted Harness",
+        "description": "Sign out a hosted CLI harness profile (`claude auth logout` for Claude Code or removing isolated profile OAuth tokens for Antigravity) and clear cached usage/model probes. Admin.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "write:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "antigravity"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ok",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "harnesses.auth.start",
+        "title": "Start Hosted Harness OAuth Sign-In",
+        "description": "Start an in-app subscription OAuth sign-in flow using the locally installed official CLI (`claude auth login` or `agy acp --login`), returning a validated authorizationUrl to open in a browser and whether a one-time code should be pasted back via harnesses.auth.submitCode. Admin.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "write:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "antigravity"
+              ]
+            },
+            "methodId": {
+              "type": "string"
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "sameMachine": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "flowId": {
+              "type": "string"
+            },
+            "harnessId": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "methodId": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string",
+              "enum": [
+                "idle",
+                "starting",
+                "waiting",
+                "verifying",
+                "succeeded",
+                "failed",
+                "cancelled"
+              ]
+            },
+            "authorizationUrl": {
+              "type": "string"
+            },
+            "acceptsCode": {
+              "type": "boolean"
+            },
+            "message": {
+              "type": "string"
+            },
+            "expiresAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "flowId",
+            "harnessId",
+            "profileId",
+            "methodId",
+            "phase",
+            "acceptsCode"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true,
+        "errorCodes": [
+          {
+            "code": "INVALID_ARGUMENT",
+            "status": 400,
+            "meaning": "harness or methodId is unsupported."
+          },
+          {
+            "code": "HARNESS_NOT_AVAILABLE",
+            "status": 404,
+            "meaning": "The requested CLI binary is not installed."
+          }
+        ]
+      },
+      {
+        "id": "harnesses.auth.status",
+        "title": "Get Hosted Harness Sign-In Status",
+        "description": "Check subscription sign-in status, available sign-in methods, account summary, and any active in-app login flow for a hosted CLI harness (`claude-code` or `antigravity`) and optional profileId. Never reads or returns credential tokens.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "authenticated",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "read:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "harnessId": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "loggedIn": {
+              "type": "boolean"
+            },
+            "available": {
+              "type": "boolean"
+            },
+            "binaryPath": {
+              "type": "string"
+            },
+            "account": {
+              "type": "object",
+              "properties": {
+                "email": {
+                  "type": "string"
+                },
+                "subscriptionType": {
+                  "type": "string"
+                },
+                "planLabel": {
+                  "type": "string"
+                },
+                "tokenSource": {
+                  "type": "string"
+                },
+                "apiKeySource": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "authMethods": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "description"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "activeFlow": {
+              "type": "object",
+              "properties": {
+                "flowId": {
+                  "type": "string"
+                },
+                "harnessId": {
+                  "type": "string",
+                  "enum": [
+                    "claude-code",
+                    "codex",
+                    "antigravity",
+                    "muse",
+                    "opencode",
+                    "acp"
+                  ]
+                },
+                "profileId": {
+                  "type": "string"
+                },
+                "methodId": {
+                  "type": "string"
+                },
+                "phase": {
+                  "type": "string",
+                  "enum": [
+                    "idle",
+                    "starting",
+                    "waiting",
+                    "verifying",
+                    "succeeded",
+                    "failed",
+                    "cancelled"
+                  ]
+                },
+                "authorizationUrl": {
+                  "type": "string"
+                },
+                "acceptsCode": {
+                  "type": "boolean"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "expiresAt": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "flowId",
+                "harnessId",
+                "profileId",
+                "methodId",
+                "phase",
+                "acceptsCode"
+              ],
+              "additionalProperties": false
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harnessId",
+            "profileId",
+            "loggedIn",
+            "available",
+            "authMethods"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "read",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "harnesses.auth.submitCode",
+        "title": "Submit Hosted Harness OAuth Code",
+        "description": "Deliver the one-time authorization code or callback URL shown after signing in to an active harnesses.auth.start flow (`claude-code` or `antigravity`). Admin.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "write:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "antigravity"
+              ]
+            },
+            "flowId": {
+              "type": "string"
+            },
+            "code": {
+              "type": "string"
+            },
+            "profileId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harness",
+            "flowId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "flowId": {
+              "type": "string"
+            },
+            "harnessId": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "methodId": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string",
+              "enum": [
+                "idle",
+                "starting",
+                "waiting",
+                "verifying",
+                "succeeded",
+                "failed",
+                "cancelled"
+              ]
+            },
+            "authorizationUrl": {
+              "type": "string"
+            },
+            "acceptsCode": {
+              "type": "boolean"
+            },
+            "message": {
+              "type": "string"
+            },
+            "expiresAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "flowId",
+            "harnessId",
+            "profileId",
+            "methodId",
+            "phase",
+            "acceptsCode"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "invokable": true,
+        "repeat": "unsafe",
+        "errorCodes": [
+          {
+            "code": "INVALID_ARGUMENT",
+            "status": 400,
+            "meaning": "harness, flowId, or code is missing or rejected."
+          }
+        ]
+      },
+      {
+        "id": "harnesses.models",
+        "title": "Discover Hosted Harness Models & Effort Levels",
+        "description": "Dynamically discover offered models and per-model effort/thinking levels for Claude Code (from SDK initializationResult) or Antigravity (from ACP session configOptions), with caching and optional forceRefresh.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "authenticated",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "read:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "forceRefresh": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "harnessId": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "models": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "resolvedModel": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "isDefault": {
+                    "type": "boolean"
+                  },
+                  "effortLevels": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "defaultEffort": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "harnessId",
+            "profileId",
+            "models"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "read",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "harnesses.usage",
+        "title": "Get Hosted Harness Subscription Quota Limits",
+        "description": "Read live subscription quota windows (5-hour session, weekly, per-model, or spend limits) for Claude Code (via local Agent SDK initialization + usage IPC) or Antigravity (via isolated `agy usage --json`), with caching and optional forceRefresh.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "authenticated",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "read:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "forceRefresh": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "harnessId": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "checkedAt": {
+              "type": "string"
+            },
+            "windows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "session",
+                      "weekly",
+                      "spend",
+                      "other"
+                    ]
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "usedPercent": {
+                    "type": "number"
+                  },
+                  "resetsAt": {
+                    "type": "string"
+                  },
+                  "windowDurationMins": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "label",
+                  "usedPercent"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "unavailableReason": {
+              "type": "string",
+              "enum": [
+                "unsupported",
+                "unauthenticated",
+                "probeFailed"
+              ]
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harnessId",
+            "profileId",
+            "checkedAt",
+            "windows"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "read",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
         "id": "models.current.get",
         "title": "Current Model",
         "description": "The model this daemon would use for a turn right now, with whether its provider is actually configured and by which authentication route. `model` is null when nothing is selected, which is a real state, not an error, and a caller rendering a picker needs to tell it from a selection whose provider has lost its credentials. `effort` is the persisted reasoning level, null when none has been set explicitly.",
@@ -151339,13 +152089,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[517].outputSchema.properties.contract.properties.endpoints.items.properties.inputSchema.additionalProperties"
+                                "$ref": "$.operator.methods[524].outputSchema.properties.contract.properties.endpoints.items.properties.inputSchema.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[517].outputSchema.properties.contract.properties.endpoints.items.properties.inputSchema.additionalProperties"
+                                "$ref": "$.operator.methods[524].outputSchema.properties.contract.properties.endpoints.items.properties.inputSchema.additionalProperties"
                               }
                             }
                           ]
@@ -151370,13 +152120,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[517].outputSchema.properties.contract.properties.endpoints.items.properties.outputSchema.additionalProperties"
+                                "$ref": "$.operator.methods[524].outputSchema.properties.contract.properties.endpoints.items.properties.outputSchema.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[517].outputSchema.properties.contract.properties.endpoints.items.properties.outputSchema.additionalProperties"
+                                "$ref": "$.operator.methods[524].outputSchema.properties.contract.properties.endpoints.items.properties.outputSchema.additionalProperties"
                               }
                             }
                           ]
@@ -151426,13 +152176,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[517].outputSchema.properties.contract.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[524].outputSchema.properties.contract.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[517].outputSchema.properties.contract.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[524].outputSchema.properties.contract.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -151514,13 +152264,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[518].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[525].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[518].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[525].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -151644,13 +152394,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[518].outputSchema.properties.request.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[525].outputSchema.properties.request.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[518].outputSchema.properties.request.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[525].outputSchema.properties.request.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -151816,13 +152566,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[518].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[525].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[518].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[525].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -152002,13 +152752,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[519].outputSchema.properties.requests.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[526].outputSchema.properties.requests.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[519].outputSchema.properties.requests.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[526].outputSchema.properties.requests.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -152093,13 +152843,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[520].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[527].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[520].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[527].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -152223,13 +152973,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[520].outputSchema.properties.request.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[527].outputSchema.properties.request.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[520].outputSchema.properties.request.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[527].outputSchema.properties.request.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -152446,13 +153196,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[521].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[528].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[521].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[528].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -152659,13 +153409,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[522].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[529].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[522].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[529].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -152741,13 +153491,13 @@
                 {
                   "type": "object",
                   "additionalProperties": {
-                    "$ref": "$.operator.methods[523].inputSchema.properties.payload"
+                    "$ref": "$.operator.methods[530].inputSchema.properties.payload"
                   }
                 },
                 {
                   "type": "array",
                   "items": {
-                    "$ref": "$.operator.methods[523].inputSchema.properties.payload"
+                    "$ref": "$.operator.methods[530].inputSchema.properties.payload"
                   }
                 }
               ]
@@ -152800,13 +153550,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[523].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[530].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[523].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[530].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -152888,13 +153638,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[523].outputSchema.properties.work.properties.payload"
+                        "$ref": "$.operator.methods[530].outputSchema.properties.work.properties.payload"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[523].outputSchema.properties.work.properties.payload"
+                        "$ref": "$.operator.methods[530].outputSchema.properties.work.properties.payload"
                       }
                     }
                   ]
@@ -152955,13 +153705,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[523].outputSchema.properties.work.properties.result"
+                        "$ref": "$.operator.methods[530].outputSchema.properties.work.properties.result"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[523].outputSchema.properties.work.properties.result"
+                        "$ref": "$.operator.methods[530].outputSchema.properties.work.properties.result"
                       }
                     }
                   ]
@@ -153051,13 +153801,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[523].outputSchema.properties.work.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[530].outputSchema.properties.work.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[523].outputSchema.properties.work.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[530].outputSchema.properties.work.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -153340,13 +154090,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[524].outputSchema.properties.peers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[531].outputSchema.properties.peers.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[524].outputSchema.properties.peers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[531].outputSchema.properties.peers.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -153560,13 +154310,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[525].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[532].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[525].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[532].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -153783,13 +154533,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[526].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[533].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[526].outputSchema.properties.peer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[533].outputSchema.properties.peer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -154265,13 +155015,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.pairRequests.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.pairRequests.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.pairRequests.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.pairRequests.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -154440,13 +155190,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.peers.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.peers.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.peers.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.peers.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -154536,13 +155286,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.work.items.properties.payload"
+                              "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.work.items.properties.payload"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.work.items.properties.payload"
+                              "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.work.items.properties.payload"
                             }
                           }
                         ]
@@ -154603,13 +155353,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.work.items.properties.result"
+                              "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.work.items.properties.result"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.work.items.properties.result"
+                              "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.work.items.properties.result"
                             }
                           }
                         ]
@@ -154699,13 +155449,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.work.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.work.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.work.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.work.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -154793,13 +155543,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.audit.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.audit.items.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[527].outputSchema.properties.distributed.properties.audit.items.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[534].outputSchema.properties.distributed.properties.audit.items.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -154942,13 +155692,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[528].outputSchema.properties.work.properties.payload"
+                        "$ref": "$.operator.methods[535].outputSchema.properties.work.properties.payload"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[528].outputSchema.properties.work.properties.payload"
+                        "$ref": "$.operator.methods[535].outputSchema.properties.work.properties.payload"
                       }
                     }
                   ]
@@ -155009,13 +155759,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[528].outputSchema.properties.work.properties.result"
+                        "$ref": "$.operator.methods[535].outputSchema.properties.work.properties.result"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[528].outputSchema.properties.work.properties.result"
+                        "$ref": "$.operator.methods[535].outputSchema.properties.work.properties.result"
                       }
                     }
                   ]
@@ -155105,13 +155855,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[528].outputSchema.properties.work.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[535].outputSchema.properties.work.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[528].outputSchema.properties.work.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[535].outputSchema.properties.work.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -155238,13 +155988,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[529].outputSchema.properties.work.items.properties.payload"
+                          "$ref": "$.operator.methods[536].outputSchema.properties.work.items.properties.payload"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[529].outputSchema.properties.work.items.properties.payload"
+                          "$ref": "$.operator.methods[536].outputSchema.properties.work.items.properties.payload"
                         }
                       }
                     ]
@@ -155305,13 +156055,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[529].outputSchema.properties.work.items.properties.result"
+                          "$ref": "$.operator.methods[536].outputSchema.properties.work.items.properties.result"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[529].outputSchema.properties.work.items.properties.result"
+                          "$ref": "$.operator.methods[536].outputSchema.properties.work.items.properties.result"
                         }
                       }
                     ]
@@ -155401,13 +156151,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[529].outputSchema.properties.work.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[536].outputSchema.properties.work.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[529].outputSchema.properties.work.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[536].outputSchema.properties.work.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -159638,13 +160388,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[547].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[554].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[547].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[554].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -159772,13 +160522,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[547].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[554].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[547].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[554].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -160002,13 +160752,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[549].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[556].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[549].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[556].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -160113,13 +160863,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[550].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[557].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[550].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[557].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -160244,13 +160994,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[550].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[557].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[550].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[557].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -160428,13 +161178,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[551].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[558].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[551].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[558].outputSchema.properties.bindings.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -160555,13 +161305,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[552].outputSchema.properties.surfaces.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[559].outputSchema.properties.surfaces.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[552].outputSchema.properties.surfaces.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[559].outputSchema.properties.surfaces.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -160927,12 +161677,12 @@
                     "type": "null"
                   },
                   {
-                    "$ref": "$.operator.methods[556].inputSchema.properties.input"
+                    "$ref": "$.operator.methods[563].inputSchema.properties.input"
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[556].inputSchema.properties.input.additionalProperties"
+                      "$ref": "$.operator.methods[563].inputSchema.properties.input.additionalProperties"
                     }
                   }
                 ]
@@ -160997,13 +161747,13 @@
                 {
                   "type": "object",
                   "additionalProperties": {
-                    "$ref": "$.operator.methods[556].outputSchema.properties.data"
+                    "$ref": "$.operator.methods[563].outputSchema.properties.data"
                   }
                 },
                 {
                   "type": "array",
                   "items": {
-                    "$ref": "$.operator.methods[556].outputSchema.properties.data"
+                    "$ref": "$.operator.methods[563].outputSchema.properties.data"
                   }
                 }
               ]
@@ -163998,13 +164748,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[571].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[578].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[571].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[578].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -164412,13 +165162,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[573].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[580].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[573].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[580].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -164697,13 +165447,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[575].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[582].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[575].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[582].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -165038,13 +165788,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[576].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[583].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[576].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[583].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -165133,13 +165883,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[576].outputSchema.properties.message.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[583].outputSchema.properties.message.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[576].outputSchema.properties.message.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[583].outputSchema.properties.message.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -165243,13 +165993,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[576].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[583].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[576].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[583].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -165607,13 +166357,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[577].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[584].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[577].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[584].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -165699,13 +166449,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[577].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[584].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[577].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[584].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -165939,6 +166689,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -166243,6 +166994,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -166508,6 +167260,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -166724,6 +167477,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -167015,6 +167769,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -167231,6 +167986,7 @@
                       "claude-code",
                       "codex",
                       "antigravity",
+                      "muse",
                       "opencode",
                       "acp"
                     ]
@@ -167452,6 +168208,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -167703,6 +168460,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -167938,13 +168696,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[587].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[594].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[587].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[594].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -168236,13 +168994,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[588].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[595].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[588].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[595].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -168571,13 +169329,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[589].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[596].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[589].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[596].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -168690,13 +169448,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[589].outputSchema.properties.inputs.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[596].outputSchema.properties.inputs.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[589].outputSchema.properties.inputs.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[596].outputSchema.properties.inputs.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -169114,13 +169872,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[591].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[598].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[591].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[598].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -169513,13 +170271,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[592].outputSchema.anyOf[1].properties.session.anyOf[0].properties.metadata.additionalProperties"
+                                  "$ref": "$.operator.methods[599].outputSchema.anyOf[1].properties.session.anyOf[0].properties.metadata.additionalProperties"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[592].outputSchema.anyOf[1].properties.session.anyOf[0].properties.metadata.additionalProperties"
+                                  "$ref": "$.operator.methods[599].outputSchema.anyOf[1].properties.session.anyOf[0].properties.metadata.additionalProperties"
                                 }
                               }
                             ]
@@ -169608,13 +170366,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[592].outputSchema.anyOf[1].properties.message.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[599].outputSchema.anyOf[1].properties.message.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[592].outputSchema.anyOf[1].properties.message.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[599].outputSchema.anyOf[1].properties.message.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -169718,13 +170476,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[592].outputSchema.anyOf[1].properties.input.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[599].outputSchema.anyOf[1].properties.input.properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[592].outputSchema.anyOf[1].properties.input.properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[599].outputSchema.anyOf[1].properties.input.properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -170098,13 +170856,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[593].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[600].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[593].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[600].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -170190,13 +170948,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[593].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[600].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[593].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[600].outputSchema.properties.messages.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -170931,13 +171689,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[599].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[606].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[599].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[606].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -171169,13 +171927,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[600].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[607].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[600].outputSchema.properties.session.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[607].outputSchema.properties.session.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -171407,13 +172165,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[601].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[608].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[601].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[608].outputSchema.properties.sessions.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -171752,13 +172510,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[602].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[609].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[602].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
+                              "$ref": "$.operator.methods[609].outputSchema.properties.session.anyOf[0].properties.metadata.additionalProperties"
                             }
                           }
                         ]
@@ -171847,13 +172605,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[602].outputSchema.properties.message.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[609].outputSchema.properties.message.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[602].outputSchema.properties.message.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[609].outputSchema.properties.message.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -171957,13 +172715,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[602].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[609].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[602].outputSchema.properties.input.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[609].outputSchema.properties.input.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -172347,13 +173105,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[605].outputSchema.properties.settings.items.properties.value"
+                          "$ref": "$.operator.methods[612].outputSchema.properties.settings.items.properties.value"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[605].outputSchema.properties.settings.items.properties.value"
+                          "$ref": "$.operator.methods[612].outputSchema.properties.settings.items.properties.value"
                         }
                       }
                     ]
@@ -172375,13 +173133,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[605].outputSchema.properties.settings.items.properties.defaultValue"
+                          "$ref": "$.operator.methods[612].outputSchema.properties.settings.items.properties.defaultValue"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[605].outputSchema.properties.settings.items.properties.defaultValue"
+                          "$ref": "$.operator.methods[612].outputSchema.properties.settings.items.properties.defaultValue"
                         }
                       }
                     ]
@@ -172528,13 +173286,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[606].outputSchema.anyOf[1].properties.conflicts.items.properties.localValue"
+                              "$ref": "$.operator.methods[613].outputSchema.anyOf[1].properties.conflicts.items.properties.localValue"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[606].outputSchema.anyOf[1].properties.conflicts.items.properties.localValue"
+                              "$ref": "$.operator.methods[613].outputSchema.anyOf[1].properties.conflicts.items.properties.localValue"
                             }
                           }
                         ]
@@ -172556,13 +173314,13 @@
                           {
                             "type": "object",
                             "additionalProperties": {
-                              "$ref": "$.operator.methods[606].outputSchema.anyOf[1].properties.conflicts.items.properties.incomingValue"
+                              "$ref": "$.operator.methods[613].outputSchema.anyOf[1].properties.conflicts.items.properties.incomingValue"
                             }
                           },
                           {
                             "type": "array",
                             "items": {
-                              "$ref": "$.operator.methods[606].outputSchema.anyOf[1].properties.conflicts.items.properties.incomingValue"
+                              "$ref": "$.operator.methods[613].outputSchema.anyOf[1].properties.conflicts.items.properties.incomingValue"
                             }
                           }
                         ]
@@ -172665,13 +173423,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[606].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.previousValue"
+                                  "$ref": "$.operator.methods[613].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.previousValue"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[606].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.previousValue"
+                                  "$ref": "$.operator.methods[613].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.previousValue"
                                 }
                               }
                             ]
@@ -172693,13 +173451,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[606].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.nextValue"
+                                  "$ref": "$.operator.methods[613].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.nextValue"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[606].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.nextValue"
+                                  "$ref": "$.operator.methods[613].outputSchema.anyOf[1].properties.stagedManagedBundle.properties.changes.items.properties.nextValue"
                                 }
                               }
                             ]
@@ -172783,13 +173541,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[606].outputSchema.anyOf[1].properties.rollbackHistory.items.properties.previousValues.additionalProperties"
+                                "$ref": "$.operator.methods[613].outputSchema.anyOf[1].properties.rollbackHistory.items.properties.previousValues.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[606].outputSchema.anyOf[1].properties.rollbackHistory.items.properties.previousValues.additionalProperties"
+                                "$ref": "$.operator.methods[613].outputSchema.anyOf[1].properties.rollbackHistory.items.properties.previousValues.additionalProperties"
                               }
                             }
                           ]
@@ -172876,13 +173634,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[607].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[614].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[607].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[614].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -172927,13 +173685,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[607].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[614].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[607].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[614].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -173092,13 +173850,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[609].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[616].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[609].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[616].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -173197,13 +173955,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[610].outputSchema.properties.skills.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[617].outputSchema.properties.skills.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[610].outputSchema.properties.skills.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[617].outputSchema.properties.skills.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -173292,13 +174050,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[611].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[618].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[611].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[618].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -173341,13 +174099,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[611].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[618].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[611].outputSchema.properties.skill.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[618].outputSchema.properties.skill.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -173509,13 +174267,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[612].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[619].outputSchema.properties.task.properties.result"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[612].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[619].outputSchema.properties.task.properties.result"
                       }
                     }
                   ]
@@ -173749,13 +174507,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[613].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[620].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[613].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[620].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -173988,13 +174746,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[614].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[621].outputSchema.properties.task.properties.result"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[614].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[621].outputSchema.properties.task.properties.result"
                       }
                     }
                   ]
@@ -174184,13 +174942,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[615].outputSchema.properties.tasks.items.properties.result"
+                          "$ref": "$.operator.methods[622].outputSchema.properties.tasks.items.properties.result"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[615].outputSchema.properties.tasks.items.properties.result"
+                          "$ref": "$.operator.methods[622].outputSchema.properties.tasks.items.properties.result"
                         }
                       }
                     ]
@@ -174352,13 +175110,13 @@
                     {
                       "type": "object",
                       "additionalProperties": {
-                        "$ref": "$.operator.methods[616].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[623].outputSchema.properties.task.properties.result"
                       }
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[616].outputSchema.properties.task.properties.result"
+                        "$ref": "$.operator.methods[623].outputSchema.properties.task.properties.result"
                       }
                     }
                   ]
@@ -174696,13 +175454,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[618].outputSchema.properties.items.items.properties.payload"
+                          "$ref": "$.operator.methods[625].outputSchema.properties.items.items.properties.payload"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[618].outputSchema.properties.items.items.properties.payload"
+                          "$ref": "$.operator.methods[625].outputSchema.properties.items.items.properties.payload"
                         }
                       }
                     ]
@@ -174726,13 +175484,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[618].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[625].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[618].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[625].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         }
                       ]
@@ -175039,13 +175797,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[619].outputSchema.properties.items.items.properties.payload"
+                          "$ref": "$.operator.methods[626].outputSchema.properties.items.items.properties.payload"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[619].outputSchema.properties.items.items.properties.payload"
+                          "$ref": "$.operator.methods[626].outputSchema.properties.items.items.properties.payload"
                         }
                       }
                     ]
@@ -175069,13 +175827,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[619].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[626].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[619].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[626].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         }
                       ]
@@ -175632,12 +176390,12 @@
                       "type": "null"
                     },
                     {
-                      "$ref": "$.operator.methods[621].outputSchema.properties.resourceLogs.items"
+                      "$ref": "$.operator.methods[628].outputSchema.properties.resourceLogs.items"
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[621].outputSchema.properties.resourceLogs.items.additionalProperties"
+                        "$ref": "$.operator.methods[628].outputSchema.properties.resourceLogs.items.additionalProperties"
                       }
                     }
                   ]
@@ -175750,12 +176508,12 @@
                       "type": "null"
                     },
                     {
-                      "$ref": "$.operator.methods[622].outputSchema.properties.resourceMetrics.items"
+                      "$ref": "$.operator.methods[629].outputSchema.properties.resourceMetrics.items"
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[622].outputSchema.properties.resourceMetrics.items.additionalProperties"
+                        "$ref": "$.operator.methods[629].outputSchema.properties.resourceMetrics.items.additionalProperties"
                       }
                     }
                   ]
@@ -175868,12 +176626,12 @@
                       "type": "null"
                     },
                     {
-                      "$ref": "$.operator.methods[623].outputSchema.properties.resourceSpans.items"
+                      "$ref": "$.operator.methods[630].outputSchema.properties.resourceSpans.items"
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[623].outputSchema.properties.resourceSpans.items.additionalProperties"
+                        "$ref": "$.operator.methods[630].outputSchema.properties.resourceSpans.items.additionalProperties"
                       }
                     }
                   ]
@@ -176352,13 +177110,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.events.properties.items.items.properties.payload"
+                                  "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.events.properties.items.items.properties.payload"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.events.properties.items.items.properties.payload"
+                                  "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.events.properties.items.items.properties.payload"
                                 }
                               }
                             ]
@@ -176382,13 +177140,13 @@
                                 {
                                   "type": "object",
                                   "additionalProperties": {
-                                    "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.events.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.events.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 },
                                 {
                                   "type": "array",
                                   "items": {
-                                    "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.events.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.events.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 }
                               ]
@@ -176617,13 +177375,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.errors.properties.items.items.properties.payload"
+                                  "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.errors.properties.items.items.properties.payload"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.errors.properties.items.items.properties.payload"
+                                  "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.errors.properties.items.items.properties.payload"
                                 }
                               }
                             ]
@@ -176647,13 +177405,13 @@
                                 {
                                   "type": "object",
                                   "additionalProperties": {
-                                    "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.errors.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.errors.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 },
                                 {
                                   "type": "array",
                                   "items": {
-                                    "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.errors.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.errors.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 }
                               ]
@@ -176880,13 +177638,13 @@
                                 {
                                   "type": "object",
                                   "additionalProperties": {
-                                    "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.spans.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.spans.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 },
                                 {
                                   "type": "array",
                                   "items": {
-                                    "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.spans.properties.items.items.properties.attributes.additionalProperties"
+                                    "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.spans.properties.items.items.properties.attributes.additionalProperties"
                                   }
                                 }
                               ]
@@ -176922,13 +177680,13 @@
                                       {
                                         "type": "object",
                                         "additionalProperties": {
-                                          "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.spans.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
+                                          "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.spans.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
                                         }
                                       },
                                       {
                                         "type": "array",
                                         "items": {
-                                          "$ref": "$.operator.methods[624].outputSchema.properties.recent.properties.spans.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
+                                          "$ref": "$.operator.methods[631].outputSchema.properties.recent.properties.spans.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
                                         }
                                       }
                                     ]
@@ -177378,13 +178136,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[626].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[633].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[626].outputSchema.properties.items.items.properties.attributes.additionalProperties"
+                            "$ref": "$.operator.methods[633].outputSchema.properties.items.items.properties.attributes.additionalProperties"
                           }
                         }
                       ]
@@ -177420,13 +178178,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[626].outputSchema.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
+                                  "$ref": "$.operator.methods[633].outputSchema.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[626].outputSchema.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
+                                  "$ref": "$.operator.methods[633].outputSchema.properties.items.items.properties.events.items.properties.attributes.additionalProperties"
                                 }
                               }
                             ]
@@ -177636,13 +178394,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[628].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[635].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[628].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[635].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -177694,13 +178452,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[628].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[635].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[628].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[635].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -177796,13 +178554,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[629].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[636].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[629].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[636].outputSchema.properties.providers.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -177901,13 +178659,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[630].inputSchema.properties.audio.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[637].inputSchema.properties.audio.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[630].inputSchema.properties.audio.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[637].inputSchema.properties.audio.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -177949,13 +178707,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[630].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[637].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[630].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[637].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -178022,13 +178780,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[630].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[637].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[630].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[637].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -178110,13 +178868,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[631].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[638].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[631].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[638].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -178174,13 +178932,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[631].outputSchema.properties.audio.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[638].outputSchema.properties.audio.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[631].outputSchema.properties.audio.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[638].outputSchema.properties.audio.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -178213,13 +178971,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[631].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[638].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[631].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[638].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -178300,13 +179058,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[632].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[639].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[632].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[639].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -178411,13 +179169,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[633].outputSchema.properties.voices.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[640].outputSchema.properties.voices.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[633].outputSchema.properties.voices.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[640].outputSchema.properties.voices.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -178504,13 +179262,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[634].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[641].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[634].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[641].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -178598,13 +179356,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[634].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[641].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[634].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[641].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -178662,13 +179420,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[634].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[641].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[634].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[641].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -178836,13 +179594,13 @@
                             {
                               "type": "object",
                               "additionalProperties": {
-                                "$ref": "$.operator.methods[636].outputSchema.properties.watchers.items.properties.source.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[643].outputSchema.properties.watchers.items.properties.source.properties.metadata.additionalProperties"
                               }
                             },
                             {
                               "type": "array",
                               "items": {
-                                "$ref": "$.operator.methods[636].outputSchema.properties.watchers.items.properties.source.properties.metadata.additionalProperties"
+                                "$ref": "$.operator.methods[643].outputSchema.properties.watchers.items.properties.source.properties.metadata.additionalProperties"
                               }
                             }
                           ]
@@ -178900,13 +179658,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[636].outputSchema.properties.watchers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[643].outputSchema.properties.watchers.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[636].outputSchema.properties.watchers.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[643].outputSchema.properties.watchers.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -179023,13 +179781,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[637].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[644].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[637].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[644].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -179087,13 +179845,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[637].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[644].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[637].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[644].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -179208,13 +179966,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[638].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[645].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[638].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[645].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -179272,13 +180030,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[638].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[645].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[638].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[645].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -179388,13 +180146,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[639].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[646].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[639].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[646].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -179452,13 +180210,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[639].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[646].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[639].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[646].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -179647,12 +180405,12 @@
                     "type": "null"
                   },
                   {
-                    "$ref": "$.operator.methods[641].inputSchema.properties.definition"
+                    "$ref": "$.operator.methods[648].inputSchema.properties.definition"
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[641].inputSchema.properties.definition.additionalProperties"
+                      "$ref": "$.operator.methods[648].inputSchema.properties.definition.additionalProperties"
                     }
                   }
                 ]
@@ -180099,12 +180857,12 @@
                       "type": "null"
                     },
                     {
-                      "$ref": "$.operator.methods[644].outputSchema.properties.runs.items"
+                      "$ref": "$.operator.methods[651].outputSchema.properties.runs.items"
                     },
                     {
                       "type": "array",
                       "items": {
-                        "$ref": "$.operator.methods[644].outputSchema.properties.runs.items.additionalProperties"
+                        "$ref": "$.operator.methods[651].outputSchema.properties.runs.items.additionalProperties"
                       }
                     }
                   ]
@@ -180346,12 +181104,12 @@
                         "type": "null"
                       },
                       {
-                        "$ref": "$.operator.methods[646].outputSchema.properties.input.properties.definition"
+                        "$ref": "$.operator.methods[653].outputSchema.properties.input.properties.definition"
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[646].outputSchema.properties.input.properties.definition.additionalProperties"
+                          "$ref": "$.operator.methods[653].outputSchema.properties.input.properties.definition.additionalProperties"
                         }
                       }
                     ]
@@ -180687,13 +181445,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[649].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[656].inputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[649].inputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[656].inputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -180781,13 +181539,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[649].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[656].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[649].outputSchema.properties.source.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[656].outputSchema.properties.source.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -180845,13 +181603,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[649].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[656].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[649].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[656].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -181081,13 +181839,13 @@
                         {
                           "type": "object",
                           "additionalProperties": {
-                            "$ref": "$.operator.methods[651].outputSchema.properties.results.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[658].outputSchema.properties.results.items.properties.metadata.additionalProperties"
                           }
                         },
                         {
                           "type": "array",
                           "items": {
-                            "$ref": "$.operator.methods[651].outputSchema.properties.results.items.properties.metadata.additionalProperties"
+                            "$ref": "$.operator.methods[658].outputSchema.properties.results.items.properties.metadata.additionalProperties"
                           }
                         }
                       ]
@@ -181138,13 +181896,13 @@
                               {
                                 "type": "object",
                                 "additionalProperties": {
-                                  "$ref": "$.operator.methods[651].outputSchema.properties.results.items.properties.evidence.items.properties.metadata.additionalProperties"
+                                  "$ref": "$.operator.methods[658].outputSchema.properties.results.items.properties.evidence.items.properties.metadata.additionalProperties"
                                 }
                               },
                               {
                                 "type": "array",
                                 "items": {
-                                  "$ref": "$.operator.methods[651].outputSchema.properties.results.items.properties.evidence.items.properties.metadata.additionalProperties"
+                                  "$ref": "$.operator.methods[658].outputSchema.properties.results.items.properties.evidence.items.properties.metadata.additionalProperties"
                                 }
                               }
                             ]
@@ -181234,13 +181992,13 @@
                       {
                         "type": "object",
                         "additionalProperties": {
-                          "$ref": "$.operator.methods[651].outputSchema.properties.instantAnswer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[658].outputSchema.properties.instantAnswer.properties.metadata.additionalProperties"
                         }
                       },
                       {
                         "type": "array",
                         "items": {
-                          "$ref": "$.operator.methods[651].outputSchema.properties.instantAnswer.properties.metadata.additionalProperties"
+                          "$ref": "$.operator.methods[658].outputSchema.properties.instantAnswer.properties.metadata.additionalProperties"
                         }
                       }
                     ]
@@ -181273,13 +182031,13 @@
                   {
                     "type": "object",
                     "additionalProperties": {
-                      "$ref": "$.operator.methods[651].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[658].outputSchema.properties.metadata.additionalProperties"
                     }
                   },
                   {
                     "type": "array",
                     "items": {
-                      "$ref": "$.operator.methods[651].outputSchema.properties.metadata.additionalProperties"
+                      "$ref": "$.operator.methods[658].outputSchema.properties.metadata.additionalProperties"
                     }
                   }
                 ]
@@ -204532,6 +205290,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -205733,10 +206492,10 @@
       }
     ],
     "schemaCoverage": {
-      "methods": 689,
-      "typedInputs": 684,
+      "methods": 696,
+      "typedInputs": 691,
       "genericInputs": 5,
-      "typedOutputs": 687,
+      "typedOutputs": 694,
       "genericOutputs": 2
     },
     "eventCoverage": {
@@ -205745,8 +206504,8 @@
       "withWireEvents": 36
     },
     "validationCoverage": {
-      "methods": 689,
-      "validated": 682,
+      "methods": 696,
+      "validated": 689,
       "skippedGeneric": 0,
       "skippedUntyped": 7
     }

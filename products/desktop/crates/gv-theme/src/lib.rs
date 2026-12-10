@@ -99,6 +99,50 @@ pub enum Density {
     Compact,
 }
 
+/// Resolved spacing/sizing metrics driven by `Density` so toggling Comfortable
+/// vs. Compact in Settings visibly tightens rows, nav items, and chat density.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DensityMetrics {
+    pub nav_py: f32,
+    pub row_py: f32,
+    pub row_px: f32,
+    pub page_pad_x: f32,
+    pub page_pad_y: f32,
+    pub msg_gap: f32,
+    pub bubble_px: f32,
+    pub bubble_py: f32,
+    pub section_gap: f32,
+}
+
+impl Density {
+    pub const fn metrics(self) -> DensityMetrics {
+        match self {
+            Self::Comfortable => DensityMetrics {
+                nav_py: 7.0,
+                row_py: 10.0,
+                row_px: 14.0,
+                page_pad_x: 24.0,
+                page_pad_y: 20.0,
+                msg_gap: 20.0,
+                bubble_px: 16.0,
+                bubble_py: 11.0,
+                section_gap: 16.0,
+            },
+            Self::Compact => DensityMetrics {
+                nav_py: 5.0,
+                row_py: 7.0,
+                row_px: 12.0,
+                page_pad_x: 18.0,
+                page_pad_y: 14.0,
+                msg_gap: 14.0,
+                bubble_px: 13.0,
+                bubble_py: 8.0,
+                section_gap: 12.0,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeTokens {
     // Surfaces & Materials (Two-Material Rule: flat pages, frosted glass popovers)
@@ -106,6 +150,8 @@ pub struct ThemeTokens {
     pub sidebar: RgbaColor,
     pub surface: RgbaColor,
     pub surface_2: RgbaColor,
+    /// Subtle hover fill distinct from active/selected `surface_2`.
+    pub hover: RgbaColor,
     pub glass: RgbaColor,
     pub glass_solid: RgbaColor,
     pub scrim: RgbaColor,
@@ -156,13 +202,14 @@ impl ThemeTokens {
             sidebar: RgbaColor::hex(0x111216),
             surface: RgbaColor::hex(0x1c1d23),
             surface_2: RgbaColor::hex(0x24252d),
-            glass: RgbaColor::rgba(30, 31, 38, 0.88),
+            hover: RgbaColor::rgba(255, 255, 255, 0.055),
+            glass: RgbaColor::rgba(28, 29, 36, 0.92),
             glass_solid: RgbaColor::hex(0x1c1d23),
             scrim: RgbaColor::rgba(6, 7, 10, 0.55),
             code: RgbaColor::hex(0x101115),
 
-            line: RgbaColor::rgba(255, 255, 255, 0.08),
-            line_strong: RgbaColor::rgba(255, 255, 255, 0.14),
+            line: RgbaColor::rgba(255, 255, 255, 0.07),
+            line_strong: RgbaColor::rgba(255, 255, 255, 0.13),
 
             text: RgbaColor::hex(0xececf1),
             text_2: RgbaColor::hex(0xc3c4cc),
@@ -193,14 +240,15 @@ impl ThemeTokens {
             canvas: RgbaColor::hex(0xf7f7f8),
             sidebar: RgbaColor::hex(0xefeff2),
             surface: RgbaColor::hex(0xffffff),
-            surface_2: RgbaColor::hex(0xf0f0f3),
-            glass: RgbaColor::rgba(255, 255, 255, 0.90),
+            surface_2: RgbaColor::hex(0xebebef),
+            hover: RgbaColor::rgba(0, 0, 0, 0.045),
+            glass: RgbaColor::rgba(255, 255, 255, 0.94),
             glass_solid: RgbaColor::hex(0xffffff),
             scrim: RgbaColor::rgba(20, 20, 28, 0.25),
             code: RgbaColor::hex(0xf3f3f6),
 
-            line: RgbaColor::rgba(0, 0, 0, 0.08),
-            line_strong: RgbaColor::rgba(0, 0, 0, 0.14),
+            line: RgbaColor::rgba(0, 0, 0, 0.07),
+            line_strong: RgbaColor::rgba(0, 0, 0, 0.13),
 
             text: RgbaColor::hex(0x1c1d22),
             text_2: RgbaColor::hex(0x45464f),
@@ -232,6 +280,7 @@ impl ThemeTokens {
             sidebar: RgbaColor::hex(0x0a0a14),
             surface: RgbaColor::hex(0x10101e),
             surface_2: RgbaColor::hex(0x161c2e),
+            hover: RgbaColor::rgba(0, 255, 255, 0.07),
             glass: RgbaColor::rgba(12, 10, 28, 0.94),
             glass_solid: RgbaColor::hex(0x0c0a1c),
             scrim: RgbaColor::rgba(4, 2, 12, 0.60),

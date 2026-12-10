@@ -86,7 +86,7 @@ const SECTION_SEARCH: Readonly<Record<SettingsSectionId, { keywords: readonly st
     items: ['Theme', 'GoodVibes Neon', 'Density', 'Language', 'Reduce motion', 'Line numbers in code blocks'],
   },
   models: {
-    keywords: ['model', 'provider', 'harness', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp', 'llm', 'ai', 'route', 'routing', 'effort', 'thinking', 'context', 'price', 'openai', 'anthropic', 'failover', 'fallback', 'backup', 'cache', 'batch', 'web search'],
+    keywords: ['model', 'provider', 'harness', 'claude-code', 'codex', 'antigravity', 'muse', 'opencode', 'acp', 'llm', 'ai', 'route', 'routing', 'effort', 'thinking', 'context', 'price', 'openai', 'anthropic', 'meta', 'failover', 'fallback', 'backup', 'cache', 'batch', 'web search'],
     items: ['Current model', 'Session harness', 'Providers', 'Models', 'Sign-in routes', 'Browse models'],
   },
   'decision-models': {
@@ -102,7 +102,7 @@ const SECTION_SEARCH: Readonly<Record<SettingsSectionId, { keywords: readonly st
     items: ['Credential status', 'Accounts and subscriptions'],
   },
   tools: {
-    keywords: ['tool', 'tools', 'mcp', 'server', 'codemode', 'agent', 'agents', 'subagent', 'subagents', 'harness', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp', 'fleet', 'orchestration', 'planner', 'contract', 'wrfc', 'worktree', 'worktrees', 'helper', 'fetch', 'browser'],
+    keywords: ['tool', 'tools', 'mcp', 'server', 'codemode', 'agent', 'agents', 'subagent', 'subagents', 'harness', 'claude-code', 'codex', 'antigravity', 'muse', 'opencode', 'acp', 'fleet', 'orchestration', 'planner', 'contract', 'wrfc', 'worktree', 'worktrees', 'helper', 'fetch', 'browser'],
     items: ['Tool servers (MCP)', 'Subagents', 'Agent & fleet worker harness', 'Worktrees'],
   },
   sessions: {

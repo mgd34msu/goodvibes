@@ -8,6 +8,7 @@
 import { accessSync, constants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, join } from 'node:path';
+import { isAntigravityBinaryPath, isHarnessPaused } from './routing.js';
 import type {
   DiscoveredHostedHarness,
   HostedDiscoveryIo,
@@ -28,7 +29,7 @@ export const KNOWN_HOSTED_HARNESSES: readonly KnownHostedHarnessSpec[] = [
     id: 'claude-code',
     agentId: 'claude-code',
     title: 'Claude Code',
-    transport: 'claude-cli',
+    transport: 'claude-agent-sdk',
     candidates: [{ binary: 'claude', args: [] }],
   },
   {
@@ -44,6 +45,13 @@ export const KNOWN_HOSTED_HARNESSES: readonly KnownHostedHarnessSpec[] = [
     title: 'Antigravity',
     transport: 'acp',
     candidates: [{ binary: 'agy', args: ['acp'] }],
+  },
+  {
+    id: 'muse',
+    agentId: 'muse',
+    title: 'Muse Code',
+    transport: 'muse-msp',
+    candidates: [{ binary: 'muse', args: ['serve'] }],
   },
   {
     id: 'opencode',
@@ -92,6 +100,11 @@ function knownInstallDirs(io: HostedDiscoveryIo): string[] {
       dirs.push(suffix.length > 0 ? join(value.trim(), ...suffix) : value.trim());
     }
   };
+  // Native standalone installer locations first (`claude` official installer).
+  pushNonEmpty(home, '.local', 'bin');
+  if (process.platform === 'win32' && !isHarnessPaused('antigravity')) {
+    pushNonEmpty(env['LOCALAPPDATA'], 'agy', 'bin');
+  }
   pushNonEmpty(env['MISE_DATA_DIR'], 'shims');
   pushNonEmpty(env['XDG_DATA_HOME'], 'mise', 'shims');
   pushNonEmpty(env['ASDF_DATA_DIR'], 'shims');
@@ -103,7 +116,6 @@ function knownInstallDirs(io: HostedDiscoveryIo): string[] {
     pushNonEmpty(env['APPDATA'], 'npm');
   }
   dirs.push(
-    join(home, '.local', 'bin'),
     join(home, '.local', 'share', 'mise', 'shims'),
     join(home, '.asdf', 'shims'),
     join(home, '.volta', 'bin'),
@@ -177,6 +189,7 @@ export function discoverHostedHarnesses(
   const env = io.env ?? {};
 
   for (const spec of KNOWN_HOSTED_HARNESSES) {
+    if (isHarnessPaused(spec.id)) continue;
     for (const candidate of spec.candidates) {
       const binaryPath = resolveBinary(candidate.binary, dirs, io);
       if (!binaryPath) continue;
@@ -217,6 +230,14 @@ export function resolveHostedHarness(
   binaryPathOverride?: string | undefined,
   io: HostedDiscoveryIo = defaultHostedDiscoveryIo,
 ): DiscoveredHostedHarness | null {
+  const requestedId = typeof harness === 'string' ? harness : harness.id;
+  if (
+    isHarnessPaused(requestedId)
+    || isAntigravityBinaryPath(binaryPathOverride)
+    || (typeof harness !== 'string' && isAntigravityBinaryPath(harness.binaryPath))
+  ) {
+    return null;
+  }
   if (typeof harness !== 'string') {
     if (!binaryPathOverride) return harness;
     const spec = KNOWN_HOSTED_HARNESSES.find((entry) => entry.id === harness.id);

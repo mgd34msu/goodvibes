@@ -222,6 +222,14 @@ export function resolveModelForHostedHarness(
         return bareModel;
       }
       return undefined;
+    case 'muse':
+      if (
+        (!providerId || providerId === 'meta')
+        && /^muse(?:[-._]|$)/i.test(lowerBare)
+      ) {
+        return bareModel;
+      }
+      return undefined;
     case 'opencode':
     case 'acp':
       return undefined;

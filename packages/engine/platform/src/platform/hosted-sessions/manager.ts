@@ -45,7 +45,10 @@
 import type { HostedContractRunners } from '../contract/operator-service.js';
 import type { SessionLiveTurnControls } from '../control-plane/routes/session-runtime.js';
 import type { GatePresetName } from '../gate/presets.js';
-import type { HostedHarnessSelectionId } from '../harnesses/index.js';
+import {
+  isHarnessPaused,
+  type HostedHarnessSelectionId,
+} from '../harnesses/index.js';
 import type { NativeConversationContinuation } from '../workflow/work-ledger/native-continuation-context.js';
 import type { NativeSelectedDiffContext } from '../workflow/work-ledger/native-diff-context.js';
 import type { NativeConversationTurnPermit } from '../workflow/work-ledger/native-intake-client.js';
@@ -277,7 +280,8 @@ export class HostedSessionManager {
   getHarness(sessionId: string): HostedHarnessSelectionId | null {
     const live = this.state.sessions.get(sessionId);
     if (!live) return null;
-    return live.runtime?.getHarness() ?? live.record.harness ?? 'native';
+    const raw = live.runtime?.getHarness() ?? live.record.harness ?? 'native';
+    return isHarnessPaused(raw) ? 'native' : raw;
   }
 
   /** Select or clear the hosted CLI harness for a live hosted session and persist it. */

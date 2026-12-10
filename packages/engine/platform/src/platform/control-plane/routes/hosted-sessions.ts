@@ -15,6 +15,10 @@
 import { hostname } from 'node:os';
 import type { GatewayMethodCatalog } from '../method-catalog.js';
 import type { GatewayMethodHandler } from '../method-catalog-shared.js';
+import {
+  CrossProviderHarnessMismatchError,
+  HostedHarnessPausedError,
+} from '../../harnesses/index.js';
 import { GatewayVerbError } from './gateway-verb-error.js';
 import { admitOnSession, mayReadSession } from './session-admission.js';
 import { readInvocationParams, requireString } from './invocation-params.js';
@@ -126,6 +130,12 @@ function optionalDetachPolicy(params: Record<string, unknown>): HostedDetachPoli
 /** Map an engine refusal onto the wire shape a client can act on. */
 export function toGatewayVerbError(error: unknown): never {
   if (error instanceof GatewayVerbError) throw error;
+  if (error instanceof HostedHarnessPausedError) {
+    throw new GatewayVerbError(error.message, 'HARNESS_DISABLED', 403, 'harness');
+  }
+  if (error instanceof CrossProviderHarnessMismatchError) {
+    throw new GatewayVerbError(error.message, 'CROSS_PROVIDER_HARNESS_MISMATCH', 400, 'harness');
+  }
   if (error instanceof HostedSessionNotFoundError) {
     // SESSION_NOT_FOUND, not a hosted-specific spelling: it is the same
     // condition the rest of the session surface reports under that code, and

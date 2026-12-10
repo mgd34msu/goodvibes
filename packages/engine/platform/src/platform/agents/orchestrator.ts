@@ -362,8 +362,10 @@ export class AgentOrchestrator {
       // Every permission decision of this run is made for its own project (a captured view's: the project it was
       // captured from): that project's rules, folder trust and session answers, never the folder this daemon started in.
       const runContext = context;
-      const workerHarness = resolveWorkerHarness(record, runContext.configManager);
-      const useHostedHarness = workerHarness !== 'native' && authority === undefined && autonomousSource === undefined;
+      const workerHarness = authority === undefined && autonomousSource === undefined
+        ? resolveWorkerHarness(record, runContext.configManager)
+        : 'native';
+      const useHostedHarness = workerHarness !== 'native';
       const run = () => decideInProject(
         authority ? contractInputAuthoritySourceRoot(authority) : cwd,
         () => {

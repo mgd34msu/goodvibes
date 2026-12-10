@@ -5,14 +5,23 @@
  * interactive vs. autonomous approval routing, and live event streaming for
  * TUI, Agent, WebUI, and Fleet rows.
  */
+import { existsSync } from 'node:fs';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
 import { AcpBridgeHarnessSession, type AcpBridgeAdapterDeps } from './acp-bridge-adapter.js';
+import { buildAntigravityProfilePaths, prepareAntigravityProfile } from './antigravity-profile.js';
 import { createHostedHarnessApprovalHandler, type HostedHarnessApprovalRouterOptions } from './approval-router.js';
 import { ClaudeHarnessSession, type ClaudeAdapterDeps } from './claude-adapter.js';
 import { CodexAppServerSession, type CodexAdapterDeps } from './codex-adapter.js';
 import { discoverHostedHarnesses, resolveHostedHarness } from './discovery.js';
-import { assertProviderCompatibleWithHarness } from './routing.js';
+import { MuseHarnessSession, type MuseAdapterDeps } from './muse-adapter.js';
+import { HostedHarnessProviderService } from './provider-service.js';
+import {
+  HostedHarnessPausedError,
+  assertProviderCompatibleWithHarness,
+  isAntigravityBinaryPath,
+  isHarnessPaused,
+} from './routing.js';
 import {
   createOpenCodeHarnessAdapter,
   type OpenCodeAdapterDeps,
@@ -32,8 +41,10 @@ export interface HostedHarnessManagerDeps {
   readonly discoveryIo?: HostedDiscoveryIo | undefined;
   readonly claude?: ClaudeAdapterDeps | undefined;
   readonly codex?: CodexAdapterDeps | undefined;
+  readonly muse?: MuseAdapterDeps | undefined;
   readonly opencode?: OpenCodeAdapterDeps | undefined;
   readonly acp?: AcpBridgeAdapterDeps | undefined;
+  readonly providerService?: HostedHarnessProviderService | undefined;
   readonly defaultApprovalRouter?: Omit<HostedHarnessApprovalRouterOptions, 'mode'> | undefined;
   readonly admitSession?: (() => string | undefined) | undefined;
   readonly onSlotReleased?: (() => void) | undefined;
@@ -58,8 +69,16 @@ interface ManagedSessionEntry {
 export class HostedHarnessManager {
   private readonly sessions = new Map<string, ManagedSessionEntry>();
   private readonly listeners = new Set<(event: HostedHarnessEvent) => void>();
+  readonly providerService: HostedHarnessProviderService;
+  private readonly ownsProviderService: boolean;
 
-  constructor(private readonly deps: HostedHarnessManagerDeps = {}) {}
+  constructor(private readonly deps: HostedHarnessManagerDeps = {}) {
+    this.ownsProviderService = deps.providerService === undefined;
+    this.providerService = deps.providerService ?? new HostedHarnessProviderService({
+      ...(deps.discoveryIo !== undefined ? { discoveryIo: deps.discoveryIo } : {}),
+      ...(deps.now !== undefined ? { now: deps.now } : {}),
+    });
+  }
 
   /** Read-only discovery of installed CLI harnesses (`claude`, `codex`, `agy`, `opencode`, etc.). */
   discover(io: HostedDiscoveryIo | undefined = this.deps.discoveryIo): DiscoveredHostedHarness[] {
@@ -86,6 +105,13 @@ export class HostedHarnessManager {
 
   /** Start and initialize a hosted CLI harness session. */
   async start(options: HostedHarnessStartOptions): Promise<HostedHarnessSession> {
+    const requestedId = typeof options.harness === 'string' ? options.harness : options.harness.id;
+    const requestedBinary = options.binaryPath
+      ?? (typeof options.harness !== 'string' ? options.harness.binaryPath : undefined);
+    if (isHarnessPaused(requestedId) || isAntigravityBinaryPath(requestedBinary)) {
+      throw new HostedHarnessPausedError('antigravity');
+    }
+
     const discovered = resolveHostedHarness(
       options.harness,
       options.binaryPath,
@@ -109,50 +135,99 @@ export class HostedHarnessManager {
       }
     }
 
-    const approvalMode = options.approvalMode ?? 'interactive';
-    const defaultPolicyDeny = this.deps.defaultApprovalRouter?.checkPolicyDeny;
-    const extraPolicyDeny = options.checkPolicyDeny;
-    const combinedPolicyDeny = defaultPolicyDeny && extraPolicyDeny
-      ? (request: import('./types.js').HostedHarnessApprovalRequest) => extraPolicyDeny(request) ?? defaultPolicyDeny(request)
-      : extraPolicyDeny ?? defaultPolicyDeny;
-    const approvalHandler = options.approvalHandler ?? createHostedHarnessApprovalHandler({
-      mode: approvalMode,
-      ...(options.permissionMode !== undefined
-        ? { getPermissionMode: () => options.permissionMode! }
-        : this.deps.defaultApprovalRouter?.getPermissionMode !== undefined
-          ? { getPermissionMode: this.deps.defaultApprovalRouter.getPermissionMode }
-          : {}),
-      ...(this.deps.defaultApprovalRouter?.askUser !== undefined
-        ? { askUser: this.deps.defaultApprovalRouter.askUser }
-        : {}),
-      ...(this.deps.defaultApprovalRouter?.evaluateAutonomous !== undefined
-        ? { evaluateAutonomous: this.deps.defaultApprovalRouter.evaluateAutonomous }
-        : {}),
-      ...(combinedPolicyDeny !== undefined
-        ? { checkPolicyDeny: combinedPolicyDeny }
-        : {}),
-    });
-
-    const effectiveOptions: HostedHarnessStartOptions = {
-      ...options,
-      approvalMode,
-      approvalHandler,
-    };
-
-    const session = this.createSession(discovered, effectiveOptions);
     let slotReleased = skipFleetAdmission;
-    const releaseSlotOnce = (): void => {
+    const releaseSlotOnce = (sessionId = 'uninitialized'): void => {
       if (slotReleased) return;
       slotReleased = true;
       try {
         this.deps.onSlotReleased?.();
       } catch (error) {
         logger.warn('HostedHarnessManager: slot release listener failed', {
-          id: session.id,
+          id: sessionId,
           error: summarizeError(error),
         });
       }
     };
+
+    let session:
+      | ClaudeHarnessSession
+      | CodexAppServerSession
+      | MuseHarnessSession
+      | OpenCodeHarnessSession
+      | AcpBridgeHarnessSession;
+    try {
+      const approvalMode = options.approvalMode ?? 'interactive';
+      const defaultPolicyDeny = this.deps.defaultApprovalRouter?.checkPolicyDeny;
+      const extraPolicyDeny = options.checkPolicyDeny;
+      const combinedPolicyDeny = defaultPolicyDeny && extraPolicyDeny
+        ? (request: import('./types.js').HostedHarnessApprovalRequest) => extraPolicyDeny(request) ?? defaultPolicyDeny(request)
+        : extraPolicyDeny ?? defaultPolicyDeny;
+      const approvalHandler = options.approvalHandler ?? createHostedHarnessApprovalHandler({
+        mode: approvalMode,
+        ...(options.permissionMode !== undefined
+          ? { getPermissionMode: () => options.permissionMode! }
+          : this.deps.defaultApprovalRouter?.getPermissionMode !== undefined
+            ? { getPermissionMode: this.deps.defaultApprovalRouter.getPermissionMode }
+            : {}),
+        ...(this.deps.defaultApprovalRouter?.askUser !== undefined
+          ? { askUser: this.deps.defaultApprovalRouter.askUser }
+          : {}),
+        ...(this.deps.defaultApprovalRouter?.evaluateAutonomous !== undefined
+          ? { evaluateAutonomous: this.deps.defaultApprovalRouter.evaluateAutonomous }
+          : {}),
+        ...(combinedPolicyDeny !== undefined
+          ? { checkPolicyDeny: combinedPolicyDeny }
+          : {}),
+      });
+
+      let resolvedClaudeConfigDir = options.claudeConfigDir;
+      let resolvedGeminiDir = options.geminiDir;
+      if (discovered.id === 'claude-code' && !resolvedClaudeConfigDir && options.profileId) {
+        resolvedClaudeConfigDir = this.providerService.resolveProfileDir('claude-code', options.profileId);
+      } else if (discovered.id === 'antigravity' && !resolvedGeminiDir) {
+        const candidateDir = this.providerService.resolveProfileDir('antigravity', options.profileId);
+        if (candidateDir) {
+          const explicitNonDefault = Boolean(options.profileId?.trim() && options.profileId.trim() !== 'default');
+          const paths = buildAntigravityProfilePaths(candidateDir, options.profileId);
+          if (explicitNonDefault || existsSync(paths.tokenPath) || existsSync(paths.legacyTokenPath)) {
+            await prepareAntigravityProfile({
+              profileDir: candidateDir,
+              profileId: options.profileId,
+            });
+            resolvedGeminiDir = candidateDir;
+          }
+        }
+      }
+
+      const providerService = this.providerService;
+      const callerUsageCb = options.onUsageLimitsUpdate;
+      const combinedUsageCb = discovered.id === 'claude-code'
+        ? (limits: import('./types.js').HarnessUsageLimits) => {
+            providerService.recordClaudeRateLimit(limits, options.profileId);
+            callerUsageCb?.(limits);
+          }
+        : discovered.id === 'muse'
+          ? (limits: import('./types.js').HarnessUsageLimits) => {
+              providerService.recordMuseUsageLimits(limits, options.profileId);
+              callerUsageCb?.(limits);
+            }
+          : callerUsageCb;
+
+      const effectiveOptions: HostedHarnessStartOptions = {
+        ...options,
+        ...(resolvedClaudeConfigDir !== undefined ? { claudeConfigDir: resolvedClaudeConfigDir } : {}),
+        ...(resolvedGeminiDir !== undefined ? { geminiDir: resolvedGeminiDir } : {}),
+        ...(combinedUsageCb !== undefined ? { onUsageLimitsUpdate: combinedUsageCb } : {}),
+        approvalMode,
+        approvalHandler,
+      };
+
+      session = this.createSession(discovered, effectiveOptions);
+    } catch (setupError) {
+      releaseSlotOnce();
+      throw setupError;
+    }
+
     let cleanedUp = false;
     let unsubscribe: () => void = () => {};
     const cleanupSession = (): void => {
@@ -160,7 +235,7 @@ export class HostedHarnessManager {
       cleanedUp = true;
       this.sessions.delete(session.id);
       unsubscribe();
-      releaseSlotOnce();
+      releaseSlotOnce(session.id);
     };
     unsubscribe = session.subscribe((event) => {
       this.emit(event);
@@ -206,7 +281,12 @@ export class HostedHarnessManager {
   private createSession(
     discovered: DiscoveredHostedHarness,
     options: HostedHarnessStartOptions,
-  ): ClaudeHarnessSession | CodexAppServerSession | OpenCodeHarnessSession | AcpBridgeHarnessSession {
+  ):
+    | ClaudeHarnessSession
+    | CodexAppServerSession
+    | MuseHarnessSession
+    | OpenCodeHarnessSession
+    | AcpBridgeHarnessSession {
     const now = this.deps.now;
     if (discovered.id === 'opencode' || discovered.transport === 'opencode-http') {
       return createOpenCodeHarnessAdapter(discovered, options, {
@@ -218,6 +298,7 @@ export class HostedHarnessManager {
       });
     }
     switch (discovered.transport) {
+      case 'claude-agent-sdk':
       case 'claude-cli':
         return new ClaudeHarnessSession(discovered, options, {
           ...(this.deps.claude ?? {}),
@@ -227,6 +308,11 @@ export class HostedHarnessManager {
         return new CodexAppServerSession(discovered, options, {
           ...(this.deps.codex ?? {}),
           ...(now !== undefined && this.deps.codex?.now === undefined ? { now } : {}),
+        });
+      case 'muse-msp':
+        return new MuseHarnessSession(discovered, options, {
+          ...(this.deps.muse ?? {}),
+          ...(now !== undefined && this.deps.muse?.now === undefined ? { now } : {}),
         });
       case 'acp':
         return new AcpBridgeHarnessSession(discovered, options, {
@@ -301,7 +387,10 @@ export class HostedHarnessManager {
 
   async stopAll(): Promise<void> {
     const entries = [...this.sessions.values()];
-    await Promise.allSettled(entries.map((entry) => entry.session.stop()));
+    await Promise.allSettled([
+      ...entries.map((entry) => entry.session.stop()),
+      ...(this.ownsProviderService ? [this.providerService.dispose()] : []),
+    ]);
     for (const entry of entries) {
       entry.unsubscribe();
     }

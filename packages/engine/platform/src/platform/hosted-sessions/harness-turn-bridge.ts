@@ -29,8 +29,10 @@ import {
   normalizeHarnessApprovalRequestArgs,
 } from '../harnesses/approval-router.js';
 import {
+  HostedHarnessPausedError,
   assertProviderCompatibleWithHarness,
   createHostedHarnessApprovalHandler,
+  isHarnessPaused,
   type HostedHarnessApprovalDecision,
   type HostedHarnessApprovalHandler,
   type HostedHarnessApprovalRequest,
@@ -71,6 +73,7 @@ import {
 import type { RuntimeEventBus } from '../runtime/events/index.js';
 import type { ApprovalRaiser, UserPermissionRuleAccess } from '../runtime/permissions/permission-composition.js';
 import { summarizeError } from '../utils/error-display.js';
+import { HostedSessionBusyError } from './errors.js';
 
 const OUTPUT_CAP_CHARS = 64_000;
 const OUTPUT_TRUNCATION_MARKER = `\n[output truncated at ${OUTPUT_CAP_CHARS} characters]`;
@@ -325,13 +328,15 @@ export interface HostedSessionHarnessBridgeDeps {
   readonly sandboxEnabled?: (() => unknown) | undefined;
   readonly hostedHarnesses?: HostedHarnessManager | undefined;
   readonly initialHarness?: HostedHarnessSelectionId | undefined;
+  /** Optional busy check covering the session's native orchestrator (in-flight turn, compaction, queued drain). */
+  readonly isSessionBusy?: (() => boolean) | undefined;
   /**
    * Per-provider harness resolver consulted when the session has no explicit
    * non-native override (enables automatic concurrent routing from
    * `provider.harnesses`, e.g. `openai -> native`, `anthropic -> claude-code`,
    * `google -> antigravity`, based on the session's active model).
    */
-  readonly resolveProviderHarness?: (() => {
+  readonly resolveProviderHarness?: ((explicitHarness?: HostedHarnessSelectionId) => {
     readonly harness: HostedHarnessSelectionId;
     readonly provider?: string | undefined;
     readonly model?: string | undefined;
@@ -362,13 +367,24 @@ export class HostedSessionHarnessBridge {
   private disposalPromise: Promise<void> | null = null;
 
   constructor(private readonly deps: HostedSessionHarnessBridgeDeps) {
-    this.selectedHarness = deps.initialHarness && deps.initialHarness !== 'native'
-      ? deps.initialHarness
-      : null;
+    this.selectedHarness = isHarnessPaused(deps.initialHarness) ? 'native' : (deps.initialHarness ?? null);
   }
 
+  /**
+   * Non-throwing read of the session's current harness selection for RPC status
+   * and recovery surfaces (`harnesses.list`, `harnesses.select`). Never throws
+   * `CrossProviderHarnessMismatchError` so operators can always inspect state
+   * and switch back to `'native'` or another compatible harness.
+   */
   getHarness(): HostedHarnessSelectionId {
-    return this.effectiveHarness();
+    if (this.selectedHarness !== null) {
+      return this.selectedHarness;
+    }
+    try {
+      return this.deps.resolveProviderHarness?.()?.harness ?? 'native';
+    } catch {
+      return 'native';
+    }
   }
 
   /**
@@ -382,10 +398,10 @@ export class HostedSessionHarnessBridge {
     readonly harness: HostedHarnessSelectionId;
     readonly model?: string | undefined;
   } {
-    const providerRoute = this.deps.resolveProviderHarness?.();
     if (this.selectedHarness === 'native') {
       return { harness: 'native' };
     }
+    const providerRoute = this.deps.resolveProviderHarness?.(this.selectedHarness ?? undefined);
     if (this.selectedHarness !== null) {
       if (providerRoute) {
         assertProviderCompatibleWithHarness(this.selectedHarness, providerRoute.provider, providerRoute.model);
@@ -434,19 +450,40 @@ export class HostedSessionHarnessBridge {
 
   async setHarness(next: HostedHarnessSelectionId): Promise<void> {
     if (this.disposed) return;
+    if (this.running || this.deps.isSessionBusy?.()) {
+      throw new HostedSessionBusyError(this.deps.sessionId);
+    }
     if (next !== 'native') {
-      const providerRoute = this.deps.resolveProviderHarness?.();
+      if (isHarnessPaused(next)) {
+        throw new HostedHarnessPausedError('antigravity');
+      }
+      const providerRoute = this.deps.resolveProviderHarness?.(next);
       if (providerRoute) {
         assertProviderCompatibleWithHarness(next, providerRoute.provider, providerRoute.model);
       }
     }
+    while (!this.disposed) {
+      if (this.running || this.deps.isSessionBusy?.()) {
+        throw new HostedSessionBusyError(this.deps.sessionId);
+      }
+      if (this.pendingStart) {
+        await this.pendingStart.catch(() => {});
+        continue;
+      }
+      if (this.activeSession && (next === 'native' || this.activeSessionHarness !== next)) {
+        await this.stopActiveSession();
+        continue;
+      }
+      break;
+    }
+    if (this.disposed) return;
+    if (next !== 'native') {
+      const postStopRoute = this.deps.resolveProviderHarness?.(next);
+      if (postStopRoute) {
+        assertProviderCompatibleWithHarness(next, postStopRoute.provider, postStopRoute.model);
+      }
+    }
     this.selectedHarness = next;
-    if (this.pendingStart) {
-      await this.pendingStart.catch(() => {});
-    }
-    if (this.activeSession && (next === 'native' || this.activeSessionHarness !== next)) {
-      await this.stopActiveSession();
-    }
   }
 
   private async stopActiveSession(): Promise<void> {
@@ -516,8 +553,25 @@ export class HostedSessionHarnessBridge {
         ...(model !== undefined ? { model } : {}),
         approvalHandler,
       });
-      if (this.disposed || this.effectiveHarness() !== harnessId) {
+      let postStartTarget: { readonly harness: HostedHarnessSelectionId; readonly model?: string | undefined } | null = null;
+      let postStartError: unknown;
+      if (!this.disposed) {
+        try {
+          postStartTarget = this.resolveEffectiveTarget();
+        } catch (err) {
+          postStartError = err;
+        }
+      }
+      if (
+        this.disposed
+        || postStartError !== undefined
+        || postStartTarget?.harness !== harnessId
+        || postStartTarget.model !== model
+      ) {
         await session.stop().catch(() => {});
+        if (postStartError !== undefined) {
+          throw postStartError;
+        }
         throw new Error(
           this.disposed
             ? `Hosted session ${this.deps.sessionId} was disposed while starting harness "${harnessId}".`

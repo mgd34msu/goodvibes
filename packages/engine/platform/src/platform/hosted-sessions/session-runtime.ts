@@ -621,7 +621,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
     userRuleStore: services.userPermissionRuleStore,
     getPermissionMode: () => services.permissionManager.modeInForce(permissionMode, permissionModeChosen),
     sandboxEnabled: () => services.configManager.get('sandbox.enabled'),
-    resolveProviderHarness: () => {
+    resolveProviderHarness: (explicitHarness) => {
       let currentModel: ReturnType<typeof providerRegistry.getCurrentModel> | undefined;
       try {
         currentModel = providerRegistry.getCurrentModel();
@@ -633,6 +633,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
       const providerHarnesses = services.configManager.get('provider.harnesses') as ProviderHarnessRoutingMap | undefined;
       const legacySessionHarness = services.configManager.get('provider.harness') as string | undefined;
       const harness = resolveHarnessForProvider({
+        ...(explicitHarness !== undefined ? { explicitHarness } : {}),
         ...(providerId !== undefined ? { provider: providerId } : {}),
         ...(modelRef !== undefined ? { model: modelRef } : {}),
         ...(providerHarnesses !== undefined ? { providerHarnesses } : {}),
@@ -646,6 +647,7 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
     },
     ...(options.hostedHarnesses !== undefined ? { hostedHarnesses: options.hostedHarnesses } : {}),
     ...(options.harness !== undefined ? { initialHarness: options.harness } : {}),
+    isSessionBusy: () => orchestrator.isTurnInFlight || orchestrator.isBusy,
   });
   const runtime: HostedSessionRuntime = {
     sessionId,
@@ -785,12 +787,17 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
         }
       }
       try {
+        if (harnessBridge.isRunning()) {
+          throw new HostedSessionBusyError(sessionId);
+        }
         if (harnessBridge.effectiveHarness() !== 'native') {
+          if (orchestrator.isTurnInFlight || orchestrator.isThinking || orchestrator.isBusy || harnessBridge.isRunning()) {
+            throw new HostedSessionBusyError(sessionId);
+          }
           const turnParty: TurnInputParty = ownerTyped
             ? { party: 'owner' }
             : { party: 'other', who: 'input an outside caller sent' };
-          await harnessBridge.releaseIfActive();
-        await withUntrustedContentScope(contentScope, async () => {
+          await withUntrustedContentScope(contentScope, async () => {
             if (submitOptions?.operatorInput === true && !harnessBridge.isRunning()) ledger.startTurn();
             const runHarnessTurn = (): Promise<void> =>
               harnessBridge.runTurn(finalText, correlationId, { party: turnParty, modeOwner });
@@ -803,6 +810,12 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
           return;
         }
         await harnessBridge.releaseIfActive();
+        if (disposed) {
+          throw new HostedSessionUnavailableError(sessionId, 'its loop was shut down before this message was delivered');
+        }
+        if (harnessBridge.isRunning() || harnessBridge.effectiveHarness() !== 'native') {
+          throw new HostedSessionBusyError(sessionId);
+        }
         await withUntrustedContentScope(contentScope, async () => {
           if (submitOptions?.operatorInput === true && !orchestrator.isTurnInFlight && !orchestrator.isThinking) ledger.startTurn();
           const runNativeTurn = (): Promise<void> => orchestrator.handleUserInput(finalText, undefined, {
@@ -952,10 +965,11 @@ export function createHostedSessionRuntime(options: HostedSessionRuntimeOptions)
     getHarness: (): HostedHarnessSelectionId => harnessBridge.getHarness(),
     setHarness: async (harness: HostedHarnessSelectionId): Promise<void> => {
       assertModeLive();
-      if (orchestrator.isTurnInFlight || harnessBridge.isRunning()) {
+      if (orchestrator.isTurnInFlight || orchestrator.isBusy || harnessBridge.isRunning()) {
         throw new HostedSessionBusyError(sessionId);
       }
       await harnessBridge.setHarness(harness);
+      assertModeLive();
     },
     dispose: (): Promise<void> => {
       disposed = true;

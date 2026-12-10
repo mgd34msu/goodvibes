@@ -43,6 +43,7 @@ export function contractUnitSpawn(
       ...(item.tools !== undefined ? { tools: [...item.tools] } : {}),
       ...(item.restrictTools !== undefined ? { restrictTools: item.restrictTools } : {}),
       ...(route ? { model: route.model, provider: route.provider } : {}),
+      ...(route?.harness ? { harness: route.harness } : {}),
       ...(route?.fallbackModels?.length ? { fallbackModels: [...route.fallbackModels] } : {}),
       ...(route?.routing ? { routing: route.routing } : {}),
       ...(route?.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),

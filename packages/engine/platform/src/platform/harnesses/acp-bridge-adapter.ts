@@ -24,11 +24,21 @@ import { spawnContained, type ContainedProcess } from '../runtime/sandbox/contai
 import { summarizeError } from '../utils/error-display.js';
 import { drainStderrTail } from '../utils/stderr-tail.js';
 import { VERSION } from '../version.js';
+import { ANTIGRAVITY_ACP_APP_DATA_DIR } from './antigravity-profile.js';
 import {
   buildConciseHarnessAppendPrompt,
   isRateLimitOrQuotaError,
   sanitizeHarnessEnvironment,
 } from './env.js';
+import {
+  HostedHarnessPausedError,
+  isAntigravityBinaryPath,
+  isAntigravityGeminiModel,
+  isHarnessPaused,
+  normalizeAntigravityModelSlug,
+} from './routing.js';
+
+export { isAntigravityGeminiModel, normalizeAntigravityModelSlug };
 import {
   DEFAULT_AUTONOMOUS_MAX_TURNS,
   DEFAULT_INTERACTIVE_MAX_TURNS,
@@ -61,13 +71,269 @@ export interface AcpBridgeAdapterDeps {
 }
 
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+/**
+ * Antigravity's one-file `agy` binary unpacks ~1 GB on cold launch before
+ * answering ACP `initialize` (T3 uses 90s, Infinitary uses 120s).
+ */
+export const ANTIGRAVITY_HANDSHAKE_TIMEOUT_MS = 90_000;
+/** Minimum `agy` version offering open ACP model access and cancel/resume fixes. */
+export const MIN_ANTIGRAVITY_ACP_VERSION = [1, 5, 1] as const;
 const PROGRESS_TAIL_CHARS = 400;
 const OUTPUT_CAP_CHARS = 64_000;
+const ANTIGRAVITY_TOOL_CUT_RE = /tool\s+["'`]?([^\s"'`]+)["'`]?\s+is not enabled for server\s+["'`]?([^\s"'`]+)["'`]?/i;
+
+class AcpRpcError extends Error {
+  readonly code?: number | undefined;
+  constructor(message: string, code?: number) {
+    super(message);
+    this.name = 'AcpRpcError';
+    this.code = code;
+  }
+}
 
 interface PendingRpcRequest {
   readonly method: string;
-  readonly resolve: (result: unknown) => void;
+  readonly resolve: (result: unknown, seqAtResponse: number) => void;
   readonly reject: (error: Error) => void;
+}
+
+interface TrackedRpcResponse {
+  readonly result: unknown;
+  readonly seqBefore: number;
+  readonly seqAtResponse: number;
+}
+
+interface ParsedAcpModelConfig {
+  readonly hasModelConfigOption: boolean;
+  readonly hasModelsObject: boolean;
+  readonly modelConfigId: string;
+  readonly currentModel: string | undefined;
+  readonly offeredModels: readonly string[];
+  readonly thoughtLevelConfigId: string | undefined;
+  readonly thoughtLevelOptions: readonly string[];
+}
+
+export function parseAntigravityCliVersion(version: string | undefined): readonly [number, number, number] | undefined {
+  if (!version) return undefined;
+  const match = /^(?:v|agy_acp_server_)?(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  if (!match) return undefined;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+export function isAntigravityVersionSupported(version: string | undefined): boolean {
+  const parsed = parseAntigravityCliVersion(version);
+  if (!parsed) return true;
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (parsed[i] ?? 0) - (MIN_ANTIGRAVITY_ACP_VERSION[i] ?? 0);
+    if (diff !== 0) return diff > 0;
+  }
+  return true;
+}
+
+function isExplicitDefaultModelRef(model: string | undefined): boolean {
+  const trimmed = model?.trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'default') return true;
+  const colon = lower.indexOf(':');
+  if (colon > 0 && colon < lower.length - 1) {
+    const prefix = lower.slice(0, colon).trim();
+    const bare = lower.slice(colon + 1).trim();
+    if (
+      bare === 'default'
+      && (
+        prefix === 'google'
+        || prefix === 'gemini'
+        || prefix === 'google-gemini'
+        || prefix === 'google-ai'
+        || prefix === 'antigravity'
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAnyDefaultModelRef(model: string | undefined): boolean {
+  const trimmed = model?.trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'default') return true;
+  const colon = lower.indexOf(':');
+  return colon > 0 && lower.slice(colon + 1).trim() === 'default';
+}
+
+function mergeParsedAcpModelConfig(
+  previous: ParsedAcpModelConfig,
+  next: ParsedAcpModelConfig,
+): ParsedAcpModelConfig {
+  return {
+    ...next,
+    ...(next.thoughtLevelConfigId === undefined && previous.thoughtLevelConfigId !== undefined
+      ? {
+          thoughtLevelConfigId: previous.thoughtLevelConfigId,
+          thoughtLevelOptions: previous.thoughtLevelOptions,
+        }
+      : {}),
+  };
+}
+
+function resolveOfferedModelValue(
+  offeredModels: readonly string[],
+  targetSlug: string,
+): string | undefined {
+  const exact = offeredModels.find((candidate) => candidate === targetSlug);
+  if (exact) return exact;
+  const normalizedTarget = (normalizeAntigravityModelSlug(targetSlug) ?? targetSlug).toLowerCase();
+  return offeredModels.find((candidate) => {
+    const normalizedCandidate = (normalizeAntigravityModelSlug(candidate) ?? candidate).toLowerCase();
+    return normalizedCandidate === normalizedTarget;
+  });
+}
+
+function modelsMatch(actual: string | undefined, expected: string): boolean {
+  if (!actual) return false;
+  if (actual === expected) return true;
+  const a = (normalizeAntigravityModelSlug(actual) ?? actual).toLowerCase();
+  const b = (normalizeAntigravityModelSlug(expected) ?? expected).toLowerCase();
+  return a === b;
+}
+
+function extractAcpPlainText(value: unknown, maxChars = 8_192): string {
+  const chunks: string[] = [];
+  let length = 0;
+  const visit = (node: unknown, depth: number): void => {
+    if (length >= maxChars || depth > 5 || node === null || node === undefined) return;
+    if (typeof node === 'string') {
+      const remaining = maxChars - length;
+      const slice = node.length <= remaining ? node : node.slice(0, remaining);
+      if (slice) {
+        chunks.push(slice);
+        length += slice.length;
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        visit(item, depth + 1);
+        if (length >= maxChars) break;
+      }
+      return;
+    }
+    const rec = asRecord(node);
+    if (!rec) return;
+    for (const key of ['text', 'message', 'error', 'content', 'output', 'result']) {
+      if (key in rec) {
+        visit(rec[key], depth + 1);
+        if (length >= maxChars) break;
+      }
+    }
+  };
+  visit(value, 0);
+  return chunks.join(' ');
+}
+
+function formatAntigravityAuthError(error: unknown): Error | null {
+  const code = error instanceof AcpRpcError ? error.code : undefined;
+  const message = summarizeError(error);
+  if (
+    code === -32000
+    || message.includes('SUBSCRIPTION_REQUIRED')
+    || message.includes('No browser is available here')
+    || /auth_required|please sign in/i.test(message)
+  ) {
+    return new Error(
+      `Antigravity requires a valid Google account sign-in (${message}). Run "agy acp --login" in your terminal and retry.`,
+    );
+  }
+  return null;
+}
+
+function extractSelectOptionValues(rawOptions: unknown): string[] {
+  if (!Array.isArray(rawOptions)) return [];
+  const out: string[] = [];
+  for (const entry of rawOptions) {
+    const rec = asRecord(entry);
+    if (!rec) continue;
+    const value = asString(rec['value']);
+    if (value) {
+      out.push(value);
+      continue;
+    }
+    const nested = rec['options'];
+    if (Array.isArray(nested)) {
+      for (const child of nested) {
+        const childRec = asRecord(child);
+        const childVal = asString(childRec?.['value']);
+        if (childVal) out.push(childVal);
+      }
+    }
+  }
+  return out;
+}
+
+function parseAcpModelConfig(payload: Record<string, unknown> | null): ParsedAcpModelConfig {
+  const configOptions = Array.isArray(payload?.['configOptions']) ? payload['configOptions'] : [];
+  let hasModelConfigOption = false;
+  let modelConfigId = 'model';
+  let currentModel: string | undefined;
+  let offeredModels: string[] = [];
+  let thoughtLevelConfigId: string | undefined;
+  let thoughtLevelOptions: string[] = [];
+
+  for (const entry of configOptions) {
+    const rec = asRecord(entry);
+    if (!rec) continue;
+    const id = asString(rec['id']);
+    const category = asString(rec['category']);
+    const type = asString(rec['type']);
+    if ((id === 'model' || category === 'model') && (type === 'select' || type === undefined)) {
+      hasModelConfigOption = true;
+      modelConfigId = id ?? 'model';
+      currentModel = asString(rec['currentValue']) ?? currentModel;
+      offeredModels = extractSelectOptionValues(rec['options']);
+    }
+    if ((category === 'thought_level' || id === 'thought_level') && (type === 'select' || type === undefined)) {
+      thoughtLevelConfigId = id ?? 'thought_level';
+      thoughtLevelOptions = extractSelectOptionValues(rec['options']);
+    }
+  }
+
+  const modelsObj = asRecord(payload?.['models']);
+  const hasModelsObject = modelsObj !== null;
+  if (!currentModel && modelsObj) {
+    currentModel = asString(modelsObj['currentModelId']);
+  }
+  if (offeredModels.length === 0 && modelsObj && Array.isArray(modelsObj['availableModels'])) {
+    for (const item of modelsObj['availableModels']) {
+      const itemRec = asRecord(item);
+      const modelId = asString(itemRec?.['modelId']) ?? asString(itemRec?.['id']);
+      if (modelId) offeredModels.push(modelId);
+    }
+  }
+
+  return {
+    hasModelConfigOption,
+    hasModelsObject,
+    modelConfigId,
+    currentModel,
+    offeredModels,
+    thoughtLevelConfigId,
+    thoughtLevelOptions,
+  };
+}
+
+function extractModelFromUpdate(update: Record<string, unknown>): string | undefined {
+  const kind = asString(update['sessionUpdate']);
+  if (kind === 'current_model_update') {
+    return asString(update['modelId']) ?? asString(update['currentModelId']);
+  }
+  if (kind === 'config_option_update') {
+    const parsed = parseAcpModelConfig(update);
+    return parsed.currentModel;
+  }
+  return undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -130,15 +396,21 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
   private progressAt: number | undefined;
   private turnCount = 0;
   private acpSessionId: string | undefined;
+  private activeModel: string | undefined;
+  private currentConfig: ParsedAcpModelConfig | null = null;
+  private reportedAgyVersion: readonly [number, number, number] | undefined;
+  private modelUpdateSeq = 0;
   private readonly pendingApprovals = new Map<string, HostedHarnessApprovalRequest>();
   private approvalSeq = 0;
   private error: { readonly stage: HostedHarnessErrorStage; readonly message: string } | undefined;
 
   private child: ReturnType<typeof Bun.spawn> | ContainedProcess | null = null;
   private stdinSink: import('bun').FileSink | null = null;
-  private stderrTail: { tail(): string } | null = null;
+  private stdoutReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private stderrTail: { tail(): string; cancel(): void } | null = null;
   private nextRequestId = 1;
   private readonly pendingRequests = new Map<number, PendingRpcRequest>();
+  private activeTurnToken = 0;
   private activeTurnOutput: string | null = null;
   private activeTurnOutputTruncated = false;
   private turnAbort: AbortController | null = null;
@@ -173,9 +445,30 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
   }
 
   async initialize(): Promise<void> {
-    const timeoutMs = this.deps.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    if (isHarnessPaused(this.harnessId) || isAntigravityBinaryPath(this.harness.binaryPath)) {
+      const err = new HostedHarnessPausedError('antigravity');
+      this.failSession('setup', err.message);
+      throw err;
+    }
+
+    const timeoutMs = this.deps.handshakeTimeoutMs
+      ?? (this.harnessId === 'antigravity' ? ANTIGRAVITY_HANDSHAKE_TIMEOUT_MS : DEFAULT_HANDSHAKE_TIMEOUT_MS);
+
+    // Pre-spawn Gemini-only & non-Orchestrator guard for Antigravity.
+    const requestedAntigravityModel = this.harnessId === 'antigravity'
+      ? normalizeAntigravityModelSlug(this.options.model)
+      : undefined;
+    if (this.harnessId === 'antigravity' && !isExplicitDefaultModelRef(this.options.model)) {
+      if (!this.options.model || !requestedAntigravityModel || !isAntigravityGeminiModel(this.options.model)) {
+        const msg = `Antigravity only supports Gemini models (excluding Orchestrator models); refusing "${this.options.model}".`;
+        this.failSession('setup', msg);
+        throw new Error(msg);
+      }
+    }
+
     const env = sanitizeHarnessEnvironment(this.harnessId, this.deps.baseEnv ?? process.env, {
       ...(this.options.claudeConfigDir !== undefined ? { claudeConfigDir: this.options.claudeConfigDir } : {}),
+      ...(this.options.geminiDir !== undefined ? { geminiDir: this.options.geminiDir } : {}),
       ...(this.options.env !== undefined ? { extraEnv: this.options.env } : {}),
     });
     const spawnFn: AcpBridgeSpawnFn = this.deps.spawn ?? ((cmd, opts) =>
@@ -198,7 +491,12 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
 
     let stage: HostedHarnessErrorStage = 'spawn';
     try {
-      const cmd = [this.harness.binaryPath, ...this.harness.args];
+      const extraArgs: string[] = [];
+      const trimmedGeminiDir = this.options.geminiDir?.trim();
+      if (this.harnessId === 'antigravity' && trimmedGeminiDir && !trimmedGeminiDir.startsWith('-')) {
+        extraArgs.push('--gemini-dir', trimmedGeminiDir, '--app-data-dir', ANTIGRAVITY_ACP_APP_DATA_DIR);
+      }
+      const cmd = [this.harness.binaryPath, ...this.harness.args, ...extraArgs];
       this.child = spawnFn(cmd, { cwd: this.options.cwd, env });
       const ownedChild = this.child;
       if (!ownedChild.stdin || !ownedChild.stdout) {
@@ -231,6 +529,36 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
         `${this.harness.title} ACP initialize`,
       );
 
+      const initRec = asRecord(initResult);
+      if (this.harnessId === 'antigravity') {
+        const agentInfo = asRecord(initRec?.['agentInfo']);
+        const reportedVersion = asString(agentInfo?.['version']);
+        this.reportedAgyVersion = parseAntigravityCliVersion(reportedVersion);
+        if (!isAntigravityVersionSupported(reportedVersion)) {
+          throw new Error(
+            `Antigravity CLI (agy) version ${reportedVersion} is too old; update to ${MIN_ANTIGRAVITY_ACP_VERSION.join('.')} or newer for open ACP model access and reliable cancel/resume.`,
+          );
+        }
+
+        // Eagerly authenticate using the user's Google account subscription when advertised.
+        const authMethods = Array.isArray(initRec?.['authMethods']) ? initRec['authMethods'] : [];
+        const hasOauthPersonal = authMethods.some((entry) => {
+          const rec = asRecord(entry);
+          return asString(rec?.['id']) === 'oauth-personal';
+        });
+        if (hasOauthPersonal) {
+          try {
+            await withHandshakeTimeout(
+              this.sendRequest('authenticate', { methodId: 'oauth-personal' }),
+              timeoutMs,
+              `${this.harness.title} ACP authenticate`,
+            );
+          } catch (authError) {
+            throw formatAntigravityAuthError(authError) ?? authError;
+          }
+        }
+      }
+
       stage = 'session';
       const mcpServerNames = this.options.mcpServers ? Object.keys(this.options.mcpServers) : undefined;
       const append = buildConciseHarnessAppendPrompt({
@@ -238,30 +566,78 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
         ...(mcpServerNames !== undefined ? { mcpServerNames } : {}),
         ...(this.options.systemPromptAppend !== undefined ? { extraAppend: this.options.systemPromptAppend } : {}),
       });
-      const initRec = asRecord(initResult);
       const caps = asRecord(initRec?.['agentCapabilities']);
       const capMeta = asRecord(caps?.['_meta']);
       const agyExt = asRecord(capMeta?.['antigravity']);
       const agyPromptExt = asRecord(agyExt?.['systemPrompt']);
       const supportsAgyAppend = agyPromptExt?.['append'] === true;
 
-      const sessionResult = await withHandshakeTimeout(
-        this.sendRequest('session/new', {
-          cwd: this.options.cwd,
-          mcpServers: formatAcpMcpServers(this.options.mcpServers),
-          ...(supportsAgyAppend && append
-            ? { _meta: { antigravity: { systemPrompt: { append } } } }
-            : {}),
-        }),
-        timeoutMs,
-        `${this.harness.title} ACP session/new`,
-      );
-      const sessionRec = asRecord(sessionResult);
-      const sessionId = asString(sessionRec?.['sessionId']);
+      let sessionTracked: TrackedRpcResponse | null = null;
+      let resumed = false;
+      const resumeSessionId = this.options.resumeSessionId?.trim();
+      const baseSessionParams: Record<string, unknown> = {
+        cwd: this.options.cwd,
+        mcpServers: formatAcpMcpServers(this.options.mcpServers),
+        ...(supportsAgyAppend && append
+          ? { _meta: { antigravity: { systemPrompt: { append } } } }
+          : {}),
+      };
+      if (this.harnessId === 'antigravity' && resumeSessionId) {
+        try {
+          sessionTracked = await withHandshakeTimeout(
+            this.sendRequestTracked('session/resume', {
+              ...baseSessionParams,
+              sessionId: resumeSessionId,
+            }),
+            timeoutMs,
+            `${this.harness.title} ACP session/resume`,
+          );
+          resumed = true;
+        } catch (resumeError) {
+          // Propagate auth failures and handshake timeouts instead of hanging a second 90s on session/new.
+          if (formatAntigravityAuthError(resumeError)) {
+            throw formatAntigravityAuthError(resumeError)!;
+          }
+          if (!(resumeError instanceof AcpRpcError)) {
+            throw resumeError;
+          }
+          // Fall back cleanly to session/new when the prior session cannot be resumed.
+          sessionTracked = null;
+        }
+      }
+      if (!sessionTracked) {
+        try {
+          sessionTracked = await withHandshakeTimeout(
+            this.sendRequestTracked('session/new', baseSessionParams),
+            timeoutMs,
+            `${this.harness.title} ACP session/new`,
+          );
+        } catch (sessionError) {
+          if (this.harnessId === 'antigravity') {
+            throw formatAntigravityAuthError(sessionError) ?? sessionError;
+          }
+          throw sessionError;
+        }
+      }
+
+      const sessionRec = asRecord(sessionTracked.result);
+      const sessionId = asString(sessionRec?.['sessionId']) ?? (resumed ? resumeSessionId : undefined);
       if (!sessionId) {
         throw new Error(`${this.harness.title} ACP session/new returned no sessionId`);
       }
       this.acpSessionId = sessionId;
+
+      const parsedConfig = parseAcpModelConfig(sessionRec);
+      this.currentConfig = parsedConfig;
+      // Never wipe a received session/update with undefined or overwrite a newer post-response notification.
+      if (parsedConfig.currentModel !== undefined && this.modelUpdateSeq === sessionTracked.seqAtResponse) {
+        this.activeModel = parsedConfig.currentModel;
+      }
+      await this.configureSessionModelAndEffort(sessionId, parsedConfig, requestedAntigravityModel, timeoutMs);
+
+      if (this.state !== 'starting' || this.lifetime.signal.aborted) {
+        return;
+      }
       this.state = 'idle';
       this.emit({
         type: 'session.started',
@@ -275,6 +651,283 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       this.failSession(stage, message);
       await this.drainChild();
       throw error;
+    }
+  }
+
+  private async configureSessionModelAndEffort(
+    sessionId: string,
+    initialConfig: ParsedAcpModelConfig,
+    requestedAntigravityModel: string | undefined,
+    timeoutMs: number,
+  ): Promise<void> {
+    let latestConfig = initialConfig;
+    const canSwitchModel = initialConfig.hasModelConfigOption || initialConfig.hasModelsObject;
+
+    if (this.harnessId === 'antigravity') {
+      let targetModel = requestedAntigravityModel;
+      if (targetModel) {
+        if (!canSwitchModel) {
+          throw new Error(
+            `Antigravity did not advertise a model selector, so requested Gemini model "${targetModel}" cannot be confirmed.`,
+          );
+        }
+        if (initialConfig.offeredModels.length > 0) {
+          const matchedOffered = resolveOfferedModelValue(initialConfig.offeredModels, targetModel);
+          if (!matchedOffered) {
+            throw new Error(
+              `Antigravity does not offer model "${targetModel}" on this Google sign-in.`,
+            );
+          }
+          targetModel = matchedOffered;
+        }
+      } else if (canSwitchModel && (!initialConfig.currentModel || !isAntigravityGeminiModel(initialConfig.currentModel))) {
+        const firstGemini = initialConfig.offeredModels.find((candidate) => isAntigravityGeminiModel(candidate));
+        if (!firstGemini) {
+          throw new Error(
+            `Antigravity opened on unconfirmed/non-Gemini model "${initialConfig.currentModel ?? 'unknown'}" and offered no Gemini models.`,
+          );
+        }
+        targetModel = firstGemini;
+      }
+
+      if (targetModel && canSwitchModel && !modelsMatch(this.activeModel ?? initialConfig.currentModel, targetModel)) {
+        if (initialConfig.hasModelConfigOption) {
+          const switchTracked = await withHandshakeTimeout(
+            this.sendRequestTracked('session/set_config_option', {
+              sessionId,
+              configId: initialConfig.modelConfigId,
+              value: targetModel,
+            }),
+            timeoutMs,
+            `${this.harness.title} ACP session/set_config_option(model)`,
+          );
+          const switchRec = asRecord(switchTracked.result);
+          if (switchRec && (Array.isArray(switchRec['configOptions']) || switchRec['models'])) {
+            latestConfig = mergeParsedAcpModelConfig(latestConfig, parseAcpModelConfig(switchRec));
+            if (!modelsMatch(latestConfig.currentModel, targetModel)) {
+              throw new Error(
+                `Antigravity did not confirm Gemini model "${targetModel}" (active model: "${latestConfig.currentModel ?? 'unconfirmed'}").`,
+              );
+            }
+            if (this.modelUpdateSeq === switchTracked.seqAtResponse) {
+              this.activeModel = latestConfig.currentModel;
+            }
+          } else if (this.modelUpdateSeq === switchTracked.seqBefore) {
+            this.activeModel = targetModel;
+          }
+        } else {
+          const setTracked = await withHandshakeTimeout(
+            this.sendRequestTracked('session/set_model', {
+              sessionId,
+              modelId: targetModel,
+            }),
+            timeoutMs,
+            `${this.harness.title} ACP session/set_model`,
+          );
+          const setRec = asRecord(setTracked.result);
+          if (setRec) {
+            const returnedConfig = (Array.isArray(setRec['configOptions']) || setRec['models'])
+              ? parseAcpModelConfig(setRec)
+              : undefined;
+            const reportedModel = returnedConfig?.currentModel
+              ?? asString(setRec['currentModelId'])
+              ?? asString(setRec['modelId']);
+            if (returnedConfig) {
+              latestConfig = mergeParsedAcpModelConfig(latestConfig, returnedConfig);
+            }
+            if (reportedModel !== undefined && !modelsMatch(reportedModel, targetModel)) {
+              throw new Error(
+                `Antigravity did not confirm Gemini model "${targetModel}" (active model: "${reportedModel}").`,
+              );
+            }
+            if (reportedModel !== undefined) {
+              if (this.modelUpdateSeq === setTracked.seqAtResponse) {
+                this.activeModel = reportedModel;
+              }
+            } else if (this.modelUpdateSeq === setTracked.seqBefore) {
+              this.activeModel = targetModel;
+            }
+          } else if (this.modelUpdateSeq === setTracked.seqBefore) {
+            this.activeModel = targetModel;
+          }
+        }
+      }
+    } else if (this.options.model && !isAnyDefaultModelRef(this.options.model) && canSwitchModel) {
+      const targetModel = this.options.model.trim();
+      if (targetModel !== initialConfig.currentModel) {
+        if (initialConfig.hasModelConfigOption) {
+          const switchTracked = await withHandshakeTimeout(
+            this.sendRequestTracked('session/set_config_option', {
+              sessionId,
+              configId: initialConfig.modelConfigId,
+              value: targetModel,
+            }),
+            timeoutMs,
+            `${this.harness.title} ACP session/set_config_option(model)`,
+          );
+          const switchRec = asRecord(switchTracked.result);
+          if (switchRec && (Array.isArray(switchRec['configOptions']) || switchRec['models'])) {
+            latestConfig = mergeParsedAcpModelConfig(latestConfig, parseAcpModelConfig(switchRec));
+            if (this.modelUpdateSeq === switchTracked.seqAtResponse) {
+              this.activeModel = latestConfig.currentModel ?? targetModel;
+            }
+          } else if (this.modelUpdateSeq === switchTracked.seqBefore) {
+            this.activeModel = targetModel;
+          }
+        } else {
+          const setTracked = await withHandshakeTimeout(
+            this.sendRequestTracked('session/set_model', {
+              sessionId,
+              modelId: targetModel,
+            }),
+            timeoutMs,
+            `${this.harness.title} ACP session/set_model`,
+          );
+          if (this.modelUpdateSeq === setTracked.seqBefore) {
+            this.activeModel = targetModel;
+          }
+        }
+      }
+    }
+
+    // Forward effort / thought_level when advertised by the ACP server.
+    const requestedEffort = this.options.effort?.trim().toLowerCase();
+    if (requestedEffort && latestConfig.thoughtLevelConfigId) {
+      const exact = latestConfig.thoughtLevelOptions.find((opt) => opt.toLowerCase() === requestedEffort);
+      if (exact) {
+        const effortTracked = await withHandshakeTimeout(
+          this.sendRequestTracked('session/set_config_option', {
+            sessionId,
+            configId: latestConfig.thoughtLevelConfigId,
+            value: exact,
+          }),
+          timeoutMs,
+          `${this.harness.title} ACP session/set_config_option(thought_level)`,
+        );
+        const effortRec = asRecord(effortTracked.result);
+        if (effortRec && (Array.isArray(effortRec['configOptions']) || effortRec['models'])) {
+          latestConfig = mergeParsedAcpModelConfig(latestConfig, parseAcpModelConfig(effortRec));
+          if (latestConfig.currentModel && this.modelUpdateSeq === effortTracked.seqAtResponse) {
+            this.activeModel = latestConfig.currentModel;
+          }
+        }
+      }
+    }
+
+    // Final Gemini-only confirmation after ALL model & thought_level mutations.
+    if (this.harnessId === 'antigravity') {
+      if ((canSwitchModel || requestedAntigravityModel !== undefined) && (!this.activeModel || !isAntigravityGeminiModel(this.activeModel))) {
+        throw new Error(
+          `Antigravity active model "${this.activeModel ?? 'unconfirmed'}" is not a supported Gemini model (Orchestrator and non-Gemini models are refused).`,
+        );
+      }
+      if (this.activeModel && !isAntigravityGeminiModel(this.activeModel)) {
+        throw new Error(
+          `Antigravity active model "${this.activeModel}" is not a supported Gemini model (Orchestrator and non-Gemini models are refused).`,
+        );
+      }
+    }
+    this.currentConfig = latestConfig;
+  }
+
+  private supportsMidTurnSteer(): boolean {
+    if (this.harnessId !== 'antigravity') return false;
+    if (!this.reportedAgyVersion) return false;
+    const [major, minor] = this.reportedAgyVersion;
+    return major > 1 || (major === 1 && minor >= 5);
+  }
+
+  async setModel(model: string): Promise<void> {
+    if (!this.acpSessionId || !this.child || !this.isLive()) {
+      throw new Error(`${this.harness.title} ACP harness session is not live.`);
+    }
+    const timeoutMs = this.deps.handshakeTimeoutMs
+      ?? (this.harnessId === 'antigravity' ? ANTIGRAVITY_HANDSHAKE_TIMEOUT_MS : DEFAULT_HANDSHAKE_TIMEOUT_MS);
+    const trimmed = model.trim();
+    if (!trimmed) return;
+
+    let targetModel = trimmed;
+    if (this.harnessId === 'antigravity') {
+      const normalized = normalizeAntigravityModelSlug(trimmed);
+      if (!normalized || !isAntigravityGeminiModel(trimmed)) {
+        throw new Error(`Antigravity only supports Gemini models (excluding Orchestrator models); refusing "${trimmed}".`);
+      }
+      targetModel = normalized;
+      if (this.currentConfig && this.currentConfig.offeredModels.length > 0) {
+        const matched = resolveOfferedModelValue(this.currentConfig.offeredModels, targetModel);
+        if (!matched) {
+          throw new Error(`Antigravity does not offer model "${targetModel}" on this Google sign-in.`);
+        }
+        targetModel = matched;
+      }
+    }
+
+    const useConfigOption = this.currentConfig?.hasModelConfigOption ?? true;
+    const configId = this.currentConfig?.modelConfigId ?? 'model';
+    if (useConfigOption) {
+      const switchTracked = await this.sendRequestTracked(
+        'session/set_config_option',
+        {
+          sessionId: this.acpSessionId,
+          configId,
+          value: targetModel,
+        },
+        timeoutMs,
+        `${this.harness.title} ACP session/set_config_option(model)`,
+      );
+      const switchRec = asRecord(switchTracked.result);
+      if (switchRec && (Array.isArray(switchRec['configOptions']) || switchRec['models'])) {
+        const parsed = parseAcpModelConfig(switchRec);
+        this.currentConfig = this.currentConfig ? mergeParsedAcpModelConfig(this.currentConfig, parsed) : parsed;
+        if (this.harnessId === 'antigravity' && !modelsMatch(this.currentConfig.currentModel, targetModel)) {
+          throw new Error(
+            `Antigravity did not confirm Gemini model "${targetModel}" (active model: "${this.currentConfig.currentModel ?? 'unconfirmed'}").`,
+          );
+        }
+        if (this.modelUpdateSeq === switchTracked.seqAtResponse) {
+          this.activeModel = this.currentConfig.currentModel ?? targetModel;
+        }
+      } else if (this.modelUpdateSeq === switchTracked.seqBefore) {
+        this.activeModel = targetModel;
+      }
+    } else {
+      const setTracked = await this.sendRequestTracked(
+        'session/set_model',
+        {
+          sessionId: this.acpSessionId,
+          modelId: targetModel,
+        },
+        timeoutMs,
+        `${this.harness.title} ACP session/set_model`,
+      );
+      const setRec = asRecord(setTracked.result);
+      if (setRec) {
+        const returnedConfig = (Array.isArray(setRec['configOptions']) || setRec['models'])
+          ? parseAcpModelConfig(setRec)
+          : undefined;
+        const reportedModel = returnedConfig?.currentModel
+          ?? asString(setRec['currentModelId'])
+          ?? asString(setRec['modelId']);
+        if (returnedConfig) {
+          this.currentConfig = this.currentConfig
+            ? mergeParsedAcpModelConfig(this.currentConfig, returnedConfig)
+            : returnedConfig;
+        }
+        if (this.harnessId === 'antigravity' && reportedModel !== undefined && (!modelsMatch(reportedModel, targetModel) || !isAntigravityGeminiModel(reportedModel))) {
+          throw new Error(
+            `Antigravity did not confirm Gemini model "${targetModel}" (active model: "${reportedModel}").`,
+          );
+        }
+        if (reportedModel !== undefined) {
+          if (this.modelUpdateSeq === setTracked.seqAtResponse) {
+            this.activeModel = reportedModel;
+          }
+        } else if (this.modelUpdateSeq === setTracked.seqBefore) {
+          this.activeModel = targetModel;
+        }
+      } else if (this.modelUpdateSeq === setTracked.seqBefore) {
+        this.activeModel = targetModel;
+      }
     }
   }
 
@@ -296,7 +949,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       ...(this.progressAt !== undefined ? { progressAt: this.progressAt } : {}),
       turnCount: this.turnCount,
       maxTurns: this.maxTurns,
-      ...(this.options.model !== undefined ? { model: this.options.model } : {}),
+      ...((this.activeModel ?? this.options.model) !== undefined ? { model: this.activeModel ?? this.options.model } : {}),
       ...(this.acpSessionId !== undefined ? { threadId: this.acpSessionId } : {}),
       ...(pendingApproval !== undefined ? { pendingApproval } : {}),
       ...(this.error !== undefined ? { error: this.error } : {}),
@@ -382,17 +1035,54 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     this.stdinSink.write(`${JSON.stringify(payload)}\n`);
   }
 
-  private sendRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+  private sendRequestTracked(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+    timeoutLabel?: string,
+  ): Promise<TrackedRpcResponse> {
     const id = this.nextRequestId++;
-    return new Promise<unknown>((resolve, reject) => {
-      this.pendingRequests.set(id, { method, resolve, reject });
+    const seqBefore = this.modelUpdateSeq;
+    return new Promise<TrackedRpcResponse>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const clearTimer = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+      if (timeoutMs !== undefined && timeoutMs > 0) {
+        timer = setTimeout(() => {
+          timer = null;
+          this.pendingRequests.delete(id);
+          reject(new Error(`${timeoutLabel ?? method} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+      }
+      this.pendingRequests.set(id, {
+        method,
+        resolve: (result, seqAtResponse) => {
+          clearTimer();
+          resolve({ result, seqBefore, seqAtResponse });
+        },
+        reject: (err) => {
+          clearTimer();
+          reject(err);
+        },
+      });
       try {
         this.writeJsonLine({ jsonrpc: '2.0', id, method, params });
       } catch (error) {
+        clearTimer();
         this.pendingRequests.delete(id);
         reject(error instanceof Error ? error : new Error(summarizeError(error)));
       }
     });
+  }
+
+  private async sendRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const tracked = await this.sendRequestTracked(method, params);
+    return tracked.result;
   }
 
   private sendNotification(method: string, params: Record<string, unknown>): void {
@@ -409,6 +1099,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
 
   private startStdoutReader(stdout: ReadableStream<Uint8Array>): void {
     const reader = stdout.getReader();
+    this.stdoutReader = reader;
     const decoder = new TextDecoder();
     let buffer = '';
     const failOverflow = (): void => {
@@ -474,7 +1165,14 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       } catch {
         // Stream ended or child terminated.
       } finally {
-        reader.releaseLock();
+        if (this.stdoutReader === reader) {
+          this.stdoutReader = null;
+        }
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore release errors.
+        }
       }
     })();
   }
@@ -500,9 +1198,10 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       const errObj = asRecord(msg['error']);
       if (errObj) {
         const message = asString(errObj['message']) ?? `${this.harness.title} ACP error on ${pending.method}`;
-        pending.reject(new Error(message));
+        const code = typeof errObj['code'] === 'number' ? errObj['code'] : undefined;
+        pending.reject(new AcpRpcError(message, code));
       } else {
-        pending.resolve(msg['result']);
+        pending.resolve(msg['result'], this.modelUpdateSeq);
       }
       return;
     }
@@ -578,6 +1277,16 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       ...(locations !== undefined ? { locations } : {}),
     };
 
+    if (!this.isLive() || this.lifetime.signal.aborted || this.activeTurnOutput === null) {
+      try {
+        this.sendResponse(id, { outcome: { outcome: 'cancelled' } });
+      } catch {
+        // Child closed.
+      }
+      return;
+    }
+
+    const turnTokenAtRequest = this.activeTurnToken;
     const approvalKey = `${requestId}:${++this.approvalSeq}`;
     this.pendingApprovals.set(approvalKey, request);
     if (this.state === 'running') {
@@ -600,8 +1309,13 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     } finally {
       this.pendingApprovals.delete(approvalKey);
       if (this.pendingApprovals.size === 0 && this.state === 'awaiting-approval') {
-        this.state = 'running';
+        this.state = this.activeTurnOutput !== null ? 'running' : 'idle';
       }
+    }
+
+    const staleTurn = this.activeTurnOutput === null || this.activeTurnToken !== turnTokenAtRequest;
+    if (approvalSignal.aborted || !this.isLive() || staleTurn) {
+      decision = { approved: false, reason: 'Turn ended or was interrupted before approval completed.' };
     }
 
     this.emit({
@@ -616,11 +1330,15 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     if (this.lifetime.signal.aborted) return;
 
     try {
-      const response = permissionOutcomeFor(options, {
-        approved: decision.approved,
-        remember: decision.scope === 'session',
-      });
-      this.sendResponse(id, response);
+      if (approvalSignal.aborted || !this.isLive() || staleTurn) {
+        this.sendResponse(id, { outcome: { outcome: 'cancelled' } });
+      } else {
+        const response = permissionOutcomeFor(options, {
+          approved: decision.approved,
+          remember: decision.scope === 'session',
+        });
+        this.sendResponse(id, response);
+      }
     } catch {
       // Child closed.
     }
@@ -657,6 +1375,31 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     }
 
     const updateKind = asString(update['sessionUpdate']);
+
+    // Guard against mid-session model drift away from Gemini on Antigravity.
+    // During 'starting', allow configureSessionModelAndEffort to finish switching
+    // away from agy's opening default before enforcing the final Gemini check.
+    const updatedModel = extractModelFromUpdate(update);
+    if (updatedModel) {
+      this.modelUpdateSeq += 1;
+      this.activeModel = updatedModel;
+      if (this.harnessId === 'antigravity' && this.state !== 'starting' && !isAntigravityGeminiModel(updatedModel)) {
+        if (this.acpSessionId && this.stdinSink) {
+          try {
+            this.sendNotification('session/cancel', { sessionId: this.acpSessionId });
+          } catch {
+            // Best-effort cancel before failing closed.
+          }
+        }
+        this.failSession(
+          'turn',
+          `Antigravity switched to non-Gemini/Orchestrator model "${updatedModel}"; stopping session to protect subscription compliance.`,
+        );
+        void this.drainChild().catch(() => {});
+        return;
+      }
+    }
+
     if (updateKind === 'tool_call') {
       const toolName = asString(update['title']) ?? asString(update['kind']) ?? 'tool';
       const toolCallId = asString(update['toolCallId']);
@@ -676,6 +1419,14 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       if (status === 'completed' || status === 'failed') {
         const toolName = asString(update['title']) ?? 'tool';
         const toolCallId = asString(update['toolCallId']);
+        let summary: string | undefined;
+        if (this.harnessId === 'antigravity' && status === 'failed') {
+          const combinedText = `${extractAcpPlainText(update['content'])} ${extractAcpPlainText(update['rawOutput'])}`;
+          const cutMatch = ANTIGRAVITY_TOOL_CUT_RE.exec(combinedText);
+          if (cutMatch) {
+            summary = `Antigravity dropped MCP tool "${cutMatch[1]}" on server "${cutMatch[2]}" (exceeded agy 20k customization token budget).`;
+          }
+        }
         this.emit({
           type: 'tool.completed',
           sessionId: this.id,
@@ -684,6 +1435,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
           toolName,
           ...(toolCallId !== undefined ? { toolCallId } : {}),
           ok: status === 'completed',
+          ...(summary !== undefined ? { summary } : {}),
         });
       }
     }
@@ -704,6 +1456,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     }
 
     this.turnCount += 1;
+    this.activeTurnToken += 1;
     const turnId = `acp-turn-${this.turnCount}`;
     this.activeTurnOutput = '';
     this.activeTurnOutputTruncated = false;
@@ -718,6 +1471,7 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       prompt: text,
     });
 
+    let refusalHandled = false;
     try {
       const raw = await this.sendRequest('session/prompt', {
         sessionId: this.acpSessionId,
@@ -731,7 +1485,35 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
         : rawOutput;
       this.activeTurnOutput = null;
       this.activeTurnOutputTruncated = false;
-      this.clearTurnAbort(false);
+      this.clearTurnAbort(true);
+
+      // Antigravity reports exhausted plan quota / refusal as typed `stopReason: 'refusal'`.
+      if (this.harnessId === 'antigravity' && stopReason === 'refusal') {
+        const refusalMessage = output.trim()
+          || 'Antigravity refused the turn (Google subscription quota or plan limit reached).';
+        refusalHandled = true;
+        this.emit({
+          type: 'rate.limited',
+          sessionId: this.id,
+          harnessId: this.harnessId,
+          at: this.now(),
+          message: refusalMessage,
+        });
+        if (this.isLive()) {
+          this.state = 'idle';
+          this.error = { stage: 'turn', message: refusalMessage };
+          this.emit({
+            type: 'session.error',
+            sessionId: this.id,
+            harnessId: this.harnessId,
+            at: this.now(),
+            stage: 'turn',
+            message: refusalMessage,
+          });
+        }
+        throw new Error(refusalMessage);
+      }
+
       if (this.isLive()) {
         this.state = 'idle';
       }
@@ -746,9 +1528,12 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
       });
       return { output, stopReason, turnId };
     } catch (error) {
+      if (refusalHandled) {
+        throw error;
+      }
       this.activeTurnOutput = null;
       this.activeTurnOutputTruncated = false;
-      this.clearTurnAbort(false);
+      this.clearTurnAbort(true);
       const message = summarizeError(error);
       if (isRateLimitOrQuotaError(message)) {
         this.emit({
@@ -776,10 +1561,20 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
   }
 
   steer(text: string): { readonly queued: true } | { readonly queued: false; readonly reason: string } {
-    if (this.state === 'stopped' || this.state === 'failed') {
+    if (this.state === 'starting' || this.state === 'stopped' || this.state === 'failed') {
       return { queued: false, reason: `${this.harness.title} ACP harness session is ${this.state}.` };
     }
     if (this.activeTurnOutput !== null) {
+      // `agy acp` 1.5.0+ natively steers a running turn when sent a follow-up session/prompt.
+      if (this.acpSessionId && this.stdinSink && this.supportsMidTurnSteer()) {
+        void this.sendRequest('session/prompt', {
+          sessionId: this.acpSessionId,
+          prompt: [{ type: 'text', text }],
+        }).catch(() => {
+          // Mid-turn steer completion/error flows alongside the running turn.
+        });
+        return { queued: true };
+      }
       return { queued: false, reason: `${this.harness.title} ACP harness session already has an active turn.` };
     }
     if (this.turnCount >= this.maxTurns) {
@@ -809,6 +1604,12 @@ export class AcpBridgeHarnessSession implements HostedHarnessSession {
     if (owned) {
       await stopAcpChild(owned);
     }
+    const reader = this.stdoutReader;
+    this.stdoutReader = null;
+    if (reader) {
+      void reader.cancel().catch(() => {});
+    }
+    this.stderrTail?.cancel();
   }
 
   async stop(): Promise<void> {

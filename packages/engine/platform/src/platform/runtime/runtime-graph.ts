@@ -107,7 +107,7 @@ import { bindPairingRotationLimit, createConfiguredTokenAuditor, startPairingTok
 import { UserAuthManager } from '../security/user-auth.js';
 import { PairingTokenManager } from '../pairing/pairing-token-store.js';
 import { AcpHostService } from '../acp/host.js';
-import { HostedHarnessManager } from '../harnesses/index.js';
+import { HostedHarnessManager, HostedHarnessProviderService } from '../harnesses/index.js';
 import {
   canonicalizeHarnessGateTarget,
   createHostedHarnessPolicyDenyCheck,
@@ -951,7 +951,12 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
     onSlotReleased: () => agentManager.notifyFleetSlotReleased(),
   });
   acpHostRef = acpHost;
+  const hostedHarnessProviderService = new HostedHarnessProviderService({
+    stateDir: shellPaths.resolveUserPath(DAEMON_STATE_SURFACE_ROOT),
+    defaultCwd: workingDirectory,
+  });
   const hostedHarnesses = new HostedHarnessManager({
+    providerService: hostedHarnessProviderService,
     admitSession: () => fleetCeilingRefusal((key) => configManager.get(key as never), agentManager),
     onSlotReleased: () => agentManager.notifyFleetSlotReleased(),
     defaultApprovalRouter: {
@@ -987,6 +992,7 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
   const closeAcpAgents = (): Promise<void> => acpClosing ??= Promise.allSettled([
     ...acpHost.list().map(agent => acpHost.stop(agent.id)),
     hostedHarnesses.stopAll(),
+    hostedHarnessProviderService.dispose(),
   ]).then(results => {
     const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
     if (failures.length) throw new AggregateError(failures, 'Hosted ACP shutdown failed');
@@ -1255,7 +1261,7 @@ export function buildRuntimeGraph<X extends object>(product: ProductComposition<
       approvalBroker, watcherRegistry, userPermissionRuleStore, shellPaths, surfaceRoot, runtimeBus, sessionPresence, configManager,
       runtimeStore, channelDeliveryRouter, providerRegistry, automationManager, sessionLister: sessionBroker, sessionIntake: sessionBroker,
       channelPolicy, workingDirectory, attemptsController: contractRunner.fleetControls(), contractOperator, stepUpService, memoryRegistry,
-      pairingTokens: pairingTokens(), authority: authorityRecord, users: localUserAuthManager, acpHost, sessionLiveTurnControls, powerManager, memoryGovernor, voiceSetup,
+      pairingTokens: pairingTokens(), authority: authorityRecord, users: localUserAuthManager, acpHost, hostedHarnesses, sessionLiveTurnControls, powerManager, memoryGovernor, voiceSetup,
       credentialWrites: { config: configManager, secrets: secretsManager }, approvalRaise: approvalBroker, approvalList: approvalBroker, disposal: scope.registry,
       personalCapture, clusterRoles, ciAutonomousHost: () => externalPermissionHost, nativeMutationHost: () => daemonMethodHost, onCiAutoWatch: (observer) => { ciAutoWatchObserver = observer; },
       listContracts: () => contractRunner.list({ includeInputSnapshot: false }),

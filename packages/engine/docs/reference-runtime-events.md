@@ -2796,6 +2796,7 @@ Schema blocks below are emitted directly from the synced contract JSON and may c
             "claude-code",
             "codex",
             "antigravity",
+            "muse",
             "opencode",
             "acp"
           ]

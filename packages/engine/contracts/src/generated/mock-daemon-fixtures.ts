@@ -25555,6 +25555,137 @@ export const MOCK_DAEMON_FIXTURES: MockDaemonFixtureMap = {
       "kept": false
     }
   },
+  "harnesses.auth.cancel": {
+    "methodId": "harnesses.auth.cancel",
+    "http": null,
+    "status": 200,
+    "body": {
+      "cancelled": false
+    }
+  },
+  "harnesses.auth.logout": {
+    "methodId": "harnesses.auth.logout",
+    "http": null,
+    "status": 200,
+    "body": {
+      "ok": false,
+      "message": "sample"
+    }
+  },
+  "harnesses.auth.start": {
+    "methodId": "harnesses.auth.start",
+    "http": null,
+    "status": 200,
+    "body": {
+      "flowId": "sample",
+      "harnessId": "claude-code",
+      "profileId": "sample",
+      "methodId": "sample",
+      "phase": "idle",
+      "authorizationUrl": "sample",
+      "acceptsCode": false,
+      "message": "sample",
+      "expiresAt": "sample"
+    }
+  },
+  "harnesses.auth.status": {
+    "methodId": "harnesses.auth.status",
+    "http": null,
+    "status": 200,
+    "body": {
+      "harnessId": "claude-code",
+      "profileId": "sample",
+      "loggedIn": false,
+      "available": false,
+      "binaryPath": "sample",
+      "account": {
+        "email": "sample",
+        "subscriptionType": "sample",
+        "planLabel": "sample",
+        "tokenSource": "sample",
+        "apiKeySource": "sample"
+      },
+      "authMethods": [
+        {
+          "id": "sample",
+          "name": "sample",
+          "description": "sample"
+        }
+      ],
+      "activeFlow": {
+        "flowId": "sample",
+        "harnessId": "claude-code",
+        "profileId": "sample",
+        "methodId": "sample",
+        "phase": "idle",
+        "authorizationUrl": "sample",
+        "acceptsCode": false,
+        "message": "sample",
+        "expiresAt": "sample"
+      },
+      "message": "sample"
+    }
+  },
+  "harnesses.auth.submitCode": {
+    "methodId": "harnesses.auth.submitCode",
+    "http": null,
+    "status": 200,
+    "body": {
+      "flowId": "sample",
+      "harnessId": "claude-code",
+      "profileId": "sample",
+      "methodId": "sample",
+      "phase": "idle",
+      "authorizationUrl": "sample",
+      "acceptsCode": false,
+      "message": "sample",
+      "expiresAt": "sample"
+    }
+  },
+  "harnesses.models": {
+    "methodId": "harnesses.models",
+    "http": null,
+    "status": 200,
+    "body": {
+      "harnessId": "claude-code",
+      "profileId": "sample",
+      "models": [
+        {
+          "id": "sample",
+          "resolvedModel": "sample",
+          "name": "sample",
+          "description": "sample",
+          "isDefault": false,
+          "effortLevels": [
+            "sample"
+          ],
+          "defaultEffort": "sample"
+        }
+      ]
+    }
+  },
+  "harnesses.usage": {
+    "methodId": "harnesses.usage",
+    "http": null,
+    "status": 200,
+    "body": {
+      "harnessId": "claude-code",
+      "profileId": "sample",
+      "checkedAt": "sample",
+      "windows": [
+        {
+          "id": "sample",
+          "kind": "session",
+          "label": "sample",
+          "usedPercent": 0,
+          "resetsAt": "sample",
+          "windowDurationMins": 0
+        }
+      ],
+      "unavailableReason": "unsupported",
+      "message": "sample"
+    }
+  },
   "models.current.get": {
     "methodId": "models.current.get",
     "http": {

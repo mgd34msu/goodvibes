@@ -6,6 +6,7 @@
  * - Claude Code via direct `claude` CLI NDJSON stdio (`--print --output-format stream-json --input-format stream-json --permission-prompt-tool stdio`) using the user's own Claude subscription sign-in (never the API-key SDK, never `--bare`)
  * - Codex CLI via `codex app-server` NDJSON JSON-RPC
  * - Antigravity via `agy acp`
+ * - Muse Code via `@muse-code/sdk` MSP over `muse serve`
  * - OpenCode via `opencode serve` / `opencode acp`
  * - Generic ACP harnesses
  *
@@ -14,7 +15,7 @@
  * provider so each vendor's models stay strictly on that vendor's harness.
  */
 
-export type HostedHarnessId = 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'acp';
+export type HostedHarnessId = 'claude-code' | 'codex' | 'antigravity' | 'muse' | 'opencode' | 'acp';
 
 /**
  * Per-provider or per-session harness selection vocabulary.
@@ -26,6 +27,7 @@ export const HOSTED_HARNESS_SELECTION_IDS = [
   'claude-code',
   'codex',
   'antigravity',
+  'muse',
   'opencode',
   'acp',
 ] as const;
@@ -33,14 +35,99 @@ export const HOSTED_HARNESS_SELECTION_IDS = [
 export type HostedHarnessSelectionId = (typeof HOSTED_HARNESS_SELECTION_IDS)[number];
 
 /**
- * Per-provider harness routing map (e.g. `{ openai: 'native', anthropic: 'claude-code', google: 'antigravity' }`).
+ * Per-provider harness routing map (e.g. `{ openai: 'native', anthropic: 'claude-code', google: 'antigravity', meta: 'muse' }`).
  * Lets multiple vendor CLI subscriptions and GoodVibes Native run concurrently
  * in the same workspace and fleet without ever cross-routing a model to another
  * vendor's harness.
  */
 export type ProviderHarnessRoutingMap = Readonly<Record<string, HostedHarnessSelectionId>>;
 
-export type HostedHarnessTransport = 'claude-cli' | 'codex-app-server' | 'opencode-http' | 'acp';
+export type HostedHarnessTransport =
+  | 'claude-agent-sdk'
+  | 'claude-cli'
+  | 'codex-app-server'
+  | 'muse-msp'
+  | 'opencode-http'
+  | 'acp';
+
+export interface HarnessAuthMethodSpec {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+}
+
+export type HarnessAuthFlowPhase =
+  | 'idle'
+  | 'starting'
+  | 'waiting'
+  | 'verifying'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
+
+export interface HarnessAuthFlowSnapshot {
+  readonly flowId: string;
+  readonly harnessId: HostedHarnessId;
+  readonly profileId: string;
+  readonly methodId: string;
+  readonly phase: HarnessAuthFlowPhase;
+  readonly authorizationUrl?: string | undefined;
+  readonly acceptsCode: boolean;
+  readonly message?: string | undefined;
+  readonly expiresAt?: string | undefined;
+}
+
+export interface HarnessAuthAccountInfo {
+  readonly email?: string | undefined;
+  readonly subscriptionType?: string | undefined;
+  readonly planLabel?: string | undefined;
+  readonly tokenSource?: string | undefined;
+  readonly apiKeySource?: string | undefined;
+}
+
+export interface HarnessAuthStatus {
+  readonly harnessId: HostedHarnessId;
+  readonly profileId: string;
+  readonly loggedIn: boolean;
+  readonly available: boolean;
+  readonly binaryPath?: string | undefined;
+  readonly account?: HarnessAuthAccountInfo | undefined;
+  readonly authMethods: readonly HarnessAuthMethodSpec[];
+  readonly activeFlow?: HarnessAuthFlowSnapshot | undefined;
+  readonly message?: string | undefined;
+}
+
+export type HarnessUsageWindowKind = 'session' | 'weekly' | 'spend' | 'other';
+
+export interface HarnessUsageWindow {
+  readonly id: string;
+  readonly kind: HarnessUsageWindowKind;
+  readonly label: string;
+  readonly usedPercent: number;
+  readonly resetsAt?: string | undefined;
+  readonly windowDurationMins?: number | undefined;
+}
+
+export type HarnessUsageUnavailableReason = 'unsupported' | 'unauthenticated' | 'probeFailed';
+
+export interface HarnessUsageLimits {
+  readonly harnessId: HostedHarnessId;
+  readonly profileId: string;
+  readonly checkedAt: string;
+  readonly windows: readonly HarnessUsageWindow[];
+  readonly unavailableReason?: HarnessUsageUnavailableReason | undefined;
+  readonly message?: string | undefined;
+}
+
+export interface HarnessDiscoveredModel {
+  readonly id: string;
+  readonly resolvedModel?: string | undefined;
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly isDefault?: boolean | undefined;
+  readonly effortLevels?: readonly string[] | undefined;
+  readonly defaultEffort?: string | undefined;
+}
 
 export type HostedHarnessSessionState =
   | 'starting'
@@ -237,8 +324,18 @@ export interface HostedHarnessStartOptions {
   readonly systemPromptAppend?: string | undefined;
   /** Optional GoodVibes local MCP servers to attach to the hosted harness. */
   readonly mcpServers?: Readonly<Record<string, HostedHarnessMcpServerSpec>> | undefined;
-  /** Optional explicit CLAUDE_CONFIG_DIR (never mutates HOME). */
+  /** Optional explicit CLAUDE_CONFIG_DIR (never mutates HOME; omitted when equal to default ~/.claude). */
   readonly claudeConfigDir?: string | undefined;
+  /** Optional explicit isolated `--gemini-dir` profile folder for Antigravity (`agy acp`). */
+  readonly geminiDir?: string | undefined;
+  /** Optional logical profile ID for multi-account isolation (`'default'` uses standard terminal login). */
+  readonly profileId?: string | undefined;
+  /** Optional native session ID to resume across restarts (`--resume` / ACP `session/resume`). */
+  readonly resumeSessionId?: string | undefined;
+  /** Optional reasoning/effort level forwarded to Claude (`--effort`) or Antigravity (`thought_level`). */
+  readonly effort?: string | undefined;
+  /** Optional live subscription quota update callback (populated from Claude SDK `rate_limit_event`). */
+  readonly onUsageLimitsUpdate?: ((limits: HarnessUsageLimits) => void) | undefined;
   /** Optional explicit transport override (e.g. `'acp'` to use `opencode acp` instead of `opencode serve`). */
   readonly transport?: HostedHarnessTransport | undefined;
   /** Optional explicit binary path override. */
@@ -291,6 +388,7 @@ export interface HostedHarnessSession {
   snapshot(): HostedHarnessSessionSnapshot;
   prompt(text: string): Promise<HostedHarnessTurnResult>;
   steer(text: string): { readonly queued: true } | { readonly queued: false; readonly reason: string };
+  setModel?(model: string): Promise<void>;
   interrupt(): Promise<boolean>;
   stop(): Promise<void>;
   subscribe(listener: (event: HostedHarnessEvent) => void): () => void;

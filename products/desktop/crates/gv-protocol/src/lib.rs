@@ -11,13 +11,25 @@ pub const DESKTOP_CONTRACT_METHODS: &[&str] = &[
     "approvals.approve",
     "approvals.deny",
     "approvals.list",
+    "artifacts.create",
+    "automation.jobs.delete",
+    "automation.jobs.disable",
+    "automation.jobs.enable",
     "automation.jobs.list",
+    "automation.jobs.run",
+    "automation.schedules.list",
+    "automation.schedules.pause",
+    "automation.schedules.resume",
+    "automation.schedules.run",
     "calendar.events.create",
+    "calendar.events.delete",
     "calendar.events.list",
+    "calendar.events.update",
     "capabilities.find",
     "capabilities.list",
     "capabilities.run",
     "checkin.config.get",
+    "checkin.config.set",
     "checkin.receipts.list",
     "checkin.run",
     "checkpoints.create",
@@ -27,57 +39,123 @@ pub const DESKTOP_CONTRACT_METHODS: &[&str] = &[
     "checkpoints.restorePreview",
     "checkpoints.revertHunk",
     "checkpoints.revertHunkPreview",
+    "ci.watches.create",
+    "ci.watches.delete",
     "ci.watches.list",
     "ci.watches.run",
+    "cloudflare.status",
+    "companion.chat.attachments.remove",
+    "companion.chat.branches.switch",
     "companion.chat.messages.create",
+    "companion.chat.messages.edit",
     "companion.chat.messages.list",
     "companion.chat.messages.retry",
     "companion.chat.messages.search",
     "companion.chat.messages.steer",
+    "companion.chat.queuedMessages.delete",
+    "companion.chat.queuedMessages.edit",
     "companion.chat.queuedMessages.list",
+    "companion.chat.sessions.close",
     "companion.chat.sessions.create",
     "companion.chat.sessions.delete",
     "companion.chat.sessions.get",
     "companion.chat.sessions.list",
+    "companion.chat.sessions.reopen",
     "companion.chat.sessions.update",
     "companion.chat.turns.cancel",
     "config.get",
+    "config.reset",
     "config.set",
+    "contracts.cancel",
+    "contracts.summaries",
+    "cost.attribution.get",
+    "credentials.delete",
+    "credentials.get",
+    "credentials.set",
     "email.inbox.list",
     "email.inbox.read",
+    "email.inbox.update",
+    "email.send",
     "fleet.archiveFinished",
     "fleet.clean",
     "fleet.interrupt",
+    "fleet.resume",
     "fleet.snapshot",
     "fleet.steer",
     "fleet.stop",
+    "harnesses.auth.cancel",
+    "harnesses.auth.logout",
+    "harnesses.auth.start",
+    "harnesses.auth.status",
+    "harnesses.auth.submitCode",
     "harnesses.list",
+    "harnesses.models",
     "harnesses.select",
+    "harnesses.usage",
+    "inbox.answer",
+    "inbox.list",
     "knowledge.ask",
+    "knowledge.candidate.decide",
+    "knowledge.candidates.list",
     "knowledge.ingest.url",
+    "knowledge.item.get",
     "knowledge.nodes.list",
     "knowledge.search",
     "knowledge.status",
+    "mcp.config.get",
     "mcp.servers.list",
     "mcp.servers.reload",
+    "mcp.servers.remove",
     "mcp.servers.tools.block",
     "mcp.servers.tools.repin",
     "mcp.servers.tools.unblock",
+    "mcp.servers.trust.set",
+    "mcp.servers.upsert",
     "mcp.tools.drifted.list",
     "mcp.tools.list",
+    "memory.consolidation.decide",
+    "memory.consolidation.receipts",
+    "memory.doctor",
     "memory.records.add",
     "memory.records.delete",
     "memory.records.list",
     "memory.records.search",
+    "memory.records.update",
+    "memory.records.update-review",
+    "memory.review-queue",
+    "memory.snapshots.list",
+    "memory.snapshots.restore",
+    "memory.vector.rebuild",
+    "memory.vector.stats",
     "models.current.get",
     "models.current.set",
     "models.list",
     "models.refresh",
     "occasions.acknowledge",
+    "occasions.confirm",
     "occasions.list",
+    "occasions.propose",
+    "occasions.remove",
+    "pairing.tokens.create",
+    "pairing.tokens.delete",
+    "pairing.tokens.list",
+    "payments.cards.list",
+    "permissions.rules.delete",
+    "permissions.rules.list",
     "power.keepAwake.set",
     "power.status.get",
+    "principals.create",
+    "principals.delete",
     "principals.list",
+    "profile.read",
+    "profile.set",
+    "projectPlanning.workPlan.snapshot",
+    "projectPlanning.workPlan.task.create",
+    "projectPlanning.workPlan.task.delete",
+    "projectPlanning.workPlan.task.status",
+    "providers.apiKey.set",
+    "relay.codes.list",
+    "relay.codes.revoke",
     "remote.pair.requests.approve",
     "remote.pair.requests.list",
     "remote.pair.requests.reject",
@@ -86,14 +164,25 @@ pub const DESKTOP_CONTRACT_METHODS: &[&str] = &[
     "review.snapshot",
     "rewind.apply",
     "rewind.plan",
+    "rewind.undo",
     "routes.snapshot",
     "runtime.metrics.get",
     "security.settings",
+    "services.restart",
+    "sessions.contextUsage.get",
+    "tailscale.get",
+    "tasks.cancel",
+    "tasks.create",
+    "tasks.list",
+    "tasks.retry",
+    "update.check",
+    "update.status",
     "voice.status",
     "work.list",
     "work.plan.approve",
     "work.plan.discard",
     "workspaces.projects.list",
+    "worktrees.discard",
     "worktrees.setup.run",
     "worktrees.snapshot",
 ];
@@ -132,6 +221,8 @@ pub enum HarnessSelectionId {
     Codex,
     #[serde(rename = "antigravity")]
     Antigravity,
+    #[serde(rename = "muse")]
+    Muse,
     #[serde(rename = "opencode")]
     OpenCode,
     #[serde(rename = "acp")]
@@ -139,14 +230,30 @@ pub enum HarnessSelectionId {
 }
 
 impl HarnessSelectionId {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Native,
         Self::ClaudeCode,
         Self::Codex,
         Self::Antigravity,
+        Self::Muse,
         Self::OpenCode,
         Self::Acp,
     ];
+
+    /// Active selectable harnesses exposed in UI pickers (excludes paused harnesses).
+    pub const SELECTABLE: [Self; 6] = [
+        Self::Native,
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Muse,
+        Self::OpenCode,
+        Self::Acp,
+    ];
+
+    /// True when a harness is temporarily paused to protect users from vendor bans.
+    pub const fn is_paused(self) -> bool {
+        matches!(self, Self::Antigravity)
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -154,8 +261,22 @@ impl HarnessSelectionId {
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
+            Self::Muse => "muse",
             Self::OpenCode => "opencode",
             Self::Acp => "acp",
+        }
+    }
+
+    pub fn from_str_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "native" => Some(Self::Native),
+            "claude-code" => Some(Self::ClaudeCode),
+            "codex" => Some(Self::Codex),
+            "antigravity" => Some(Self::Antigravity),
+            "muse" => Some(Self::Muse),
+            "opencode" => Some(Self::OpenCode),
+            "acp" => Some(Self::Acp),
+            _ => None,
         }
     }
 
@@ -165,6 +286,7 @@ impl HarnessSelectionId {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex CLI",
             Self::Antigravity => "Antigravity",
+            Self::Muse => "Muse Code",
             Self::OpenCode => "OpenCode",
             Self::Acp => "ACP CLI",
         }
@@ -211,6 +333,132 @@ pub struct HarnessesSelectResponse {
     pub available: bool,
     #[serde(default)]
     pub binary_path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessAuthMethodSpec {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessAuthFlowSnapshot {
+    pub flow_id: String,
+    pub harness_id: HarnessSelectionId,
+    pub profile_id: String,
+    pub method_id: String,
+    pub phase: String,
+    #[serde(default)]
+    pub authorization_url: Option<String>,
+    #[serde(default)]
+    pub accepts_code: bool,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessAuthAccountInfo {
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub subscription_type: Option<String>,
+    #[serde(default)]
+    pub plan_label: Option<String>,
+    #[serde(default)]
+    pub token_source: Option<String>,
+    #[serde(default)]
+    pub api_key_source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessAuthStatusResponse {
+    pub harness_id: HarnessSelectionId,
+    pub profile_id: String,
+    pub logged_in: bool,
+    pub available: bool,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub account: Option<HarnessAuthAccountInfo>,
+    #[serde(default)]
+    pub auth_methods: Vec<HarnessAuthMethodSpec>,
+    #[serde(default)]
+    pub active_flow: Option<HarnessAuthFlowSnapshot>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessAuthCancelResponse {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessAuthLogoutResponse {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUsageWindow {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub used_percent: f64,
+    #[serde(default)]
+    pub resets_at: Option<String>,
+    #[serde(default)]
+    pub window_duration_mins: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUsageLimitsResponse {
+    pub harness_id: HarnessSelectionId,
+    pub profile_id: String,
+    pub checked_at: String,
+    #[serde(default)]
+    pub windows: Vec<HarnessUsageWindow>,
+    #[serde(default)]
+    pub unavailable_reason: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessDiscoveredModel {
+    pub id: String,
+    #[serde(default)]
+    pub resolved_model: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub is_default: Option<bool>,
+    #[serde(default)]
+    pub effort_levels: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModelsResponse {
+    pub harness_id: HarnessSelectionId,
+    pub profile_id: String,
+    #[serde(default)]
+    pub models: Vec<HarnessDiscoveredModel>,
 }
 
 /// Companion chat session returned by `companion.chat.sessions.list` / `create`.
@@ -382,11 +630,14 @@ impl CurrentModelResponse {
 }
 
 /// Fleet ProcessNode returned by `fleet.snapshot`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetProcessNode {
     pub id: String,
     pub kind: String,
+    /// Whom the node works for: `"you"` or `"system"` (platform upkeep).
+    #[serde(default)]
+    pub serves: Option<String>,
     #[serde(default)]
     pub parent_id: Option<String>,
     pub label: String,
@@ -411,6 +662,157 @@ pub struct FleetProcessNode {
     pub needs_attention: Option<FleetAttention>,
     #[serde(default)]
     pub capabilities: FleetCapabilities,
+    #[serde(default)]
+    pub session_ref: Option<FleetSessionRef>,
+    #[serde(default)]
+    pub observed: Option<FleetObserved>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetSessionRef {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetObserved {
+    #[serde(default)]
+    pub external_kind: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub liveness: Option<FleetObservedLiveness>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetObservedLiveness {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+impl FleetProcessNode {
+    /// True when this node is platform/daemon upkeep rather than user-facing work.
+    pub fn is_system_service(&self) -> bool {
+        match self.serves.as_deref() {
+            Some("system") => true,
+            Some("you") => false,
+            _ => {
+                self.kind == "code-index"
+                    || matches!(
+                        self.id.as_str(),
+                        "runtime-heartbeat" | "daemon-heartbeat" | "ci-watch-poller"
+                    )
+            }
+        }
+    }
+
+    /// True for terminal process states (engine + legacy spellings).
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "done" | "completed" | "failed" | "killed" | "interrupted" | "cancelled" | "stopped"
+        )
+    }
+
+    /// True when the node has failed, stalled, or is waiting on the user.
+    pub fn is_unhealthy_or_needs_attention(&self) -> bool {
+        self.needs_attention.is_some()
+            || matches!(
+                self.state.as_str(),
+                "failed" | "stalled" | "awaiting-approval" | "waiting-approval" | "waiting-user"
+            )
+    }
+
+    /// True when the node is in an active/in-flight state.
+    pub fn is_running_state(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "queued"
+                | "thinking"
+                | "executing-tool"
+                | "streaming"
+                | "retrying"
+                | "running"
+                | "starting"
+                | "stalled"
+                | "awaiting-approval"
+                | "waiting-approval"
+                | "waiting-user"
+        )
+    }
+
+    /// True when this node represents an externally launched CLI harness
+    /// (Claude Code, Codex, opencode, etc.) that is currently open.
+    pub fn is_open_external_harness(&self) -> bool {
+        self.kind == "observed-external" && !self.is_terminal()
+    }
+
+    /// True when this node is an open hosted or externally observed CLI harness
+    /// (live even when quiet/idle between turns).
+    pub fn is_open_harness(&self) -> bool {
+        matches!(self.kind.as_str(), "observed-external" | "acp-agent") && !self.is_terminal()
+    }
+
+    /// True when this node is background platform upkeep or a dormant scheduled
+    /// watcher/trigger that should be hidden from Fleet views by default so
+    /// Fleet stays focused on active work and currently open harnesses.
+    /// Unhealthy or attention-needing services are never hidden.
+    pub fn is_hidden_background_by_default(&self) -> bool {
+        if self.is_unhealthy_or_needs_attention() {
+            return false;
+        }
+        if self.is_system_service() {
+            return true;
+        }
+        matches!(
+            self.kind.as_str(),
+            "watcher" | "schedule" | "trigger" | "hook-action"
+        ) && matches!(self.state.as_str(), "idle" | "paused")
+    }
+
+    /// Honest secondary label for Fleet rows (avoids claiming `"native"` for
+    /// external harnesses or platform background services).
+    pub fn display_subtitle(&self) -> String {
+        if self.kind == "observed-external" {
+            if let Some(obs) = &self.observed {
+                let leaf = obs
+                    .cwd
+                    .as_deref()
+                    .and_then(|p| p.rsplit('/').find(|s| !s.is_empty()));
+                return match (leaf, obs.pid) {
+                    (Some(dir), pid) if pid > 0 => format!("External · {dir} · PID {pid}"),
+                    (Some(dir), _) => format!("External · {dir}"),
+                    (None, pid) if pid > 0 => format!("External · PID {pid}"),
+                    _ => "External harness".to_string(),
+                };
+            }
+            return "External harness".to_string();
+        }
+        if self.is_system_service() {
+            return "Background service".to_string();
+        }
+        if let Some(provider) = self.provider.as_deref().filter(|s| !s.trim().is_empty()) {
+            return provider.to_string();
+        }
+        match self.kind.as_str() {
+            "acp-agent" => "Hosted harness".to_string(),
+            "watcher" => "Watcher".to_string(),
+            "schedule" => "Schedule".to_string(),
+            "trigger" => "Trigger".to_string(),
+            "hook-action" => "Hook".to_string(),
+            "background-process" => "Background process".to_string(),
+            _ => "native".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -440,6 +842,10 @@ pub struct FleetCapabilities {
     pub interruptible: bool,
     #[serde(default)]
     pub killable: bool,
+    #[serde(default)]
+    pub pausable: bool,
+    #[serde(default)]
+    pub resumable: bool,
     #[serde(default)]
     pub steerable: bool,
 }
@@ -506,6 +912,8 @@ pub struct ApprovalRequestBody {
     pub summary: Option<String>,
     #[serde(default)]
     pub analysis: Option<ApprovalRequestAnalysis>,
+    #[serde(default)]
+    pub remember_options: Option<Vec<Value>>,
 }
 
 /// Pending approval returned by `approvals.list`.
@@ -967,6 +1375,8 @@ pub struct EmailInboxListResponse {
     pub messages: Vec<EmailInboxMessage>,
     #[serde(default)]
     pub total: usize,
+    #[serde(default)]
+    pub uid_validity: Option<u64>,
 }
 
 /// Tracked occasion returned by `occasions.list`.
@@ -983,6 +1393,8 @@ pub struct OccasionInner {
     pub kind: String,
     #[serde(default)]
     pub recurrence: String,
+    #[serde(default)]
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1280,6 +1692,8 @@ pub struct EmailReadResponse {
     pub date: String,
     #[serde(default, alias = "bodyText", alias = "text", alias = "content")]
     pub body: String,
+    #[serde(default)]
+    pub uid_validity: Option<u64>,
 }
 
 /// Search hit returned by `companion.chat.messages.search`.

@@ -6,6 +6,7 @@
 
 import { BatteryRun } from '@goodvibes/judgment';
 import { CallOptions } from '@goodvibes/judgment';
+import { Connection } from '@muse-code/sdk';
 import { EntryType } from '@goodvibes/judgment';
 import { Fixture } from '@goodvibes/judgment';
 import { FixtureCheck } from '@goodvibes/judgment';
@@ -20,13 +21,19 @@ import type { JudgmentPort } from '@goodvibes/judgment/decisions';
 import { JudgmentPort as JudgmentPort_2 } from '@goodvibes/judgment';
 import { JudgmentRetryProgress } from '@goodvibes/judgment';
 import { Language } from 'web-tree-sitter';
+import { Options } from '@anthropic-ai/claude-agent-sdk';
 import type { Outcome } from '@goodvibes/judgment';
 import { PartialBatteryRun } from '@goodvibes/judgment';
+import { ProcessExit } from '@muse-code/sdk';
+import { Query } from '@anthropic-ai/claude-agent-sdk';
 import type { QueryMatch } from 'web-tree-sitter';
 import type { Questions } from '@goodvibes/judgment/decisions';
 import type { ReplyReadingName } from '@goodvibes/judgment';
 import { RunOptions } from '@goodvibes/judgment';
+import { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { Socket } from 'node:net';
+import { SpawnedMspConnection } from '@muse-code/sdk';
+import { SpawnMspConnectionOptions } from '@muse-code/sdk';
 import type { Stakes } from '@goodvibes/judgment';
 import type { StoreApi } from 'zustand';
 import { Tree } from 'web-tree-sitter';
@@ -636,7 +643,7 @@ export interface GatewayVerbGroupDeps extends FleetCheckpointsSearchGatewayDeps,
     // Warning: (ae-forgotten-export) The symbol "EmailCompositionDeps" needs to be exported by the entry point index.d.ts
     readonly emailServiceDeps?: EmailCompositionDeps['emailServiceDeps'];
     // Warning: (ae-forgotten-export) The symbol "HostedHarnessManager" needs to be exported by the entry point index.d.ts
-    readonly hostedHarnesses?: Pick<HostedHarnessManager, 'discover'> | undefined;
+    readonly hostedHarnesses?: Pick<HostedHarnessManager, 'discover' | 'providerService'> | undefined;
     // Warning: (ae-forgotten-export) The symbol "CheckinContractView" needs to be exported by the entry point index.d.ts
     readonly listContracts?: (() => readonly CheckinContractView[]) | undefined;
     readonly longWaits?: {

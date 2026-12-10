@@ -1,6 +1,6 @@
 {
   "name": "@goodvibes/engine",
-  "version": "3.11.0",
+  "version": "3.11.1",
   "description": "Shared platform services, clients, transports, and terminal components for GoodVibes.",
   "keywords": [
     "goodvibes",
@@ -4602,8 +4602,10 @@
     "routing:proof": "bun scripts/routing-proof.ts"
   },
   "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.321",
     "@goodvibes/judgment": "workspace:*",
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "@muse-code/sdk": "^1.4.6",
     "onnxruntime-web": "^1.27.0",
     "quickjs-emscripten-core": "0.32.0",
     "saxes": "6.0.0",

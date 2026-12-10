@@ -1034,6 +1034,7 @@ const ROUTE_CODE_MEANINGS: Readonly<Record<string, string>> = {
   EMAIL_NOT_CONFIGURED: 'Email is not configured: set surfaces.email.host (surfaces.email.imap.host for the inbox), surfaces.email.user and the email password secret',
   EMAIL_NOT_ENABLED: 'The email surface is turned off',
   FLEET_CAPACITY: 'The fleet is full, so no agent was started',
+  HARNESS_DISABLED: 'The requested hosted CLI harness is temporarily disabled (for example to protect users from vendor account bans); choose GoodVibes Native or another supported harness',
   HOSTED_CLIENT_FORBIDDEN: 'The hosted session belongs to another client (clientId), so this client may not act on it',
   HOSTED_SESSION_LIMIT_REACHED: 'hostedSessions.maxSessions live sessions already exist; end one or raise the limit, then create again',
   HOSTED_SESSION_NOT_READY: 'The session exists but is not ready and nothing ran; send the same call again shortly',

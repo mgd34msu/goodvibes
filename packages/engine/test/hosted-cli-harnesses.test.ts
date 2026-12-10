@@ -117,6 +117,24 @@ function createFakeAcpChild(
         if (!trimmed) continue;
         const parsed = JSON.parse(trimmed) as Record<string, unknown>;
         received.push(parsed);
+        if (parsed['type'] === 'control_request') {
+          const reqId = parsed['request_id'];
+          const req = parsed['request'] as Record<string, unknown> | undefined;
+          const subtype = req?.['subtype'];
+          if (typeof reqId === 'string' && (subtype === 'initialize' || subtype === 'set_model' || subtype === 'set_permission_mode')) {
+            sendToClient({
+              type: 'control_response',
+              response: {
+                subtype: 'success',
+                request_id: reqId,
+                response: subtype === 'initialize'
+                  ? { commands: [], output_style: 'default', available_output_styles: ['default'], models: [], account: {} }
+                  : {},
+              },
+            });
+            continue;
+          }
+        }
         onClientMessage(parsed, sendToClient);
       }
       return text.length;
@@ -493,7 +511,7 @@ describe('OpenCode managed local HTTP adapter & daemon/WebUI harness routes', ()
       'native',
       'claude-code',
       'codex',
-      'antigravity',
+      'muse',
       'opencode',
       'acp',
     ]);
@@ -504,7 +522,13 @@ describe('OpenCode managed local HTTP adapter & daemon/WebUI harness routes', ()
     });
     expect(listed.harnesses.find((h) => h.id === 'claude-code')?.available).toBe(false);
 
-    // 2. Selecting an unavailable harness fails cleanly with HARNESS_NOT_AVAILABLE.
+    // 2. Selecting paused Antigravity harness is hard-refused; unavailable harness fails with HARNESS_NOT_AVAILABLE.
+    await expect(
+      catalog.invoke('harnesses.select', {
+        body: { sessionId: hostedSessionId, harness: 'antigravity' },
+        context: ownerCtx,
+      }),
+    ).rejects.toThrow(/temporarily disabled/i);
     await expect(
       catalog.invoke('harnesses.select', {
         body: { sessionId: hostedSessionId, harness: 'claude-code' },

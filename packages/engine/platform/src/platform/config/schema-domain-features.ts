@@ -103,6 +103,7 @@ export type AgentWorkerHarnessSetting =
   | 'claude-code'
   | 'codex'
   | 'antigravity'
+  | 'muse'
   | 'opencode'
   | 'acp';
 
@@ -501,14 +502,14 @@ export const featureConfigSettings: ConfigSettingRow[] = [
     appliesWhen: 'now',
     type: 'enum',
     description:
-      "Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'antigravity', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in.",
-    enumValues: ['inherit', 'native', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp'],
+      "Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'muse', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in. Antigravity (agy) is temporarily disabled.",
+    enumValues: ['inherit', 'native', 'claude-code', 'codex', 'muse', 'opencode', 'acp'],
     enumLabels: {
       inherit: 'Follow session harness (provider.harness)',
       native: 'GoodVibes Native',
       'claude-code': 'Claude Code',
       codex: 'Codex CLI',
-      antigravity: 'Antigravity (agy)',
+      muse: 'Muse Code (muse)',
       opencode: 'OpenCode',
       acp: 'ACP bridge',
     },

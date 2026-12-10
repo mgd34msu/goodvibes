@@ -31,6 +31,11 @@ import {
   withTimeout,
 } from './protocol.js';
 import { drainStderrTail } from '../utils/stderr-tail.js';
+import {
+  HostedHarnessPausedError,
+  isAntigravityBinaryPath,
+  isHarnessPaused,
+} from '../harnesses/routing.js';
 import { OwnedScope, type CloseReport } from '../utils/owned-work.js';
 import { admitExternalRequest, type ExternalPermissionHost, type ExternalOperationSource } from '../permissions/external-request.js';
 import { AcpPermissionWire } from './permission-wire.js';
@@ -191,6 +196,9 @@ export class AcpConnection {
       // 1. Spawn child process with piped stdio
       // A runner started for someone else: the owner's own program (`goodvibes acp`) reads that from its environment,
       // so its session's agent is that caller's input, never the owner's turn (acp/connection-party.ts).
+      if (isHarnessPaused('antigravity') && isAntigravityBinaryPath(this.spawnCmd[0])) {
+        throw new HostedHarnessPausedError('antigravity');
+      }
       const baseEnv = sanitizeHarnessEnvironment('acp', process.env);
       const childEnv = acpChildEnvironment(this.task.inputParty ?? turnInputParty(), baseEnv);
       const cwd = this.task.workingDirectory || process.cwd();

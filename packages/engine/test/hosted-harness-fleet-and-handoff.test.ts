@@ -19,6 +19,7 @@ import { ConversationManager } from '../platform/src/platform/core/conversation.
 import {
   CrossProviderHarnessMismatchError,
   HostedHarnessManager,
+  HostedHarnessPausedError,
   discoverHostedHarnesses,
 } from '../platform/src/platform/harnesses/index.js';
 import {
@@ -63,7 +64,26 @@ function createFakeAcpChild(
       for (const line of lines) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        onRequest(JSON.parse(trimmed) as Record<string, unknown>, send);
+        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+        if (parsed['type'] === 'control_request') {
+          const reqId = parsed['request_id'];
+          const req = parsed['request'] as Record<string, unknown> | undefined;
+          const subtype = req?.['subtype'];
+          if (typeof reqId === 'string' && (subtype === 'initialize' || subtype === 'set_model' || subtype === 'set_permission_mode')) {
+            send({
+              type: 'control_response',
+              response: {
+                subtype: 'success',
+                request_id: reqId,
+                response: subtype === 'initialize'
+                  ? { commands: [], output_style: 'default', available_output_styles: ['default'], models: [], account: {} }
+                  : {},
+              },
+            });
+            continue;
+          }
+        }
+        onRequest(parsed, send);
       }
       return encoder.encode(text).byteLength;
     },
@@ -76,14 +96,22 @@ function createFakeAcpChild(
     stdin,
     stdout: new ReadableStream<Uint8Array>({
       start(controller) {
-        stdout.on('data', (chunk: Buffer) => controller.enqueue(new Uint8Array(chunk)));
-        stdout.on('end', () => controller.close());
+        stdout.on('data', (chunk: Buffer) => {
+          try { controller.enqueue(new Uint8Array(chunk)); } catch { /* cancelled */ }
+        });
+        stdout.on('end', () => {
+          try { controller.close(); } catch { /* already closed */ }
+        });
       },
     }),
     stderr: new ReadableStream<Uint8Array>({
       start(controller) {
-        stderr.on('data', (chunk: Buffer) => controller.enqueue(new Uint8Array(chunk)));
-        stderr.on('end', () => controller.close());
+        stderr.on('data', (chunk: Buffer) => {
+          try { controller.enqueue(new Uint8Array(chunk)); } catch { /* cancelled */ }
+        });
+        stderr.on('end', () => {
+          try { controller.close(); } catch { /* already closed */ }
+        });
       },
     }),
     exited,
@@ -137,8 +165,8 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
     expect(byId.get('codex')?.binaryPath).toBe('/home/operator/.asdf/shims/codex');
     expect(byId.get('opencode')?.available).toBe(true);
     expect(byId.get('opencode')?.binaryPath).toBe('/home/operator/.volta/bin/opencode');
-    expect(byId.get('antigravity')?.available).toBe(true);
-    expect(byId.get('antigravity')?.binaryPath).toBe('/home/operator/.local/bin/agy');
+    // Antigravity is temporarily paused and must never be discovered even if agy exists on disk.
+    expect(byId.get('antigravity')).toBeUndefined();
   });
 
   test('per-provider concurrent harness routing (provider.harnesses), cross-provider ban-protection guards, and model filtering', async () => {
@@ -158,18 +186,24 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
       expect(resolveWorkerHarness({ provider: 'anthropic', model: 'anthropic:claude-opus-4-6' }, cfg)).toBe('native');
       expect(resolveWorkerHarness({ provider: 'google', model: 'google:gemini-2.5-pro' }, cfg)).toBe('native');
 
-      // Concurrent multi-harness routing: OpenAI in GoodVibes Native, Claude in Claude Code CLI, Gemini in Antigravity CLI at the same time!
+      // Concurrent multi-harness routing: OpenAI in GoodVibes Native, Claude in Claude Code CLI, Meta in Muse Code at the same time!
       cfg.set(
         'provider.harnesses',
-        { openai: 'native', anthropic: 'claude-code', google: 'antigravity' },
+        { openai: 'native', anthropic: 'claude-code', meta: 'muse' },
         { daemonNotRunning: true },
       );
       expect(resolveWorkerHarness({ provider: 'openai', model: 'openai:gpt-6.2-sol' }, cfg)).toBe('native');
       expect(resolveWorkerHarness({ provider: 'anthropic', model: 'anthropic:claude-opus-4-6' }, cfg)).toBe('claude-code');
-      expect(resolveWorkerHarness({ provider: 'google', model: 'google:gemini-2.5-pro' }, cfg)).toBe('antigravity');
-      expect(resolveWorkerHarness({ model: 'gemini:gemini-2.5-pro' }, cfg)).toBe('antigravity');
+      expect(resolveWorkerHarness({ provider: 'meta', model: 'meta:muse-spark' }, cfg)).toBe('muse');
+      expect(resolveWorkerHarness({ provider: 'google', model: 'google:gemini-2.5-pro' }, cfg)).toBe('native');
 
-      // Hard cross-provider ban protection: mismatched config or explicit overrides are REFUSED!
+      // Hard cross-provider ban protection & paused Antigravity guard: mismatched or paused config/overrides are REFUSED!
+      expect(() =>
+        cfg.set('provider.harnesses', { google: 'antigravity' }, { daemonNotRunning: true }),
+      ).toThrow();
+      expect(() =>
+        resolveWorkerHarness({ harness: 'antigravity', provider: 'google', model: 'google:gemini-2.5-pro' }, cfg),
+      ).toThrow(HostedHarnessPausedError);
       expect(() =>
         cfg.set('provider.harnesses', { google: 'claude-code' }, { daemonNotRunning: true }),
       ).toThrow();
@@ -191,11 +225,11 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
       expect(resolveWorkerHarness({ provider: 'google', model: 'google:gemini-2.5-pro' }, cfg)).toBe('native');
       expect(resolveWorkerHarness({ provider: 'openai', model: 'openai:gpt-6.2-sol' }, cfg)).toBe('native');
 
-      cfg.set('agents.harness', 'antigravity', { daemonNotRunning: true });
-      expect(resolveWorkerHarness({}, cfg)).toBe('antigravity');
-      expect(resolveWorkerHarness({ provider: 'google', model: 'google:gemini-2.5-pro' }, cfg)).toBe('antigravity');
-      expect(resolveWorkerHarness({ provider: 'openai', model: 'openai:gpt-6.2-sol' }, cfg)).toBe('native');
-      expect(resolveWorkerHarness({ harness: 'codex', provider: 'openai', model: 'openai:gpt-6.2-sol' }, cfg)).toBe('codex');
+      cfg.set('agents.harness', 'codex', { daemonNotRunning: true });
+      expect(resolveWorkerHarness({}, cfg)).toBe('codex');
+      expect(resolveWorkerHarness({ provider: 'openai', model: 'openai:gpt-6.2-sol' }, cfg)).toBe('codex');
+      expect(resolveWorkerHarness({ provider: 'google', model: 'google:gemini-2.5-pro' }, cfg)).toBe('native');
+      expect(resolveWorkerHarness({ harness: 'claude-code', provider: 'anthropic', model: 'anthropic:claude-opus-4-6' }, cfg)).toBe('claude-code');
 
       // Foreign provider models and gateway/cloud-delimited model IDs are never forwarded.
       expect(resolveModelForHostedHarness('claude-code', { provider: 'openai', model: 'openai:gpt-6.2-sol' })).toBeUndefined();
@@ -204,8 +238,6 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
       expect(resolveModelForHostedHarness('claude-code', { provider: 'anthropic', model: 'anthropic:claude-opus-4-6' })).toBe('claude-opus-4-6');
       expect(resolveModelForHostedHarness('codex', { provider: 'openrouter', model: 'openrouter:openai/gpt-5-codex' })).toBeUndefined();
       expect(resolveModelForHostedHarness('codex', { provider: 'openai', model: 'openai:gpt-6.2-sol' })).toBe('gpt-6.2-sol');
-      expect(resolveModelForHostedHarness('antigravity', { provider: 'openai', model: 'openai:gpt-6.2-sol' })).toBeUndefined();
-      expect(resolveModelForHostedHarness('antigravity', { provider: 'google', model: 'google:gemini-2.5-pro' })).toBe('gemini-2.5-pro');
 
       // Zero-API-provider subscription user: contract routeSelector short-circuits BEFORE planRoute/catalogSettled.
       let planRouteCalled = false;
@@ -223,15 +255,15 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
         contract: { id: 'ctr-zero-api', ask: 'Review project', goal: 'Review project', criteria: [] } as never,
       });
       expect(planRouteCalled).toBe(false);
-      expect(route.provider).toBe('antigravity');
-      expect(route.model).toBe('antigravity:default');
+      expect(route.provider).toBe('codex');
+      expect(route.model).toBe('codex:default');
 
-      // Spawn routing routes Anthropic through Claude Code CLI and OpenAI through GoodVibes Native concurrently.
+      // Spawn routing routes Anthropic through Claude Code CLI and Meta through Muse Code concurrently, while Google stays Native.
       cfg.set('agents.harness', 'inherit', { daemonNotRunning: true });
       cfg.set('provider.harness', 'native', { daemonNotRunning: true });
       cfg.set(
         'provider.harnesses',
-        { openai: 'native', anthropic: 'claude-code', google: 'antigravity' },
+        { openai: 'native', anthropic: 'claude-code', meta: 'muse' },
         { daemonNotRunning: true },
       );
       const claudeSpawn = resolveSpawnModelRouting(
@@ -242,13 +274,13 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
       expect(claudeSpawn.provider).toBe('claude-code');
       expect(claudeSpawn.model).toBe('claude-code:claude-opus-4-6');
 
-      const geminiSpawn = resolveSpawnModelRouting(
-        { mode: 'spawn', task: 'Run unit', provider: 'google', model: 'google:gemini-2.5-pro' },
+      const museSpawn = resolveSpawnModelRouting(
+        { mode: 'spawn', task: 'Run unit', provider: 'meta', model: 'meta:muse-spark' },
         cfg,
         { listModels: () => [] },
       );
-      expect(geminiSpawn.provider).toBe('antigravity');
-      expect(geminiSpawn.model).toBe('antigravity:gemini-2.5-pro');
+      expect(museSpawn.provider).toBe('muse');
+      expect(museSpawn.model).toBe('muse:muse-spark');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -407,8 +439,11 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
       expect(promptsSeen[2]).toBe('Handle empty input edge case too.');
       expect(consumedMessageIds).toContain('nudge-1');
       expect(capturedSpawnCwd).toBe(dir);
-      expect(capturedSpawnCmd).toContain('--model');
-      expect(capturedSpawnCmd).toContain('claude-opus-4-6');
+      expect(capturedSpawnCmd).toBeDefined();
+      expect(
+        capturedSpawnCmd?.includes('--model=claude-opus-4-6')
+        || (capturedSpawnCmd?.includes('--model') && capturedSpawnCmd?.includes('claude-opus-4-6')),
+      ).toBe(true);
       expect(admitCalls).toBe(0);
       expect(releaseCalls).toBe(0);
       expect(hostedHarnesses.fleetOwnership()).toEqual([]);
@@ -419,15 +454,15 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
     }
   });
 
-  test('fleet worker on antigravity (agy acp) enforces read-only planner ceiling (denying acpKind=execute and fetch) while still running defaultApprovalRouter', async () => {
-    const dir = createTempDir('gv-harness-agy-');
+  test('fleet worker on ACP bridge enforces read-only planner ceiling (denying acpKind=execute and fetch) while still running defaultApprovalRouter', async () => {
+    const dir = createTempDir('gv-harness-acp-');
     try {
       const permissionDecisions: string[] = [];
       let defaultPolicyDeniedCalled = false;
       let pendingPromptId: number | undefined;
       const hostedHarnesses = new HostedHarnessManager({
         discoveryIo: {
-          fileExists: (path) => path === '/home/op/.local/bin/agy',
+          fileExists: (path) => path === '/home/op/.local/bin/cursor-agent',
           envPath: () => '',
           home: () => '/home/op',
           env: {},
@@ -445,11 +480,26 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
             const method = msg['method'];
             const id = msg['id'] as number | undefined;
             if (method === 'initialize' && id !== undefined) {
-              send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.0' } } });
+              send({ jsonrpc: '2.0', id, result: { protocolVersion: 1, agentInfo: { name: 'cursor-agent', version: '1.0' } } });
               return;
             }
             if (method === 'session/new' && id !== undefined) {
-              send({ jsonrpc: '2.0', id, result: { sessionId: 'agy-sess-1' } });
+              send({
+                jsonrpc: '2.0',
+                id,
+                result: {
+                  sessionId: 'acp-sess-1',
+                  configOptions: [
+                    {
+                      id: 'model',
+                      category: 'model',
+                      type: 'select',
+                      currentValue: 'gemini-2.5-pro',
+                      options: [{ value: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro' }],
+                    },
+                  ],
+                },
+              });
               return;
             }
             if (method === 'session/prompt' && id !== undefined) {
@@ -460,7 +510,7 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
                 id: 77,
                 method: 'session/request_permission',
                 params: {
-                  sessionId: 'agy-sess-1',
+                  sessionId: 'acp-sess-1',
                   toolCall: { toolCallId: 'tc-1', title: 'read', kind: 'execute', rawInput: { command: 'rm -rf tmp' } },
                   options: [
                     { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
@@ -479,7 +529,7 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
                 id: 78,
                 method: 'session/request_permission',
                 params: {
-                  sessionId: 'agy-sess-1',
+                  sessionId: 'acp-sess-1',
                   toolCall: { toolCallId: 'tc-2', title: 'read', kind: 'read', rawInput: { path: 'README.md' } },
                   options: [
                     { optionId: 'allow_once', name: 'Allow', kind: 'allow_once' },
@@ -496,7 +546,7 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
                 jsonrpc: '2.0',
                 method: 'session/update',
                 params: {
-                  sessionId: 'agy-sess-1',
+                  sessionId: 'acp-sess-1',
                   update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"units":[]}' } },
                 },
               });
@@ -534,11 +584,11 @@ describe('Hosted CLI harness fleet workers, discovery shims, and mid-thread hand
         emitAgentCompletedEvent: () => {},
       } as unknown as AgentOrchestratorRunContext;
 
-      await runHostedHarnessAgentTask(context, record, 'antigravity', hostedHarnesses);
+      await runHostedHarnessAgentTask(context, record, 'acp', hostedHarnesses);
 
       expect(record.status).toBe('completed');
-      expect(record.harness).toBe('antigravity');
-      expect(record.provider).toBe('antigravity');
+      expect(record.harness).toBe('acp');
+      expect(record.provider).toBe('acp');
       expect(record.fullOutput).toBe('{"units":[]}');
       expect(permissionDecisions).toEqual(['reject_once', 'allow_once']);
       expect(defaultPolicyDeniedCalled).toBe(true);

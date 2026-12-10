@@ -10,19 +10,26 @@
 import type { GatewayMethodCatalog } from '../method-catalog.js';
 import type { GatewayMethodHandler, GatewayMethodInvocation } from '../method-catalog-shared.js';
 import {
+  ANTIGRAVITY_PAUSED_MESSAGE,
+  CrossProviderHarnessMismatchError,
   HOSTED_HARNESS_SELECTION_IDS,
+  HostedHarnessPausedError,
+  HostedHarnessProviderService,
   KNOWN_HOSTED_HARNESSES,
   discoverHostedHarnesses,
+  isHarnessPaused,
+  isManagedAuthHarnessId,
   type DiscoveredHostedHarness,
   type HostedHarnessId,
   type HostedHarnessSelectionId,
   type HostedHarnessTransport,
 } from '../../harnesses/index.js';
 import type { HostedSessionManager } from '../../hosted-sessions/manager.js';
+import { summarizeError } from '../../utils/error-display.js';
 import { GatewayVerbError } from './gateway-verb-error.js';
 import { toGatewayVerbError } from './hosted-sessions.js';
 import { readInvocationParams, requireStringValue } from './invocation-params.js';
-import { admitOnSession, mayReadSession } from './session-admission.js';
+import { admitOnSession, mayReadSessionMetadata } from './session-admission.js';
 
 export interface HarnessCatalogEntry {
   readonly id: HostedHarnessSelectionId;
@@ -55,12 +62,15 @@ export interface HarnessGatewayDeps {
   readonly companionChat?: HarnessCompanionChatService | null | undefined;
   /** Configured default session harness (`provider.harness`), falling back to `'native'`. */
   readonly defaultHarness?: (() => HostedHarnessSelectionId) | undefined;
+  /** Shared T3-parity provider service for auth flows, live quota limits, and dynamic model discovery. */
+  readonly providerService?: HostedHarnessProviderService | undefined;
 }
 
 const HARNESS_DISPLAY_TITLES: Readonly<Record<HostedHarnessId, string>> = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
   antigravity: 'Antigravity (agy)',
+  muse: 'Muse Code',
   opencode: 'OpenCode',
   acp: 'ACP',
 };
@@ -116,6 +126,12 @@ function resolveTargetSession(
 
 function mapCompanionHarnessError(error: unknown): never {
   if (error instanceof GatewayVerbError) throw error;
+  if (error instanceof HostedHarnessPausedError) {
+    throw new GatewayVerbError(error.message, 'HARNESS_DISABLED', 403, 'harness');
+  }
+  if (error instanceof CrossProviderHarnessMismatchError) {
+    throw new GatewayVerbError(error.message, 'CROSS_PROVIDER_HARNESS_MISMATCH', 400, 'harness');
+  }
   if (error !== null && typeof error === 'object') {
     const candidate = error as { readonly code?: unknown; readonly status?: unknown; readonly message?: unknown; readonly refusal?: { readonly code?: unknown; readonly status?: unknown; readonly reason?: unknown } };
     const refusalCode = candidate.refusal?.code;
@@ -158,6 +174,7 @@ export function buildHarnessCatalogEntries(
   ];
 
   for (const spec of KNOWN_HOSTED_HARNESSES) {
+    if (isHarnessPaused(spec.id)) continue;
     const found = byId.get(spec.id);
     const title = HARNESS_DISPLAY_TITLES[spec.id];
     if (found && found.available) {
@@ -209,7 +226,7 @@ function createHarnessesListHandler(deps: HarnessGatewayDeps): GatewayMethodHand
           'sessionId',
         );
       }
-      if (!mayReadSession(invocation, target.owners)) {
+      if (!mayReadSessionMetadata(invocation, target.owners)) {
         throw new GatewayVerbError(
           `Session ${sessionId} was not created by this credential or shared with it, so its harness selection cannot be read.`,
           'SESSION_NOT_OWNED',
@@ -220,16 +237,19 @@ function createHarnessesListHandler(deps: HarnessGatewayDeps): GatewayMethodHand
       if (target.kind === 'hosted') {
         activeHarness = deps.hostedSessions!.getHarness(sessionId) ?? configuredDefault;
       } else {
-        activeHarness = target.harness ?? configuredDefault;
+        activeHarness = deps.companionChat?.getHarness(sessionId) ?? target.harness ?? configuredDefault;
       }
     }
 
     const discovered = discover();
     const harnesses = buildHarnessCatalogEntries(discovered);
+    const effectiveActiveHarness: HostedHarnessSelectionId = isHarnessPaused(activeHarness)
+      ? 'native'
+      : activeHarness;
 
     return {
       harnesses,
-      activeHarness,
+      activeHarness: effectiveActiveHarness,
       ...(sessionId !== undefined ? { sessionId } : {}),
     };
   };
@@ -244,9 +264,17 @@ function createHarnessesSelectHandler(deps: HarnessGatewayDeps): GatewayMethodHa
     const rawHarness = requireStringValue(params['harness'], 'harness').toLowerCase();
     if (!isHarnessSelectionId(rawHarness)) {
       throw new GatewayVerbError(
-        `Invalid harness "${rawHarness}". Choose one of: ${HOSTED_HARNESS_SELECTION_IDS.join(', ')}.`,
+        `Invalid harness "${rawHarness}". Choose one of: ${HOSTED_HARNESS_SELECTION_IDS.filter((id) => !isHarnessPaused(id)).join(', ')}.`,
         'INVALID_ARGUMENT',
         400,
+        'harness',
+      );
+    }
+    if (isHarnessPaused(rawHarness)) {
+      throw new GatewayVerbError(
+        ANTIGRAVITY_PAUSED_MESSAGE,
+        'HARNESS_DISABLED',
+        403,
         'harness',
       );
     }
@@ -295,7 +323,9 @@ function createHarnessesSelectHandler(deps: HarnessGatewayDeps): GatewayMethodHa
     }
 
     if (target.kind === 'companion' && deps.companionChat) {
-      const previousHarness = target.harness ?? (deps.defaultHarness?.() ?? 'native');
+      const previousHarness = deps.companionChat.getHarness(sessionId)
+        ?? target.harness
+        ?? (deps.defaultHarness?.() ?? 'native');
       if (deps.companionChat.isTurnInFlight?.(sessionId)) {
         throw new GatewayVerbError(
           'Cannot change execution harness while a reply is in flight. Wait for the turn to finish or cancel it first.',
@@ -327,14 +357,206 @@ function createHarnessesSelectHandler(deps: HarnessGatewayDeps): GatewayMethodHa
   };
 }
 
-/** Attach `harnesses.list` and `harnesses.select` handlers to their catalog descriptors. */
+function isHostedHarnessId(value: string): value is HostedHarnessId {
+  return (
+    value === 'claude-code'
+    || value === 'codex'
+    || value === 'antigravity'
+    || value === 'muse'
+    || value === 'opencode'
+    || value === 'acp'
+  );
+}
+
+function readOptionalString(value: unknown, field: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') {
+    throw new GatewayVerbError(`Invalid ${field}: expected a string`, 'INVALID_ARGUMENT', 400, field);
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readOptionalBoolean(value: unknown, field: string): boolean | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'boolean') {
+    throw new GatewayVerbError(`Invalid ${field}: expected a boolean`, 'INVALID_ARGUMENT', 400, field);
+  }
+  return value;
+}
+
+function requireHostedHarnessIdParam(params: Record<string, unknown>): HostedHarnessId {
+  const raw = requireStringValue(params['harness'], 'harness').toLowerCase();
+  if (!isHostedHarnessId(raw)) {
+    throw new GatewayVerbError(
+      `Invalid harness "${raw}". Choose one of: claude-code, codex, muse, opencode, acp.`,
+      'INVALID_ARGUMENT',
+      400,
+      'harness',
+    );
+  }
+  return raw;
+}
+
+function requireManagedAuthHarnessIdParam(params: Record<string, unknown>): 'claude-code' | 'antigravity' {
+  const raw = requireStringValue(params['harness'], 'harness').toLowerCase();
+  if (isHarnessPaused(raw)) {
+    throw new GatewayVerbError(
+      ANTIGRAVITY_PAUSED_MESSAGE,
+      'HARNESS_DISABLED',
+      403,
+      'harness',
+    );
+  }
+  if (!isManagedAuthHarnessId(raw)) {
+    throw new GatewayVerbError(
+      `In-app sign-in is only supported for "claude-code" (got "${raw}").`,
+      'INVALID_ARGUMENT',
+      400,
+      'harness',
+    );
+  }
+  return raw;
+}
+
+function mapProviderServiceError(error: unknown): never {
+  if (error instanceof GatewayVerbError) throw error;
+  if (error instanceof HostedHarnessPausedError) {
+    throw new GatewayVerbError(error.message, 'HARNESS_DISABLED', 403, 'harness');
+  }
+  const message = summarizeError(error);
+  if (/not installed/i.test(message)) {
+    throw new GatewayVerbError(message, 'HARNESS_NOT_AVAILABLE', 404, 'harness');
+  }
+  throw new GatewayVerbError(message, 'INVALID_ARGUMENT', 400);
+}
+
+/** Attach `harnesses.*` handlers to their catalog descriptors. */
 export function registerHarnessGatewayMethods(
   catalog: GatewayMethodCatalog,
   deps: HarnessGatewayDeps = {},
 ): void {
+  // Lazily construct a fallback providerService only if an auth/usage/models verb is
+  // actually invoked without an injected service, so registration alone never allocates
+  // an undisposed instance.
+  let lazyProviderService: HostedHarnessProviderService | undefined = deps.providerService;
+  const getProviderService = (): HostedHarnessProviderService => {
+    if (!lazyProviderService) {
+      lazyProviderService = new HostedHarnessProviderService();
+    }
+    return lazyProviderService;
+  };
   const handlers: Readonly<Record<string, GatewayMethodHandler>> = {
     'harnesses.list': createHarnessesListHandler(deps),
     'harnesses.select': createHarnessesSelectHandler(deps),
+    'harnesses.auth.status': async (invocation) => {
+      requirePrincipal(invocation);
+      const params = readInvocationParams(invocation);
+      const harness = requireHostedHarnessIdParam(params);
+      const profileId = readOptionalString(params['profileId'], 'profileId');
+      try {
+        return await getProviderService().getAuthStatus(harness, {
+          ...(profileId !== undefined ? { profileId } : {}),
+        });
+      } catch (error) {
+        mapProviderServiceError(error);
+      }
+    },
+    'harnesses.auth.start': async (invocation) => {
+      requirePrincipal(invocation);
+      const params = readInvocationParams(invocation);
+      const harness = requireManagedAuthHarnessIdParam(params);
+      const methodId = readOptionalString(params['methodId'], 'methodId');
+      const profileId = readOptionalString(params['profileId'], 'profileId');
+      const sameMachine = readOptionalBoolean(params['sameMachine'], 'sameMachine');
+      try {
+        return await getProviderService().startAuth(harness, {
+          ...(methodId !== undefined ? { methodId } : {}),
+          ...(profileId !== undefined ? { profileId } : {}),
+          ...(sameMachine !== undefined ? { sameMachine } : {}),
+        });
+      } catch (error) {
+        mapProviderServiceError(error);
+      }
+    },
+    'harnesses.auth.submitCode': async (invocation) => {
+      requirePrincipal(invocation);
+      const params = readInvocationParams(invocation);
+      const harness = requireManagedAuthHarnessIdParam(params);
+      const flowId = requireStringValue(params['flowId'], 'flowId');
+      const code = requireStringValue(params['code'], 'code');
+      const profileId = readOptionalString(params['profileId'], 'profileId');
+      try {
+        return await getProviderService().submitAuthCode(harness, flowId, code, {
+          ...(profileId !== undefined ? { profileId } : {}),
+        });
+      } catch (error) {
+        mapProviderServiceError(error);
+      }
+    },
+    'harnesses.auth.cancel': async (invocation) => {
+      requirePrincipal(invocation);
+      const params = readInvocationParams(invocation);
+      const harness = requireManagedAuthHarnessIdParam(params);
+      const flowId = readOptionalString(params['flowId'], 'flowId');
+      const profileId = readOptionalString(params['profileId'], 'profileId');
+      try {
+        return await getProviderService().cancelAuth(harness, {
+          ...(flowId !== undefined ? { flowId } : {}),
+          ...(profileId !== undefined ? { profileId } : {}),
+        });
+      } catch (error) {
+        mapProviderServiceError(error);
+      }
+    },
+    'harnesses.auth.logout': async (invocation) => {
+      requirePrincipal(invocation);
+      const params = readInvocationParams(invocation);
+      const harness = requireManagedAuthHarnessIdParam(params);
+      const profileId = readOptionalString(params['profileId'], 'profileId');
+      try {
+        return await getProviderService().logout(harness, {
+          ...(profileId !== undefined ? { profileId } : {}),
+        });
+      } catch (error) {
+        mapProviderServiceError(error);
+      }
+    },
+    'harnesses.usage': async (invocation) => {
+      requirePrincipal(invocation);
+      const params = readInvocationParams(invocation);
+      const harness = requireHostedHarnessIdParam(params);
+      const profileId = readOptionalString(params['profileId'], 'profileId');
+      const forceRefresh = readOptionalBoolean(params['forceRefresh'], 'forceRefresh');
+      try {
+        return await getProviderService().getUsageLimits(harness, {
+          ...(profileId !== undefined ? { profileId } : {}),
+          ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+        });
+      } catch (error) {
+        mapProviderServiceError(error);
+      }
+    },
+    'harnesses.models': async (invocation) => {
+      requirePrincipal(invocation);
+      const params = readInvocationParams(invocation);
+      const harness = requireHostedHarnessIdParam(params);
+      const profileId = readOptionalString(params['profileId'], 'profileId');
+      const forceRefresh = readOptionalBoolean(params['forceRefresh'], 'forceRefresh');
+      try {
+        const models = await getProviderService().listModels(harness, {
+          ...(profileId !== undefined ? { profileId } : {}),
+          ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+        });
+        return {
+          harnessId: harness,
+          profileId: profileId ?? 'default',
+          models,
+        };
+      } catch (error) {
+        mapProviderServiceError(error);
+      }
+    },
   };
   for (const [methodId, handler] of Object.entries(handlers)) {
     const descriptor = catalog.get(methodId);

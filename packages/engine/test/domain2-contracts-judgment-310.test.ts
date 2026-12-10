@@ -1239,16 +1239,29 @@ describe('Domain 2 v3.10.0 burn-down: contracts, orchestration, work-ledger & ju
         spawn: () => ({
           pid: 99990,
           stdin: {
-            write() {
-              claudeStdoutCtrl.enqueue(claudeEnc.encode(`${JSON.stringify({
-                type: 'stream_event',
-                event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'A'.repeat(70_000) } },
-              })}\n`));
-              claudeStdoutCtrl.enqueue(claudeEnc.encode(`${JSON.stringify({
-                type: 'result',
-                subtype: 'end_turn',
-                result: 'A'.repeat(70_000),
-              })}\n`));
+            write(chunk: string | Uint8Array) {
+              const text = typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk);
+              for (const line of text.split('\n').filter(Boolean)) {
+                const msg = JSON.parse(line) as { type?: string; request_id?: string };
+                if (msg.type === 'control_request' && msg.request_id) {
+                  claudeStdoutCtrl.enqueue(claudeEnc.encode(`${JSON.stringify({
+                    type: 'control_response',
+                    response: { subtype: 'success', request_id: msg.request_id, response: {} },
+                  })}\n`));
+                  continue;
+                }
+                if (msg.type === 'user') {
+                  claudeStdoutCtrl.enqueue(claudeEnc.encode(`${JSON.stringify({
+                    type: 'stream_event',
+                    event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'A'.repeat(70_000) } },
+                  })}\n`));
+                  claudeStdoutCtrl.enqueue(claudeEnc.encode(`${JSON.stringify({
+                    type: 'result',
+                    subtype: 'end_turn',
+                    result: 'A'.repeat(70_000),
+                  })}\n`));
+                }
+              }
               return 1;
             },
             flush() { return 0; },
@@ -1274,7 +1287,7 @@ describe('Domain 2 v3.10.0 burn-down: contracts, orchestration, work-ledger & ju
     const enc = new TextEncoder();
     let exitResolve!: (code: number) => void;
     const exited = new Promise<number>((r) => { exitResolve = r; });
-    const acpHarness = { id: 'antigravity' as const, agentId: 'antigravity', title: 'Agy', transport: 'acp' as const, binaryPath: '/bin/agy', args: ['acp'], available: true };
+    const acpHarness = { id: 'acp' as const, agentId: 'acp', title: 'ACP CLI', transport: 'acp' as const, binaryPath: '/bin/cursor-agent', args: ['acp'], available: true };
     const acpSession = new AcpBridgeHarnessSession(
       acpHarness,
       {
@@ -1306,6 +1319,7 @@ describe('Domain 2 v3.10.0 burn-down: contracts, orchestration, work-ledger & ju
       },
     );
     await acpSession.initialize();
+    void acpSession.prompt('test').catch(() => {});
     // Send ACP permission requests with kind=delete and kind=move -> must map to 'file-change'.
     const opts = [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }];
     stdoutCtrl.enqueue(enc.encode(`${JSON.stringify({ jsonrpc: '2.0', id: 901, method: 'session/request_permission', params: { toolCall: { toolCallId: 'tc1', kind: 'delete', title: 'rm file', rawInput: { path: 'a.txt' } }, options: opts } })}\n`));
@@ -1674,7 +1688,7 @@ describe('Domain 2 v3.10.0 burn-down: contracts, orchestration, work-ledger & ju
     const acpStdout = new ReadableStream<Uint8Array>({ start(c) { acpStdoutCtrl = c; } });
     let acpExitResolve!: (code: number) => void;
     const acpExited = new Promise<number>((r) => { acpExitResolve = r; });
-    const acpHarness = { id: 'antigravity' as const, agentId: 'antigravity', title: 'Agy', transport: 'acp' as const, binaryPath: '/bin/agy', args: ['acp'], available: true };
+    const acpHarness = { id: 'acp' as const, agentId: 'acp', title: 'ACP CLI', transport: 'acp' as const, binaryPath: '/bin/cursor-agent', args: ['acp'], available: true };
     const acpSession = new AcpBridgeHarnessSession(
       acpHarness,
       {
@@ -1706,6 +1720,7 @@ describe('Domain 2 v3.10.0 burn-down: contracts, orchestration, work-ledger & ju
       },
     );
     await acpSession.initialize();
+    void acpSession.prompt('test').catch(() => {});
     const acpOpts = [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }];
     acpStdoutCtrl.enqueue(enc.encode(`${JSON.stringify({
       jsonrpc: '2.0',

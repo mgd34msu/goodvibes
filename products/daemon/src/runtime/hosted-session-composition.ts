@@ -168,6 +168,9 @@ export function createHostedSessionOptions(services: RuntimeServices): DaemonHos
         // single local runtime, and a hosted session is not that runtime.
         runtimeStore: createRuntimeStore(),
         featureFlags: services.featureFlags,
+        ...(services.hostedHarnesses?.providerService !== undefined
+          ? { hostedHarnessProviderService: services.hostedHarnesses.providerService }
+          : {}),
         surfaceRoot: GOODVIBES_DAEMON_SURFACE_ROOT,
         // The daemon's own leaderboard, local context-window readings and live
         // model listings: the same surface root and providers directory, so a

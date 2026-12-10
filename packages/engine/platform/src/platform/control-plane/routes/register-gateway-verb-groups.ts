@@ -231,7 +231,7 @@ export interface GatewayVerbGroupDeps extends FleetCheckpointsSearchGatewayDeps,
   /** Injectable discovery seam for the acp verbs (tests); absent ⇒ the real read-only discovery. */
   readonly acpDiscover?: (() => ReturnType<typeof discoverAcpAgents>) | undefined;
   /** Optional hosted CLI harness manager for `harnesses.list` / `harnesses.select`. */
-  readonly hostedHarnesses?: Pick<HostedHarnessManager, 'discover'> | undefined;
+  readonly hostedHarnesses?: Pick<HostedHarnessManager, 'discover' | 'providerService'> | undefined;
   /**
    * Config surface backing the session-scoped permission-mode verbs
    * (sessions.permissionMode.get/set): the daemon's own `permissions.mode`
@@ -783,6 +783,7 @@ export function registerGatewayVerbGroups(catalog: GatewayMethodCatalog, deps: G
     discover: deps.hostedHarnesses
       ? () => deps.hostedHarnesses!.discover()
       : () => discoverHostedHarnesses(),
+    ...(deps.hostedHarnesses !== undefined ? { providerService: deps.hostedHarnesses.providerService } : {}),
     defaultHarness: () => deps.configManager.get('provider.harness'),
   });
 

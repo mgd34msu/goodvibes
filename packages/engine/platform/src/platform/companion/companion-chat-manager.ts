@@ -71,7 +71,13 @@ import {
   type CompanionChatReplyResult,
   type InternalSession,
 } from './companion-chat-manager-state.js';
-import type { HostedHarnessSelectionId } from '../harnesses/index.js';
+import {
+  HostedHarnessPausedError,
+  assertProviderCompatibleWithHarness,
+  isHarnessPaused,
+  resolveHarnessForProvider,
+  type HostedHarnessSelectionId,
+} from '../harnesses/index.js';
 import { CompanionChatSessionStore } from './companion-chat-session-store.js';
 import { CompanionChatTurnRunner } from './companion-chat-turn-runner.js';
 import { CompanionChatMessaging } from './companion-chat-messaging.js';
@@ -107,6 +113,8 @@ export class CompanionChatManager {
   private readonly turnRunner: CompanionChatTurnRunner;
   private readonly messaging: CompanionChatMessaging;
   private readonly sessionBroker: CompanionSessionBrokerBridge | null;
+  private readonly failoverRegistry?: CompanionChatManagerConfig['failoverRegistry'];
+  private readonly configManager?: CompanionChatManagerConfig['configManager'];
   /** Live mirror of sessions into the shared broker store. */
   private readonly _brokerSync: CompanionBrokerSync;
   private gcTimer: ReturnType<typeof setInterval> | null = null;
@@ -119,6 +127,8 @@ export class CompanionChatManager {
   constructor(config: CompanionChatManagerConfig) {
     this.store = new CompanionChatSessionStore(config);
     this.sessionBroker = config.sessionBroker ?? null;
+    this.failoverRegistry = config.failoverRegistry;
+    this.configManager = config.configManager;
     this._brokerSync = new CompanionBrokerSync(this.sessionBroker);
     this.turnRunner = new CompanionChatTurnRunner({
       store: this.store,
@@ -257,12 +267,27 @@ export class CompanionChatManager {
     return Boolean(session.activeTurn || session.preparingTurns || session.acceptingSends);
   }
 
-  /** Active execution harness for a companion chat session (`'native'` when unset). */
+  /** Active execution harness for a companion chat session (honors session pin, `provider.harnesses`, and `provider.harness`). */
   getHarness(sessionId: string): HostedHarnessSelectionId | null {
     if (this.store.disposed) return null;
     const session = this.store.sessions.get(sessionId);
     if (!session) return null;
-    return session.meta.harness ?? 'native';
+    if (session.meta.harness !== undefined) {
+      return isHarnessPaused(session.meta.harness) ? 'native' : session.meta.harness;
+    }
+    try {
+      const route = this.readActiveModelRoute(session.meta);
+      const providerHarnesses = this.configManager?.get('provider.harnesses') as import('../harnesses/index.js').ProviderHarnessRoutingMap | undefined;
+      const legacySessionHarness = this.configManager?.get('provider.harness') as HostedHarnessSelectionId | undefined;
+      return resolveHarnessForProvider({
+        ...(providerHarnesses !== undefined ? { providerHarnesses } : {}),
+        ...(legacySessionHarness !== undefined ? { legacySessionHarness } : {}),
+        ...(route.provider !== undefined ? { provider: route.provider } : {}),
+        ...(route.model !== undefined ? { model: route.model } : {}),
+      });
+    } catch {
+      return 'native';
+    }
   }
 
   /**
@@ -287,10 +312,20 @@ export class CompanionChatManager {
           { code: 'SESSION_BUSY', status: 409 },
         );
       }
+      if (harness !== 'native') {
+        if (isHarnessPaused(harness)) {
+          throw new HostedHarnessPausedError('antigravity');
+        }
+        const activeRoute = this.readActiveModelRoute(session.meta);
+        if (activeRoute.provider || activeRoute.model) {
+          assertProviderCompatibleWithHarness(harness, activeRoute.provider, activeRoute.model);
+        }
+      }
       if (session.harnessSession && (harness === 'native' || session.harnessSessionId !== harness)) {
         const oldHarness = session.harnessSession;
         session.harnessSession = null;
         session.harnessSessionId = null;
+        session.harnessSessionModel = undefined;
         await oldHarness.stop().catch(() => {});
       }
       this.store.assertAvailable();
@@ -306,6 +341,12 @@ export class CompanionChatManager {
           new Error('Cannot change execution harness while a reply is in flight. Wait for the turn to finish or cancel it first.'),
           { code: 'SESSION_BUSY', status: 409 },
         );
+      }
+      if (harness !== 'native') {
+        const latestRoute = this.readActiveModelRoute(current.meta);
+        if (latestRoute.provider || latestRoute.model) {
+          assertProviderCompatibleWithHarness(harness, latestRoute.provider, latestRoute.model);
+        }
       }
       const updated: CompanionChatSession = { ...current.meta, harness, updatedAt: Date.now() };
       this.store.saveForRequest(current, [], updated);
@@ -441,6 +482,7 @@ export class CompanionChatManager {
       const harness = session.harnessSession;
       session.harnessSession = null;
       session.harnessSessionId = null;
+      session.harnessSessionModel = undefined;
       void harness.stop().catch(() => {});
     }
     this._brokerSync.track(updated.id, () => this._brokerSync.registerSession(updated));
@@ -484,6 +526,7 @@ export class CompanionChatManager {
       const harness = session.harnessSession;
       session.harnessSession = null;
       session.harnessSessionId = null;
+      session.harnessSessionModel = undefined;
       void harness.stop().catch(() => {});
     }
     session.meta = updated;
@@ -564,6 +607,38 @@ export class CompanionChatManager {
     return { sessionId, deleted: true };
   }
 
+  private readActiveModelRoute(
+    sessionMeta?: CompanionChatSession,
+  ): { readonly provider?: string | undefined; readonly model?: string | undefined } {
+    let provider: string | undefined =
+      typeof sessionMeta?.provider === 'string' && sessionMeta.provider.trim()
+        ? sessionMeta.provider.trim()
+        : undefined;
+    let model: string | undefined =
+      typeof sessionMeta?.model === 'string' && sessionMeta.model.trim()
+        ? sessionMeta.model.trim()
+        : undefined;
+    if (!provider || !model) {
+      try {
+        const current = this.failoverRegistry?.getCurrentModel?.();
+        if (current) {
+          if (!provider) provider = current.provider;
+          if (!model) model = current.registryKey;
+        }
+      } catch {
+        // Fall back to config when no registry model is active.
+      }
+    }
+    if (!model) {
+      const configuredModel = this.configManager?.get('provider.model');
+      if (typeof configuredModel === 'string' && configuredModel.trim()) model = configuredModel.trim();
+    }
+    return {
+      ...(provider !== undefined ? { provider } : {}),
+      ...(model !== undefined ? { model } : {}),
+    };
+  }
+
   dispose(): void {
     void this.close().catch((error) => logger.warn('[companion-chat] close failed', { error: summarizeError(error) }));
   }
@@ -588,6 +663,7 @@ export class CompanionChatManager {
           const harness = session.harnessSession;
           session.harnessSession = null;
           session.harnessSessionId = null;
+          session.harnessSessionModel = undefined;
           harnessStops.push(harness.stop().catch(() => {}));
         }
       }

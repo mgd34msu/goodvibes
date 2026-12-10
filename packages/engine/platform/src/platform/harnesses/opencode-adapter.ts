@@ -30,7 +30,7 @@ import { formatHarnessCommandValue } from './approval-router.js';
 import {
   buildConciseHarnessAppendPrompt,
   isRateLimitOrQuotaError,
-  sanitizeClaudeHostEnvironment,
+  sanitizeHarnessEnvironment,
 } from './env.js';
 import {
   DEFAULT_AUTONOMOUS_MAX_TURNS,
@@ -285,10 +285,10 @@ function buildSanitizedOpenCodeEnv(
   extraEnv: Readonly<Record<string, string | undefined>> | undefined,
   password: string,
 ): Record<string, string> {
-  // Use sanitizeClaudeHostEnvironment so all 13 nested Claude/Electron host
-  // vars and ANTHROPIC_BASE_URL are stripped unconditionally, HOME is kept,
-  // and honest GoodVibes entrypoint identity is preserved.
-  const sanitized = sanitizeClaudeHostEnvironment(baseEnv, {
+  // Use sanitizeHarnessEnvironment('opencode', ...) so nested Claude/Electron
+  // host vars and ANTHROPIC_BASE_URL are stripped while multi-provider OpenCode
+  // retains its own configured provider API keys and HOME.
+  const sanitized = sanitizeHarnessEnvironment('opencode', baseEnv, {
     ...(extraEnv !== undefined ? { extraEnv } : {}),
   });
   for (const key of Object.keys(sanitized)) {

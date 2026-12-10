@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "GoodVibes Operator API",
-    "version": "3.11.0",
-    "description": "Generated from the operator contract (packages/contracts/artifacts/operator-contract.json). 689 cataloged methods: 550 with dedicated REST bindings, 139 reachable only through the generic invoke endpoint. Regenerate with `bun run openapi:generate`; drift fails `contracts:check`."
+    "version": "3.11.1",
+    "description": "Generated from the operator contract (packages/contracts/artifacts/operator-contract.json). 696 cataloged methods: 550 with dedicated REST bindings, 146 reachable only through the generic invoke endpoint. Regenerate with `bun run openapi:generate`; drift fails `contracts:check`."
   },
   "servers": [
     {
@@ -173129,8 +173129,15 @@
           "fleet.steer",
           "fleet.stop",
           "fleet.unarchive",
+          "harnesses.auth.cancel",
+          "harnesses.auth.logout",
+          "harnesses.auth.start",
+          "harnesses.auth.status",
+          "harnesses.auth.submitCode",
           "harnesses.list",
+          "harnesses.models",
           "harnesses.select",
+          "harnesses.usage",
           "hooks.trace.post",
           "inbox.answer",
           "inbox.delivery",
@@ -173302,6 +173309,7 @@
               "CONTRACT_NOT_RUNNING",
               "CREDENTIAL_DESTINATION_UNBOUND",
               "CREDENTIAL_NOT_FOR_TARGET",
+              "CROSS_PROVIDER_HARNESS_MISMATCH",
               "ENGINE_CONFIGURATION_ERROR",
               "ENGINE_CONTRACT_ERROR",
               "ENGINE_HTTP_STATUS_ERROR",
@@ -173313,6 +173321,7 @@
               "HOSTED_SESSION_LIMIT_REACHED",
               "HOSTED_SESSION_NOT_OWNED",
               "HOSTED_SESSION_STILL_RUNNING",
+              "HOSTED_SESSION_TERMINATED",
               "HOSTED_SESSION_UNAVAILABLE",
               "HOSTED_SURFACE_FORBIDDEN",
               "IDEMPOTENCY_KEY_IN_FLIGHT",
@@ -173368,7 +173377,6 @@
               "SESSION_NOT_FOUND",
               "SESSION_NOT_LIVE",
               "SESSION_NOT_OWNED",
-              "SESSION_TERMINATED",
               "STEP_UP_CHALLENGES_FULL",
               "STEP_UP_REQUIRED",
               "SUBSCRIPTION_NOT_FOUND",
@@ -177569,6 +177577,62 @@
     },
     {
       "id": "context.windows.learned.post",
+      "category": "providers",
+      "access": "authenticated",
+      "rest": null,
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "harnesses.auth.cancel",
+      "category": "providers",
+      "access": "admin",
+      "rest": null,
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "harnesses.auth.logout",
+      "category": "providers",
+      "access": "admin",
+      "rest": null,
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "harnesses.auth.start",
+      "category": "providers",
+      "access": "admin",
+      "rest": null,
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "harnesses.auth.status",
+      "category": "providers",
+      "access": "authenticated",
+      "rest": null,
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "harnesses.auth.submitCode",
+      "category": "providers",
+      "access": "admin",
+      "rest": null,
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "harnesses.models",
+      "category": "providers",
+      "access": "authenticated",
+      "rest": null,
+      "inputSchemaCoverage": "typed",
+      "outputSchemaCoverage": "typed"
+    },
+    {
+      "id": "harnesses.usage",
       "category": "providers",
       "access": "authenticated",
       "rest": null,

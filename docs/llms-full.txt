@@ -1,6 +1,6 @@
 # GoodVibes: overview, terms, architecture and where everything is stored
 
-This file describes GoodVibes release 3.11.0 completely. It is written for a language model that operates GoodVibes for a person. Everything a person or an automated client can reach is described here: installing, every program and command, every setting, every slash command, every model tool, every environment variable, every file GoodVibes writes, the operator API and every error. Nothing outside this file is needed.
+This file describes GoodVibes release 3.11.1 completely. It is written for a language model that operates GoodVibes for a person. Everything a person or an automated client can reach is described here: installing, every program and command, every setting, every slash command, every model tool, every environment variable, every file GoodVibes writes, the operator API and every error. Nothing outside this file is needed.
 
 How to read this file:
 
@@ -479,9 +479,9 @@ Terms used here:
 - A provider is a model service (for example OpenRouter or Anthropic).
 - The suite is the three programs plus the web UI bundle, the browser driver and the native libraries, all from one release. When a later step of an install fails, the replaced programs are put back and so is the browser driver the run had replaced, so the programs and the driver stay from one release.
 - The install directory is the directory that holds the programs. It is `~/.local/bin` unless an option changes it.
-- A release is a tagged GoodVibes version such as `v3.11.0`, published at `https://github.com/mgd34msu/goodvibes/releases`.
+- A release is a tagged GoodVibes version such as `v3.11.1`, published at `https://github.com/mgd34msu/goodvibes/releases`.
 
-This part describes release 3.11.0.
+This part describes release 3.11.1.
 
 ## Choosing an installation method
 
@@ -586,31 +586,31 @@ curl -fsSL https://goodvibes.sh/install.sh | sh
 On a new Linux x64 machine where `~/.local/bin` is not on `PATH`, the shell is bash and the user is `alex`, these are the lines the installer prints, in order. Words in angle brackets are filled in at run time.
 
 ```text
-Installing GoodVibes v3.11.0 for linux-x64 into /home/alex/.local/bin
+Installing GoodVibes v3.11.1 for linux-x64 into /home/alex/.local/bin
 
-Installing goodvibes v3.11.0 ...
+Installing goodvibes v3.11.1 ...
   installed  /home/alex/.local/bin/goodvibes
 
-Installing goodvibes-daemon v3.11.0 ...
+Installing goodvibes-daemon v3.11.1 ...
   installed  /home/alex/.local/bin/goodvibes-daemon
-  running:   goodvibes-daemon 3.11.0
+  running:   goodvibes-daemon 3.11.1
 
 Added /home/alex/.local/bin to PATH in /home/alex/.bashrc (installer-managed; uninstall removes it).
 
-Installed: goodvibes 3.11.0
+Installed: goodvibes 3.11.1
   installed  /home/alex/.local/bin/lib/sqlite-vec-linux-x64/vec0.so
 
-Installing the web UI v3.11.0 ...
-  installed  /home/alex/.local/bin/webui/3.11.0
+Installing the web UI v3.11.1 ...
+  installed  /home/alex/.local/bin/webui/3.11.1
   installed  /home/alex/.local/bin/playwright-core
 
-Installing goodvibes-agent v3.11.0 ...
+Installing goodvibes-agent v3.11.1 ...
   installed  /home/alex/.local/bin/goodvibes-agent
-  running:   goodvibes-agent 3.11.0
+  running:   goodvibes-agent 3.11.1
 
 Installing the wake-word model ...
   wake-word model: Wake-word model installed and verified: "hey goodvibes" <model version> (<size>). Turn it on with voice.wake.enabled, nothing further to download.
-  web UI: served by the daemon from /home/alex/.local/bin/webui/3.11.0
+  web UI: served by the daemon from /home/alex/.local/bin/webui/3.11.1
     http://127.0.0.1:3421
     reachable from this machine only (the control-plane listener is bound to loopback).
     To reach it from another device on your network:  goodvibes-daemon webui enable --lan
@@ -665,13 +665,13 @@ When `curl` itself cannot download the script (no network, DNS failure, proxy), 
 Every option can be given as an environment variable on the `sh` side of the pipe:
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.11.0 GOODVIBES_WEBUI=0 sh
+curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.11.1 GOODVIBES_WEBUI=0 sh
 ```
 
 Some options also exist as command-line flags. With `curl | sh`, flags follow `sh -s --`:
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v3.11.0 --no-service
+curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v3.11.1 --no-service
 ```
 
 A downloaded copy of the script takes the same flags directly:
@@ -690,7 +690,7 @@ Usage: install.sh [--version VERSION] [--bin-dir DIR] [--from-dir DIR] [--no-ser
 GOODVIBES_VERSION selects one monorepo release (default: latest). No source build is performed.
 
 Options:
-  --version VERSION     Install this release, such as v3.11.0, for every program (default: latest;
+  --version VERSION     Install this release, such as v3.11.1, for every program (default: latest;
                         also GOODVIBES_VERSION).
   --bin-dir|--install-dir DIR  Put the commands in DIR (default: ~/.local/bin; also GOODVIBES_INSTALL_DIR).
   --from-dir DIR        Install from DIR, a directory holding the release files and their SHA256SUMS.txt,
@@ -755,7 +755,7 @@ Full list: "Installer options" in the part "Reference".
 
 | Option | Values and default | Effect |
 | --- | --- | --- |
-| `GOODVIBES_VERSION` or `--version VERSION` | `latest` (default) or a release tag | Selects the release for every program. `latest` follows GitHub's "latest release" redirect for `mgd34msu/goodvibes`. A tag may be written `v3.11.0` or `3.5.0`; the installer adds the `v`. A tag must look like `vX.Y.Z`, optionally followed by `-` or `+` and letters, digits, dots or hyphens; anything else is `INSTALL_E009`. `--version` with no value is `INSTALL_E110`. Here `--version` selects a release; it does not print the installer's version. |
+| `GOODVIBES_VERSION` or `--version VERSION` | `latest` (default) or a release tag | Selects the release for every program. `latest` follows GitHub's "latest release" redirect for `mgd34msu/goodvibes`. A tag may be written `v3.11.1` or `3.5.0`; the installer adds the `v`. A tag must look like `vX.Y.Z`, optionally followed by `-` or `+` and letters, digits, dots or hyphens; anything else is `INSTALL_E009`. `--version` with no value is `INSTALL_E110`. Here `--version` selects a release; it does not print the installer's version. |
 | `GOODVIBES_INSTALL_DIR` or `--bin-dir DIR` (alias `--install-dir DIR`) | `$HOME/.local/bin` | The directory that receives the programs and their support files. It is created when missing. A relative path or a symbolic link is resolved to its physical directory once at the start. The web UI goes to `<dir>/webui`, the browser driver to `<dir>/playwright-core`, native libraries to `<dir>/lib`. |
 | `GOODVIBES_DAEMON_SERVICE=0` or `--no-service` | `1` (default) | Skips first-run service registration and, when no daemon service is installed, records the choice with `goodvibes-daemon config set service.enabled false`. `service.enabled` is a daemon setting, read by the daemon before it would install itself as a service at its first idle moment and by `goodvibes doctor`, so a daemon started by hand stays without a service and doctor does not ask for one. The installer then prints `Daemon service setup skipped (--no-service); ...` followed by the daemon's path. `--service` (or `GOODVIBES_DAEMON_SERVICE=1`) turns it back on. Any value other than `1` means skip. An already installed service is left installed, recorded as it is, and refreshed and restarted on upgrade. The installer starts no daemon. When neither the flag nor the variable is given and `service.enabled` is already `false` (for example after `goodvibes-daemon uninstall-service`), no service is set up: the installer prints `Daemon service: off by your choice (service.enabled is false), so none was set up.` and `goodvibes-daemon install-service` as the way to turn it on. |
 | `GOODVIBES_AUTO_UPDATE=0` or `--no-auto-update` | `1` (default) | Runs `goodvibes-daemon config set update.auto false` and `goodvibes-daemon config set update.autoUpdateAtLaunch false` before any program starts. Both are daemon settings, kept in `~/.goodvibes/daemon/settings.json` and read by the daemon, the terminal app and the Agent, so none of the three updates itself, from its first launch. The closing lines say `Automatic updates: off for goodvibes, goodvibes-daemon and goodvibes-agent.` If the daemon refuses a write, the install still finishes and says how to turn them off. Update later by running the installer again. Any value other than `0` leaves updates on. |
@@ -786,7 +786,7 @@ curl -fsSL https://goodvibes.sh/install.sh | sh
 Install one exact release:
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.11.0 sh
+curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.11.1 sh
 ```
 
 Install into a different directory, for example `~/bin`:
@@ -809,10 +809,10 @@ Install with automatic updates off from the first launch:
 curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --no-auto-update
 ```
 
-Install on a machine with no route to GitHub: copy the release's assets, its `SHA256SUMS.txt` and `install.sh` into one directory (from another machine, `gh release download v3.11.0 -R mgd34msu/goodvibes -D goodvibes-v3.11.0`), then run the installer from that copy:
+Install on a machine with no route to GitHub: copy the release's assets, its `SHA256SUMS.txt` and `install.sh` into one directory (from another machine, `gh release download v3.11.1 -R mgd34msu/goodvibes -D goodvibes-v3.11.1`), then run the installer from that copy:
 
 ```sh
-sh install.sh --from-dir ./goodvibes-v3.11.0 --no-auto-update
+sh install.sh --from-dir ./goodvibes-v3.11.1 --no-auto-update
 ```
 
 With no service, no daemon runs until one is started by hand (`cd ~ && nohup goodvibes-daemon >/dev/null 2>&1 &`). The terminal app and the Agent never start a daemon that has no service: at start they only start an installed service that is stopped, and otherwise say that no daemon answers.
@@ -826,7 +826,7 @@ curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_AGENT=0 GOODVIBES_WEBUI=0
 Install unattended (CI, a provisioning script, no terminal). Older copies on `PATH` are then removed only when `GOODVIBES_SHADOW_REMOVE=1`; with the default, an unanswerable question leaves them in place and the install still succeeds:
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.11.0 GOODVIBES_SHADOW_REMOVE=1 sh
+curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.11.1 GOODVIBES_SHADOW_REMOVE=1 sh
 ```
 
 Upgrade an existing installation to the newest release: run the same install command again. See "Updating".
@@ -867,7 +867,7 @@ Paths below use the default install directory `~/.local/bin` and the `linux-x64`
 | `~/.local/bin/lib/sqlite-vec-linux-x64/vec0.so` | The vector-search extension (`vec0.dylib` under `sqlite-vec-darwin-<arch>` on macOS). All three programs load it from here. |
 | `~/.local/bin/lib/sqlite-darwin-<arch>/libsqlite3.dylib` and `libsqlite3.dylib.json` | macOS only. The SQLite library the daemon uses, and its record. |
 | `~/.local/bin/playwright-core/` | The browser driver used by browser tools. Browsers themselves are downloaded later into a separate cache when first needed (`goodvibes-agent browser provision`). Holds `.goodvibes-release.json` naming its release. |
-| `~/.local/bin/webui/<version>/` | The web UI bundle for that release, for example `webui/3.11.0/`. Every release the installer installs gets its own directory; older ones are never deleted by the installer. Holds `.goodvibes-release.json`. |
+| `~/.local/bin/webui/<version>/` | The web UI bundle for that release, for example `webui/3.11.1/`. Every release the installer installs gets its own directory; older ones are never deleted by the installer. Holds `.goodvibes-release.json`. |
 | `~/.local/bin/.goodvibes-reader-requirements.json` | Written by the programs when saved data needs a minimum reader. The installer only reads it. Never delete it to force a downgrade. |
 | `~/.local/bin/<program>.previous` and other `*.previous` files | Rollback copies kept by an automatic update or `/update apply`. See "Rolling back". |
 | `~/.config/systemd/user/goodvibes.service` | Linux. The daemon's service, written by `goodvibes-daemon install-service`. |
@@ -976,7 +976,7 @@ Once replacement has begun, every replaced file is kept as `<file>.goodvibes-pre
 
 ```text
 install.sh: installation did not finish. The previous programs were restored and the installation claims were released; running services were not touched.
-install.sh: to try again, re-run the installer: curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.11.0 sh
+install.sh: to try again, re-run the installer: curl -fsSL https://goodvibes.sh/install.sh | GOODVIBES_VERSION=v3.11.1 sh
 ```
 
 If the previous files cannot all be put back, the installer keeps the claims, the backups and the journal, and prints one command per file instead:
@@ -1382,7 +1382,7 @@ Only a release ("binary") installation updates itself. A program run from source
 
 1. The first check runs `update.firstCheckSeconds` (default 30) seconds after start, never later than one interval. Later checks run every `update.intervalMinutes` (default 60) minutes.
 2. A check asks the release feed named by `update.releasesUrl` for the latest tag. When it is newer than the running daemon, the daemon downloads and checksum-verifies the release.
-3. The daemon waits until no work is in flight, then replaces the files. Each replaced file is kept as `<file>.previous` for rollback. One previous version is kept for going back, about 830 MB for a linux-x64 suite with the web UI: the programs and their companion files as `<file>.previous` beside them in the install directory (`~/.local/bin` by default), the browser driver as `playwright-core.previous` there, and the web UI as `<webui directory>.previous` (for example `~/.local/bin/webui/3.11.0.previous`). The next update replaces that copy; nothing else it downloaded or unpacked is left behind. From that last idle check until it restarts, the daemon takes no new work: a request that would start or change something (any method other than `GET` or `HEAD`, and over the WebSocket any call whose method is not a read) is answered `503` with code `DAEMON_ADMISSION_CLOSED` and `Retry-After: 5`, and reads and status still answer. A channel message that arrives meanwhile (Telegram, Slack, Discord, Mattermost, ntfy including its remote-chat topic, Home Assistant chat, the generic webhook and the other chat channels) is accepted and saved but neither read nor started, and no notice is sent: it is answered once, after the restart (a Home Assistant reply arrives as its event). A message in a delegated Telegram review chat is not taken: it stays with Telegram and is read after the restart. A GitHub webhook event is answered `202` with `outcome: waiting-for-restart`, saved, and its agent started once after the restart. A "yes" to a work proposal is kept the same way, with any direction added to it, and its work starts after the restart. Scheduled automation jobs and check-ins, watcher runs, knowledge schedules, trigger actions, memory consolidation, the daily store snapshot and the timed retention sweeps start nothing either. What fell due runs after the restart: an automation occurrence once (within `automation.catchUpWindowMinutes`), a trigger's owed action once (a condition still true fires again), consolidation at its next idle or scheduled pass, and the store snapshot at the first hourly check. When the files are not replaced after all, or the service manager refuses the handover before the daemon stops, it takes work again at once and starts what it held.
+3. The daemon waits until no work is in flight, then replaces the files. Each replaced file is kept as `<file>.previous` for rollback. One previous version is kept for going back, about 830 MB for a linux-x64 suite with the web UI: the programs and their companion files as `<file>.previous` beside them in the install directory (`~/.local/bin` by default), the browser driver as `playwright-core.previous` there, and the web UI as `<webui directory>.previous` (for example `~/.local/bin/webui/3.11.1.previous`). The next update replaces that copy; nothing else it downloaded or unpacked is left behind. From that last idle check until it restarts, the daemon takes no new work: a request that would start or change something (any method other than `GET` or `HEAD`, and over the WebSocket any call whose method is not a read) is answered `503` with code `DAEMON_ADMISSION_CLOSED` and `Retry-After: 5`, and reads and status still answer. A channel message that arrives meanwhile (Telegram, Slack, Discord, Mattermost, ntfy including its remote-chat topic, Home Assistant chat, the generic webhook and the other chat channels) is accepted and saved but neither read nor started, and no notice is sent: it is answered once, after the restart (a Home Assistant reply arrives as its event). A message in a delegated Telegram review chat is not taken: it stays with Telegram and is read after the restart. A GitHub webhook event is answered `202` with `outcome: waiting-for-restart`, saved, and its agent started once after the restart. A "yes" to a work proposal is kept the same way, with any direction added to it, and its work starts after the restart. Scheduled automation jobs and check-ins, watcher runs, knowledge schedules, trigger actions, memory consolidation, the daily store snapshot and the timed retention sweeps start nothing either. What fell due runs after the restart: an automation occurrence once (within `automation.catchUpWindowMinutes`), a trigger's owed action once (a condition still true fires again), consolidation at its next idle or scheduled pass, and the store snapshot at the first hourly check. When the files are not replaced after all, or the service manager refuses the handover before the daemon stops, it takes work again at once and starts what it held.
 4. The daemon stops in order, then the service manager starts the new version. Under systemd it asks for a service restart. When it was started by hand on Linux, it installs the systemd user unit and hands over to it. On macOS a one-time launchd helper restarts it after the old process exits; a daemon on macOS that launchd does not supervise is not updated this way, so update it with the installer or `/update apply`.
 5. The daemon logs and records a receipt that begins `updated from 3.4.8 to 3.5.0 at <YYYY-MM-DD HH:MM>` and names the programs and directories it replaced. The time is in `daemon.timezone`, else the owner profile's zone, else the machine's own zone; the zone is named after the time (`<YYYY-MM-DD HH:MM> <zone>`) only when it is not the machine's.
 
@@ -1464,7 +1464,7 @@ The lines each outcome prints (`<new>` and `<current>` are versions such as `v3.
 
 After `requires recovery`, run the install command again: it recovers a transaction whose process is gone, or stops with `INSTALL_E120` and names the files to put back (see "Installer errors and their fixes").
 
-A running Agent also checks while it runs, on the daemon's schedule (`update.firstCheckSeconds`, then `update.intervalMinutes`). It replaces itself only at an idle moment: nothing typed in the composer, no open dialog, no turn, helper or background process running, no channel message in flight and no approval waiting. Then it says `updated to v3.11.0, restarting onto the new version`, exits in order and restarts with `--resume <session>` for the conversation on screen. The terminal app has no while-running updater.
+A running Agent also checks while it runs, on the daemon's schedule (`update.firstCheckSeconds`, then `update.intervalMinutes`). It replaces itself only at an idle moment: nothing typed in the composer, no open dialog, no turn, helper or background process running, no channel message in flight and no approval waiting. Then it says `updated to v3.11.1, restarting onto the new version`, exits in order and restarts with `--resume <session>` for the conversation on screen. The terminal app has no while-running updater.
 
 A launch or Agent update replaces the daemon program on disk too, but the running daemon keeps its version until it restarts. Restart it with `goodvibes-daemon restart-service`.
 
@@ -1585,7 +1585,7 @@ What does not carry over: the `*.previous` rollback copies (so `/update rollback
 To stay on one release and stop every automatic update:
 
 1. Turn off every automatic update: `goodvibes-daemon config set update.auto false` and `goodvibes-daemon config set update.autoUpdateAtLaunch false` (one setting file read by all three programs).
-2. Install the release to stay on: `curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v3.11.0 --no-auto-update` (`--no-auto-update` does step 1 for you). The installer restarts the daemon, which then reads `update.auto false`.
+2. Install the release to stay on: `curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v3.11.1 --no-auto-update` (`--no-auto-update` does step 1 for you). The installer restarts the daemon, which then reads `update.auto false`.
 3. Check: `goodvibes-daemon update` shows `updates:  off: update.auto is not true, so this daemon will not update itself`.
 
 To resume updates, set the same keys back to `true` (or run `goodvibes-daemon config unset update.auto`) and restart the programs.
@@ -1597,7 +1597,7 @@ Installing an older release over a newer one works only when the older programs 
 Install with `--no-auto-update` (or `GOODVIBES_AUTO_UPDATE=0`):
 
 ```sh
-curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v3.11.0 --no-auto-update
+curl -fsSL https://goodvibes.sh/install.sh | sh -s -- --version v3.11.1 --no-auto-update
 ```
 
 Before any program starts, the installer writes `update.auto` and `update.autoUpdateAtLaunch` as `false` in the daemon's settings file, which the daemon, the terminal app and the Agent all read, so none of them updates itself from its first launch. Combine it with the other options, for example `--no-service`, `--bin-dir` or `--from-dir`. Behind a proxy, add the variables shown in "Network access, proxies and machines without internet".
@@ -2077,7 +2077,7 @@ Many ids guard against something changing the install directory, a claim file or
 | `INSTALL_E006` | could not resolve the latest release tag for mgd34msu/goodvibes | `curl` could not reach GitHub. | Check the network and proxy, or set `GOODVIBES_VERSION=vX.Y.Z`. |
 | `INSTALL_E007` | could not resolve the latest release tag | GitHub gave no tag (with `wget`, or an empty redirect). | As `INSTALL_E006`. |
 | `INSTALL_E008` | All products use GOODVIBES_VERSION; remove conflicting per-product version overrides. | `GOODVIBES_DAEMON_VERSION`, `GOODVIBES_AGENT_VERSION` or `GOODVIBES_WEBUI_VERSION` differs from `GOODVIBES_VERSION`. | `unset GOODVIBES_DAEMON_VERSION GOODVIBES_AGENT_VERSION GOODVIBES_WEBUI_VERSION`. |
-| `INSTALL_E009` | Invalid release version: `<v>` | The tag is not `vX.Y.Z[-suffix]`. | Use a tag from the releases page, for example `v3.11.0`. |
+| `INSTALL_E009` | Invalid release version: `<v>` | The tag is not `vX.Y.Z[-suffix]`. | Use a tag from the releases page, for example `v3.11.1`. |
 | `INSTALL_E010` | Missing or ambiguous checksum: `<file>`. Release `<v>` is incomplete; no source build will be attempted. | The release's checksum list has no line (or more than one line) for a file this platform needs. | Choose another release with `GOODVIBES_VERSION`. |
 | `INSTALL_E011` | Checksum mismatch: `<file>` | The download was corrupted or altered (often a proxy). | Retry; if it persists, check the network path. |
 | `INSTALL_E012` | Could not extract the verified browser driver. | `tar` failed (disk full, `$TMPDIR` problem). | Free space or set `TMPDIR`; retry. |
@@ -2604,7 +2604,7 @@ How each option behaves:
 | `--non-interactive` | Disables every interactive prompt and implies `--yes`. |
 | `--strict` | `doctor` only: also fail on advisory findings. Any other command ignores it. |
 | `-h, --help` | Prints help: first `Most used:` (start the app, `run "<prompt>"`, `pair`, `status`, `goodvibes-daemon update --check`; the Agent adds `setup`), then every command, the options and examples. `goodvibes help <command>` prints one command's help. |
-| `-v, --version` | Prints `goodvibes 3.11.0`. |
+| `-v, --version` | Prints `goodvibes 3.11.1`. |
 
 Only one of `--continue`, `--resume` and `--fork` may be given on one launch.
 
@@ -3161,7 +3161,7 @@ goodvibes completion fish > ~/.config/fish/completions/goodvibes.fish
 ### `goodvibes help` and `goodvibes version`
 
 `goodvibes help` prints the overview; `goodvibes help <command>` prints one command's usage and examples.
-`goodvibes version` prints `goodvibes 3.11.0`.
+`goodvibes version` prints `goodvibes 3.11.1`.
 `goodvibes help version` has no detailed help and prints the overview.
 
 ## The interface
@@ -4059,8 +4059,8 @@ To make failover possible, give keys for several free providers, for example `GR
 | `provider.decisionRouter` | object | `{"categories":{"lookup-navigation":{"label":"Lookup / navigation","description":"Find a definition, locate a file or setting, or answer a narrow question about existing work.","target":null},"coding-implementation":{"label":"Coding / implementation","description":"Implement, modify or refactor code and configuration.","target":null},"analysis-decisions":{"label":"Analysis / decisions","description":"Reason through a problem, compare options, plan an approach or make a decision.","target":null},"documentation-writing":{"label":"Documentation / writing","description":"Write or edit documentation, explanations and other prose.","target":null},"summarization-extraction":{"label":"Summarization / extraction","description":"Summarize supplied material or extract its facts into a requested form.","target":null},"general":{"label":"General","description":"Catch-all for conversation and requests that do not fit a more specific category.","target":null},"debugging-diagnosis":{"label":"Debugging / diagnosis","description":"Identify the cause of an error, failing test, crash or unexpected behavior.","target":null},"review-verification":{"label":"Review / verification","description":"Review a change or verify claims, correctness, behavior or test evidence.","target":null},"research":{"label":"Research","description":"Find and synthesize information from external sources.","target":null},"data-analysis":{"label":"Data analysis","description":"Analyze datasets, calculate metrics, or interpret quantitative results.","target":null}},"initialContextChars":3000,"expandedContextChars":10000}` |  | shared file | Which model answers which kind of decision, and how hard it thinks. Used only when decision-router:auto is selected. Empty categories use the required General target. Contains no credentials. |
 | `provider.embeddingProvider` | string | `"hashed-local"` |  | each program | The provider that turns memories into a form GoodVibes can search. |
 | `provider.fallbackModels` | array | `[]` | list of provider-qualified model ids, for example ["anthropic:claude-sonnet-5"] | daemon file | Your fallback order: the models a turn moves to, in order, when the selected model fails on every sign-in of its provider (OpenAI tries the same model through the API key after the subscription first). Empty (default): the turn stops and says so; no other model is chosen for you. Applies from the next failure, in every program that runs a turn: the terminal app, `goodvibes run`, the Agent, the daemon's hosted sessions and its agents. The model that answers instead is named in a [Failover] line, and the next turn starts on the selected model again. A provider may be named by its id or display name. |
-| `provider.harness` | enum | `"native"` | `native`, `claude-code`, `codex`, `antigravity`, `opencode`, `acp` | daemon file | Default interactive session harness. Always defaults to 'native' (GoodVibes Native). To run multiple vendor subscriptions concurrently (e.g. OpenAI in GoodVibes Native, Claude in Claude Code CLI, Gemini in Antigravity), leave this as 'native' and configure provider.harnesses instead. |
-| `provider.harnesses` | object | `{}` | { openai?: 'native' \| 'codex' \| 'opencode' \| 'acp', anthropic?: 'native' \| 'claude-code' \| 'opencode' \| 'acp', google?: 'native' \| 'antigravity' \| 'opencode' \| 'acp' } | daemon file | Map each model provider to GoodVibes Native or its own locally installed CLI subscription harness so multiple subscriptions run concurrently (for example { openai: 'native', anthropic: 'claude-code', google: 'antigravity' }). GoodVibes Native is always the default for unmapped providers, and mismatched vendor pairings are refused. |
+| `provider.harness` | enum | `"native"` | `native`, `claude-code`, `codex`, `muse`, `opencode`, `acp` | daemon file | Default interactive session harness. Always defaults to 'native' (GoodVibes Native). To run multiple vendor subscriptions concurrently (e.g. OpenAI in GoodVibes Native, Claude in Claude Code CLI, Meta AI in Muse Code), leave this as 'native' and configure provider.harnesses instead. Antigravity (agy) is temporarily disabled. |
+| `provider.harnesses` | object | `{}` | { openai?: 'native' \| 'codex' \| 'opencode' \| 'acp', anthropic?: 'native' \| 'claude-code' \| 'opencode' \| 'acp', google?: 'native' \| 'opencode' \| 'acp', meta?: 'native' \| 'muse' \| 'opencode' \| 'acp' } | daemon file | Map each model provider to GoodVibes Native or its own locally installed CLI subscription harness so multiple subscriptions run concurrently (for example { openai: 'native', anthropic: 'claude-code', meta: 'muse' }). GoodVibes Native is always the default for unmapped providers, mismatched vendor pairings are refused, and Antigravity (agy) is temporarily disabled. |
 | `provider.localContextIngestion` | boolean | `true` |  | each program | Uses the context size a local model's server reports, so the conversation is shortened at the right point for that model. Turn off to use only explicitly configured or static limits. |
 | `provider.model` | string | `"openrouter:openrouter/free"` |  | daemon file | The model new conversations use, written as provider:model. |
 | `provider.optimizerMode` | enum | `"off"` | `off`, `manual`, `auto`, `pinned` | daemon file | How GoodVibes picks a provider for each request: off (the default), manual (it compares but never switches), auto (it picks the best provider that can do the request), or pinned (always the one model named in the next setting). Applies at once from any settings path; the Routing tab of Models and providers writes this setting. |
@@ -4256,7 +4256,7 @@ Full entries (files, project rule, environment variable): "Settings" in the part
 | --- | --- | --- | --- | --- | --- |
 | `agents.contextCompactThreshold` | number | `0.85` | number in [0.1, 0.99] | each program | Fraction of the model context window at which the agent context-window guard triggers sub-agent conversation compaction (estimated system + messages + tool tokens above this fraction compacts). Distinct from behavior.autoCompactThreshold, which governs main-session conversation compaction. |
 | `agents.contextWindowGuard` | boolean | `true` |  | each program | Before each sub-agent provider call, estimate total token count (system prompt + messages + tool definitions) and compact the conversation past agents.contextCompactThreshold, with layered system-prompt assembly for small windows and a single compaction retry on context-size errors. Turn off to revert to unchecked provider calls. |
-| `agents.harness` | enum | `"inherit"` | `inherit`, `native`, `claude-code`, `codex`, `antigravity`, `opencode`, `acp` | daemon file | Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'antigravity', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in. |
+| `agents.harness` | enum | `"inherit"` | `inherit`, `native`, `claude-code`, `codex`, `muse`, `opencode`, `acp` | daemon file | Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'muse', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in. Antigravity (agy) is temporarily disabled. |
 | `agents.maxTurns` | number | `0` | integer in [0, 9007199254740991] | each program | Per-agent turn budget. Zero (default) continues until completion, cancellation, or a call that keeps returning the same result (8 identical calls with identical results end the run as repeated_call). A positive value stops the run with a max-turns outcome. A positive agents.maxTurnsCap remains an owner-controlled ceiling. |
 | `agents.maxTurnsCap` | number | `0` | integer in [0, 9007199254740991] | each program | Owner-controlled ceiling on per-spawn turn budgets. Zero (default) disables this ceiling; a positive value cannot be raised by a spawn override. |
 | `agents.modelPool` | object | `{"enabled":false,"entries":[]}` | { enabled: boolean, maxCostUsdPerMTok?, maxOutputCostUsdPerMTok?, entries: [{ provider, model, allowedEfforts?, defaultEffort?, role?, maxCostUsdPerMTok?, maxOutputCostUsdPerMTok? }] } | daemon file | Owner-approved cross-provider pool of models and allowed reasoning effort levels that subagents and contract planners may pick from based on task complexity, ZeroEval benchmarks, and cost. Daemon-owned: project settings files cannot set or widen it. |
@@ -9191,9 +9191,9 @@ goodvibes-daemon
 What it prints on a normal start (the exact host and port follow your settings):
 
 ```text
-goodvibes-daemon 3.11.0 starting: tree-home="/home/alex" daemon-home="/home/alex/.goodvibes/daemon" intended-host="127.0.0.1" intended-port=3421
-goodvibes-daemon 3.11.0 bound: host="127.0.0.1" port=3421
-goodvibes-daemon 3.11.0 host started (ready)
+goodvibes-daemon 3.11.1 starting: tree-home="/home/alex" daemon-home="/home/alex/.goodvibes/daemon" intended-host="127.0.0.1" intended-port=3421
+goodvibes-daemon 3.11.1 bound: host="127.0.0.1" port=3421
+goodvibes-daemon 3.11.1 host started (ready)
 ```
 
 When standard output is an interactive terminal, the daemon also prints the device pairing block once, after `bound`. When standard output is not a terminal (a service, a redirect to a file), it never prints the pairing block, because the block contains a credential. Run `goodvibes-daemon pair` to see it at any time.
@@ -9209,7 +9209,7 @@ The pairing block is only a link when the daemon serves the web UI (`controlPlan
 After the block it prints `(print this again: goodvibes-daemon pair)`, or `goodvibes-daemon pair --port <n>` when the daemon was started on a port other than the one in its settings. When no other device could open the link (the address is this machine's loopback, or `controlPlane.enabled` is off and `web.publicBaseUrl` does not name the address), the block is the sign-in for a browser on this machine instead, with no QR code:
 
 ```
-GoodVibes daemon 3.11.0
+GoodVibes daemon 3.11.1
 This link signs in a browser on this computer. A phone cannot open it: the daemon serves only this machine: http://127.0.0.1:3421 is this machine's own address, which another device cannot open.
   1. done  The daemon serves the web UI at http://127.0.0.1:3421.
   2. next  goodvibes-daemon webui enable --lan
@@ -9361,7 +9361,7 @@ goodvibes-daemon status
 
 ```text
 goodvibes daemon on this machine
-  version:  3.11.0
+  version:  3.11.1
   state:    running
   health:   healthy
   bound:    http://127.0.0.1:3421
@@ -9431,7 +9431,7 @@ It reprints the existing operator token in the link; it does not mint a new one.
 Example output for a daemon served over plain HTTP on the local network (QR code shortened):
 
 ```text
-GoodVibes daemon 3.11.0: scan to pair a device (opens the web app signed in):
+GoodVibes daemon 3.11.1: scan to pair a device (opens the web app signed in):
 
   http://desktop.local:3421
 
@@ -9570,7 +9570,7 @@ goodvibes-daemon update --check
 
 ```text
 goodvibes daemon updates on this machine
-  version:  3.11.0
+  version:  3.11.1
   updates:  off: update.auto is not true, so this daemon will not update itself
   receipts: none written
 ```
@@ -9641,7 +9641,7 @@ goodvibes-daemon completion fish > ~/.config/fish/completions/goodvibes-daemon.f
 
 `check-install-reader <installed-executable>` is run by the release installer: it checks whether this release can read an installation's saved data without loading settings or changing files. `--describe` lists the readers compiled in. A person does not need to run it.
 
-`help [command] [--json]` prints help. `version` (and `-v`, `--version`) prints `goodvibes-daemon 3.11.0`.
+`help [command] [--json]` prints help. `version` (and `-v`, `--version`) prints `goodvibes-daemon 3.11.1`.
 
 ## Network exposure
 
@@ -9721,7 +9721,7 @@ lsof -nP -iTCP:3421 -sTCP:LISTEN         # macOS, also Linux
 
 Binding decides who can connect; `controlPlane.enabled` decides whether a connection from another machine is served. A request from another machine to a daemon with `controlPlane.enabled` `false` gets `403` with code `CONTROL_PLANE_LOCAL_ONLY` and the body `{"error":"This daemon serves only its own machine","code":"CONTROL_PLANE_LOCAL_ONLY","state":"controlPlane.enabled is off, so a request from <address> is not served","next":[...],"status":403}`. Either answer proves the bind; no answer within a few seconds means the address is not bound or a firewall drops it.
 
-`goodvibes-daemon status` prints the listener the daemon holds on its `bound:` line, and a second line when that differs from the settings. Do not use these as proof of the bind: `goodvibes-daemon webui enable` or `webui status` (they print what the settings will give), `goodvibes-daemon pair` (its link comes from the settings) and `detached-daemon.json` (the address of the last start). The line the daemon prints when it starts, `goodvibes-daemon 3.11.0 bound: host="0.0.0.0" port=3421`, is right for that start.
+`goodvibes-daemon status` prints the listener the daemon holds on its `bound:` line, and a second line when that differs from the settings. Do not use these as proof of the bind: `goodvibes-daemon webui enable` or `webui status` (they print what the settings will give), `goodvibes-daemon pair` (its link comes from the settings) and `detached-daemon.json` (the address of the last start). The line the daemon prints when it starts, `goodvibes-daemon 3.11.1 bound: host="0.0.0.0" port=3421`, is right for that start.
 
 ### How a running daemon moves to a new address
 
@@ -10533,7 +10533,7 @@ Join failures:
 ```text
 $ goodvibes-daemon cluster groups
 GROUP       ID                  MACHINES  VERSION  SEEN
-home        gG9JJ1P6CHMSME4AK   1         3.11.0    8s ago
+home        gG9JJ1P6CHMSME4AK   1         3.11.1    8s ago
 ```
 
 With nothing heard it prints `no goodvibes groups are advertising themselves on this network`, with advice to check multicast or join by id, and exits `0`.
@@ -10561,7 +10561,7 @@ goodvibes-daemon cluster status --json
 ```text
 this machine is not in a group
 machine: machine 9b16a341 (9b16a341-3555-4d53-b094-4d32f8937dc8)
-version: 3.11.0
+version: 3.11.1
 
 sharing inbound work with your other machines is switched off here, turn it on with `config set cluster.enabled true`
 ```
@@ -10572,7 +10572,7 @@ A member's `status`:
 group:    home  [gG9JJ1P6CHMSME4AK]
 machine:  bravo (86462aea-850a-4eea-a537-0b0e1e549cf9)
 members:  3
-version:  3.11.0
+version:  3.11.1
 surfaces: none held by this machine right now
 
 group key: generation 0, rotates every 24h
@@ -10640,7 +10640,7 @@ The removed machine is told. A running one takes the removal with the change its
 ```text
 this machine is not in a group: another member told it the group removed it 2m ago
 machine: charlie (79584424-1e8b-48d1-b084-fb381beb3016)
-version: 3.11.0
+version: 3.11.1
 
 this machine was removed from the group "home" [gVSTYHAVRJB7QSPEN] by another member; to put it back, run `cluster key` on a machine in that group, then `cluster join --group gVSTYHAVRJB7QSPEN` here and give it that key
 ```
@@ -11028,7 +11028,7 @@ Every GoodVibes client (the terminal app, Agent, the web UI, `goodvibes-daemon` 
 
 | Term | Meaning |
 | --- | --- |
-| method | One operation of the operator API, named by an id such as `sessions.create`. There are 689 in 3.11.0. |
+| method | One operation of the operator API, named by an id such as `sessions.create`. There are 689 in 3.11.1. |
 | REST route | The HTTP method and path a method is bound to, such as `POST /api/sessions`. |
 | invoke-only method | A method with no REST route. It is called through `POST /api/control-plane/methods/<id>/invoke` or a WebSocket `call` frame. |
 | access | Each method is `public` (no credential), `authenticated` (any valid credential holding its scopes) or `admin` (an admin credential). |
@@ -12169,7 +12169,7 @@ The client sends the token as `Authorization: Bearer <token>`, which is what the
 
 ## SDK entry points
 
-The package `@goodvibes/engine` (version 3.11.0) contains typed clients for this API. It does not call model providers itself; the daemon does.
+The package `@goodvibes/engine` (version 3.11.1) contains typed clients for this API. It does not call model providers itself; the daemon does.
 
 How it is published: two packages of the repository are publishable, `@goodvibes/engine` (`packages/engine`) and `@goodvibes/judgment` (`packages/judgment`); the products (`goodvibes`, `goodvibes-agent`, the daemon, the web UI) are private and never published. The release workflow publishes the two packages to `https://registry.npmjs.org` with provenance only when a release runs from a version tag and the repository variable `PUBLISH_NPM` is `true`; otherwise a release produces the native GitHub release and its installer assets and publishes nothing to npm. The repository does not record that variable's value, so whether a given version is on npm is answered by the registry, not by the source:
 
@@ -12180,8 +12180,8 @@ npm view @goodvibes/engine versions --json
 When the version you need is there, install it like any package:
 
 ```sh
-bun add @goodvibes/engine@3.11.0
-npm install @goodvibes/engine@3.11.0
+bun add @goodvibes/engine@3.11.1
+npm install @goodvibes/engine@3.11.1
 ```
 
 When it is not, use it from a source checkout of the same version, inside that checkout's workspace:
@@ -12189,7 +12189,7 @@ When it is not, use it from a source checkout of the same version, inside that c
 ```sh
 git clone https://github.com/mgd34msu/goodvibes.git
 cd goodvibes
-git checkout v3.11.0
+git checkout v3.11.1
 bun install
 bun run build                 # produces the dist/ directories the package's exports name
 mkdir -p products/my-client
@@ -12263,7 +12263,7 @@ Every operator method (id, REST route or invoke-only, scopes) is listed in "Oper
 
 # Reference
 
-This appendix holds every complete list GoodVibes keeps in its code. Each list below is built from the program itself each time this file is generated, so it matches release 3.11.0 exactly. The other parts of this file explain how to use these things; this part is where to look up an exact name, flag, default or value.
+This appendix holds every complete list GoodVibes keeps in its code. Each list below is built from the program itself each time this file is generated, so it matches release 3.11.1 exactly. The other parts of this file explain how to use these things; this part is where to look up an exact name, flag, default or value.
 
 ## Settings
 
@@ -12293,8 +12293,8 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - Stored in each program's own file (the terminal app, Agent and the daemon each keep their own value).
   - A project file may set it.
 
-- `agents.harness`: Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'antigravity', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in.
-  - type `enum`; default `"inherit"`; allowed: `inherit`, `native`, `claude-code`, `codex`, `antigravity`, `opencode`, `acp`.
+- `agents.harness`: Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'muse', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in. Antigravity (agy) is temporarily disabled.
+  - type `enum`; default `"inherit"`; allowed: `inherit`, `native`, `claude-code`, `codex`, `muse`, `opencode`, `acp`.
   - Stored in the daemon file (one value, which all three programs read).
   - A project file may not set it; a change that would change which provider or model your requests are sent to counts as loosening security.
 
@@ -14166,13 +14166,13 @@ A value in backticks is written exactly as shown in JSON (`true`, `30`, `"ask-me
   - Stored in the daemon file (one value, which all three programs read).
   - A project file may not set it; a change that would change which provider or model your requests are sent to counts as loosening security.
 
-- `provider.harness`: Default interactive session harness. Always defaults to 'native' (GoodVibes Native). To run multiple vendor subscriptions concurrently (e.g. OpenAI in GoodVibes Native, Claude in Claude Code CLI, Gemini in Antigravity), leave this as 'native' and configure provider.harnesses instead.
-  - type `enum`; default `"native"`; allowed: `native`, `claude-code`, `codex`, `antigravity`, `opencode`, `acp`.
+- `provider.harness`: Default interactive session harness. Always defaults to 'native' (GoodVibes Native). To run multiple vendor subscriptions concurrently (e.g. OpenAI in GoodVibes Native, Claude in Claude Code CLI, Meta AI in Muse Code), leave this as 'native' and configure provider.harnesses instead. Antigravity (agy) is temporarily disabled.
+  - type `enum`; default `"native"`; allowed: `native`, `claude-code`, `codex`, `muse`, `opencode`, `acp`.
   - Stored in the daemon file (one value, which all three programs read).
   - A project file may not set it; a change that would change which provider or model your requests are sent to counts as loosening security.
 
-- `provider.harnesses`: Map each model provider to GoodVibes Native or its own locally installed CLI subscription harness so multiple subscriptions run concurrently (for example { openai: 'native', anthropic: 'claude-code', google: 'antigravity' }). GoodVibes Native is always the default for unmapped providers, and mismatched vendor pairings are refused.
-  - type `object`; default `{}`; allowed: { openai?: 'native' | 'codex' | 'opencode' | 'acp', anthropic?: 'native' | 'claude-code' | 'opencode' | 'acp', google?: 'native' | 'antigravity' | 'opencode' | 'acp' }.
+- `provider.harnesses`: Map each model provider to GoodVibes Native or its own locally installed CLI subscription harness so multiple subscriptions run concurrently (for example { openai: 'native', anthropic: 'claude-code', meta: 'muse' }). GoodVibes Native is always the default for unmapped providers, mismatched vendor pairings are refused, and Antigravity (agy) is temporarily disabled.
+  - type `object`; default `{}`; allowed: { openai?: 'native' | 'codex' | 'opencode' | 'acp', anthropic?: 'native' | 'claude-code' | 'opencode' | 'acp', google?: 'native' | 'opencode' | 'acp', meta?: 'native' | 'muse' | 'opencode' | 'acp' }.
   - Stored in the daemon file (one value, which all three programs read).
   - A project file may not set it; a change that would change which provider or model your requests are sent to counts as loosening security.
 
@@ -21038,12 +21038,21 @@ Every environment variable the programs and the installer read. "Read by" names 
 | Variable | Read by | What it does |
 | --- | --- | --- |
 | `ACP_AGENT_CMD` | every program | The command a helper agent is started with over the Agent Client Protocol: a JSON array of program and arguments (`["/path/to/agent", "acp"]`), a path to an existing file, or a command line split on spaces. Unset uses the running program's own `acp` command. |
+| `AGY_ACP_CCPA_PROJECT` | every program | Ambient Antigravity CCPA project override; stripped before spawning `agy acp`. Set by GoodVibes itself; do not set it by hand. |
+| `AGY_ACP_ENABLE_OAUTH` | every program | Ambient Antigravity OAuth override; stripped before spawning `agy acp`. Set by GoodVibes itself; do not set it by hand. |
+| `AGY_ACP_FORCE_FILE_STORAGE` | every program | Legacy Antigravity file-storage override; stripped before spawning `agy acp`. Set by GoodVibes itself; do not set it by hand. |
+| `AGY_CLI_DISABLE_AUTO_UPDATE` | every program | Set to `true` when launching `agy acp` so Antigravity does not self-update mid-session. Set by GoodVibes itself; do not set it by hand. |
+| `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` | every program | Set to `1` when launching `agy acp` with an explicit isolated `--gemini-dir` profile folder. Set by GoodVibes itself; do not set it by hand. |
+| `AGY_CLI_HIDE_ACCOUNT_INFO` | every program | Set to `true` when launching `agy acp` to suppress account banners. Set by GoodVibes itself; do not set it by hand. |
 | `AIHUBMIX_API_KEY` | every program | A sign-in value (key, token, profile or project) the `aihubmix` provider reads; read before a secret of the same name in the secret store. |
 | `AI_GATEWAY_API_KEY` | every program | A sign-in value (key, token, profile or project) the `vercel-ai-gateway` provider reads; read before a secret of the same name in the secret store. |
 | `ALL_PROXY` | every program | Default proxy URL; set inside sandboxed commands when `sandbox.egressDomains` routes outbound traffic through the host-side egress proxy. Set by GoodVibes itself; do not set it by hand. |
 | `ANTHROPIC_API_KEY` | every program | A sign-in value (key, token, profile or project) the `anthropic` provider reads; read before a secret of the same name in the secret store. |
 | `ANTHROPIC_AUTH_TOKEN` | every program | Anthropic bearer auth token; stripped from hosted Claude Code / ACP CLI harness child environments so the local Claude Code subscription login owns authentication. Set by GoodVibes itself; do not set it by hand. |
 | `ANTHROPIC_BASE_URL` | every program | Custom Anthropic API base URL; stripped from hosted Claude Code / ACP CLI harness child environments to preserve ToS-safe direct vendor authentication. Set by GoodVibes itself; do not set it by hand. |
+| `ANTHROPIC_BEDROCK_BASE_URL` | every program | Ambient Anthropic Bedrock base URL; stripped from hosted Claude Code CLI environments. Set by GoodVibes itself; do not set it by hand. |
+| `ANTHROPIC_FOUNDRY_API_KEY` | every program | Ambient Anthropic Foundry API key; stripped from hosted Claude Code CLI environments. Set by GoodVibes itself; do not set it by hand. |
+| `ANTHROPIC_FOUNDRY_BASE_URL` | every program | Ambient Anthropic Foundry base URL; stripped from hosted Claude Code CLI environments. Set by GoodVibes itself; do not set it by hand. |
 | `ANTHROPIC_VERTEX_BASE_URL` | every program | The Vertex AI address for the `anthropic-vertex` provider, in place of the one built from the region. |
 | `ANTHROPIC_VERTEX_PROJECT_ID` | every program | A sign-in value (key, token, profile or project) the `anthropic-vertex` provider reads; read before a secret of the same name in the secret store. |
 | `ANTHROPIC_VERTEX_USE_GCP_METADATA` | every program | `1` lets the `anthropic-vertex` provider authenticate with the Google Cloud metadata server (on a Google Cloud machine). |
@@ -21063,14 +21072,19 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `BLUEBUBBLES_SERVER_URL` | goodvibes-daemon | The BlueBubbles server address for sending iMessage through BlueBubbles. |
 | `BRAVE_API_KEY` | every program | Read like `BRAVE_SEARCH_API_KEY` when that is not set. |
 | `BRAVE_SEARCH_API_KEY` | every program | The Brave Search key for web search; read before a `brave-search` service entry. |
+| `BROWSER` | every program | Ambient browser opener command; stripped before spawning `agy acp`. Set by GoodVibes itself; do not set it by hand. |
 | `BUN_INSTALL` | every program | Optional Bun install directory scanned (`bin/`) during read-only discovery of installed hosted CLI harnesses. |
 | `BWS_ACCESS_TOKEN` | every program | The Bitwarden Secrets Manager access token passed to the `bws` CLI when no other variable is named in its setting. |
 | `BW_SESSION` | every program | The unlocked Bitwarden session passed to the Bitwarden CLI when a `bitwarden` or `vaultwarden` secret reference is read and `storage.secretProviders.bitwarden.sessionEnv` names no other variable. |
 | `BYTEPLUS_API_KEY` | every program | A sign-in value (key, token, profile or project) the `byteplus` provider reads; read before a secret of the same name in the secret store. |
 | `CEREBRAS_API_KEY` | every program | A sign-in value (key, token, profile or project) the `cerebras` provider reads; read before a secret of the same name in the secret store. |
+| `CHROME_CRASHPAD_PIPE_NAME` | every program | Inherited Electron/Chrome Crashpad pipe name; stripped before spawning `agy acp`. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDECODE` | every program | Claude Code nested-session marker; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_AGENT_SDK_VERSION` | every program | Inherited Claude Agent SDK version variable; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `anthropic` provider reads; read before a secret of the same name in the secret store. |
+| `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | every program | Ambient Claude compaction percentage override; stripped from hosted Claude Code CLI environments. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | every program | Ambient Claude compaction window override; stripped from hosted Claude Code CLI environments. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_BLOCKING_LIMIT_OVERRIDE` | every program | Ambient Claude blocking-limit override; stripped from hosted Claude Code CLI environments. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_CODE_CHILD_SESSION` | every program | Inherited Claude Code child-session marker; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_CODE_DESKTOP_APP_VERSION` | every program | Inherited Claude Desktop app version variable; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_CODE_ENTRYPOINT` | every program | Identifies the caller launching Claude Code (`goodvibes` when started by GoodVibes hosted CLI harness hosting). Set by GoodVibes itself; do not set it by hand. |
@@ -21078,14 +21092,22 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `CLAUDE_CODE_HOST_SESSION_ID` | every program | Inherited Claude Code host session identifier; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_CODE_MESSAGING_SOCKET` | every program | Inherited Claude Code messaging socket path; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_CODE_MESSAGING_TOKEN` | every program | Inherited Claude Code messaging token; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_OAUTH_REFRESH_TOKEN` | every program | Ambient Claude OAuth refresh token; stripped from hosted Claude Code CLI environments so the local CLI sign-in owns authentication. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_OAUTH_TOKEN` | every program | Ambient Claude OAuth access token; stripped from hosted Claude Code CLI environments so the local CLI sign-in owns authentication. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR` | every program | Ambient Claude OAuth token file descriptor; stripped from hosted Claude Code CLI environments so the local CLI sign-in owns authentication. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_CODE_SESSION_ATTENDED` | every program | Inherited Claude Code attended-session flag; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_CODE_SESSION_ID` | every program | Inherited Claude Code session identifier; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
-| `CLAUDE_CONFIG_DIR` | every program | Optional directory holding the user's Claude Code configuration; forwarded unchanged when launching the hosted Claude Code harness so the user's own CLI sign-in works. |
+| `CLAUDE_CODE_USE_BEDROCK` | every program | Ambient Claude Bedrock routing toggle; stripped from hosted Claude Code CLI environments so Claude subscription sessions stay on Anthropic directly. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_USE_FOUNDRY` | every program | Ambient Claude Foundry routing toggle; stripped from hosted Claude Code CLI environments so Claude subscription sessions stay on Anthropic directly. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CODE_USE_VERTEX` | every program | Ambient Claude Vertex routing toggle; stripped from hosted Claude Code CLI environments so Claude subscription sessions stay on Anthropic directly. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_CONFIG_DIR` | every program | Optional non-default directory holding a Claude Code profile; left unset when equal to default `~/.claude` so macOS Keychain lookup matches the Terminal sign-in. |
 | `CLAUDE_EFFORT` | every program | Inherited Claude Code effort override; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
 | `CLAUDE_PID` | every program | Inherited Claude Code parent process id; stripped before spawning hosted CLI harnesses. Set by GoodVibes itself; do not set it by hand. |
+| `CLAUDE_SECURESTORAGE_CONFIG_DIR` | every program | Ambient Claude secure-storage config dir override; stripped from hosted Claude Code CLI environments so Keychain lookup targets the active profile. Set by GoodVibes itself; do not set it by hand. |
 | `CLOUDFLARE_AI_GATEWAY_API_KEY` | every program | A sign-in value (key, token, profile or project) the `cloudflare-ai-gateway` provider reads; read before a secret of the same name in the secret store. |
 | `CLOUDFLARE_API_TOKEN` | every program | A credential, read before a stored secret of the same name. The daemon provisions and re-provisions its own tunnel and worker with it. Written at user scope by the provisioning flow and at project scope by the onboarding wizard, so which copy the daemon found depended on its working directory. |
 | `CLOUDSDK_CONFIG` | every program | The Google Cloud CLI configuration directory, where `anthropic-vertex` looks for the credentials `gcloud auth application-default login` wrote. |
+| `CLOUDSDK_CORE_PROJECT` | every program | Ambient Cloud SDK core project override; stripped before spawning `agy acp`. Set by GoodVibes itself; do not set it by hand. |
 | `CLOUD_ML_REGION` | every program | The Vertex AI region for `anthropic-vertex`; read after `GOOGLE_CLOUD_LOCATION`; `global` when neither is set. |
 | `COHERE_API_KEY` | every program | A sign-in value (key, token, profile or project) the `cohere` provider reads; read before a secret of the same name in the secret store. |
 | `COLORTERM` | terminal apps | `truecolor` or `24bit` says the terminal draws 24-bit colour. |
@@ -21103,6 +21125,8 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `DEEPGRAM_BASE_URL` | every program | The Deepgram API address for speech to text. |
 | `DEEPINFRA_API_KEY` | every program | A sign-in value (key, token, profile or project) the `deepinfra` provider reads; read before a secret of the same name in the secret store. |
 | `DEEPSEEK_API_KEY` | every program | A sign-in value (key, token, profile or project) the `deepseek` provider reads; read before a secret of the same name in the secret store. |
+| `DISABLE_AUTO_COMPACT` | every program | Ambient Claude auto-compaction override; stripped from hosted Claude Code CLI environments. Set by GoodVibes itself; do not set it by hand. |
+| `DISABLE_COMPACT` | every program | Ambient Claude compaction override; stripped from hosted Claude Code CLI environments. Set by GoodVibes itself; do not set it by hand. |
 | `DISCORD_APPLICATION_ID` | goodvibes-daemon | The Discord application id for the bot invite link, when neither the request nor `surfaces.discord.applicationId` gives one. |
 | `DISCORD_BOT_TOKEN` | every program | A credential, read before a stored secret of the same name. The daemon runs the Discord gateway connection. |
 | `DISCORD_PUBLIC_KEY` | every program | A credential, read before a stored secret of the same name. The daemon verifies inbound Discord interactions with it. |
@@ -21120,10 +21144,12 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `FAL_KEY` | every program | A sign-in value (key, token, profile or project) the `fal` provider reads; read before a secret of the same name in the secret store. |
 | `FIRECRAWL_API_KEY` | every program | The Firecrawl key for web search; read before a `firecrawl` service entry. |
 | `FIREWORKS_API_KEY` | every program | A sign-in value (key, token, profile or project) the `fireworks` provider reads; read before a secret of the same name in the secret store. |
+| `GCLOUD_PROJECT` | every program | Ambient gcloud project override; stripped before spawning `agy acp`. Set by GoodVibes itself; do not set it by hand. |
 | `GEMINI_API_BASE_URL` | every program | The Gemini API address for Google voice. |
 | `GEMINI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `gemini` provider reads; read before a secret of the same name in the secret store. |
 | `GEMINI_BASE_URL` | every program | The Gemini API address used for memory embeddings. |
 | `GEMINI_EMBEDDING_MODEL` | every program | The Gemini embedding model used for memory search. |
+| `GEMINI_HOME` | every program | Ambient Gemini home override; stripped before spawning `agy acp`. Set by GoodVibes itself; do not set it by hand. |
 | `GITHUB_TOKEN` | goodvibes, goodvibes-daemon | The GitHub token `session.upload` (`u` on a session in the Sessions place) uses to upload a session as a secret gist, and that the daemon uses to post GitHub webhook replies, when no `github` service entry is stored. |
 | `GITHUB_WEBHOOK_SECRET` | goodvibes-daemon | The secret GitHub automation webhooks are checked against; without it they are refused. |
 | `GIT_DIR` | every program | Git's own variable. When set, GoodVibes treats the directory as inside a repository and keeps it set for the git commands it runs in that repository. |
@@ -21217,9 +21243,12 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `GOOGLE_CHAT_WEBHOOK_URL` | every program | A credential, read before a stored secret of the same name. The daemon posts to this Google Chat webhook; the URL is the credential. |
 | `GOOGLE_CLOUD_LOCATION` | every program | The Vertex AI region for `anthropic-vertex`, read first. |
 | `GOOGLE_CLOUD_PROJECT` | every program | A sign-in value (key, token, profile or project) the `anthropic-vertex` provider reads; read before a secret of the same name in the secret store. |
-| `GOOGLE_CLOUD_PROJECT_ID` | every program | A sign-in value (key, token, profile or project) the `anthropic-vertex` provider reads; read before a secret of the same name in the secret store. |
+| `GOOGLE_CLOUD_PROJECT_ID` | every program | Ambient GCP project ID override; stripped before spawning `agy acp` so Google subscriptions are not hijacked. Set by GoodVibes itself; do not set it by hand. |
+| `GOOGLE_CLOUD_QUOTA_PROJECT` | every program | Ambient GCP quota project override; stripped before spawning `agy acp` so Google subscriptions are not hijacked. Set by GoodVibes itself; do not set it by hand. |
 | `GOOGLE_GEMINI_API_KEY` | every program | A sign-in value (key, token, profile or project) the `gemini` provider reads; read before a secret of the same name in the secret store. |
 | `GOOGLE_GEMINI_BASE_URL` | every program | Read like `GEMINI_BASE_URL` when that is not set. |
+| `GOOGLE_GENAI_USE_VERTEXAI` | every program | Ambient Vertex AI switch; stripped before spawning `agy acp` so Google subscriptions are not hijacked. Set by GoodVibes itself; do not set it by hand. |
+| `GOOGLE_VERTEX_BASE_URL` | every program | Ambient Vertex AI base URL override; stripped before spawning `agy acp` so Google subscriptions cannot be redirected. Set by GoodVibes itself; do not set it by hand. |
 | `GOPATH` | every program | The Go workspaces (absolute paths, separated as on `PATH`; `~/go` when unset) whose `bin` folders a sandboxed command may run and whose `pkg` folders it may write, so `go install`ed tools and the module cache work inside the command sandbox. A relative entry is ignored. |
 | `GROQ_API_KEY` | every program | A sign-in value (key, token, profile or project) the `groq` provider reads; read before a secret of the same name in the secret store. |
 | `HA_ACCESS_TOKEN` | every program | A credential, read before a stored secret of the same name. The daemon calls Home Assistant with it; short spelling of the same credential. |
@@ -21269,6 +21298,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `MATTERMOST_BASE_URL` | goodvibes-daemon | The Mattermost server address for sending. |
 | `MATTERMOST_BOT_TOKEN` | every program | A credential, read before a stored secret of the same name. The daemon runs the Mattermost bot connection. |
 | `MATTERMOST_WEBHOOK_SECRET` | goodvibes-daemon | The secret incoming Mattermost webhook requests are checked against, when `surfaces.mattermost.webhookSecret` and the stored Mattermost signing secret are not set. With none of the three, the Mattermost bot token is used. Setting: `surfaces.mattermost.webhookSecret` (used when the setting is empty). |
+| `META_API_KEY` | every program | Ambient Meta API key; stripped before spawning hosted Muse Code (`muse serve`) sessions so Meta subscriptions stay on `muse login` instead of pay-as-you-go API billing. Set by GoodVibes itself; do not set it by hand. |
 | `MINIMAX_API_KEY` | every program | A sign-in value (key, token, profile or project) the `minimax` provider reads; read before a secret of the same name in the secret store. |
 | `MISE_DATA_DIR` | every program | Optional mise data directory scanned (`shims/`) during read-only discovery of installed hosted CLI harnesses (`claude`, `codex`, `opencode`, `agy`). |
 | `MISTRAL_API_KEY` | every program | A sign-in value (key, token, profile or project) the `mistral` provider reads; read before a secret of the same name in the secret store. |
@@ -21281,6 +21311,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `MSTEAMS_SERVICE_URL` | goodvibes-daemon | The Microsoft Teams service address for sending. |
 | `MSTEAMS_TENANT_ID` | goodvibes-daemon | The Microsoft Teams tenant id for sending. |
 | `MSTEAMS_WEBHOOK_SECRET` | goodvibes-daemon | The secret incoming Microsoft Teams requests are checked against. |
+| `MUSE_NO_AUTO_UPDATE` | every program | Set to `1` when spawning hosted Muse Code (`muse serve` / `muse --version`) so Muse does not self-update mid-session. Set by GoodVibes itself; do not set it by hand. |
 | `NIM_API_KEY` | every program | A sign-in value (key, token, profile or project) the `nvidia` provider reads; read before a secret of the same name in the secret store. |
 | `NODE_ENV` | every program | `test` stops desktop notifications and notification webhooks. The daemon service definition passes the value on (`production` when unset). |
 | `NO_COLOR` | terminal apps | Any non-empty value turns colour off. |
@@ -21322,6 +21353,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `PATHEXT` | goodvibes | On Windows, the executable extensions tried when looking for the daemon program on `PATH`. |
 | `PERPLEXITY_API_KEY` | every program | A sign-in value (key, token, profile or project) the `perplexity` provider reads; read before a secret of the same name in the secret store. |
 | `PLAYWRIGHT_BROWSERS_PATH` | every program | Where browsers for the browser tools are kept and installed; by default `~/.cache/ms-playwright` (Linux), `~/Library/Caches/ms-playwright` (macOS). |
+| `PYTHONUNBUFFERED` | every program | Set to `1` when launching `agy acp` so bundled Python output is not buffered. Set by GoodVibes itself; do not set it by hand. |
 | `QIANFAN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `qianfan` provider reads; read before a secret of the same name in the secret store. |
 | `QWEN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `qwen`, `alibaba` providers read; read before a secret of the same name in the secret store. |
 | `QWEN_TOKEN_PLAN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `qwen-token-plan` provider reads; read before a secret of the same name in the secret store. |
@@ -21341,6 +21373,7 @@ Every environment variable the programs and the installer read. "Read by" names 
 | `SLACK_WEBHOOK_URL` | every program | A credential, read before a stored secret of the same name. The daemon posts to this Slack webhook; anyone holding the URL can post as the app. |
 | `SSH_CONNECTION` | terminal apps | Present in an SSH session: copying skips the system clipboard programs (they would fill the remote machine's clipboard) and goes to the terminal's clipboard (OSC 52). |
 | `SSH_TTY` | terminal apps | Present in an SSH session; read with `SSH_CONNECTION`, with the same effect on copying. |
+| `SSL_CERT_FILE` | every program | Set to a system Linux CA bundle when unset before spawning `agy acp` on Linux. Set by GoodVibes itself; do not set it by hand. |
 | `STEPFUN_API_KEY` | every program | A sign-in value (key, token, profile or project) the `stepfun` provider reads; read before a secret of the same name in the secret store. |
 | `SUDO_PASSWORD` | goodvibes-agent | Only checked for presence: Agent's setup report says whether it is set. GoodVibes never sends it anywhere. |
 | `TAVILY_API_KEY` | every program | The Tavily key for web search; read before a `tavily` service entry. |
@@ -23161,6 +23194,13 @@ A method with no HTTP route is called with `POST /api/control-plane/methods/{met
 | Method | HTTP route | Access | Scopes | Effect | Retry | What it does |
 | --- | --- | --- | --- | --- | --- | --- |
 | `context.windows.learned.post` | invoke only | authenticated | `write:control-plane` | write | safe to repeat | A terminal program (the terminal app, the Agent) tells the daemon what a provider showed its own turn about a model's context window: a request of so many tokens was refused as too long, or an input of so many tokens went through. The daemon keeps it in its one context-window file (a learned limit only lowers, an accepted floor only rises, a size the person set stays), says the list changed (LIST_CHANGED context-windows), and every program reads the file again before its next turn. The capability context.window reads it; context.clear-window forgets it. |
+| `harnesses.auth.cancel` | invoke only | admin | `write:providers` | write | safe to repeat | Cancel an active in-app OAuth sign-in flow for a hosted CLI harness and terminate its login child process. Admin. |
+| `harnesses.auth.logout` | invoke only | admin | `write:providers` | write | safe to repeat | Sign out a hosted CLI harness profile (`claude auth logout` for Claude Code or removing isolated profile OAuth tokens for Antigravity) and clear cached usage/model probes. Admin. |
+| `harnesses.auth.start` | invoke only | admin | `write:providers` | write | safe to repeat | Start an in-app subscription OAuth sign-in flow using the locally installed official CLI (`claude auth login` or `agy acp --login`), returning a validated authorizationUrl to open in a browser and whether a one-time code should be pasted back via harnesses.auth.submitCode. Admin. |
+| `harnesses.auth.status` | invoke only | authenticated | `read:providers` | read | safe to repeat | Check subscription sign-in status, available sign-in methods, account summary, and any active in-app login flow for a hosted CLI harness (`claude-code` or `antigravity`) and optional profileId. Never reads or returns credential tokens. |
+| `harnesses.auth.submitCode` | invoke only | admin | `write:providers` | write | not safe | Deliver the one-time authorization code or callback URL shown after signing in to an active harnesses.auth.start flow (`claude-code` or `antigravity`). Admin. |
+| `harnesses.models` | invoke only | authenticated | `read:providers` | read | safe to repeat | Dynamically discover offered models and per-model effort/thinking levels for Claude Code (from SDK initializationResult) or Antigravity (from ACP session configOptions), with caching and optional forceRefresh. |
+| `harnesses.usage` | invoke only | authenticated | `read:providers` | read | safe to repeat | Read live subscription quota windows (5-hour session, weekly, per-model, or spend limits) for Claude Code (via local Agent SDK initialization + usage IPC) or Antigravity (via isolated `agy usage --json`), with caching and optional forceRefresh. |
 | `models.current.get` | `GET /api/models/current` | authenticated | `read:providers` | read | safe to repeat | The model this daemon would use for a turn right now, with whether its provider is actually configured and by which authentication route. `model` is null when nothing is selected, which is a real state, not an error, and a caller rendering a picker needs to tell it from a selection whose provider has lost its credentials. `effort` is the persisted reasoning level, null when none has been set explicitly. |
 | `models.current.set` | `PATCH /api/models/current` | admin | `write:providers` | write (dangerous) | safe to repeat | Switch the daemon's current model live, by the registry key `models.list` returns. The switch applies to the next turn on every surface this daemon serves and is persisted, so it survives a restart; `persisted` says whether the write to settings succeeded. An unknown key is refused with MODEL_NOT_FOUND and a provider with no usable credentials with PROVIDER_NOT_CONFIGURED, naming the environment variables it looked for, a caller must not have to guess which of the two happened. An optional `effort` persists a reasoning level with the selection: it is validated against the known severity ladder here, and each turn maps it onto the active model's real options, snapping down and never promoting. It changes the model for every surface, so it needs an admin. |
 | `models.list` | `GET /api/models` | authenticated | `read:providers` | read | safe to repeat | Every provider this daemon knows about with the models it offers, whether it is configured, and how it was configured. A GET also triggers the TTL-respecting live-discovery re-check that the terminal's model picker triggers on open: a provider's list stored more than 24 hours ago is read from the provider again, and the shared model catalog checked when its last check is that old; a list that changes is announced as a providers change, so every client reads it again. Each provider carries `modelList`: where its list came from (`live` from the provider, `cache` its last stored list, `catalog` the shared model catalog), `listedAt` when it was read, and `error` when the last reading from the provider failed. `currentModel` is the daemon's current selection, or null when nothing is selected. `secretsResolutionSkipped` is true when secret-backed credentials were not resolved for this read, so a caller can tell "not configured" from "not checked". Each model that reasons carries `reasoningOptions`: the levels it actually offers and which source resolved them; a model with no entry does not reason at all. Each model carries `textWork`, what the model catalog says about holding a conversation: `text`, `other` (an image, speech or embedding model) or `unknown`. Each model carries `priceTier`, what it costs to use: `free`, `paid` (charged per token), `subscription` (served through a plan the person signed in with), `local` (a server on this computer or your own network serves it: nothing is charged per token) or `unknown`; a picker shows it beside the model, and a model the person uses that the catalog stops listing as free is announced as a PROVIDER_WARNING when the catalog is next checked. `pinned` are the registry keys of the models the person pinned and `recent` the ten used most recently, newest first: a picker lists pinned, then recent, then the rest, as the terminal's does. A connected provider's models may carry `recommended`, why the model is on that provider's short list of at most five, in catalog facts only ("newest claude-sonnet", "largest context: 1M tokens", "lowest price: $0.15 in, $0.60 out per 1M tokens"); a picker shows them after pinned and recent, and a provider the catalog gives no such facts for has none. |
@@ -23543,8 +23583,8 @@ A token or user carries scopes; a method or event stream needs every scope it li
 | profile | `read:profile` | no | 4 | 0 | profile |
 | profile | `write:profile` | no | 4 | 0 | profile |
 | profile-document | `read:profile-document` | no | 1 | 0 | profile |
-| providers | `read:providers` | yes | 5 | 0 | providers |
-| providers | `write:providers` | no | 5 | 0 | providers |
+| providers | `read:providers` | yes | 8 | 0 | providers |
+| providers | `write:providers` | no | 9 | 0 | providers |
 | push | `read:push` | yes | 2 | 0 | push |
 | push | `write:push` | no | 4 | 0 | push |
 | relay | `read:relay` | yes | 2 | 0 | relay |
@@ -24082,10 +24122,10 @@ Codes the shared request layer and the daemon's routes put in `code` beyond thos
 | `FLEET_NODE_NOT_FOUND` | 404 | `not_found` | No fleet node <id> on this daemon. List the fleet with fleet.snapshot and use a current id. | no: change the request |
 | `FORBIDDEN` | 403 | `authorization` | Claiming or cancelling an approval needs an admin credential with write:approvals. | no: change the request |
 | `HANDLER_FAILED` | 500 | `service` | The method's handler failed for a reason other than a refusal; the message is its error. | yes, after a wait |
+| `HARNESS_DISABLED` | 403 | `authorization` | The requested hosted CLI harness is temporarily disabled (for example to protect users from vendor account bans); choose GoodVibes Native or another supported harness. | no: change the request |
 | `HOOK_DENIED` | 400, 403 | `authorization`, `bad_request` | Input rewritten to empty text by Pre:input:submit hook. | no: change the request |
 | `HOSTED_CLIENT_FORBIDDEN` | 403 | `authorization` | The hosted session belongs to another client (clientId), so this client may not act on it. | no: change the request |
 | `HOSTED_SESSION_NOT_READY` | 503 | `service` | The session exists but is not ready and nothing ran; send the same call again shortly. | yes, after a wait |
-| `HOSTED_SESSION_TERMINATED` | 409 | `bad_request` | The session exists and has ended for good (the message gives the recorded reason); nothing sent to it can run, so start a new session. | never for this session: create a new one |
 | `HOST_REQUEST_HANDLER_FAILED` | 500 | `service` | The daemon's request handler failed unexpectedly; the message says why. | yes, after a wait |
 | `INBOX_ADAPTERS_REQUIRED` | 500 | `service` | Inbox adapters must be supplied explicitly. | yes, after a wait |
 | `INBOX_DUPLICATE_PROVIDER` | 500 | `service` | Inbox provider IDs must have exactly one owner. | yes, after a wait |
@@ -24245,21 +24285,23 @@ Codes the shared request layer and the daemon's routes put in `code` beyond thos
 | `CONTRACT_NOT_ENDED` | 409 | `bad_request` | The contract is still running or settling; cancel it, then remove it once it has stopped. | after the state changes | `contracts.remove` |
 | `CONTRACT_NOT_FOUND` | 404 | `not_found` | No runner on this daemon holds that contract id. | no: change the request | `contracts.budget`, `contracts.cancel`, `contracts.get`, `contracts.remove`, `contracts.reply`, `contracts.retryUnit`, `contracts.status` |
 | `CONTRACT_NOT_RUNNING` | 409 | `bad_request` | This runner holds the contract only for inspection. | after the state changes | `contracts.budget`, `contracts.cancel`, `contracts.reply`, `contracts.retryUnit` |
+| `CROSS_PROVIDER_HARNESS_MISMATCH` | 400 | `bad_request` | The requested CLI harness does not support the session active model provider. | no: change the request | `harnesses.select` |
 | `ESCALATION_NOT_OPEN` | 409 | `bad_request` | The escalation is already answered, or another reply to it is being read. | after the state changes | `contracts.reply` |
 | `GRAPHQL_MUTATION_NOT_ALLOWED` | 400 | `bad_request` | The operation is a mutation; send it to knowledge.graphql.mutate. Nothing ran. | no: change the request | `knowledge.graphql.query` |
 | `GRAPHQL_QUERY_NOT_ALLOWED` | 400 | `bad_request` | The operation is a query; send it to knowledge.graphql.query. Nothing ran. | no: change the request | `knowledge.graphql.mutate` |
-| `HARNESS_NOT_AVAILABLE` | 404 | `not_found` | The requested CLI harness binary is not installed in PATH or known install directories. | no: change the request | `harnesses.select` |
+| `HARNESS_NOT_AVAILABLE` | 404 | `not_found` | The requested CLI harness binary is not installed in PATH or known install directories. | no: change the request | `harnesses.auth.start`, `harnesses.select` |
 | `HOSTED_SESSION_LAST_OWNER` | 409 | `bad_request` | That principal is the session's only owner; nothing was changed. | after the state changes | `sessions.hosted.unshare` |
 | `HOSTED_SESSION_LIMIT_REACHED` | 429 | `rate_limit` | hostedSessions.maxSessions live sessions already exist; end one or raise the setting. | yes, after a wait | `sessions.hosted.create` |
 | `HOSTED_SESSION_NOT_OWNED` | 403 | `authorization` | The session was not created by this credential or shared with it; ask an owner to share it, or read it with an admin credential. | no: change the request | `sessions.hosted.history` |
 | `HOSTED_SESSION_STILL_RUNNING` | 409 | `bad_request` | A daemon-hosted session is still running; end it with sessions.hosted.kill, which also closes the record. Nothing was changed. | after the state changes | `sessions.close` |
+| `HOSTED_SESSION_TERMINATED` | 409 | `bad_request` | The named hosted session has already ended and cannot change harness. | after the state changes | `harnesses.select` |
 | `HOSTED_SESSION_UNAVAILABLE` | 409 | `bad_request` | The workspace's provider setup failed or the daemon is shutting down; nothing was created. | after the state changes | `sessions.hosted.create` |
 | `HOSTED_SURFACE_FORBIDDEN` | 403 | `authorization` | originSurface agent needs an admin credential; nothing was created. | no: change the request | `sessions.hosted.create` |
 | `IDEMPOTENCY_KEY_IN_FLIGHT` | 409 | `bad_request` | Another process is still starting a contract with this key; send the same request again in a few seconds. | after the state changes | `contracts.start` |
 | `IDEMPOTENCY_KEY_REUSED` | 409 | `bad_request` | This Idempotency-Key was already used for a different request; use a new key. | after the state changes | `contracts.start` |
 | `INPUT_NOT_CLAIMABLE` | 409 | `bad_request` | Another surface holds the input or it has ended; the body returns the input. Nothing was changed. | after the state changes | `sessions.inputs.deliver` |
 | `INPUT_NOT_DELIVERABLE` | 409 | `bad_request` | The input is not in a state a surface may report on; the body returns the input and its state. | after the state changes | `sessions.inputs.deliver` |
-| `INVALID_ARGUMENT` | 400 | `bad_request` | sessionId or harness is missing or not one of the supported harness ids. | no: change the request | `approvals.approve`, `approvals.deny`, `capabilities.run`, `contracts.budget`, `contracts.dispatch`, `contracts.reply`, `contracts.start`, `harnesses.select`, `sessions.hosted.create`, `tasks.create` |
+| `INVALID_ARGUMENT` | 400 | `bad_request` | sessionId or harness is missing or not one of the supported harness ids. | no: change the request | `approvals.approve`, `approvals.deny`, `capabilities.run`, `contracts.budget`, `contracts.dispatch`, `contracts.reply`, `contracts.start`, `harnesses.auth.start`, `harnesses.auth.submitCode`, `harnesses.select`, `sessions.hosted.create`, `tasks.create` |
 | `INVALID_JSON` | 400 | `bad_request` | The body is not JSON; nothing was started. | no: change the request | `tasks.create` |
 | `INVALID_KIND` | 400 | `bad_request` | Unknown message kind (task, message or followup); nothing was changed. | no: change the request | `sessions.messages.create` |
 | `INVALID_MESSAGE_ID` | 400 | `bad_request` | messageId is not 1 to 255 letters, digits, ".", "_", ":" or "-"; nothing was changed. | no: change the request | `sessions.followUp`, `sessions.messages.create`, `sessions.steer` |
@@ -24296,7 +24338,6 @@ Codes the shared request layer and the daemon's routes put in `code` beyond thos
 | `SESSION_NOT_FOUND` | 404 | `not_found` | The named session does not exist. | no: change the request | `harnesses.select`, `sessions.checkpoints.changed`, `sessions.close`, `sessions.delete`, `sessions.detach`, `sessions.followUp`, `sessions.get`, `sessions.hosted.history`, `sessions.hosted.share`, `sessions.hosted.unshare`, `sessions.inputs.list`, `sessions.messages.create`, `sessions.messages.list`, `sessions.reopen`, `sessions.steer`, `tasks.create` |
 | `SESSION_NOT_LIVE` | 409 | `bad_request` | sessionId names a hosted session that is no longer live. | after the state changes | `contracts.start` |
 | `SESSION_NOT_OWNED` | 403 | `authorization` | The session belongs to another caller. | no: change the request | `contracts.start` |
-| `SESSION_TERMINATED` | 409 | `bad_request` | The named hosted session has already ended and cannot change harness. | after the state changes | `harnesses.select` |
 | `STEP_UP_CHALLENGES_FULL` | 429 | `rate_limit` | Too many step-up challenges are open; answer one or let it expire, then ask again. | yes, after a wait | `stepup.challenge.mint` |
 | `SUBSCRIPTION_NOT_FOUND` | 404 | `not_found` | No push subscription of this operator has that id; list them with push.subscriptions.list and use an id it shows. | no: change the request | `push.subscriptions.delete`, `push.subscriptions.verify` |
 | `TASK_NOT_FOUND` | 404 | `not_found` | No runtime task has that id. | no: change the request | `tasks.cancel`, `tasks.get`, `tasks.retry` |

@@ -1,4 +1,9 @@
 import { captureAutonomousSource, retainAutonomousSource } from '../permissions/autonomous.js';
+import {
+  HostedHarnessPausedError,
+  isAntigravityBinaryPath,
+  isHarnessPaused,
+} from '../harnesses/routing.js';
 import { currentExternalOperationSource } from '../permissions/external-operation-scope.js';
 import type { ExternalPermissionHost, ExternalOperationSource } from '../permissions/external-request.js';
 /**
@@ -111,6 +116,9 @@ export class AcpManager {
     };
     const ownedOperation = operation && source ? { ...operation, assertCurrent: assertOperationCurrent, sourceOf: () => { assertOperationCurrent(); return source; } } : undefined;
     const command = this.agentCmd ? [...this.agentCmd] : getDefaultAcpAgentCommand();
+    if (isHarnessPaused('antigravity') && isAntigravityBinaryPath(command[0])) {
+      throw new HostedHarnessPausedError('antigravity');
+    }
     const id = randomUUID();
     const conn = new AcpConnection(id, task, command, {
       runtimeBus: this.runtimeBus,

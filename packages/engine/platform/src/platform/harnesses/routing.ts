@@ -34,6 +34,38 @@ const UNSAFE_OBJECT_KEYS: ReadonlySet<string> = new Set([
 const SAFE_PROVIDER_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const MAX_PROVIDER_HARNESS_ENTRIES = 64;
 
+/**
+ * Hard pause switch for Antigravity (`agy`).
+ * Temporarily disabled across discovery, routing, auth, quota probing, and
+ * session execution to protect users from Google account bans until Google
+ * resolves enforcement. Flip back to `false` when safe to re-enable.
+ */
+export const ANTIGRAVITY_HARNESS_PAUSED = true;
+
+export const ANTIGRAVITY_PAUSED_MESSAGE =
+  'Antigravity (agy) is temporarily disabled to protect users from Google account bans. '
+  + 'Use GoodVibes Native or another supported harness until Google resolves this.';
+
+export class HostedHarnessPausedError extends Error {
+  override readonly name = 'HostedHarnessPausedError';
+  readonly harnessId: HostedHarnessId;
+
+  constructor(harnessId: HostedHarnessId, message: string = ANTIGRAVITY_PAUSED_MESSAGE) {
+    super(message);
+    this.harnessId = harnessId;
+  }
+}
+
+export function isHarnessPaused(harness: string | undefined | null): boolean {
+  return ANTIGRAVITY_HARNESS_PAUSED && typeof harness === 'string' && harness.trim().toLowerCase() === 'antigravity';
+}
+
+export function isAntigravityBinaryPath(binaryPath: string | undefined | null): boolean {
+  if (!binaryPath) return false;
+  const base = binaryPath.trim().replace(/\\/g, '/').split('/').pop()?.toLowerCase() ?? '';
+  return base === 'agy' || base === 'agy.exe' || base === 'agy.cmd' || base === 'agy.bat';
+}
+
 export class CrossProviderHarnessMismatchError extends Error {
   override readonly name = 'CrossProviderHarnessMismatchError';
   readonly harnessId: HostedHarnessId;
@@ -62,8 +94,10 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function isSingleVendorHarness(harness: HostedHarnessSelectionId): harness is 'claude-code' | 'codex' | 'antigravity' {
-  return harness === 'claude-code' || harness === 'codex' || harness === 'antigravity';
+function isSingleVendorHarness(
+  harness: HostedHarnessSelectionId,
+): harness is 'claude-code' | 'codex' | 'antigravity' | 'muse' {
+  return harness === 'claude-code' || harness === 'codex' || harness === 'antigravity' || harness === 'muse';
 }
 
 /**
@@ -87,6 +121,11 @@ export function canonicalizeHarnessProviderId(provider: string | undefined): str
     case 'google-ai':
     case 'antigravity':
       return 'google';
+    case 'meta':
+    case 'meta-ai':
+    case 'muse':
+    case 'muse-code':
+      return 'meta';
     default:
       return raw;
   }
@@ -97,9 +136,17 @@ function inferProviderFromBareModel(bareModel: string): string | undefined {
   if (!lower || lower === 'default') return undefined;
   if (/^(?:claude|sonnet|opus|haiku)(?:[-._\s]|$)/.test(lower)) return 'anthropic';
   if (/^gemini(?:[-._\s]|$)/.test(lower)) return 'google';
+  if (/^muse(?:[-._\s]|$)/.test(lower)) return 'meta';
   if (/^(?:gpt-|o[1-9](?:[-._\s]|$)|chatgpt-)/.test(lower) || lower.includes('codex')) return 'openai';
   return undefined;
 }
+
+const FIRST_PARTY_VENDOR_PROVIDERS: ReadonlySet<string> = new Set([
+  'anthropic',
+  'openai',
+  'google',
+  'meta',
+]);
 
 function parseModelProviderSignals(model: string | undefined): {
   readonly prefixProvider: string | undefined;
@@ -114,7 +161,23 @@ function parseModelProviderSignals(model: string | undefined): {
   if (sep > 0 && sep < trimmed.length - 1) {
     const split = splitModelRegistryKey(trimmed);
     const prefixProvider = canonicalizeHarnessProviderId(split.providerId);
-    const bareModel = split.resolvedModelId.trim() || undefined;
+    const resolved = split.resolvedModelId.trim() || undefined;
+    const slashInResolved = resolved ? resolved.indexOf('/') : -1;
+    const slashVendor = resolved && slashInResolved > 0 && slashInResolved < resolved.length - 1
+      ? canonicalizeHarnessProviderId(resolved.slice(0, slashInResolved))
+      : undefined;
+    const leafModel = resolved && slashInResolved > 0 && slashInResolved < resolved.length - 1
+      ? resolved.slice(slashInResolved + 1).trim() || undefined
+      : resolved;
+    const inferredProvider = (leafModel ? inferProviderFromBareModel(leafModel) : undefined)
+      ?? (resolved ? inferProviderFromBareModel(resolved) : undefined)
+      ?? slashVendor;
+    return { prefixProvider, bareModel: resolved, inferredProvider };
+  }
+  const slash = trimmed.indexOf('/');
+  if (slash > 0 && slash < trimmed.length - 1) {
+    const prefixProvider = canonicalizeHarnessProviderId(trimmed.slice(0, slash));
+    const bareModel = trimmed.slice(slash + 1).trim() || undefined;
     const inferredProvider = bareModel ? inferProviderFromBareModel(bareModel) : undefined;
     return { prefixProvider, bareModel, inferredProvider };
   }
@@ -150,6 +213,7 @@ export function isProviderCompatibleWithHarness(
   harness: HostedHarnessSelectionId,
   provider: string | undefined,
 ): boolean {
+  if (isHarnessPaused(harness)) return false;
   if (harness === 'native') return true;
   const canonical = canonicalizeHarnessProviderId(provider);
   if (!canonical) return true;
@@ -160,10 +224,67 @@ export function isProviderCompatibleWithHarness(
       return canonical === 'openai';
     case 'antigravity':
       return canonical === 'google';
+    case 'muse':
+      return canonical === 'meta';
     case 'opencode':
     case 'acp':
       return true;
   }
+}
+
+/**
+ * Strip Meta/Muse provider prefixes (`meta:muse-spark` → `muse-spark`).
+ * Returns `undefined` for empty or explicit `'default'` refs.
+ */
+export function normalizeMuseModelSlug(model: string | undefined): string | undefined {
+  const trimmed = model?.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'default') return undefined;
+  const colon = trimmed.indexOf(':');
+  if (colon > 0 && colon < trimmed.length - 1) {
+    const prefix = trimmed.slice(0, colon).trim().toLowerCase();
+    if (prefix === 'meta' || prefix === 'meta-ai' || prefix === 'muse' || prefix === 'muse-code') {
+      const bare = trimmed.slice(colon + 1).trim();
+      return bare && bare.toLowerCase() !== 'default' ? bare : undefined;
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Strip Google/Gemini/Antigravity provider prefixes (`google:gemini-2.5-pro` →
+ * `gemini-2.5-pro`). Returns `undefined` for empty or explicit `'default'` refs.
+ */
+export function normalizeAntigravityModelSlug(model: string | undefined): string | undefined {
+  const trimmed = model?.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'default') return undefined;
+  const colon = trimmed.indexOf(':');
+  if (colon > 0 && colon < trimmed.length - 1) {
+    const prefix = trimmed.slice(0, colon).trim().toLowerCase();
+    if (
+      prefix === 'google'
+      || prefix === 'gemini'
+      || prefix === 'google-gemini'
+      || prefix === 'google-ai'
+      || prefix === 'antigravity'
+    ) {
+      const bare = trimmed.slice(colon + 1).trim();
+      return bare && bare.toLowerCase() !== 'default' ? bare : undefined;
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Antigravity subscriptions only run Gemini models — never Antigravity's
+ * internal Orchestrator planner/executor models, non-Gemini Google models
+ * (`gemma-*`, `imagen-*`), or foreign vendor models (`claude-*`, `gpt-*`).
+ */
+export function isAntigravityGeminiModel(modelId: string): boolean {
+  const slug = normalizeAntigravityModelSlug(modelId);
+  if (!slug || /[:/]/.test(slug)) return false;
+  const lower = slug.toLowerCase();
+  if (/(?:orchestrator|claude|sonnet|opus|haiku|gpt|codex)/.test(lower)) return false;
+  return /^gemini(?:[-._\s]|$)/.test(lower);
 }
 
 /**
@@ -179,6 +300,9 @@ export function assertProviderCompatibleWithHarness(
   provider: string | undefined,
   model?: string | undefined,
 ): void {
+  if (isHarnessPaused(harness)) {
+    throw new HostedHarnessPausedError('antigravity');
+  }
   if (harness === 'native') return;
   const fromExplicit = canonicalizeHarnessProviderId(provider);
   const { prefixProvider, bareModel, inferredProvider } = parseModelProviderSignals(model);
@@ -192,11 +316,31 @@ export function assertProviderCompatibleWithHarness(
   if (inferredProvider && !isProviderCompatibleWithHarness(harness, inferredProvider)) {
     throw new CrossProviderHarnessMismatchError(harness, inferredProvider, model);
   }
-  if (fromExplicit && prefixProvider && fromExplicit !== prefixProvider) {
+  const singleVendor = isSingleVendorHarness(harness);
+  const areConflictingProviders = (a: string, b: string): boolean => {
+    if (a === b) return false;
+    // Single-vendor harnesses always reject any provider conflict; multi-provider
+    // harnesses (opencode, acp) allow gateway/aggregator providers (openrouter,
+    // vertex, bedrock, azure, etc.) to host vendor models while still refusing
+    // contradictory first-party vendor pairings (e.g. provider:'anthropic' + model:'google:gemini').
+    return singleVendor || (FIRST_PARTY_VENDOR_PROVIDERS.has(a) && FIRST_PARTY_VENDOR_PROVIDERS.has(b));
+  };
+  if (fromExplicit && prefixProvider && areConflictingProviders(fromExplicit, prefixProvider)) {
     throw new CrossProviderHarnessMismatchError(harness, `${fromExplicit}/${prefixProvider}`, model);
   }
-  if (fromExplicit && inferredProvider && fromExplicit !== inferredProvider) {
+  if (fromExplicit && inferredProvider && areConflictingProviders(fromExplicit, inferredProvider)) {
     throw new CrossProviderHarnessMismatchError(harness, `${fromExplicit}/${inferredProvider}`, model);
+  }
+  if (prefixProvider && inferredProvider && areConflictingProviders(prefixProvider, inferredProvider)) {
+    throw new CrossProviderHarnessMismatchError(harness, `${prefixProvider}/${inferredProvider}`, model);
+  }
+  if (harness === 'antigravity' && bareModel && bareModel.toLowerCase() !== 'default') {
+    if (!model || !isAntigravityGeminiModel(model)) {
+      const bucket = bareModel.toLowerCase().includes('orchestrator')
+        ? 'antigravity-orchestrator'
+        : (fromExplicit ?? prefixProvider ?? 'non-gemini');
+      throw new CrossProviderHarnessMismatchError(harness, bucket, model);
+    }
   }
   if (
     isSingleVendorHarness(harness)
@@ -219,7 +363,11 @@ export function compatibleHarnessesForProvider(provider: string): readonly Hoste
     case 'openai':
       return ['native', 'codex', 'opencode', 'acp'];
     case 'google':
-      return ['native', 'antigravity', 'opencode', 'acp'];
+      return ANTIGRAVITY_HARNESS_PAUSED
+        ? ['native', 'opencode', 'acp']
+        : ['native', 'antigravity', 'opencode', 'acp'];
+    case 'meta':
+      return ['native', 'muse', 'opencode', 'acp'];
     default:
       return ['native', 'opencode', 'acp'];
   }

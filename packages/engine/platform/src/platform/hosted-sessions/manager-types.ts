@@ -9,7 +9,11 @@
 
 import type { FailureReadOptions } from '@goodvibes/engine/errors';
 import type { SessionLiveTurnControls } from '../control-plane/routes/session-runtime.js';
-import type { HostedHarnessManager, HostedHarnessSelectionId } from '../harnesses/index.js';
+import {
+  isHarnessPaused,
+  type HostedHarnessManager,
+  type HostedHarnessSelectionId,
+} from '../harnesses/index.js';
 import type { AnyRuntimeEvent, RuntimeEventBus, RuntimeEventEnvelope } from '../runtime/events/index.js';
 import type {
   createNativeContinuationSnapshotOwner,
@@ -266,7 +270,8 @@ export function effectivePolicy(state: HostedSessionManagerState, override: Host
 
 /** The configured default session harness (`provider.harness`), falling back to `'native'`. */
 export function defaultHarness(state: HostedSessionManagerState): HostedHarnessSelectionId {
-  return state.options.settings.defaultHarness?.() ?? 'native';
+  const raw = state.options.settings.defaultHarness?.() ?? 'native';
+  return isHarnessPaused(raw) ? 'native' : raw;
 }
 
 export function refreshEffective(state: HostedSessionManagerState, live: LiveSession): HostedSessionRecord {

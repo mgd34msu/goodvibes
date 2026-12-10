@@ -130,7 +130,14 @@ export function executeAgentSpawn(
     throw new Error(spawnDecision.reason ?? 'Spawn policy rejected the child worker');
   }
 
-  const modelRouting = resolveSpawnModelRouting(input, deps.configManager, deps.providerRegistry);
+  const allowHostedHarness = !(
+    spawnBinding
+    && (('inputReadAuthority' in spawnBinding && spawnBinding.inputReadAuthority !== undefined)
+      || ('autonomousSource' in spawnBinding && spawnBinding.autonomousSource !== undefined))
+  );
+  const modelRouting = resolveSpawnModelRouting(input, deps.configManager, deps.providerRegistry, {
+    allowHostedHarness,
+  });
   const startsContract = !input.outsideContract && !binding && !ownerBinding;
   if (startsContract && !deps.contractRunner && !deps.workDelegation) {
     throw new Error('No contract runner is composed: a spawn that is not outside every contract starts a contract, and this AgentManager has no contract runner to start it.');

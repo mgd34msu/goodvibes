@@ -40,6 +40,11 @@ import { admitExternalRequest, type ExternalPermissionHost } from '../permission
 import { withInputParty, type TurnInputParty } from '../security/turn-input-party.js';
 import { acpChildEnvironment } from './connection-party.js';
 import { sanitizeClaudeHostEnvironment, sanitizeHarnessEnvironment } from '../harnesses/env.js';
+import {
+  HostedHarnessPausedError,
+  isAntigravityBinaryPath,
+  isHarnessPaused,
+} from '../harnesses/routing.js';
 import { captureAutonomousSource, type AutonomousToolSource } from '../permissions/autonomous.js';
 import { logger } from '../utils/logger.js';
 import { summarizeError } from '../utils/error-display.js';
@@ -72,7 +77,6 @@ export interface KnownAcpAgent {
 export const KNOWN_ACP_AGENTS: readonly KnownAcpAgent[] = [
   { id: 'claude-code', title: 'Claude Code', candidates: [{ binary: 'claude-code-acp', args: [] }] },
   { id: 'codex', title: 'Codex CLI', candidates: [{ binary: 'codex', args: ['acp'] }] },
-  { id: 'antigravity', title: 'Antigravity', candidates: [{ binary: 'agy', args: ['acp'] }] },
   { id: 'opencode', title: 'opencode', candidates: [{ binary: 'opencode', args: ['acp'] }] },
 ];
 
@@ -295,6 +299,9 @@ export class AcpHostService {
     /** Whose input it acts on (see HostedRecord.inputParty). Absent: someone else's, never the owner's by default. */
     readonly inputParty?: TurnInputParty | undefined;
   }): Promise<HostedAcpAgent> {
+    if (isHarnessPaused(input.agent.id) || isAntigravityBinaryPath(input.agent.binaryPath)) {
+      throw new HostedHarnessPausedError('antigravity');
+    }
     input = structuredClone(input);
     const host = this.deps.permissionHost;
     host?.signal.throwIfAborted();

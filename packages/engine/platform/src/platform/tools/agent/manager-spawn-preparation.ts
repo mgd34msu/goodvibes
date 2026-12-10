@@ -8,6 +8,7 @@ import { splitModelRegistryKey } from '../../providers/registry-helpers.js';
 import type { ProviderRegistry } from '../../providers/registry.js';
 import { sameProviderCatalog } from '../../providers/provider-aliases.js';
 import { resolveModelForHostedHarness, resolveWorkerHarness } from '../../agents/harness-agent-runner.js';
+import { HostedHarnessPausedError, isHarnessPaused } from '../../harnesses/routing.js';
 import { AgentSpawnInputError, requireProviderQualifiedModel, normalizeProviderQualifiedModelList } from './model-routing.js';
 import {
   bindContractActionSignal,
@@ -68,6 +69,7 @@ export function deriveEffectiveAgentTools(
 export interface SpawnModelRoutingResolution {
   readonly provider: string | undefined;
   readonly model: string | undefined;
+  readonly harness?: import('../../harnesses/index.js').HostedHarnessSelectionId | undefined;
   readonly resolvedPoolEffort: AgentInput['reasoningEffort'];
   readonly effectiveFallbackModels: string[] | undefined;
 }
@@ -79,7 +81,9 @@ export function resolveSpawnModelRouting(
     readonly resolveModelPricing?: ProviderRegistry['resolveModelPricing'] | undefined;
     readonly getCurrentModel?: ProviderRegistry['getCurrentModel'] | undefined;
   }) | null,
+  options?: { readonly allowHostedHarness?: boolean | undefined },
 ): SpawnModelRoutingResolution {
+  const allowHostedHarness = options?.allowHostedHarness ?? true;
   const modelPool = captureAgentModelPoolSettings(configManager?.get('agents.modelPool'));
   const hasPool = modelPool.enabled && modelPool.entries.length > 0;
   let currentModel: ReturnType<ProviderRegistry['getCurrentModel']> | undefined;
@@ -92,7 +96,7 @@ export function resolveSpawnModelRouting(
   // Zero-API-provider / non-pool hosted CLI shortcut: resolve against explicit
   // input (or currentModel when no input model was supplied) BEFORE requiring a
   // populated ProviderRegistry catalog, while still enforcing cross-provider guards.
-  if (!hasPool) {
+  if (allowHostedHarness && !hasPool) {
     const targetProvider = input.provider?.trim() || (!input.model?.trim() ? currentModel?.provider : undefined);
     const targetModel = input.model?.trim() || (!input.provider?.trim() ? currentModel?.registryKey : undefined);
     const workerHarness = resolveWorkerHarness(
@@ -111,6 +115,7 @@ export function resolveSpawnModelRouting(
       return {
         provider: workerHarness,
         model: compatModel !== undefined ? `${workerHarness}:${compatModel}` : undefined,
+        harness: workerHarness,
         resolvedPoolEffort: input.reasoningEffort,
         effectiveFallbackModels: undefined,
       };
@@ -180,27 +185,30 @@ export function resolveSpawnModelRouting(
     }
     // After agents.modelPool has validated/selected the provider & model,
     // route that provider through its configured hosted CLI harness if mapped.
-    const pooledProvider = provider ?? currentModel?.provider;
-    const pooledModel = model ?? currentModel?.registryKey;
-    const pooledHarness = resolveWorkerHarness(
-      {
-        harness: input.harness,
-        ...(pooledProvider !== undefined ? { provider: pooledProvider } : {}),
-        ...(pooledModel !== undefined ? { model: pooledModel } : {}),
-      },
-      configManager,
-    );
-    if (pooledHarness !== 'native') {
-      const compatModel = resolveModelForHostedHarness(pooledHarness, {
-        provider: pooledProvider,
-        model: pooledModel,
-      });
-      return {
-        provider: pooledHarness,
-        model: compatModel !== undefined ? `${pooledHarness}:${compatModel}` : undefined,
-        resolvedPoolEffort,
-        effectiveFallbackModels: undefined,
-      };
+    if (allowHostedHarness) {
+      const pooledProvider = provider ?? (model ? splitModelRegistryKey(model).providerId : currentModel?.provider);
+      const pooledModel = model ?? currentModel?.registryKey;
+      const pooledHarness = resolveWorkerHarness(
+        {
+          harness: input.harness,
+          ...(pooledProvider !== undefined ? { provider: pooledProvider } : {}),
+          ...(pooledModel !== undefined ? { model: pooledModel } : {}),
+        },
+        configManager,
+      );
+      if (pooledHarness !== 'native') {
+        const compatModel = resolveModelForHostedHarness(pooledHarness, {
+          provider: pooledProvider,
+          model: pooledModel,
+        });
+        return {
+          provider: pooledHarness,
+          model: compatModel !== undefined ? `${pooledHarness}:${compatModel}` : undefined,
+          harness: pooledHarness,
+          resolvedPoolEffort,
+          effectiveFallbackModels: undefined,
+        };
+      }
     }
   }
   const fallbackModels = normalizeProviderQualifiedModelList(input.fallbackModels, 'Agent fallback models', modelCandidates);
@@ -289,6 +297,15 @@ export function buildSpawnedAgentRecord(params: BuildSpawnedAgentRecordParams): 
     ?? (ownerBinding || startsContract ? `work "${spendingName(task)}"` : undefined);
   const clientOrigin = ownerBinding?.clientOrigin ?? binding?.clientOrigin ?? parentRecord?.clientOrigin ?? ambientClientOrigin;
 
+  const forbidHostedHarness = Boolean(
+    spawnBinding
+    && (('inputReadAuthority' in spawnBinding && spawnBinding.inputReadAuthority !== undefined)
+      || ('autonomousSource' in spawnBinding && spawnBinding.autonomousSource !== undefined)),
+  );
+  if (isHarnessPaused(input.harness)) {
+    throw new HostedHarnessPausedError('antigravity');
+  }
+  const effectiveHarness = forbidHostedHarness ? undefined : (input.harness ?? modelRouting.harness);
   const record: AgentRecord = {
     ...(decisionModelPolicyState().operation === 'no-decision-model' ? { decisionPolicy: decisionModelPolicyState() } : {}),
     id,
@@ -296,7 +313,7 @@ export function buildSpawnedAgentRecord(params: BuildSpawnedAgentRecordParams): 
     template,
     model: modelRouting.model,
     provider: modelRouting.provider,
-    ...(input.harness ? { harness: input.harness } : {}),
+    ...(effectiveHarness ? { harness: effectiveHarness } : {}),
     fallbackModels: modelRouting.effectiveFallbackModels,
     routing: input.routing
       ? {

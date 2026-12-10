@@ -109,6 +109,7 @@ export interface DecompositionRunnerRequest {
 export interface DecompositionRoute {
   readonly model: string;
   readonly provider: string;
+  readonly harness?: import('../harnesses/types.js').HostedHarnessSelectionId | undefined;
   readonly fallbackModels?: readonly string[] | undefined;
   readonly routing?: AgentProviderRoutingPolicy | undefined;
   readonly reasoningEffort?: string | undefined;

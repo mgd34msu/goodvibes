@@ -3,7 +3,7 @@
   "product": {
     "id": "goodvibes",
     "surface": "operator",
-    "version": "3.11.0"
+    "version": "3.11.1"
   },
   "auth": {
     "modes": [
@@ -814,6 +814,7 @@
                       "claude-code",
                       "codex",
                       "antigravity",
+                      "muse",
                       "opencode",
                       "acp"
                     ]
@@ -825,8 +826,10 @@
                     "type": "string",
                     "enum": [
                       "native",
+                      "claude-agent-sdk",
                       "claude-cli",
                       "codex-app-server",
+                      "muse-msp",
                       "opencode-http",
                       "acp"
                     ]
@@ -857,6 +860,7 @@
                 "claude-code",
                 "codex",
                 "antigravity",
+                "muse",
                 "opencode",
                 "acp"
               ]
@@ -902,6 +906,7 @@
                 "claude-code",
                 "codex",
                 "antigravity",
+                "muse",
                 "opencode",
                 "acp"
               ]
@@ -926,6 +931,7 @@
                 "claude-code",
                 "codex",
                 "antigravity",
+                "muse",
                 "opencode",
                 "acp"
               ]
@@ -937,6 +943,7 @@
                 "claude-code",
                 "codex",
                 "antigravity",
+                "muse",
                 "opencode",
                 "acp"
               ]
@@ -967,6 +974,11 @@
             "meaning": "sessionId or harness is missing or not one of the supported harness ids."
           },
           {
+            "code": "CROSS_PROVIDER_HARNESS_MISMATCH",
+            "status": 400,
+            "meaning": "The requested CLI harness does not support the session active model provider."
+          },
+          {
             "code": "HARNESS_NOT_AVAILABLE",
             "status": 404,
             "meaning": "The requested CLI harness binary is not installed in PATH or known install directories."
@@ -987,7 +999,7 @@
             "meaning": "The named chat session is closed and cannot change harness."
           },
           {
-            "code": "SESSION_TERMINATED",
+            "code": "HOSTED_SESSION_TERMINATED",
             "status": 409,
             "meaning": "The named hosted session has already ended and cannot change harness."
           }
@@ -145852,6 +145864,744 @@
         "idempotent": true
       },
       {
+        "id": "harnesses.auth.cancel",
+        "title": "Cancel Hosted Harness Sign-In Flow",
+        "description": "Cancel an active in-app OAuth sign-in flow for a hosted CLI harness and terminate its login child process. Admin.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "write:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "antigravity"
+              ]
+            },
+            "flowId": {
+              "type": "string"
+            },
+            "profileId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "cancelled": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cancelled"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "harnesses.auth.logout",
+        "title": "Sign Out of Hosted Harness",
+        "description": "Sign out a hosted CLI harness profile (`claude auth logout` for Claude Code or removing isolated profile OAuth tokens for Antigravity) and clear cached usage/model probes. Admin.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "write:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "antigravity"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "ok": {
+              "type": "boolean"
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ok",
+            "message"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "harnesses.auth.start",
+        "title": "Start Hosted Harness OAuth Sign-In",
+        "description": "Start an in-app subscription OAuth sign-in flow using the locally installed official CLI (`claude auth login` or `agy acp --login`), returning a validated authorizationUrl to open in a browser and whether a one-time code should be pasted back via harnesses.auth.submitCode. Admin.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "write:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "antigravity"
+              ]
+            },
+            "methodId": {
+              "type": "string"
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "sameMachine": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "flowId": {
+              "type": "string"
+            },
+            "harnessId": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "methodId": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string",
+              "enum": [
+                "idle",
+                "starting",
+                "waiting",
+                "verifying",
+                "succeeded",
+                "failed",
+                "cancelled"
+              ]
+            },
+            "authorizationUrl": {
+              "type": "string"
+            },
+            "acceptsCode": {
+              "type": "boolean"
+            },
+            "message": {
+              "type": "string"
+            },
+            "expiresAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "flowId",
+            "harnessId",
+            "profileId",
+            "methodId",
+            "phase",
+            "acceptsCode"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true,
+        "errorCodes": [
+          {
+            "code": "INVALID_ARGUMENT",
+            "status": 400,
+            "meaning": "harness or methodId is unsupported."
+          },
+          {
+            "code": "HARNESS_NOT_AVAILABLE",
+            "status": 404,
+            "meaning": "The requested CLI binary is not installed."
+          }
+        ]
+      },
+      {
+        "id": "harnesses.auth.status",
+        "title": "Get Hosted Harness Sign-In Status",
+        "description": "Check subscription sign-in status, available sign-in methods, account summary, and any active in-app login flow for a hosted CLI harness (`claude-code` or `antigravity`) and optional profileId. Never reads or returns credential tokens.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "authenticated",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "read:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "harnessId": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "loggedIn": {
+              "type": "boolean"
+            },
+            "available": {
+              "type": "boolean"
+            },
+            "binaryPath": {
+              "type": "string"
+            },
+            "account": {
+              "type": "object",
+              "properties": {
+                "email": {
+                  "type": "string"
+                },
+                "subscriptionType": {
+                  "type": "string"
+                },
+                "planLabel": {
+                  "type": "string"
+                },
+                "tokenSource": {
+                  "type": "string"
+                },
+                "apiKeySource": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "authMethods": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name",
+                  "description"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "activeFlow": {
+              "type": "object",
+              "properties": {
+                "flowId": {
+                  "type": "string"
+                },
+                "harnessId": {
+                  "type": "string",
+                  "enum": [
+                    "claude-code",
+                    "codex",
+                    "antigravity",
+                    "muse",
+                    "opencode",
+                    "acp"
+                  ]
+                },
+                "profileId": {
+                  "type": "string"
+                },
+                "methodId": {
+                  "type": "string"
+                },
+                "phase": {
+                  "type": "string",
+                  "enum": [
+                    "idle",
+                    "starting",
+                    "waiting",
+                    "verifying",
+                    "succeeded",
+                    "failed",
+                    "cancelled"
+                  ]
+                },
+                "authorizationUrl": {
+                  "type": "string"
+                },
+                "acceptsCode": {
+                  "type": "boolean"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "expiresAt": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "flowId",
+                "harnessId",
+                "profileId",
+                "methodId",
+                "phase",
+                "acceptsCode"
+              ],
+              "additionalProperties": false
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harnessId",
+            "profileId",
+            "loggedIn",
+            "available",
+            "authMethods"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "read",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "harnesses.auth.submitCode",
+        "title": "Submit Hosted Harness OAuth Code",
+        "description": "Deliver the one-time authorization code or callback URL shown after signing in to an active harnesses.auth.start flow (`claude-code` or `antigravity`). Admin.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "admin",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "write:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "antigravity"
+              ]
+            },
+            "flowId": {
+              "type": "string"
+            },
+            "code": {
+              "type": "string"
+            },
+            "profileId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harness",
+            "flowId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "flowId": {
+              "type": "string"
+            },
+            "harnessId": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "methodId": {
+              "type": "string"
+            },
+            "phase": {
+              "type": "string",
+              "enum": [
+                "idle",
+                "starting",
+                "waiting",
+                "verifying",
+                "succeeded",
+                "failed",
+                "cancelled"
+              ]
+            },
+            "authorizationUrl": {
+              "type": "string"
+            },
+            "acceptsCode": {
+              "type": "boolean"
+            },
+            "message": {
+              "type": "string"
+            },
+            "expiresAt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "flowId",
+            "harnessId",
+            "profileId",
+            "methodId",
+            "phase",
+            "acceptsCode"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "write",
+        "invokable": true,
+        "repeat": "unsafe",
+        "errorCodes": [
+          {
+            "code": "INVALID_ARGUMENT",
+            "status": 400,
+            "meaning": "harness, flowId, or code is missing or rejected."
+          }
+        ]
+      },
+      {
+        "id": "harnesses.models",
+        "title": "Discover Hosted Harness Models & Effort Levels",
+        "description": "Dynamically discover offered models and per-model effort/thinking levels for Claude Code (from SDK initializationResult) or Antigravity (from ACP session configOptions), with caching and optional forceRefresh.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "authenticated",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "read:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "forceRefresh": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "harnessId": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "models": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "resolvedModel": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  },
+                  "isDefault": {
+                    "type": "boolean"
+                  },
+                  "effortLevels": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "defaultEffort": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "id",
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "harnessId",
+            "profileId",
+            "models"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "read",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
+        "id": "harnesses.usage",
+        "title": "Get Hosted Harness Subscription Quota Limits",
+        "description": "Read live subscription quota windows (5-hour session, weekly, per-model, or spend limits) for Claude Code (via local Agent SDK initialization + usage IPC) or Antigravity (via isolated `agy usage --json`), with caching and optional forceRefresh.",
+        "category": "providers",
+        "source": "builtin",
+        "access": "authenticated",
+        "transport": [
+          "ws"
+        ],
+        "scopes": [
+          "read:providers"
+        ],
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "harness": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "forceRefresh": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "harness"
+          ],
+          "additionalProperties": false
+        },
+        "outputSchema": {
+          "type": "object",
+          "properties": {
+            "harnessId": {
+              "type": "string",
+              "enum": [
+                "claude-code",
+                "codex",
+                "antigravity",
+                "muse",
+                "opencode",
+                "acp"
+              ]
+            },
+            "profileId": {
+              "type": "string"
+            },
+            "checkedAt": {
+              "type": "string"
+            },
+            "windows": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "session",
+                      "weekly",
+                      "spend",
+                      "other"
+                    ]
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "usedPercent": {
+                    "type": "number"
+                  },
+                  "resetsAt": {
+                    "type": "string"
+                  },
+                  "windowDurationMins": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "id",
+                  "kind",
+                  "label",
+                  "usedPercent"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "unavailableReason": {
+              "type": "string",
+              "enum": [
+                "unsupported",
+                "unauthenticated",
+                "probeFailed"
+              ]
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "harnessId",
+            "profileId",
+            "checkedAt",
+            "windows"
+          ],
+          "additionalProperties": false
+        },
+        "effect": "read",
+        "invokable": true,
+        "repeat": "safe",
+        "idempotent": true
+      },
+      {
         "id": "models.current.get",
         "title": "Current Model",
         "description": "The model this daemon would use for a turn right now, with whether its provider is actually configured and by which authentication route. `model` is null when nothing is selected, which is a real state, not an error, and a caller rendering a picker needs to tell it from a selection whose provider has lost its credentials. `effort` is the persisted reasoning level, null when none has been set explicitly.",
@@ -163607,6 +164357,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -163911,6 +164662,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -164176,6 +164928,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -164392,6 +165145,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -164683,6 +165437,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -164899,6 +165654,7 @@
                       "claude-code",
                       "codex",
                       "antigravity",
+                      "muse",
                       "opencode",
                       "acp"
                     ]
@@ -165120,6 +165876,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -165371,6 +166128,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -201752,6 +202510,7 @@
                     "claude-code",
                     "codex",
                     "antigravity",
+                    "muse",
                     "opencode",
                     "acp"
                   ]
@@ -202933,10 +203692,10 @@
       }
     ],
     "schemaCoverage": {
-      "methods": 689,
-      "typedInputs": 684,
+      "methods": 696,
+      "typedInputs": 691,
       "genericInputs": 5,
-      "typedOutputs": 687,
+      "typedOutputs": 694,
       "genericOutputs": 2
     },
     "eventCoverage": {
@@ -202945,8 +203704,8 @@
       "withWireEvents": 36
     },
     "validationCoverage": {
-      "methods": 689,
-      "validated": 682,
+      "methods": 696,
+      "validated": 689,
       "skippedGeneric": 0,
       "skippedUntyped": 7
     }

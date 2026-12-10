@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.11.1] - 2026-12-10
+
+### Changed
+
+- **Temporarily disabled Antigravity (`agy`) harness across all surfaces to protect users from Google account bans:**
+  Added a centralized pause switch (`ANTIGRAVITY_HARNESS_PAUSED`) across read-only discovery, ACP host discovery, per-provider routing, `HostedHarnessManager`, `AcpBridgeHarnessSession`, `AcpHostService`, `HostedHarnessProviderService` (auth/quota/models), control-plane `harnesses.*` routes, WebUI, and GoodVibes Desktop. Antigravity is hidden from harness pickers and subscription settings, never discovered or spawned, and any legacy persisted `antigravity` configuration safely falls back to GoodVibes Native while explicit selection or auth attempts fail closed with `HARNESS_DISABLED`.
+- **T3-parity Claude Code & Muse Code subscription harnesses:**
+  Added full T3-parity subscription support for Claude Code (`@anthropic-ai/claude-agent-sdk` over local `claude` CLI with in-app OAuth sign-in, live 5-hour/weekly quota limits, dynamic model & effort discovery, and mid-turn steering) and Meta AI's Muse Code (`@muse-code/sdk` MSP over local `muse serve` with Meta-only routing and live quota tracking).
+- **GoodVibes Desktop visual polish, full operator RPC coverage & clean Fleet defaults:**
+  Polished GoodVibes Desktop to match WebUI's layout, typography, popover anchoring, and 176 contract-verified daemon RPCs, and hid always-on background platform services (`Daemon heartbeat`, `CI watch poller`, `Runtime heartbeat`, `Code index`) and dormant schedules from Desktop Fleet counts, Fleet Drawer, and Work views by default behind an opt-in `"Background services"` disclosure toggle while keeping active work, open external/hosted CLI harnesses, and unhealthy services immediately visible.
+
 ## [3.11.0] - 2026-12-09
 
 ### Added

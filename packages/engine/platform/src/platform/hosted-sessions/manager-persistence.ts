@@ -5,7 +5,7 @@
  */
 
 import type { GatePresetName } from '../gate/presets.js';
-import type { HostedHarnessSelectionId } from '../harnesses/index.js';
+import { assertProviderCompatibleWithHarness, type HostedHarnessSelectionId } from '../harnesses/index.js';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
 import { HostedSessionAttachments } from './attachments.js';
@@ -188,12 +188,11 @@ export async function saveHarnessSelection(
     }
     if (live.runtime) {
       await live.runtime.setHarness(harness);
+    } else if (harness !== 'native') {
+      assertProviderCompatibleWithHarness(harness, live.record.providerId, live.record.modelId);
     }
     const current = requireLive(state, sessionId);
     assertSessionUsable(state, current);
-    if (current.runtime?.isRunning() || current.record.status === 'running') {
-      throw new HostedSessionBusyError(sessionId);
-    }
     current.record = { ...current.record, harness, updatedAt: state.now() };
     await saveDurably(state, current, current.runtime?.conversation.toJSON() ?? current.restoredConversation);
     assertSessionUsable(state, current);

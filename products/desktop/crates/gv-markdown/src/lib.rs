@@ -208,8 +208,16 @@ pub enum MarkdownBlock {
     BulletItem {
         text: String,
     },
+    OrderedItem {
+        number: String,
+        text: String,
+    },
     Quote {
         text: String,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
     },
     Divider,
 }
@@ -249,7 +257,8 @@ pub fn parse_markdown_blocks(raw: &str) -> Vec<MarkdownBlock> {
         }
     };
 
-    for line in clean.lines() {
+    let mut lines_iter = clean.lines().peekable();
+    while let Some(line) = lines_iter.next() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("```") {
             if in_code {
@@ -293,6 +302,27 @@ pub fn parse_markdown_blocks(raw: &str) -> Vec<MarkdownBlock> {
             continue;
         }
 
+        // Markdown pipe table: header row followed by | --- | separator row
+        if trimmed.contains('|')
+            && let Some(&next_line) = lines_iter.peek()
+            && is_table_separator(next_line.trim())
+        {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            let headers = split_table_cells(trimmed);
+            let _ = lines_iter.next(); // consume separator
+            let mut rows = Vec::new();
+            while let Some(&row_line) = lines_iter.peek() {
+                let rt = row_line.trim();
+                if rt.is_empty() || !rt.contains('|') {
+                    break;
+                }
+                rows.push(split_table_cells(rt));
+                let _ = lines_iter.next();
+            }
+            blocks.push(MarkdownBlock::Table { headers, rows });
+            continue;
+        }
+
         if let Some(quoted) = trimmed.strip_prefix("> ") {
             flush_paragraph(&mut paragraph_lines, &mut blocks);
             blocks.push(MarkdownBlock::Quote {
@@ -309,6 +339,12 @@ pub fn parse_markdown_blocks(raw: &str) -> Vec<MarkdownBlock> {
             blocks.push(MarkdownBlock::BulletItem {
                 text: item.to_string(),
             });
+            continue;
+        }
+
+        if let Some((number, text)) = parse_ordered_item(trimmed) {
+            flush_paragraph(&mut paragraph_lines, &mut blocks);
+            blocks.push(MarkdownBlock::OrderedItem { number, text });
             continue;
         }
 
@@ -341,6 +377,34 @@ fn parse_heading(trimmed: &str) -> Option<MarkdownBlock> {
         level: hashes as u8,
         text: text.to_string(),
     })
+}
+
+fn parse_ordered_item(trimmed: &str) -> Option<(String, String)> {
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 4 {
+        return None;
+    }
+    let rest = trimmed.get(digits..)?;
+    let text = rest.strip_prefix(". ")?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some((trimmed[..digits].to_string(), text.to_string()))
+}
+
+fn is_table_separator(trimmed: &str) -> bool {
+    if !trimmed.contains('-') || !trimmed.contains('|') {
+        return false;
+    }
+    trimmed
+        .chars()
+        .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+}
+
+fn split_table_cells(trimmed: &str) -> Vec<String> {
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    inner.split('|').map(|cell| cell.trim().to_string()).collect()
 }
 
 const KEYWORDS: &[&str] = &[

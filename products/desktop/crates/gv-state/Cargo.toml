@@ -9,3 +9,4 @@ gv-diff = { path = "../gv-diff" }
 gv-protocol = { path = "../gv-protocol" }
 gv-theme = { path = "../gv-theme" }
 serde.workspace = true
+serde_json.workspace = true

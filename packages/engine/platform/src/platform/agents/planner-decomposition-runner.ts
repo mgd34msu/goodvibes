@@ -82,6 +82,7 @@ function routeFields(request: DecompositionRunnerRequest, deps: AgentManagerDeco
   return {
     model: route.model,
     provider: route.provider,
+    ...(route.harness ? { harness: route.harness } : {}),
     ...(route.fallbackModels ? { fallbackModels: [...route.fallbackModels] } : {}),
     ...(route.routing ? { routing: route.routing } : {}),
     ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),

@@ -554,6 +554,7 @@ export async function createRuntimeBaseServices(options: RuntimeServicesOptions)
       workingDirectory, memoryRegistry: graph.memoryRegistry, pairingTokens, sessionLiveTurnControls: graph.sessionLiveTurnControls,
       powerManager: graph.powerManager, memoryGovernor: graph.memoryGovernor, voiceSetup: graph.voiceSetup,
       acpHost, // Registers acp.agents.list (discovery) and acp.sessions.create (spawn). See register-gateway-verb-groups.ts.
+      hostedHarnesses: graph.hostedHarnesses,
       attemptsController: contractRunner.fleetControls(), contractOperator,
       // The check-in reads open contracts for one waiting on the owner's decision.
       listContracts: () => contractRunner.list({ includeInputSnapshot: false }),

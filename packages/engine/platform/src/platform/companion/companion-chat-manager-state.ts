@@ -151,6 +151,8 @@ export interface InternalSession {
   harnessSession?: HostedHarnessSession | null;
   /** The harness id that `harnessSession` was started for. */
   harnessSessionId?: HostedHarnessId | null;
+  /** The resolved model that `harnessSession` was started with. */
+  harnessSessionModel?: string | undefined;
   /** The client whose message the running turn answers, when a client sent it (counted as waiting, waitingFor). */
   activeTurnClient?: string | undefined;
   /** Memory records already given to this chat's turns (not given again), and how many turns asked (environment.knowledge). */

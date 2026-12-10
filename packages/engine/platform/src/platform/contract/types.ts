@@ -122,6 +122,7 @@ export function newContractId(): string { return `ctr-${crypto.randomUUID()}`; }
 export interface UnitRoute {
   readonly model: string;
   readonly provider: string;
+  readonly harness?: import('../harnesses/index.js').HostedHarnessSelectionId | undefined;
   readonly fallbackModels?: readonly string[] | undefined;
   readonly routing?: AgentProviderRoutingPolicy | undefined;
   readonly reasoningEffort?: AgentRecord['reasoningEffort'] | undefined;
@@ -134,7 +135,7 @@ export interface UnitRoute {
  * (read-only), never a copy: a group's routes are picked side by side, and a
  * copy of the whole record per pick grows with the file manifest.
  */
-export type ContractRouteSubject = Pick<ContractView, 'id' | 'ask' | 'goal' | 'criteria' | 'selectedModel' | 'nativeSource'>;
+export type ContractRouteSubject = Pick<ContractView, 'id' | 'ask' | 'goal' | 'criteria' | 'selectedModel' | 'nativeSource' | 'originalSource' | 'inputSnapshot'>;
 /** The fields of a unit a route pick reads. */
 export type ContractRouteUnit = Pick<ContractUnitView, 'id' | 'role' | 'title' | 'goal' | 'brief'>;
 

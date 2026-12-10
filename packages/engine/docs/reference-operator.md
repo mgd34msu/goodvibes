@@ -4,7 +4,7 @@ Generated from the synced GoodVibes operator contract artifact.
 
 ## Summary
 
-- Methods: `689`
+- Methods: `696`
 - Events: `37`
 - Auth modes: `shared-bearer`, `session-login`
 - HTTP status path: `/status`
@@ -584,6 +584,7 @@ Read-only discovery of all supported interactive session harnesses (GoodVibes Na
               "claude-code",
               "codex",
               "antigravity",
+              "muse",
               "opencode",
               "acp"
             ]
@@ -595,8 +596,10 @@ Read-only discovery of all supported interactive session harnesses (GoodVibes Na
             "type": "string",
             "enum": [
               "native",
+              "claude-agent-sdk",
               "claude-cli",
               "codex-app-server",
+              "muse-msp",
               "opencode-http",
               "acp"
             ]
@@ -627,6 +630,7 @@ Read-only discovery of all supported interactive session harnesses (GoodVibes Na
         "claude-code",
         "codex",
         "antigravity",
+        "muse",
         "opencode",
         "acp"
       ]
@@ -673,6 +677,7 @@ Set or clear the active hosted CLI harness for a session (`native` restores Good
         "claude-code",
         "codex",
         "antigravity",
+        "muse",
         "opencode",
         "acp"
       ]
@@ -702,6 +707,7 @@ Set or clear the active hosted CLI harness for a session (`native` restores Good
         "claude-code",
         "codex",
         "antigravity",
+        "muse",
         "opencode",
         "acp"
       ]
@@ -713,6 +719,7 @@ Set or clear the active hosted CLI harness for a session (`native` restores Good
         "claude-code",
         "codex",
         "antigravity",
+        "muse",
         "opencode",
         "acp"
       ]
@@ -145533,6 +145540,768 @@ A terminal program (the terminal app, the Agent) tells the daemon what a provide
 }
 ```
 
+#### `harnesses.auth.cancel`
+
+Cancel an active in-app OAuth sign-in flow for a hosted CLI harness and terminate its login child process. Admin.
+
+- Title: `Cancel Hosted Harness Sign-In Flow`
+- Source: `builtin`
+- Access: `admin`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `write:providers`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harness": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "antigravity"
+      ]
+    },
+    "flowId": {
+      "type": "string"
+    },
+    "profileId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "harness"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "cancelled": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "cancelled"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `harnesses.auth.logout`
+
+Sign out a hosted CLI harness profile (`claude auth logout` for Claude Code or removing isolated profile OAuth tokens for Antigravity) and clear cached usage/model probes. Admin.
+
+- Title: `Sign Out of Hosted Harness`
+- Source: `builtin`
+- Access: `admin`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `write:providers`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harness": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "antigravity"
+      ]
+    },
+    "profileId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "harness"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "ok": {
+      "type": "boolean"
+    },
+    "message": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "ok",
+    "message"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `harnesses.auth.start`
+
+Start an in-app subscription OAuth sign-in flow using the locally installed official CLI (`claude auth login` or `agy acp --login`), returning a validated authorizationUrl to open in a browser and whether a one-time code should be pasted back via harnesses.auth.submitCode. Admin.
+
+- Title: `Start Hosted Harness OAuth Sign-In`
+- Source: `builtin`
+- Access: `admin`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `write:providers`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harness": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "antigravity"
+      ]
+    },
+    "methodId": {
+      "type": "string"
+    },
+    "profileId": {
+      "type": "string"
+    },
+    "sameMachine": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "harness"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "flowId": {
+      "type": "string"
+    },
+    "harnessId": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "codex",
+        "antigravity",
+        "muse",
+        "opencode",
+        "acp"
+      ]
+    },
+    "profileId": {
+      "type": "string"
+    },
+    "methodId": {
+      "type": "string"
+    },
+    "phase": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "starting",
+        "waiting",
+        "verifying",
+        "succeeded",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "authorizationUrl": {
+      "type": "string"
+    },
+    "acceptsCode": {
+      "type": "boolean"
+    },
+    "message": {
+      "type": "string"
+    },
+    "expiresAt": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "flowId",
+    "harnessId",
+    "profileId",
+    "methodId",
+    "phase",
+    "acceptsCode"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `harnesses.auth.status`
+
+Check subscription sign-in status, available sign-in methods, account summary, and any active in-app login flow for a hosted CLI harness (`claude-code` or `antigravity`) and optional profileId. Never reads or returns credential tokens.
+
+- Title: `Get Hosted Harness Sign-In Status`
+- Source: `builtin`
+- Access: `authenticated`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `read:providers`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harness": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "codex",
+        "antigravity",
+        "muse",
+        "opencode",
+        "acp"
+      ]
+    },
+    "profileId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "harness"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harnessId": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "codex",
+        "antigravity",
+        "muse",
+        "opencode",
+        "acp"
+      ]
+    },
+    "profileId": {
+      "type": "string"
+    },
+    "loggedIn": {
+      "type": "boolean"
+    },
+    "available": {
+      "type": "boolean"
+    },
+    "binaryPath": {
+      "type": "string"
+    },
+    "account": {
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string"
+        },
+        "subscriptionType": {
+          "type": "string"
+        },
+        "planLabel": {
+          "type": "string"
+        },
+        "tokenSource": {
+          "type": "string"
+        },
+        "apiKeySource": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "authMethods": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "activeFlow": {
+      "type": "object",
+      "properties": {
+        "flowId": {
+          "type": "string"
+        },
+        "harnessId": {
+          "type": "string",
+          "enum": [
+            "claude-code",
+            "codex",
+            "antigravity",
+            "muse",
+            "opencode",
+            "acp"
+          ]
+        },
+        "profileId": {
+          "type": "string"
+        },
+        "methodId": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "starting",
+            "waiting",
+            "verifying",
+            "succeeded",
+            "failed",
+            "cancelled"
+          ]
+        },
+        "authorizationUrl": {
+          "type": "string"
+        },
+        "acceptsCode": {
+          "type": "boolean"
+        },
+        "message": {
+          "type": "string"
+        },
+        "expiresAt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "flowId",
+        "harnessId",
+        "profileId",
+        "methodId",
+        "phase",
+        "acceptsCode"
+      ],
+      "additionalProperties": false
+    },
+    "message": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "harnessId",
+    "profileId",
+    "loggedIn",
+    "available",
+    "authMethods"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `harnesses.auth.submitCode`
+
+Deliver the one-time authorization code or callback URL shown after signing in to an active harnesses.auth.start flow (`claude-code` or `antigravity`). Admin.
+
+- Title: `Submit Hosted Harness OAuth Code`
+- Source: `builtin`
+- Access: `admin`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `write:providers`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harness": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "antigravity"
+      ]
+    },
+    "flowId": {
+      "type": "string"
+    },
+    "code": {
+      "type": "string"
+    },
+    "profileId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "harness",
+    "flowId",
+    "code"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "flowId": {
+      "type": "string"
+    },
+    "harnessId": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "codex",
+        "antigravity",
+        "muse",
+        "opencode",
+        "acp"
+      ]
+    },
+    "profileId": {
+      "type": "string"
+    },
+    "methodId": {
+      "type": "string"
+    },
+    "phase": {
+      "type": "string",
+      "enum": [
+        "idle",
+        "starting",
+        "waiting",
+        "verifying",
+        "succeeded",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "authorizationUrl": {
+      "type": "string"
+    },
+    "acceptsCode": {
+      "type": "boolean"
+    },
+    "message": {
+      "type": "string"
+    },
+    "expiresAt": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "flowId",
+    "harnessId",
+    "profileId",
+    "methodId",
+    "phase",
+    "acceptsCode"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `harnesses.models`
+
+Dynamically discover offered models and per-model effort/thinking levels for Claude Code (from SDK initializationResult) or Antigravity (from ACP session configOptions), with caching and optional forceRefresh.
+
+- Title: `Discover Hosted Harness Models & Effort Levels`
+- Source: `builtin`
+- Access: `authenticated`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `read:providers`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harness": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "codex",
+        "antigravity",
+        "muse",
+        "opencode",
+        "acp"
+      ]
+    },
+    "profileId": {
+      "type": "string"
+    },
+    "forceRefresh": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "harness"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harnessId": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "codex",
+        "antigravity",
+        "muse",
+        "opencode",
+        "acp"
+      ]
+    },
+    "profileId": {
+      "type": "string"
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "resolvedModel": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "isDefault": {
+            "type": "boolean"
+          },
+          "effortLevels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "defaultEffort": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "harnessId",
+    "profileId",
+    "models"
+  ],
+  "additionalProperties": false
+}
+```
+
+#### `harnesses.usage`
+
+Read live subscription quota windows (5-hour session, weekly, per-model, or spend limits) for Claude Code (via local Agent SDK initialization + usage IPC) or Antigravity (via isolated `agy usage --json`), with caching and optional forceRefresh.
+
+- Title: `Get Hosted Harness Subscription Quota Limits`
+- Source: `builtin`
+- Access: `authenticated`
+- Transport: `ws`
+- HTTP: none
+- Scopes: `read:providers`
+- Emits events: none
+- Dangerous: `no`
+- Invokable: `yes`
+
+##### Input schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harness": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "codex",
+        "antigravity",
+        "muse",
+        "opencode",
+        "acp"
+      ]
+    },
+    "profileId": {
+      "type": "string"
+    },
+    "forceRefresh": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "harness"
+  ],
+  "additionalProperties": false
+}
+```
+
+##### Output schema
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "harnessId": {
+      "type": "string",
+      "enum": [
+        "claude-code",
+        "codex",
+        "antigravity",
+        "muse",
+        "opencode",
+        "acp"
+      ]
+    },
+    "profileId": {
+      "type": "string"
+    },
+    "checkedAt": {
+      "type": "string"
+    },
+    "windows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "session",
+              "weekly",
+              "spend",
+              "other"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "usedPercent": {
+            "type": "number"
+          },
+          "resetsAt": {
+            "type": "string"
+          },
+          "windowDurationMins": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "label",
+          "usedPercent"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "unavailableReason": {
+      "type": "string",
+      "enum": [
+        "unsupported",
+        "unauthenticated",
+        "probeFailed"
+      ]
+    },
+    "message": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "harnessId",
+    "profileId",
+    "checkedAt",
+    "windows"
+  ],
+  "additionalProperties": false
+}
+```
+
 #### `models.current.get`
 
 The model this daemon would use for a turn right now, with whether its provider is actually configured and by which authentication route. `model` is null when nothing is selected, which is a real state, not an error, and a caller rendering a picker needs to tell it from a selection whose provider has lost its credentials. `effort` is the persisted reasoning level, null when none has been set explicitly.
@@ -163302,6 +164071,7 @@ Join a hosted session and receive its transcript so far, so a client that was ne
             "claude-code",
             "codex",
             "antigravity",
+            "muse",
             "opencode",
             "acp"
           ]
@@ -163608,6 +164378,7 @@ Compose a full conversation loop INSIDE the daemon for a workspace: the same orc
             "claude-code",
             "codex",
             "antigravity",
+            "muse",
             "opencode",
             "acp"
           ]
@@ -163834,6 +164605,7 @@ Leave a hosted session. When other clients are still attached, nothing else happ
             "claude-code",
             "codex",
             "antigravity",
+            "muse",
             "opencode",
             "acp"
           ]
@@ -164056,6 +164828,7 @@ Return a hosted session's record and its transcript, live or ended, without atta
             "claude-code",
             "codex",
             "antigravity",
+            "muse",
             "opencode",
             "acp"
           ]
@@ -164337,6 +165110,7 @@ End a hosted session regardless of who is attached or what its detach policy say
             "claude-code",
             "codex",
             "antigravity",
+            "muse",
             "opencode",
             "acp"
           ]
@@ -164558,6 +165332,7 @@ Every session this daemon hosts, most recently updated first. Terminated session
               "claude-code",
               "codex",
               "antigravity",
+              "muse",
               "opencode",
               "acp"
             ]
@@ -164785,6 +165560,7 @@ Add a principal (a user name, or `pairing:<id>` for a paired device) to a hosted
             "claude-code",
             "codex",
             "antigravity",
+            "muse",
             "opencode",
             "acp"
           ]
@@ -165022,6 +165798,7 @@ Remove a principal from a hosted session's owners: it can no longer attach, read
             "claude-code",
             "codex",
             "antigravity",
+            "muse",
             "opencode",
             "acp"
           ]
@@ -200829,6 +201606,7 @@ Every lifecycle transition of a session whose loop runs INSIDE the daemon: creat
             "claude-code",
             "codex",
             "antigravity",
+            "muse",
             "opencode",
             "acp"
           ]

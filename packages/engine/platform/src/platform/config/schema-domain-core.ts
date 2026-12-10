@@ -24,7 +24,7 @@ export const coreConfigDefaults = {
     reasoningEffort: 'medium',
     model: 'openrouter:openrouter/free',
     harness: 'native',
-    harnesses: {} as Record<string, 'native' | 'claude-code' | 'codex' | 'antigravity' | 'opencode' | 'acp'>,
+    harnesses: {} as Record<string, 'native' | 'claude-code' | 'codex' | 'antigravity' | 'muse' | 'opencode' | 'acp'>,
     embeddingProvider: 'hashed-local',
     systemPromptFile: '',
     optimizerMode: 'off',
@@ -314,13 +314,13 @@ export const coreHeadConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
     appliesWhen: 'next-session',
     type: 'enum',
     description:
-      "Default interactive session harness. Always defaults to 'native' (GoodVibes Native). To run multiple vendor subscriptions concurrently (e.g. OpenAI in GoodVibes Native, Claude in Claude Code CLI, Gemini in Antigravity), leave this as 'native' and configure provider.harnesses instead.",
-    enumValues: ['native', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp'],
+      "Default interactive session harness. Always defaults to 'native' (GoodVibes Native). To run multiple vendor subscriptions concurrently (e.g. OpenAI in GoodVibes Native, Claude in Claude Code CLI, Meta AI in Muse Code), leave this as 'native' and configure provider.harnesses instead. Antigravity (agy) is temporarily disabled.",
+    enumValues: ['native', 'claude-code', 'codex', 'muse', 'opencode', 'acp'],
     enumLabels: {
       native: 'GoodVibes Native',
       'claude-code': 'Claude Code',
       codex: 'Codex CLI',
-      antigravity: 'Antigravity (agy)',
+      muse: 'Muse Code (muse)',
       opencode: 'OpenCode',
       acp: 'ACP bridge',
     },
@@ -332,9 +332,9 @@ export const coreHeadConfigSettings: (ConfigSettingDefinition | ConfigSettingRow
     appliesWhen: 'now',
     type: 'object',
     description:
-      "Map each model provider to GoodVibes Native or its own locally installed CLI subscription harness so multiple subscriptions run concurrently (for example { openai: 'native', anthropic: 'claude-code', google: 'antigravity' }). GoodVibes Native is always the default for unmapped providers, and mismatched vendor pairings are refused.",
+      "Map each model provider to GoodVibes Native or its own locally installed CLI subscription harness so multiple subscriptions run concurrently (for example { openai: 'native', anthropic: 'claude-code', meta: 'muse' }). GoodVibes Native is always the default for unmapped providers, mismatched vendor pairings are refused, and Antigravity (agy) is temporarily disabled.",
     validate: validateProviderHarnessesConfig,
-    validationHint: "{ openai?: 'native' | 'codex' | 'opencode' | 'acp', anthropic?: 'native' | 'claude-code' | 'opencode' | 'acp', google?: 'native' | 'antigravity' | 'opencode' | 'acp' }",
+    validationHint: "{ openai?: 'native' | 'codex' | 'opencode' | 'acp', anthropic?: 'native' | 'claude-code' | 'opencode' | 'acp', google?: 'native' | 'opencode' | 'acp', meta?: 'native' | 'muse' | 'opencode' | 'acp' }",
   },
   {
     key: 'provider.embeddingProvider', valueKind: 'request-target',

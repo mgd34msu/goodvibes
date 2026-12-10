@@ -9,11 +9,16 @@ use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, Stateful,
     StatefulInteractiveElement, Styled, div, px,
 };
-use gv_state::{LibraryTab, NavSection, PersonalTab, PlacesTab, RightPanel, WorkTab};
+use gv_state::{ConfirmAction, LibraryTab, NavSection, PersonalTab, PlacesTab, RightPanel, WorkTab};
 use gv_theme::{ThemeTokens, glyphs};
 
+use crate::app_shell::truncate_chars;
 use crate::daemon_worker::DaemonCommand;
-use crate::views::{c, empty_state, hover_bg, stat_tile};
+use crate::icons::{Icon, icon};
+use crate::views::{
+    c, empty_state, format_timestamp_short, hover_bg, humanize_status, render_markdown_content,
+    stat_tile, status_dot, toggle_switch,
+};
 use crate::{ActiveInput, GoodVibesDesktop};
 
 fn format_elapsed_ms(ms: u64) -> String {
@@ -27,32 +32,65 @@ fn format_elapsed_ms(ms: u64) -> String {
     }
 }
 
+fn fleet_node_matches_work_tab(node: &gv_protocol::FleetProcessNode, tab: WorkTab) -> bool {
+    match tab {
+        WorkTab::Sessions => {
+            node.kind.contains("session")
+                || node.kind == "hosted"
+                || node.kind == "acp-agent"
+                || node.kind == "observed-external"
+        }
+        WorkTab::Agents => matches!(
+            node.kind.as_str(),
+            "agent"
+                | "acp-agent"
+                | "observed-external"
+                | "contract"
+                | "contract-group"
+                | "contract-unit"
+                | "attempt-group"
+                | "workflow"
+        ),
+        WorkTab::Processes => matches!(
+            node.kind.as_str(),
+            "background-process"
+                | "process"
+                | "shell"
+                | "watcher"
+                | "schedule"
+                | "trigger"
+                | "hook-action"
+                | "code-index"
+        ),
+        _ => true,
+    }
+}
+
 impl GoodVibesDesktop {
     // ═══════════════════════════════════════════════════════════════════════
     // WORK (All / Sessions / Agents / Processes / Approvals / Checkpoints)
     // ═══════════════════════════════════════════════════════════════════════
     pub(crate) fn render_work_view(&self, t: ThemeTokens, main_w: f32, cx: &mut Context<Self>) -> Div {
+        let dm = self.state.density.metrics();
         let mut tabs = div()
-            .p_1()
+            .p(px(3.0))
             .rounded(px(10.0))
-            .bg(c(t.surface))
-            .border_1()
-            .border_color(c(t.line))
+            .bg(c(t.surface_2))
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1();
+            .gap(px(2.0));
         for (idx, tab) in WorkTab::ALL.into_iter().enumerate() {
             let active = self.state.work_tab == tab;
             tabs = tabs.child(
                 div()
                     .id(("work-tab", idx))
                     .px_3()
-                    .py_1()
+                    .py_1p5()
                     .rounded(px(7.0))
-                    .bg(c(if active { t.surface_2 } else { t.surface }))
-                    .hover(|s| s.bg(hover_bg(t)))
-                    .text_xs()
+                    .bg(c(if active { t.surface } else { t.surface_2 }))
+                    .hover(|s| s.bg(if active { c(t.surface) } else { hover_bg(t) }))
+                    .text_size(px(12.5))
                     .font_weight(if active {
                         FontWeight::MEDIUM
                     } else {
@@ -76,15 +114,133 @@ impl GoodVibesDesktop {
             WorkTab::Checkpoints => self.render_work_checkpoints_list(t, cx).into_any_element(),
         };
 
+        let new_task_bar = if self.state.new_work_open {
+            let (wt, wph) = self.work_create_buf.display_with_caret(
+                "Task title, work-plan item, or owner/repo for CI watch…",
+                self.active_input == ActiveInput::WorkCreate,
+            );
+            Some(
+                div()
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(t.accent))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("work-create-input")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(8.0))
+                            .bg(c(t.code))
+                            .text_size(px(13.0))
+                            .text_color(c(if wph { t.text_3 } else { t.text }))
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.active_input = ActiveInput::WorkCreate;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(wt),
+                    )
+                    .child(
+                        div()
+                            .id("work-create-save")
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(8.0))
+                            .bg(c(t.primary_bg))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.primary_fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let title = std::mem::take(&mut this.work_create_buf.value);
+                                this.work_create_buf.cursor = 0;
+                                if !title.trim().is_empty() {
+                                    let _ = this.cmd_tx.send(DaemonCommand::CreateTask {
+                                        title: title.trim().to_string(),
+                                        description: None,
+                                    });
+                                }
+                                this.state.new_work_open = false;
+                                this.active_input = ActiveInput::Composer;
+                                cx.notify();
+                            }))
+                            .child("Create task"),
+                    )
+                    .child(
+                        div()
+                            .id("work-create-plan-item")
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(8.0))
+                            .bg(c(t.surface_2))
+                            .hover(|s| s.bg(hover_bg(t)))
+                            .text_size(px(12.0))
+                            .text_color(c(t.text))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let title = std::mem::take(&mut this.work_create_buf.value);
+                                this.work_create_buf.cursor = 0;
+                                if !title.trim().is_empty() {
+                                    let _ = this.cmd_tx.send(DaemonCommand::CreateWorkPlanTask(
+                                        title.trim().to_string(),
+                                    ));
+                                }
+                                this.state.new_work_open = false;
+                                this.active_input = ActiveInput::Composer;
+                                cx.notify();
+                            }))
+                            .child("+ Plan item"),
+                    )
+                    .child(
+                        div()
+                            .id("work-create-ci-watch")
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(8.0))
+                            .bg(c(t.surface_2))
+                            .hover(|s| s.bg(hover_bg(t)))
+                            .text_size(px(12.0))
+                            .text_color(c(t.text_2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let repo = std::mem::take(&mut this.work_create_buf.value);
+                                this.work_create_buf.cursor = 0;
+                                if !repo.trim().is_empty() {
+                                    let _ = this.cmd_tx.send(DaemonCommand::CreateCiWatch(
+                                        repo.trim().to_string(),
+                                    ));
+                                }
+                                this.state.new_work_open = false;
+                                this.active_input = ActiveInput::Composer;
+                                cx.notify();
+                            }))
+                            .child("Watch CI"),
+                    ),
+            )
+        } else {
+            None
+        };
+
         div()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
             .bg(c(t.canvas))
-            .p_6()
+            .px(px(dm.page_pad_x))
+            .py(px(dm.page_pad_y))
             .flex()
             .flex_col()
-            .gap_4()
+            .gap(px(dm.section_gap))
             .child(
                 div()
                     .flex()
@@ -98,15 +254,16 @@ impl GoodVibesDesktop {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_size(px(22.0))
+                                    .line_height(px(28.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(t.text))
                                     .child("Work"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c(t.text_3))
+                                    .text_size(px(13.5))
+                                    .text_color(c(t.text_2))
                                     .child("What is running for you, and what needs you"),
                             ),
                     )
@@ -117,7 +274,7 @@ impl GoodVibesDesktop {
                             .gap_2()
                             .child(
                                 div()
-                                    .id("work-clean-btn")
+                                    .id("work-new-task-btn")
                                     .px_3()
                                     .py_1p5()
                                     .rounded(px(8.0))
@@ -125,7 +282,31 @@ impl GoodVibesDesktop {
                                     .hover(|s| s.bg(hover_bg(t)))
                                     .border_1()
                                     .border_color(c(t.line_strong))
-                                    .text_xs()
+                                    .text_size(px(12.5))
+                                    .text_color(c(t.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.state.new_work_open = !this.state.new_work_open;
+                                        if this.state.new_work_open {
+                                            this.work_create_buf.clear();
+                                            this.active_input = ActiveInput::WorkCreate;
+                                            window.focus(&this.focus_handle, cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("+ New task"),
+                            )
+                            .child(
+                                div()
+                                    .id("work-clean-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.surface))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .border_1()
+                                    .border_color(c(t.line))
+                                    .text_size(px(12.5))
                                     .text_color(c(t.text_2))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, _| {
@@ -141,7 +322,7 @@ impl GoodVibesDesktop {
                                     .rounded(px(8.0))
                                     .bg(c(t.primary_bg))
                                     .hover(|s| s.opacity(0.9))
-                                    .text_xs()
+                                    .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(t.primary_fg))
                                     .cursor_pointer()
@@ -153,6 +334,7 @@ impl GoodVibesDesktop {
                     ),
             )
             .child(div().flex().child(tabs))
+            .children(new_task_bar)
             .child(body)
     }
 
@@ -163,27 +345,26 @@ impl GoodVibesDesktop {
         cx: &mut Context<Self>,
     ) -> Div {
         let rows = self.state.fleet_tree_rows();
+        let hidden_bg = self
+            .state
+            .fleet_nodes
+            .iter()
+            .filter(|n| {
+                n.is_hidden_background_by_default()
+                    && fleet_node_matches_work_tab(n, self.state.work_tab)
+            })
+            .count();
         let filtered: Vec<_> = rows
             .into_iter()
-            .filter(|r| match self.state.work_tab {
-                WorkTab::Sessions => r.node.kind.contains("session") || r.node.kind == "hosted",
-                WorkTab::Agents => {
-                    r.node.kind == "agent"
-                        || r.node.kind == "contract"
-                        || r.node.kind == "contract-unit"
-                        || r.node.kind == "attempt-group"
-                }
-                WorkTab::Processes => r.node.kind == "process" || r.node.kind == "shell",
-                _ => true,
-            })
+            .filter(|r| fleet_node_matches_work_tab(&r.node, self.state.work_tab))
             .collect();
 
         let active_selected_id = self
             .state
             .selected_fleet_node_id
             .as_deref()
-            .filter(|id| self.state.fleet_nodes.iter().any(|n| n.id == *id))
-            .or_else(|| self.state.fleet_nodes.first().map(|n| n.id.as_str()));
+            .filter(|id| filtered.iter().any(|r| r.node.id == *id))
+            .or_else(|| filtered.first().map(|r| r.node.id.as_str()));
 
         let mut left_list = div().flex().flex_col().gap_2();
         if filtered.is_empty() && self.state.work_items.is_empty() && self.state.ci_watches.is_empty()
@@ -191,7 +372,7 @@ impl GoodVibesDesktop {
             left_list = left_list.child(empty_state(
                 t,
                 "Nothing running right now",
-                "Active contracts, hosted CLI sessions, parallel fleet workers, and CI watches appear here live.",
+                "Active contracts, open CLI harnesses, parallel fleet workers, and CI watches appear here live.",
             ));
         } else {
             for (idx, row) in filtered.iter().enumerate() {
@@ -199,9 +380,14 @@ impl GoodVibesDesktop {
                 let selected = active_selected_id == Some(n.id.as_str());
                 let nid = n.id.clone();
                 let (glyph, col) = match n.state.as_str() {
-                    "completed" => (glyphs::SUCCESS, t.ok),
-                    "failed" => (glyphs::FAILURE, t.bad),
-                    "waiting-approval" | "waiting-user" => (glyphs::WARN, t.warn),
+                    "done" | "completed" => (glyphs::SUCCESS, t.ok),
+                    "failed" | "killed" | "interrupted" | "cancelled" | "stopped" => {
+                        (glyphs::FAILURE, t.bad)
+                    }
+                    "awaiting-approval" | "waiting-approval" | "waiting-user" | "stalled" => {
+                        (glyphs::WARN, t.warn)
+                    }
+                    "idle" | "paused" => (glyphs::ACTIVE, t.text_3),
                     _ => (glyphs::ACTIVE, t.accent),
                 };
                 left_list = left_list.child(
@@ -238,7 +424,11 @@ impl GoodVibesDesktop {
                                             div()
                                                 .text_sm()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(c(t.text))
+                                                .text_color(c(if n.is_hidden_background_by_default() {
+                                                    t.text_2
+                                                } else {
+                                                    t.text
+                                                }))
                                                 .child(n.label.clone()),
                                         ),
                                 )
@@ -248,9 +438,9 @@ impl GoodVibesDesktop {
                                         .text_color(c(t.text_3))
                                         .child(format!(
                                             "{} · {} · {}",
-                                            n.kind,
-                                            n.state,
-                                            n.provider.as_deref().unwrap_or("native")
+                                            humanize_status(&n.kind),
+                                            humanize_status(&n.state),
+                                            n.display_subtitle()
                                         )),
                                 ),
                         )
@@ -405,47 +595,105 @@ impl GoodVibesDesktop {
                                             ),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id(("ci-watch-run", cidx))
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(6.0))
-                                    .bg(c(t.surface_2))
-                                    .hover(|s| s.bg(c(t.line_strong)))
-                                    .text_xs()
-                                    .text_color(c(t.text))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        let _ = this
-                                            .cmd_tx
-                                            .send(DaemonCommand::RunCiWatch(ci_id.clone()));
-                                        cx.notify();
-                                    }))
-                                    .child("Run now"),
-                            ),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id(("ci-watch-run", cidx))
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.surface_2))
+                                                .hover(|s| s.bg(hover_bg(t)))
+                                                .text_xs()
+                                                .text_color(c(t.text))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener({
+                                                    let ci_id = ci_id.clone();
+                                                    move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let _ = this.cmd_tx.send(
+                                                            DaemonCommand::RunCiWatch(ci_id.clone()),
+                                                        );
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child("Run now"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ci-watch-del", cidx))
+                                                .p_1()
+                                                .rounded(px(6.0))
+                                                .hover(|s| s.bg(c(t.bad_soft)))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener({
+                                                    let repo = ci.repo.clone();
+                                                    move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.state.pending_confirm =
+                                                            Some(ConfirmAction::DeleteCiWatch {
+                                                                id: ci_id.clone(),
+                                                                repo: repo.clone(),
+                                                            });
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(icon(Icon::X, 12.5, t.text_3)),
+                                        ),
+                                ),
                     );
                 }
             }
         }
 
-        // Right master-detail inspector for selected fleet node
-        let selected_node = self
-            .state
-            .selected_fleet_node_id
-            .as_deref()
-            .and_then(|id| self.state.fleet_nodes.iter().find(|n| n.id == id))
-            .or_else(|| self.state.fleet_nodes.first());
+        if hidden_bg > 0 {
+            let showing = self.state.show_system_fleet;
+            let toggle_label = if showing {
+                format!("Hide background services ({hidden_bg}) ⌄")
+            } else {
+                format!("Background services ({hidden_bg} hidden) ›")
+            };
+            left_list = left_list.child(
+                div()
+                    .id("work-toggle-system-fleet")
+                    .mt_1()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(8.0))
+                    .hover(|s| s.bg(hover_bg(t)))
+                    .text_xs()
+                    .text_color(c(t.text_3))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.show_system_fleet = !this.state.show_system_fleet;
+                        this.prune_stale_fleet_targets();
+                        cx.notify();
+                    }))
+                    .child(toggle_label),
+            );
+        }
+
+        // Right master-detail inspector for selected fleet node (only from visible rows)
+        let selected_node = active_selected_id
+            .and_then(|id| filtered.iter().find(|r| r.node.id == id))
+            .map(|r| &r.node);
 
         let stacked = main_w < 780.0;
         let detail_pane = if let Some(node) = selected_node {
             let nid_steer = node.id.clone();
             let nid_int = node.id.clone();
             let nid_stop = node.id.clone();
+            let nid_resume = node.id.clone();
             div()
-                .when(!stacked, |el| el.w(px(340.0)).flex_none())
+                .id("work-detail-scroll")
+                .when(!stacked, |el| el.flex_1().min_w(px(0.0)))
                 .when(stacked, |el| el.w_full().flex_none())
+                .min_h(px(0.0))
+                .overflow_y_scroll()
                 .p_4()
                 .rounded(px(12.0))
                 .bg(c(t.surface))
@@ -457,26 +705,53 @@ impl GoodVibesDesktop {
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(t.text))
-                                .child(node.label.clone()),
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(15.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(t.text))
+                                        .child(node.label.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(c(t.text_3))
+                                        .child(format!(
+                                            "{} · {} · {}",
+                                            humanize_status(&node.kind),
+                                            humanize_status(&node.state),
+                                            node.display_subtitle()
+                                        )),
+                                ),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(c(t.text_3))
-                                .child(format!(
-                                    "{} · {} · {}",
-                                    node.kind,
-                                    node.state,
-                                    node.provider.as_deref().unwrap_or("native")
-                                )),
-                        ),
+                        .when(node.capabilities.resumable, |el| {
+                            el.child(
+                                div()
+                                    .id("work-resume-node")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.surface_2))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .text_size(px(12.0))
+                                    .text_color(c(t.text_2))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let _ = this.cmd_tx.send(DaemonCommand::ResumeFleetNode(
+                                            nid_resume.clone(),
+                                        ));
+                                    }))
+                                    .child("Resume"),
+                            )
+                        }),
                 )
                 .when(!node.task.is_empty(), |el| {
                     el.child(
@@ -502,7 +777,9 @@ impl GoodVibesDesktop {
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .when(node.capabilities.steerable, |el| {
+                        .when(
+                            node.capabilities.steerable && node.kind != "observed-external",
+                            |el| {
                             el.child(
                                 div()
                                     .id("work-detail-steer")
@@ -549,7 +826,7 @@ impl GoodVibesDesktop {
                                     .child("Interrupt"),
                             )
                         })
-                        .when(node.capabilities.killable, |el| {
+                        .when(node.capabilities.killable && !node.is_system_service(), |el| {
                             el.child(
                                 div()
                                     .id("work-detail-stop")
@@ -602,14 +879,275 @@ impl GoodVibesDesktop {
                     },
                 )
         } else {
-            empty_state(
-                t,
-                "Select an item",
-                "Click any contract, unit, agent, or process to inspect its state and steer or stop it.",
-            )
-            .when(!stacked, |el| el.w(px(340.0)).flex_none())
-            .when(stacked, |el| el.w_full().flex_none())
+            div()
+                .id("work-detail-scroll")
+                .when(!stacked, |el| el.flex_1().min_w(px(0.0)))
+                .when(stacked, |el| el.w_full().flex_none())
+                .child(empty_state(
+                    t,
+                    "Select an item",
+                    "Click any contract, unit, agent, or process to inspect its state and steer, resume, or stop it.",
+                ))
         };
+
+        // Append Contracts, Runtime Tasks, and Project Work Plan into the Work left list
+        if !self.state.contract_summaries.is_empty() {
+            left_list = left_list.child(
+                div()
+                    .pt_2()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text_3))
+                    .child(format!("Contracts ({})", self.state.contract_summaries.len())),
+            );
+            for (cidx, ct) in self.state.contract_summaries.iter().take(12).enumerate() {
+                let cid = ct
+                    .get("id")
+                    .or_else(|| ct.get("contractId"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let title = ct
+                    .get("title")
+                    .or_else(|| ct.get("goal"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&cid)
+                    .to_string();
+                let status = ct
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("active");
+                let cid_cancel = cid.clone();
+                left_list = left_list.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(c(t.text))
+                                        .child(truncate_chars(&title, 44)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(c(t.text_3))
+                                        .child(humanize_status(status)),
+                                ),
+                        )
+                        .when(!cid.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .id(("cancel-contract", cidx))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.0))
+                                    .bg(c(t.surface_2))
+                                    .hover(|s| s.bg(c(t.bad_soft)))
+                                    .text_size(px(11.5))
+                                    .text_color(c(t.bad))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let _ = this.cmd_tx.send(DaemonCommand::CancelContract(
+                                            cid_cancel.clone(),
+                                        ));
+                                    }))
+                                    .child("Cancel"),
+                            )
+                        }),
+                );
+            }
+        }
+        if !self.state.runtime_tasks.is_empty() {
+            left_list = left_list.child(
+                div()
+                    .pt_2()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text_3))
+                    .child(format!("Background Tasks ({})", self.state.runtime_tasks.len())),
+            );
+            for (tidx, task) in self.state.runtime_tasks.iter().take(12).enumerate() {
+                let tid = task
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let title = task
+                    .get("title")
+                    .or_else(|| task.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&tid)
+                    .to_string();
+                let status = task
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("running");
+                let tid_retry = tid.clone();
+                let tid_cancel = tid.clone();
+                left_list = left_list.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(c(t.text))
+                                        .child(truncate_chars(&title, 42)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(c(t.text_3))
+                                        .child(humanize_status(status)),
+                                ),
+                        )
+                        .when(!tid.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(("retry-rt-task", tidx))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.surface_2))
+                                            .text_size(px(11.5))
+                                            .text_color(c(t.text_2))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(DaemonCommand::RetryTask(
+                                                    tid_retry.clone(),
+                                                ));
+                                            }))
+                                            .child("Retry"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("cancel-rt-task", tidx))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.surface_2))
+                                            .hover(|s| s.bg(c(t.bad_soft)))
+                                            .text_size(px(11.5))
+                                            .text_color(c(t.bad))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::CancelTask(tid_cancel.clone()),
+                                                );
+                                            }))
+                                            .child("Cancel"),
+                                    ),
+                            )
+                        }),
+                );
+            }
+        }
+        if !self.state.work_plan_tasks.is_empty() {
+            left_list = left_list.child(
+                div()
+                    .pt_2()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text_3))
+                    .child(format!("Project Work Plan ({})", self.state.work_plan_tasks.len())),
+            );
+            for (pidx, pt) in self.state.work_plan_tasks.iter().take(15).enumerate() {
+                let pid = pt
+                    .get("taskId")
+                    .or_else(|| pt.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let title = pt
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&pid)
+                    .to_string();
+                let done = pt
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| s == "done" || s == "completed");
+                let pid_tog = pid.clone();
+                let pid_del = pid.clone();
+                left_list = left_list.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id(("wp-tog", pidx))
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    let _ = this.cmd_tx.send(DaemonCommand::ToggleWorkPlanTask {
+                                        id: pid_tog.clone(),
+                                        done: !done,
+                                    });
+                                }))
+                                .child(status_dot(if done { t.ok } else { t.text_3 }, 7.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(c(if done { t.text_3 } else { t.text }))
+                                        .child(title),
+                                ),
+                        )
+                        .when(!pid.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .id(("wp-del", pidx))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let _ = this.cmd_tx.send(DaemonCommand::DeleteWorkPlanTask(
+                                            pid_del.clone(),
+                                        ));
+                                    }))
+                                    .child(icon(Icon::X, 12.5, t.text_3)),
+                            )
+                        }),
+                );
+            }
+        }
 
         div()
             .flex_1()
@@ -621,7 +1159,8 @@ impl GoodVibesDesktop {
             .child(
                 div()
                     .id("work-list-scroll")
-                    .flex_1()
+                    .when(!stacked, |el| el.w(px(380.0)).flex_none())
+                    .when(stacked, |el| el.flex_1())
                     .min_h(px(0.0))
                     .overflow_y_scroll()
                     .child(left_list),
@@ -631,11 +1170,269 @@ impl GoodVibesDesktop {
 
     fn render_work_approvals_list(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut list = div().flex().flex_col().gap_3();
-        if self.state.approvals.is_empty() {
+        if !self.state.inbox_questions.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text_2))
+                    .child(format!(
+                        "Questions waiting for your reply ({})",
+                        self.state.inbox_questions.len()
+                    )),
+            );
+            for (qidx, q) in self.state.inbox_questions.iter().take(12).enumerate() {
+                let qid = q
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let qrev = q.get("revision").and_then(serde_json::Value::as_u64);
+                let prompt = q
+                    .get("question")
+                    .or_else(|| q.get("prompt"))
+                    .or_else(|| q.get("title"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Agent question")
+                    .to_string();
+                let qid_yes = qid.clone();
+                let qid_no = qid.clone();
+                let options: Vec<String> = q
+                    .get("options")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| {
+                                v.as_str()
+                                    .or_else(|| v.get("label").and_then(serde_json::Value::as_str))
+                                    .or_else(|| v.get("value").and_then(serde_json::Value::as_str))
+                                    .map(str::to_string)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                list = list.child(
+                    div()
+                        .p_3p5()
+                        .rounded(px(10.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.accent))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(t.text))
+                                .child(prompt),
+                        )
+                        .when(!qid.is_empty(), |el| {
+                            let mut btns = div().flex().flex_wrap().gap_2();
+                            if !options.is_empty() {
+                                for (oidx, opt) in options.into_iter().take(6).enumerate() {
+                                    let qid_opt = qid.clone();
+                                    let opt_send = opt.clone();
+                                    btns = btns.child(
+                                        div()
+                                            .id(("inbox-q-opt", qidx * 10 + oidx))
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(7.0))
+                                            .bg(c(if oidx == 0 {
+                                                t.primary_bg
+                                            } else {
+                                                t.surface_2
+                                            }))
+                                            .text_xs()
+                                            .font_weight(if oidx == 0 {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(c(if oidx == 0 {
+                                                t.primary_fg
+                                            } else {
+                                                t.text
+                                            }))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::AnswerInboxQuestion {
+                                                        id: qid_opt.clone(),
+                                                        option: Some(opt_send.clone()),
+                                                        text: None,
+                                                        expected_revision: qrev,
+                                                    },
+                                                );
+                                            }))
+                                            .child(opt),
+                                    );
+                                }
+                            } else {
+                                btns = btns
+                                    .child(
+                                        div()
+                                            .id(("inbox-q-yes", qidx))
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.primary_bg))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(t.primary_fg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::AnswerInboxQuestion {
+                                                        id: qid_yes.clone(),
+                                                        option: None,
+                                                        text: Some("yes".into()),
+                                                        expected_revision: qrev,
+                                                    },
+                                                );
+                                            }))
+                                            .child("Yes, proceed"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("inbox-q-no", qidx))
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.surface_2))
+                                            .hover(|s| s.bg(c(t.bad_soft)))
+                                            .text_xs()
+                                            .text_color(c(t.text_2))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::AnswerInboxQuestion {
+                                                        id: qid_no.clone(),
+                                                        option: None,
+                                                        text: Some("no".into()),
+                                                        expected_revision: qrev,
+                                                    },
+                                                );
+                                            }))
+                                            .child("No"),
+                                    );
+                            }
+                            el.child(btns)
+                        }),
+                );
+            }
+        }
+        let fleet_attn = self.state.fleet_attention_nodes();
+        if !fleet_attn.is_empty() {
+            list = list.child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text_2))
+                    .child(format!("Needs attention ({})", fleet_attn.len())),
+            );
+            for (fidx, node) in fleet_attn.iter().enumerate() {
+                let nid_open = node.id.clone();
+                let nid_resume = node.id.clone();
+                let detail = node
+                    .needs_attention
+                    .as_ref()
+                    .map(|a| a.detail.clone())
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if node.state == "stalled" {
+                            format!("{} stopped answering", node.label)
+                        } else {
+                            format!("{} is {}", node.label, node.state)
+                        }
+                    });
+                let border_col = if node.state == "failed" { t.bad } else { t.warn };
+                list = list.child(
+                    div()
+                        .p_4()
+                        .rounded(px(12.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(border_col))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child(node.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(8.0))
+                                .bg(c(t.code))
+                                .text_xs()
+                                .text_color(c(t.text_2))
+                                .child(detail),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(("work-attn-open", fidx))
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(8.0))
+                                        .bg(c(t.surface_2))
+                                        .hover(|s| s.bg(hover_bg(t)))
+                                        .text_xs()
+                                        .text_color(c(t.text))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.selected_fleet_node_id =
+                                                Some(nid_open.clone());
+                                            this.state.work_tab = WorkTab::All;
+                                            cx.notify();
+                                        }))
+                                        .child("Inspect"),
+                                )
+                                .when(node.capabilities.resumable, |el| {
+                                    el.child(
+                                        div()
+                                            .id(("work-attn-resume", fidx))
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(8.0))
+                                            .bg(c(t.accent_soft))
+                                            .hover(|s| s.bg(hover_bg(t)))
+                                            .text_xs()
+                                            .text_color(c(t.accent))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::ResumeFleetNode(
+                                                        nid_resume.clone(),
+                                                    ),
+                                                );
+                                            }))
+                                            .child("Restart"),
+                                    )
+                                }),
+                        ),
+                );
+            }
+        }
+        if self.state.approvals.is_empty()
+            && self.state.inbox_questions.is_empty()
+            && fleet_attn.is_empty()
+        {
             list = list.child(empty_state(
                 t,
                 "All caught up",
-                "No pending approvals are waiting for your decision.",
+                "No pending approvals or questions are waiting for your decision.",
             ));
         } else {
             for (idx, item) in self.state.approvals.iter().enumerate() {
@@ -691,6 +1488,7 @@ impl GoodVibesDesktop {
                                                 id: id_once.clone(),
                                                 expected_revision: rev,
                                                 remember: false,
+                                                remember_tier: None,
                                             });
                                         }))
                                         .child("Yes, once"),
@@ -711,6 +1509,7 @@ impl GoodVibesDesktop {
                                                 id: id_always.clone(),
                                                 expected_revision: rev,
                                                 remember: true,
+                                                remember_tier: Some("session".into()),
                                             });
                                         }))
                                         .child("Yes, and remember"),
@@ -730,6 +1529,7 @@ impl GoodVibesDesktop {
                                             let _ = this.cmd_tx.send(DaemonCommand::DenyItem {
                                                 id: id_deny.clone(),
                                                 expected_revision: rev,
+                                                reason: None,
                                             });
                                         }))
                                         .child("No"),
@@ -1018,6 +1818,7 @@ impl GoodVibesDesktop {
                                         .child("Restore…"),
                                 )
                                 .when_some(sid, |el, session_id| {
+                                    let cp_turn_id = cp.turn_id.clone();
                                     el.child(
                                         div()
                                             .id(("work-cp-rewind", idx))
@@ -1035,7 +1836,8 @@ impl GoodVibesDesktop {
                                                 let _ = this.cmd_tx.send(
                                                     DaemonCommand::PreviewRewind {
                                                         session_id: session_id.clone(),
-                                                        scope: "both".into(),
+                                                        scope: this.state.rewind_scope.clone(),
+                                                        turn_id: cp_turn_id.clone(),
                                                     },
                                                 );
                                                 cx.notify();
@@ -1059,26 +1861,30 @@ impl GoodVibesDesktop {
     // LIBRARY (Memory / Knowledge / Review)
     // ═══════════════════════════════════════════════════════════════════════
     pub(crate) fn render_library_view(&self, t: ThemeTokens, main_w: f32, cx: &mut Context<Self>) -> Div {
+        let dm = self.state.density.metrics();
         let mut tabs = div()
-            .p_1()
+            .p(px(3.0))
             .rounded(px(10.0))
-            .bg(c(t.surface))
-            .border_1()
-            .border_color(c(t.line))
+            .bg(c(t.surface_2))
             .flex()
             .items_center()
-            .gap_1();
+            .gap(px(2.0));
         for (idx, tab) in LibraryTab::ALL.into_iter().enumerate() {
             let active = self.state.library_tab == tab;
             tabs = tabs.child(
                 div()
                     .id(("lib-tab", idx))
                     .px_3()
-                    .py_1()
+                    .py_1p5()
                     .rounded(px(7.0))
-                    .bg(c(if active { t.surface_2 } else { t.surface }))
-                    .hover(|s| s.bg(hover_bg(t)))
-                    .text_xs()
+                    .bg(c(if active { t.surface } else { t.surface_2 }))
+                    .hover(|s| s.bg(if active { c(t.surface) } else { hover_bg(t) }))
+                    .text_size(px(12.5))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .text_color(c(if active { t.text } else { t.text_3 }))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1100,10 +1906,11 @@ impl GoodVibesDesktop {
             .min_w(px(0.0))
             .h_full()
             .bg(c(t.canvas))
-            .p_6()
+            .px(px(dm.page_pad_x))
+            .py(px(dm.page_pad_y))
             .flex()
             .flex_col()
-            .gap_4()
+            .gap(px(dm.section_gap))
             .child(
                 div()
                     .flex()
@@ -1116,15 +1923,16 @@ impl GoodVibesDesktop {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_size(px(22.0))
+                                    .line_height(px(28.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(t.text))
                                     .child("Library"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c(t.text_3))
+                                    .text_size(px(13.5))
+                                    .text_color(c(t.text_2))
                                     .child("What GoodVibes remembers and knows"),
                             ),
                     )
@@ -1223,6 +2031,9 @@ impl GoodVibesDesktop {
                             div()
                                 .id("memory-add-input")
                                 .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .px_3()
                                 .py_1p5()
                                 .rounded(px(8.0))
@@ -1339,9 +2150,16 @@ impl GoodVibesDesktop {
         let stacked = main_w < 780.0;
         let detail = if let Some(rec) = selected_rec {
             let rid_del = rec.id.clone();
-            div()
-                .when(!stacked, |el| el.w(px(340.0)).flex_none())
+            let rid_edit = rec.id.clone();
+            let rid_review = rec.id.clone();
+            let title_for_edit = rec.title.clone().unwrap_or_else(|| rec.id.clone());
+            let is_editing = self.state.memory_editing_id.as_deref() == Some(rec.id.as_str());
+            let mut detail_card = div()
+                .id("mem-detail-scroll")
+                .when(!stacked, |el| el.flex_1().min_w(px(0.0)))
                 .when(stacked, |el| el.w_full().flex_none())
+                .min_h(px(0.0))
+                .overflow_y_scroll()
                 .p_4()
                 .rounded(px(12.0))
                 .bg(c(t.surface))
@@ -1355,61 +2173,138 @@ impl GoodVibesDesktop {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .px_2()
                                 .py_0p5()
                                 .rounded(px(6.0))
                                 .bg(c(t.accent_soft))
-                                .text_xs()
+                                .text_size(px(12.0))
                                 .text_color(c(t.accent))
                                 .child(rec.class.clone().unwrap_or_else(|| "fact".into())),
                         )
                         .child(
                             div()
-                                .id("mem-delete-btn")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(6.0))
-                                .bg(c(t.bad_soft))
-                                .hover(|s| s.bg(hover_bg(t)))
-                                .text_xs()
-                                .text_color(c(t.bad))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    let _ = this
-                                        .cmd_tx
-                                        .send(DaemonCommand::DeleteMemory(rid_del.clone()));
-                                }))
-                                .child("Delete"),
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id("mem-edit-btn")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(c(t.surface_2))
+                                        .hover(|s| s.bg(hover_bg(t)))
+                                        .text_size(px(12.0))
+                                        .text_color(c(t.text_2))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.state.memory_editing_id = Some(rid_edit.clone());
+                                            this.memory_edit_buf.set(title_for_edit.clone());
+                                            this.active_input = ActiveInput::MemoryEdit;
+                                            window.focus(&this.focus_handle, cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Edit"),
+                                )
+                                .child(
+                                    div()
+                                        .id("mem-verify-btn")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(c(t.surface_2))
+                                        .hover(|s| s.bg(hover_bg(t)))
+                                        .text_size(px(12.0))
+                                        .text_color(c(t.ok))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.cmd_tx.send(DaemonCommand::ReviewMemory {
+                                                id: rid_review.clone(),
+                                                state: "reviewed".into(),
+                                            });
+                                        }))
+                                        .child("Mark reviewed"),
+                                )
+                                .child(
+                                    div()
+                                        .id("mem-delete-btn")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(c(t.bad_soft))
+                                        .hover(|s| s.bg(hover_bg(t)))
+                                        .text_size(px(12.0))
+                                        .text_color(c(t.bad))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.pending_confirm =
+                                                Some(ConfirmAction::DeleteMemory {
+                                                    id: rid_del.clone(),
+                                                });
+                                            cx.notify();
+                                        }))
+                                        .child("Delete"),
+                                ),
                         ),
-                )
-                .child(
+                );
+            if is_editing {
+                let (etext, eph) = self.memory_edit_buf.display_with_caret(
+                    "Edit summary (press Enter to save)…",
+                    self.active_input == ActiveInput::MemoryEdit,
+                );
+                detail_card = detail_card.child(
                     div()
-                        .text_sm()
+                        .id("mem-edit-input")
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .bg(c(t.code))
+                        .border_1()
+                        .border_color(c(t.accent))
+                        .text_size(px(13.0))
+                        .text_color(c(if eph { t.text_3 } else { t.text }))
+                        .cursor_text()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.active_input = ActiveInput::MemoryEdit;
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }))
+                        .child(etext),
+                );
+            } else {
+                detail_card = detail_card.child(
+                    div()
+                        .text_size(px(15.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c(t.text))
                         .child(rec.title.clone().unwrap_or_else(|| rec.id.clone())),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(c(t.text_2))
-                        .child(
-                            rec.content
-                                .clone()
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| "No extended detail stored.".into()),
-                        ),
-                )
-        } else {
-            empty_state(
-                t,
-                "Memory Detail",
-                "Select a record to inspect its full contents or delete it.",
+                );
+            }
+            detail_card.child(
+                div()
+                    .text_size(px(13.5))
+                    .line_height(px(22.0))
+                    .text_color(c(t.text_2))
+                    .child(
+                        rec.content
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "No extended detail stored.".into()),
+                    ),
             )
-            .when(!stacked, |el| el.w(px(340.0)).flex_none())
-            .when(stacked, |el| el.w_full().flex_none())
+        } else {
+            div()
+                .id("mem-detail-scroll")
+                .when(!stacked, |el| el.flex_1().min_w(px(0.0)))
+                .when(stacked, |el| el.w_full().flex_none())
+                .child(empty_state(
+                    t,
+                    "Memory Detail",
+                    "Select a record to inspect, edit, verify, or delete it.",
+                ))
         };
 
         div()
@@ -1431,7 +2326,7 @@ impl GoodVibesDesktop {
                     } else {
                         t.line_strong
                     }))
-                    .text_xs()
+                    .text_size(px(13.0))
                     .text_color(c(if is_search_ph { t.text_3 } else { t.text }))
                     .cursor_text()
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1453,7 +2348,8 @@ impl GoodVibesDesktop {
                     .child(
                         div()
                             .id("lib-memory-scroll")
-                            .flex_1()
+                            .when(!stacked, |el| el.w(px(380.0)).flex_none())
+                            .when(stacked, |el| el.flex_1())
                             .min_h(px(0.0))
                             .overflow_y_scroll()
                             .child(list),
@@ -1470,17 +2366,16 @@ impl GoodVibesDesktop {
         );
         let mut nodes_list = div().flex().flex_col().gap_2();
         if let Some(res) = &self.state.knowledge_query_result {
-            let short: String = res.chars().take(900).collect();
             nodes_list = nodes_list.child(
                 div()
-                    .p_3()
+                    .p_3p5()
                     .rounded(px(10.0))
-                    .bg(c(t.code))
+                    .bg(c(t.surface))
                     .border_1()
                     .border_color(c(t.accent))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
@@ -1488,7 +2383,7 @@ impl GoodVibesDesktop {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(t.accent))
                                     .child("Knowledge Result"),
@@ -1496,19 +2391,74 @@ impl GoodVibesDesktop {
                             .child(
                                 div()
                                     .id("know-res-close")
-                                    .px_1p5()
-                                    .text_xs()
-                                    .text_color(c(t.text_3))
+                                    .p_1()
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(hover_bg(t)))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.state.knowledge_query_result = None;
                                         cx.notify();
                                     }))
-                                    .child("×"),
+                                    .child(icon(Icon::X, 13.0, t.text_3)),
                             ),
                     )
-                    .child(div().text_xs().text_color(c(t.text_2)).child(short)),
+                    .child(render_markdown_content(
+                        res,
+                        "know-res",
+                        self.state.copied_feedback_id.as_deref(),
+                        self.state.show_code_line_numbers,
+                        t,
+                        cx,
+                    )),
+            );
+        }
+        if let Some(detail) = &self.state.selected_knowledge_detail {
+            nodes_list = nodes_list.child(
+                div()
+                    .p_3p5()
+                    .rounded(px(10.0))
+                    .bg(c(t.code))
+                    .border_1()
+                    .border_color(c(t.line_strong))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.text))
+                                    .child("Node Inspector"),
+                            )
+                            .child(
+                                div()
+                                    .id("know-detail-close")
+                                    .p_1()
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.selected_knowledge_detail = None;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(Icon::X, 13.0, t.text_3)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family("monospace")
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(c(t.text_2))
+                            .child(detail.clone()),
+                    ),
             );
         }
         if self.state.knowledge_nodes.is_empty() {
@@ -1518,17 +2468,26 @@ impl GoodVibesDesktop {
                 "Paste a URL above to ingest, or search/ask once sources are indexed.",
             ));
         } else {
-            for node in &self.state.knowledge_nodes {
+            for (nidx, node) in self.state.knowledge_nodes.iter().enumerate() {
+                let nid = node.id.clone();
                 nodes_list = nodes_list.child(
                     div()
+                        .id(("know-node-row", nidx))
                         .p_3()
                         .rounded(px(10.0))
                         .bg(c(t.surface))
+                        .hover(|s| s.bg(hover_bg(t)))
                         .border_1()
                         .border_color(c(t.line))
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            let _ = this
+                                .cmd_tx
+                                .send(DaemonCommand::InspectKnowledgeItem(nid.clone()));
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -1574,6 +2533,9 @@ impl GoodVibesDesktop {
                         div()
                             .id("know-query-input")
                             .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .px_3()
                             .py_2()
                             .rounded(px(10.0))
@@ -1644,52 +2606,315 @@ impl GoodVibesDesktop {
 
     fn render_library_review(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
         let rev = self.state.review_snapshot.clone().unwrap_or_default();
-        let mut drifted_box = div().flex().flex_col().gap_2();
-        if self.state.mcp_drifted.is_empty() {
-            drifted_box = drifted_box.child(empty_state(
-                t,
-                "No drifted tool schemas or review blockers",
-                "MCP tool hashes and daemon review surfaces are clean.",
-            ));
-        } else {
-            for (idx, d) in self.state.mcp_drifted.iter().enumerate() {
-                let srv = d.server.clone();
-                drifted_box = drifted_box.child(
+        let mut queue_box = div().flex().flex_col().gap_2p5();
+
+        if !self.state.memory_review_queue.is_empty() {
+            queue_box = queue_box.child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text_2))
+                    .child(format!(
+                        "Memories needing review ({})",
+                        self.state.memory_review_queue.len()
+                    )),
+            );
+            for (ridx, rec) in self.state.memory_review_queue.iter().take(12).enumerate() {
+                let rid_ok = rec.id.clone();
+                let rid_del = rec.id.clone();
+                queue_box = queue_box.child(
                     div()
-                        .p_3()
-                        .rounded(px(10.0))
-                        .bg(c(t.surface))
-                        .border_1()
-                        .border_color(c(t.warn))
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(c(t.line))
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_3()
                         .child(
                             div()
-                                .text_xs()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(13.0))
                                 .text_color(c(t.text))
-                                .child(format!("Schema drift · {}:{}", d.server, d.tool_name)),
+                                .child(rec.title.clone().unwrap_or_else(|| rec.id.clone())),
                         )
                         .child(
                             div()
-                                .id(("rev-repin", idx))
-                                .px_3()
-                                .py_1()
-                                .rounded(px(7.0))
-                                .bg(c(t.primary_bg))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(t.primary_fg))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    let _ = this
-                                        .cmd_tx
-                                        .send(DaemonCommand::RepinMcpServer(srv.clone()));
-                                }))
-                                .child("Approve & Repin"),
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(("rev-mem-ok", ridx))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(c(t.primary_bg))
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(t.primary_fg))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.cmd_tx.send(DaemonCommand::ReviewMemory {
+                                                id: rid_ok.clone(),
+                                                state: "reviewed".into(),
+                                            });
+                                        }))
+                                        .child("Keep"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("rev-mem-del", ridx))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(c(t.bad_soft))
+                                        .text_size(px(11.5))
+                                        .text_color(c(t.bad))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.pending_confirm =
+                                                Some(ConfirmAction::DeleteMemory {
+                                                    id: rid_del.clone(),
+                                                });
+                                            cx.notify();
+                                        }))
+                                        .child("Delete"),
+                                ),
                         ),
                 );
             }
+        }
+
+        if !self.state.consolidation_receipts.is_empty() {
+            queue_box = queue_box.child(
+                div()
+                    .pt_2()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text_2))
+                    .child(format!(
+                        "Consolidation proposals ({})",
+                        self.state.consolidation_receipts.len()
+                    )),
+            );
+            for (cidx, item) in self.state.consolidation_receipts.iter().take(10).enumerate() {
+                let id = item
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let label = item
+                    .get("reason")
+                    .or_else(|| item.get("summary"))
+                    .or_else(|| item.get("kind"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&id)
+                    .to_string();
+                let kind = item
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("stale-delete");
+                let actions: &[(&str, &str)] = match kind {
+                    "contradiction" => &[
+                        ("Keep 1st", "keep-first"),
+                        ("Keep 2nd", "keep-second"),
+                        ("Keep both", "both-stand"),
+                    ],
+                    "cross-scope-duplicate" => &[
+                        ("Keep 1st", "keep-first"),
+                        ("Keep 2nd", "keep-second"),
+                        ("Keep both", "keep-both"),
+                    ],
+                    _ => &[("Keep", "keep"), ("Delete", "delete")],
+                };
+                queue_box = queue_box.child(
+                    div()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(13.0))
+                                .text_color(c(t.text))
+                                .child(label),
+                        )
+                        .when(!id.is_empty(), |el| {
+                            let mut btns = div().flex().items_center().gap_1().flex_none();
+                            for (aidx, (btn_label, action_val)) in actions.iter().enumerate() {
+                                let pid = id.clone();
+                                let act = (*action_val).to_string();
+                                let primary = aidx == 0;
+                                btns = btns.child(
+                                    div()
+                                        .id(("consol-act", cidx * 10 + aidx))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(c(if primary { t.primary_bg } else { t.surface_2 }))
+                                        .text_size(px(11.5))
+                                        .text_color(c(if primary { t.primary_fg } else { t.text_2 }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            let _ = this.cmd_tx.send(
+                                                DaemonCommand::DecideConsolidation {
+                                                    id: pid.clone(),
+                                                    decision: act.clone(),
+                                                },
+                                            );
+                                        }))
+                                        .child(*btn_label),
+                                );
+                            }
+                            el.child(btns)
+                        }),
+                );
+            }
+        }
+
+        if !self.state.knowledge_candidates.is_empty() {
+            queue_box = queue_box.child(
+                div()
+                    .pt_2()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text_2))
+                    .child(format!(
+                        "Knowledge candidates ({})",
+                        self.state.knowledge_candidates.len()
+                    )),
+            );
+            for (kidx, item) in self.state.knowledge_candidates.iter().take(10).enumerate() {
+                let id = item
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let label = item
+                    .get("title")
+                    .or_else(|| item.get("summary"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&id)
+                    .to_string();
+                let id_ok = id.clone();
+                let id_no = id.clone();
+                queue_box = queue_box.child(
+                    div()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_size(px(13.0)).text_color(c(t.text)).child(label))
+                        .when(!id.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(("kcand-ok", kidx))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.primary_bg))
+                                            .text_size(px(11.5))
+                                            .text_color(c(t.primary_fg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::DecideKnowledgeCandidate {
+                                                        id: id_ok.clone(),
+                                                        decision: "accept".into(),
+                                                    },
+                                                );
+                                            }))
+                                            .child("Accept"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("kcand-no", kidx))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.surface_2))
+                                            .text_size(px(11.5))
+                                            .text_color(c(t.text_2))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::DecideKnowledgeCandidate {
+                                                        id: id_no.clone(),
+                                                        decision: "reject".into(),
+                                                    },
+                                                );
+                                            }))
+                                            .child("Dismiss"),
+                                    ),
+                            )
+                        }),
+                );
+            }
+        }
+
+        for (idx, d) in self.state.mcp_drifted.iter().enumerate() {
+            let srv = d.server.clone();
+            queue_box = queue_box.child(
+                div()
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(t.warn))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(c(t.text))
+                            .child(format!("Schema drift · {}:{}", d.server, d.tool_name)),
+                    )
+                    .child(
+                        div()
+                            .id(("rev-repin", idx))
+                            .px_3()
+                            .py_1()
+                            .rounded(px(7.0))
+                            .bg(c(t.primary_bg))
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.primary_fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                let _ = this
+                                    .cmd_tx
+                                    .send(DaemonCommand::RepinMcpServer(srv.clone()));
+                            }))
+                            .child("Approve & Repin"),
+                    ),
+            );
+        }
+
+        if self.state.memory_review_queue.is_empty()
+            && self.state.consolidation_receipts.is_empty()
+            && self.state.knowledge_candidates.is_empty()
+            && self.state.mcp_drifted.is_empty()
+        {
+            queue_box = queue_box.child(empty_state(
+                t,
+                "All clear",
+                "No memories, consolidation proposals, knowledge candidates, or drifted tool schemas need review.",
+            ));
         }
 
         div()
@@ -1702,56 +2927,31 @@ impl GoodVibesDesktop {
                 div()
                     .flex()
                     .gap_3()
-                    .child(stat_tile(t, "Sessions", format!("{}", rev.sessions)))
-                    .child(stat_tile(t, "Tasks", format!("{}", rev.tasks)))
-                    .child(stat_tile(t, "Pending Approvals", format!("{}", rev.pending_approvals)))
-                    .child(stat_tile(t, "Remote Contracts", format!("{}", rev.remote_contracts))),
+                    .child(stat_tile(
+                        t,
+                        "Review Queue",
+                        format!("{}", self.state.memory_review_queue.len()),
+                    ))
+                    .child(stat_tile(
+                        t,
+                        "Consolidations",
+                        format!("{}", self.state.consolidation_receipts.len()),
+                    ))
+                    .child(stat_tile(
+                        t,
+                        "Candidates",
+                        format!("{}", self.state.knowledge_candidates.len()),
+                    ))
+                    .child(stat_tile(t, "Pending Approvals", format!("{}", rev.pending_approvals))),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("rev-jump-diff")
-                            .px_3()
-                            .py_1p5()
-                            .rounded(px(8.0))
-                            .bg(c(t.surface))
-                            .hover(|s| s.bg(hover_bg(t)))
-                            .border_1()
-                            .border_color(c(t.line_strong))
-                            .text_xs()
-                            .text_color(c(t.text))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_panel(RightPanel::Diff, cx);
-                            }))
-                            .child("Inspect Git Diff"),
-                    )
-                    .child(
-                        div()
-                            .id("rev-jump-approvals")
-                            .px_3()
-                            .py_1p5()
-                            .rounded(px(8.0))
-                            .bg(c(t.surface))
-                            .hover(|s| s.bg(hover_bg(t)))
-                            .border_1()
-                            .border_color(c(t.line_strong))
-                            .text_xs()
-                            .text_color(c(t.text))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.active_section = NavSection::Work;
-                                this.state.work_tab = WorkTab::Approvals;
-                                cx.notify();
-                            }))
-                            .child("Review Pending Approvals"),
-                    ),
+                    .id("lib-review-scroll")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .child(queue_box),
             )
-            .child(drifted_box)
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -1763,27 +2963,31 @@ impl GoodVibesDesktop {
         main_w: f32,
         cx: &mut Context<Self>,
     ) -> Div {
+        let dm = self.state.density.metrics();
         let stacked = main_w < 780.0;
         let mut tabs = div()
-            .p_1()
+            .p(px(3.0))
             .rounded(px(10.0))
-            .bg(c(t.surface))
-            .border_1()
-            .border_color(c(t.line))
+            .bg(c(t.surface_2))
             .flex()
             .items_center()
-            .gap_1();
+            .gap(px(2.0));
         for (idx, tab) in PersonalTab::ALL.into_iter().enumerate() {
             let active = self.state.personal_tab == tab;
             tabs = tabs.child(
                 div()
                     .id(("pers-tab", idx))
                     .px_3()
-                    .py_1()
+                    .py_1p5()
                     .rounded(px(7.0))
-                    .bg(c(if active { t.surface_2 } else { t.surface }))
-                    .hover(|s| s.bg(hover_bg(t)))
-                    .text_xs()
+                    .bg(c(if active { t.surface } else { t.surface_2 }))
+                    .hover(|s| s.bg(if active { c(t.surface) } else { hover_bg(t) }))
+                    .text_size(px(12.5))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .text_color(c(if active { t.text } else { t.text_3 }))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1816,6 +3020,9 @@ impl GoodVibesDesktop {
                                 div()
                                     .id("cal-title-input")
                                     .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .px_3()
                                     .py_1p5()
                                     .rounded(px(8.0))
@@ -1869,38 +3076,81 @@ impl GoodVibesDesktop {
                         "Connect a Google or ICS calendar in Settings → Voice, Channels & Mail.",
                     ));
                 } else {
-                    for ev in &self.state.calendar_events {
+                    for (eidx, ev) in self.state.calendar_events.iter().enumerate() {
+                        let ev_id = ev.id.clone();
                         list = list.child(
                             div()
-                                .p_3()
-                                .rounded(px(10.0))
-                                .bg(c(t.surface))
-                                .border_1()
+                                .py_2p5()
+                                .px_3()
+                                .border_b_1()
                                 .border_color(c(t.line))
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap_3()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .flex()
                                         .flex_col()
                                         .gap_0p5()
                                         .child(
                                             div()
-                                                .text_sm()
+                                                .text_size(px(14.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(c(t.text))
                                                 .child(ev.title.clone()),
                                         )
                                         .when_some(ev.location.clone(), |el, loc| {
-                                            el.child(div().text_xs().text_color(c(t.text_3)).child(loc))
+                                            el.child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(c(t.text_3))
+                                                    .child(loc),
+                                            )
                                         }),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .text_color(c(t.accent))
-                                        .child(ev.start.clone()),
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(px(12.0))
+                                                .text_color(c(t.text_2))
+                                                .child(format_timestamp_short(&ev.start)),
+                                        )
+                                        .when(!ev_id.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .id(("cal-del", eidx))
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
+                                                    .rounded(px(6.0))
+                                                    .hover(|s| s.bg(c(t.bad_soft)))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener({
+                                                        let ev_title = ev.title.clone();
+                                                        move |this, _, _, cx| {
+                                                            this.state.pending_confirm = Some(
+                                                                ConfirmAction::DeleteCalendarEvent {
+                                                                    id: ev_id.clone(),
+                                                                    title: ev_title.clone(),
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(icon(Icon::Trash, 13.0, t.text_3)),
+                                            )
+                                        }),
                                 ),
                         );
                     }
@@ -1914,12 +3164,171 @@ impl GoodVibesDesktop {
                     .into_any_element()
             }
             PersonalTab::Mail => {
-                let mut list = div().flex().flex_col().gap_2();
+                let compose_box = if self.state.composing_mail_open {
+                    let (to_t, to_ph) = self.mail_to_buf.display_with_caret(
+                        "To (email address)…",
+                        self.active_input == ActiveInput::MailTo,
+                    );
+                    let (subj_t, subj_ph) = self.mail_subject_buf.display_with_caret(
+                        "Subject…",
+                        self.active_input == ActiveInput::MailSubject,
+                    );
+                    let (body_t, body_ph) = self.mail_body_buf.display_with_caret(
+                        "Message body…",
+                        self.active_input == ActiveInput::MailBody,
+                    );
+                    Some(
+                        div()
+                            .p_3()
+                            .rounded(px(12.0))
+                            .bg(c(t.surface))
+                            .border_1()
+                            .border_color(c(t.accent))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("mail-to-input")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.code))
+                                            .text_size(px(12.5))
+                                            .text_color(c(if to_ph { t.text_3 } else { t.text }))
+                                            .cursor_text()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.active_input = ActiveInput::MailTo;
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(to_t),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("mail-subj-input")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.code))
+                                            .text_size(px(12.5))
+                                            .text_color(c(if subj_ph { t.text_3 } else { t.text }))
+                                            .cursor_text()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.active_input = ActiveInput::MailSubject;
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(subj_t),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("mail-body-input")
+                                    .min_h(px(56.0))
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.code))
+                                    .text_size(px(12.5))
+                                    .text_color(c(if body_ph { t.text_3 } else { t.text }))
+                                    .cursor_text()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.active_input = ActiveInput::MailBody;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(body_t),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("mail-compose-cancel")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.surface_2))
+                                            .text_size(px(12.0))
+                                            .text_color(c(t.text_2))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.state.composing_mail_open = false;
+                                                this.active_input = ActiveInput::Composer;
+                                                cx.notify();
+                                            }))
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("mail-compose-send")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.primary_bg))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(t.primary_fg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let to = this.mail_to_buf.value.trim().to_string();
+                                                let subject =
+                                                    this.mail_subject_buf.value.trim().to_string();
+                                                let text =
+                                                    this.mail_body_buf.value.trim().to_string();
+                                                if !to.is_empty()
+                                                    && !subject.is_empty()
+                                                    && !text.is_empty()
+                                                {
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::SendEmail {
+                                                            to,
+                                                            subject,
+                                                            text,
+                                                        },
+                                                    );
+                                                    this.mail_to_buf.clear();
+                                                    this.mail_subject_buf.clear();
+                                                    this.mail_body_buf.clear();
+                                                    this.state.composing_mail_open = false;
+                                                    this.active_input = ActiveInput::Composer;
+                                                } else {
+                                                    this.state.status_notice = Some(
+                                                        "Fill in To, Subject, and Message body before sending.".into(),
+                                                    );
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Send"),
+                                    ),
+                            ),
+                    )
+                } else {
+                    None
+                };
+
+                let mut list = div().flex().flex_col();
                 if self.state.email_messages.is_empty() {
                     list = list.child(empty_state(
                         t,
                         "Inbox is empty or mail is not configured",
-                        "Configure IMAP/SMTP accounts in Settings to read and triage mail here.",
+                        "Configure IMAP/SMTP accounts in Settings to read, reply, and triage mail here.",
                     ));
                 } else {
                     for (idx, m) in self.state.email_messages.iter().enumerate() {
@@ -1928,12 +3337,13 @@ impl GoodVibesDesktop {
                         list = list.child(
                             div()
                                 .id(("mail-row", idx))
-                                .p_3()
-                                .rounded(px(10.0))
-                                .bg(c(if selected { t.surface_2 } else { t.surface }))
+                                .px_3()
+                                .py_2p5()
+                                .border_b_1()
+                                .border_color(c(t.line))
+                                .border_l_2()
+                                .bg(c(if selected { t.surface_2 } else { t.canvas }))
                                 .hover(|s| s.bg(hover_bg(t)))
-                                .border_1()
-                                .border_color(c(if selected { t.accent } else { t.line }))
                                 .flex()
                                 .flex_col()
                                 .gap_1()
@@ -1949,20 +3359,47 @@ impl GoodVibesDesktop {
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap_2()
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(if m.unread {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::NORMAL
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .when(m.unread, |el| {
+                                                    el.child(status_dot(t.accent, 6.0))
                                                 })
-                                                .text_color(c(t.text))
-                                                .child(m.subject.clone()),
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .overflow_hidden()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(if m.unread {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(c(t.text))
+                                                        .child(truncate_chars(&m.subject, 36)),
+                                                ),
                                         )
-                                        .child(div().text_xs().text_color(c(t.text_3)).child(m.date.clone())),
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .font_family("monospace")
+                                                .text_size(px(11.0))
+                                                .text_color(c(t.text_3))
+                                                .child(format_timestamp_short(&m.date)),
+                                        ),
                                 )
-                                .child(div().text_xs().text_color(c(t.text_3)).child(m.from.clone())),
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(c(t.text_3))
+                                        .child(truncate_chars(&m.from, 40)),
+                                ),
                         );
                     }
                 }
@@ -1972,9 +3409,20 @@ impl GoodVibesDesktop {
                     .and_then(|u| self.state.email_messages.iter().find(|m| m.uid == u))
                     .or_else(|| self.state.email_messages.first());
                 let detail = if let Some(m) = selected_mail {
+                    let uid = m.uid;
+                    let unread = m.unread;
+                    let reply_from = m.from.clone();
+                    let reply_subj = if m.subject.to_lowercase().starts_with("re:") {
+                        m.subject.clone()
+                    } else {
+                        format!("Re: {}", m.subject)
+                    };
                     div()
-                        .when(!stacked, |el| el.w(px(340.0)).flex_none())
+                        .id("mail-detail-scroll")
+                        .when(!stacked, |el| el.flex_1().min_w(px(0.0)))
                         .when(stacked, |el| el.w_full().flex_none())
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
                         .p_4()
                         .rounded(px(12.0))
                         .bg(c(t.surface))
@@ -1982,24 +3430,144 @@ impl GoodVibesDesktop {
                         .border_color(c(t.line))
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap_3()
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(t.text))
-                                .child(m.subject.clone()),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(t.text))
+                                        .child(m.subject.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id("mail-reply-btn")
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.primary_bg))
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(c(t.primary_fg))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.mail_to_buf.set(reply_from.clone());
+                                                    this.mail_subject_buf.set(reply_subj.clone());
+                                                    this.mail_body_buf.clear();
+                                                    this.state.composing_mail_open = true;
+                                                    this.active_input = ActiveInput::MailBody;
+                                                    window.focus(&this.focus_handle, cx);
+                                                    cx.notify();
+                                                }))
+                                                .child("Reply"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("mail-toggle-read")
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.surface_2))
+                                                .text_size(px(11.5))
+                                                .text_color(c(t.text_2))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::UpdateEmailTriage {
+                                                            uid,
+                                                            action: if unread {
+                                                                "seen"
+                                                            } else {
+                                                                "unseen"
+                                                            }
+                                                            .into(),
+                                                            uid_validity: this
+                                                                .state
+                                                                .email_uid_validity,
+                                                        },
+                                                    );
+                                                }))
+                                                .child(if unread {
+                                                    "Mark read"
+                                                } else {
+                                                    "Unread"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("mail-archive-btn")
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.surface_2))
+                                                .text_size(px(11.5))
+                                                .text_color(c(t.text_2))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::UpdateEmailTriage {
+                                                            uid,
+                                                            action: "archive".into(),
+                                                            uid_validity: this
+                                                                .state
+                                                                .email_uid_validity,
+                                                        },
+                                                    );
+                                                }))
+                                                .child("Archive"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("mail-delete-btn")
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.bad_soft))
+                                                .text_size(px(11.5))
+                                                .text_color(c(t.bad))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener({
+                                                    let subj = m.subject.clone();
+                                                    move |this, _, _, cx| {
+                                                        this.state.pending_confirm =
+                                                            Some(ConfirmAction::DeleteEmail {
+                                                                uid,
+                                                                subject: subj.clone(),
+                                                            });
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child("Delete"),
+                                        ),
+                                ),
                         )
                         .child(
                             div()
-                                .text_xs()
+                                .text_size(px(12.5))
                                 .text_color(c(t.text_3))
-                                .child(format!("From: {} · {}", m.from, m.date)),
+                                .child(format!(
+                                    "From: {} · {}",
+                                    m.from,
+                                    format_timestamp_short(&m.date)
+                                )),
                         )
                         .child(
                             div()
                                 .pt_2()
-                                .text_xs()
+                                .border_t_1()
+                                .border_color(c(t.line))
+                                .text_size(px(14.0))
+                                .line_height(px(22.0))
                                 .text_color(c(t.text_2))
                                 .child(
                                     self.state
@@ -2011,39 +3579,128 @@ impl GoodVibesDesktop {
                                 ),
                         )
                 } else {
-                    empty_state(t, "Message preview", "Select a message to read its preview.")
-                        .when(!stacked, |el| el.w(px(340.0)).flex_none())
+                    div()
+                        .id("mail-detail-scroll")
+                        .when(!stacked, |el| el.flex_1().min_w(px(0.0)))
                         .when(stacked, |el| el.w_full().flex_none())
+                        .child(empty_state(
+                            t,
+                            "Message preview",
+                            "Select a message to read, reply, archive, or triage it.",
+                        ))
                 };
                 div()
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
-                    .when(stacked, |el| el.flex_col())
-                    .when(!stacked, |el| el.flex_row())
-                    .gap_4()
+                    .flex_col()
+                    .gap_3()
+                    .children(compose_box)
                     .child(
                         div()
-                            .id("pers-mail-scroll")
                             .flex_1()
                             .min_h(px(0.0))
-                            .overflow_y_scroll()
-                            .child(list),
+                            .flex()
+                            .when(stacked, |el| el.flex_col())
+                            .when(!stacked, |el| el.flex_row())
+                            .gap_4()
+                            .child(
+                                div()
+                                    .id("pers-mail-scroll")
+                                    .when(!stacked, |el| el.w(px(360.0)).flex_none())
+                                    .when(stacked, |el| el.flex_1())
+                                    .min_h(px(0.0))
+                                    .overflow_y_scroll()
+                                    .child(list),
+                            )
+                            .child(detail),
                     )
-                    .child(detail)
                     .into_any_element()
             }
             PersonalTab::Occasions => {
                 let mut list = div().flex().flex_col().gap_2();
+                if self.state.adding_occasion_open {
+                    let (otext, oph) = self.occasion_title_buf.display_with_caret(
+                        "Occasion title (e.g. Mom's birthday, press Enter to save)…",
+                        self.active_input == ActiveInput::OccasionTitle,
+                    );
+                    list = list.child(
+                        div()
+                            .p_3()
+                            .rounded(px(10.0))
+                            .bg(c(t.surface))
+                            .border_1()
+                            .border_color(c(t.accent))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("occ-title-input")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.code))
+                                    .text_size(px(12.5))
+                                    .text_color(c(if oph { t.text_3 } else { t.text }))
+                                    .cursor_text()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.active_input = ActiveInput::OccasionTitle;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(otext),
+                            )
+                            .child(
+                                div()
+                                    .id("occ-save-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.primary_bg))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(c(t.primary_fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let title =
+                                            std::mem::take(&mut this.occasion_title_buf.value);
+                                        this.occasion_title_buf.cursor = 0;
+                                        if !title.trim().is_empty() {
+                                            let date: String = crate::default_event_iso_window()
+                                                .0
+                                                .chars()
+                                                .take(10)
+                                                .collect();
+                                            let _ = this.cmd_tx.send(
+                                                DaemonCommand::ProposeOccasion {
+                                                    title: title.trim().to_string(),
+                                                    date,
+                                                },
+                                            );
+                                        }
+                                        this.state.adding_occasion_open = false;
+                                        this.active_input = ActiveInput::Composer;
+                                        cx.notify();
+                                    }))
+                                    .child("Save"),
+                            ),
+                    );
+                }
                 if self.state.occasions.is_empty() {
                     list = list.child(empty_state(
                         t,
                         "No tracked occasions yet",
-                        "Ask GoodVibes in chat to remember birthdays, anniversaries, or recurring dates.",
+                        "Click + Add occasion above or ask GoodVibes to remember birthdays and recurring dates.",
                     ));
                 } else {
                     for (oidx, o) in self.state.occasions.iter().enumerate() {
                         let oid = o.occasion.id.clone();
+                        let oid_rm = o.occasion.id.clone();
                         let countdown = o
                             .days_until
                             .map(|d| format!("in {d}d"))
@@ -2085,7 +3742,7 @@ impl GoodVibesDesktop {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_1p5()
                                         .child(
                                             div()
                                                 .text_xs()
@@ -2100,7 +3757,7 @@ impl GoodVibesDesktop {
                                                     .py_1()
                                                     .rounded(px(6.0))
                                                     .bg(c(t.surface_2))
-                                                    .hover(|s| s.bg(c(t.line_strong)))
+                                                    .hover(|s| s.bg(hover_bg(t)))
                                                     .text_xs()
                                                     .text_color(c(t.text_2))
                                                     .cursor_pointer()
@@ -2114,6 +3771,34 @@ impl GoodVibesDesktop {
                                                         cx.notify();
                                                     }))
                                                     .child("Acknowledge"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("occ-rm", oidx))
+                                                    .p_1()
+                                                    .rounded(px(6.0))
+                                                    .hover(|s| s.bg(c(t.bad_soft)))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener({
+                                                        let otitle = o.occasion.title.clone();
+                                                        let oline = if !o.occasion.text.is_empty() {
+                                                            o.occasion.text.clone()
+                                                        } else {
+                                                            o.occasion.title.clone()
+                                                        };
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.state.pending_confirm = Some(
+                                                                ConfirmAction::RemoveOccasion {
+                                                                    id: oid_rm.clone(),
+                                                                    title: otitle.clone(),
+                                                                    line: oline.clone(),
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(icon(Icon::Trash, 12.5, t.text_3)),
                                             )
                                         }),
                                 ),
@@ -2129,7 +3814,56 @@ impl GoodVibesDesktop {
                     .into_any_element()
             }
             PersonalTab::CheckIns => {
-                let mut list = div().flex().flex_col().gap_2();
+                let checkin_enabled = self
+                    .state
+                    .checkin_config_json
+                    .as_ref()
+                    .and_then(|v| {
+                        v.get("enabled")
+                            .or_else(|| v.get("config").and_then(|c| c.get("enabled")))
+                            .and_then(serde_json::Value::as_bool)
+                    })
+                    .unwrap_or(false);
+                let mut list = div().flex().flex_col().gap_2().child(
+                    div()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(t.text))
+                                        .child("Proactive check-ins schedule"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(c(t.text_3))
+                                        .child("Enable or pause automatic daemon check-in briefings."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("pers-checkin-toggle")
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, _| {
+                                    let _ = this.cmd_tx.send(
+                                        DaemonCommand::SetCheckinEnabled(!checkin_enabled),
+                                    );
+                                }))
+                                .child(toggle_switch(checkin_enabled, t)),
+                        ),
+                );
                 if self.state.checkin_receipts.is_empty() {
                     list = list.child(empty_state(
                         t,
@@ -2140,10 +3874,9 @@ impl GoodVibesDesktop {
                     for r in &self.state.checkin_receipts {
                         list = list.child(
                             div()
-                                .p_3()
-                                .rounded(px(10.0))
-                                .bg(c(t.surface))
-                                .border_1()
+                                .py_2p5()
+                                .px_3()
+                                .border_b_1()
                                 .border_color(c(t.line))
                                 .flex()
                                 .flex_col()
@@ -2155,16 +3888,27 @@ impl GoodVibesDesktop {
                                         .justify_between()
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_size(px(13.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(c(t.text))
-                                                .child(format!("{} · {}", r.trigger, r.outcome)),
+                                                .child(format!(
+                                                    "{} · {}",
+                                                    humanize_status(&r.trigger),
+                                                    humanize_status(&r.outcome)
+                                                )),
                                         )
-                                        .child(div().text_xs().text_color(c(t.text_3)).child(r.id.clone())),
+                                        .child(
+                                            div()
+                                                .font_family("monospace")
+                                                .text_size(px(11.5))
+                                                .text_color(c(t.text_3))
+                                                .child(truncate_chars(&r.id, 14)),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(13.0))
+                                        .line_height(px(20.0))
                                         .text_color(c(t.text_2))
                                         .child(r.briefing_summary.clone()),
                                 ),
@@ -2186,10 +3930,11 @@ impl GoodVibesDesktop {
             .min_w(px(0.0))
             .h_full()
             .bg(c(t.canvas))
-            .p_6()
+            .px(px(dm.page_pad_x))
+            .py(px(dm.page_pad_y))
             .flex()
             .flex_col()
-            .gap_4()
+            .gap(px(dm.section_gap))
             .child(
                 div()
                     .flex()
@@ -2202,18 +3947,44 @@ impl GoodVibesDesktop {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_size(px(22.0))
+                                    .line_height(px(28.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(t.text))
                                     .child("Personal"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c(t.text_3))
+                                    .text_size(px(13.5))
+                                    .text_color(c(t.text_2))
                                     .child("Your calendar, mail, occasions, and proactive check-ins"),
                             ),
                     )
+                    .when(self.state.personal_tab == PersonalTab::Mail, |el| {
+                        el.child(
+                            div()
+                                .id("pers-compose-mail-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.primary_bg))
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.primary_fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.state.composing_mail_open =
+                                        !this.state.composing_mail_open;
+                                    if this.state.composing_mail_open {
+                                        this.active_input = ActiveInput::MailTo;
+                                        window.focus(&this.focus_handle, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Compose"),
+                        )
+                    })
                     .when(self.state.personal_tab == PersonalTab::Calendar, |el| {
                         el.child(
                             div()
@@ -2238,6 +4009,32 @@ impl GoodVibesDesktop {
                                     cx.notify();
                                 }))
                                 .child("+ Add event"),
+                        )
+                    })
+                    .when(self.state.personal_tab == PersonalTab::Occasions, |el| {
+                        el.child(
+                            div()
+                                .id("pers-add-occ-btn")
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.primary_bg))
+                                .hover(|s| s.opacity(0.9))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.primary_fg))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.state.adding_occasion_open =
+                                        !this.state.adding_occasion_open;
+                                    if this.state.adding_occasion_open {
+                                        this.occasion_title_buf.clear();
+                                        this.active_input = ActiveInput::OccasionTitle;
+                                        window.focus(&this.focus_handle, cx);
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("+ Add occasion"),
                         )
                     })
                     .when(self.state.personal_tab == PersonalTab::CheckIns, |el| {
@@ -2273,26 +4070,30 @@ impl GoodVibesDesktop {
         main_w: f32,
         cx: &mut Context<Self>,
     ) -> Div {
+        let dm = self.state.density.metrics();
         let mut tabs = div()
-            .p_1()
+            .p(px(3.0))
             .rounded(px(10.0))
-            .bg(c(t.surface))
-            .border_1()
-            .border_color(c(t.line))
+            .bg(c(t.surface_2))
             .flex()
             .items_center()
-            .gap_1();
+            .gap(px(2.0));
         for (idx, tab) in PlacesTab::ALL.into_iter().enumerate() {
             let active = self.state.places_tab == tab;
             tabs = tabs.child(
                 div()
                     .id(("places-tab", idx))
                     .px_3()
-                    .py_1()
+                    .py_1p5()
                     .rounded(px(7.0))
-                    .bg(c(if active { t.surface_2 } else { t.surface }))
-                    .hover(|s| s.bg(hover_bg(t)))
-                    .text_xs()
+                    .bg(c(if active { t.surface } else { t.surface_2 }))
+                    .hover(|s| s.bg(if active { c(t.surface) } else { hover_bg(t) }))
+                    .text_size(px(12.5))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .text_color(c(if active { t.text } else { t.text_3 }))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -2315,10 +4116,11 @@ impl GoodVibesDesktop {
             .min_w(px(0.0))
             .h_full()
             .bg(c(t.canvas))
-            .p_6()
+            .px(px(dm.page_pad_x))
+            .py(px(dm.page_pad_y))
             .flex()
             .flex_col()
-            .gap_4()
+            .gap(px(dm.section_gap))
             .child(
                 div()
                     .flex()
@@ -2331,36 +4133,66 @@ impl GoodVibesDesktop {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .text_size(px(22.0))
+                                    .line_height(px(28.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(t.text))
                                     .child("Places"),
                             )
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c(t.text_3))
+                                    .text_size(px(13.5))
+                                    .text_color(c(t.text_2))
                                     .child("MCP tool servers, daemon capabilities, worktrees, and paired devices"),
                             ),
                     )
                     .when(self.state.places_tab == PlacesTab::Mcp, |el| {
                         el.child(
                             div()
-                                .id("places-reload-mcp")
-                                .px_3()
-                                .py_1p5()
-                                .rounded(px(8.0))
-                                .bg(c(t.surface))
-                                .hover(|s| s.bg(hover_bg(t)))
-                                .border_1()
-                                .border_color(c(t.line_strong))
-                                .text_xs()
-                                .text_color(c(t.text))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    let _ = this.cmd_tx.send(DaemonCommand::ReloadMcpServers);
-                                }))
-                                .child("↻ Reload MCP servers"),
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("places-add-mcp-btn")
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(8.0))
+                                        .bg(c(t.primary_bg))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(t.primary_fg))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.state.adding_mcp_open =
+                                                !this.state.adding_mcp_open;
+                                            if this.state.adding_mcp_open {
+                                                this.active_input = ActiveInput::McpName;
+                                                window.focus(&this.focus_handle, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("+ Add server"),
+                                )
+                                .child(
+                                    div()
+                                        .id("places-reload-mcp")
+                                        .px_3()
+                                        .py_1p5()
+                                        .rounded(px(8.0))
+                                        .bg(c(t.surface))
+                                        .hover(|s| s.bg(hover_bg(t)))
+                                        .border_1()
+                                        .border_color(c(t.line_strong))
+                                        .text_size(px(12.5))
+                                        .text_color(c(t.text))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, _| {
+                                            let _ =
+                                                this.cmd_tx.send(DaemonCommand::ReloadMcpServers);
+                                        }))
+                                        .child("Reload"),
+                                ),
                         )
                     }),
             )
@@ -2421,6 +4253,22 @@ impl GoodVibesDesktop {
             for (idx, s) in self.state.mcp_servers.iter().enumerate() {
                 let selected = self.state.selected_mcp_server.as_deref() == Some(s.name.as_str());
                 let name = s.name.clone();
+                let name_trust = s.name.clone();
+                let name_rm = s.name.clone();
+                let cur_trust = self
+                    .state
+                    .mcp_server_trust
+                    .get(&s.name)
+                    .map(String::as_str)
+                    .or(s.trust.as_deref())
+                    .unwrap_or("constrained");
+                let next_trust = match cur_trust {
+                    "constrained" => "ask-on-risk",
+                    "ask-on-risk" => "allow-all",
+                    "allow-all" => "blocked",
+                    _ => "constrained",
+                }
+                .to_string();
                 let healthy = s.is_healthy();
                 servers = servers.child(
                     div()
@@ -2434,6 +4282,7 @@ impl GoodVibesDesktop {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.state.selected_mcp_server = Some(name.clone());
@@ -2441,6 +4290,8 @@ impl GoodVibesDesktop {
                         }))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w(px(0.0))
                                 .flex()
                                 .flex_col()
                                 .gap_0p5()
@@ -2458,19 +4309,63 @@ impl GoodVibesDesktop {
                                         .child(format!(
                                             "{} · trust: {}",
                                             s.transport.as_deref().unwrap_or("stdio"),
-                                            s.trust.as_deref().unwrap_or("constrained")
+                                            cur_trust
                                         )),
                                 ),
                         )
                         .child(
                             div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(px(6.0))
-                                .bg(c(if healthy { t.ok_soft } else { t.bad_soft }))
-                                .text_xs()
-                                .text_color(c(if healthy { t.ok } else { t.bad }))
-                                .child(s.display_status()),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(6.0))
+                                        .bg(c(if healthy { t.ok_soft } else { t.bad_soft }))
+                                        .text_xs()
+                                        .text_color(c(if healthy { t.ok } else { t.bad }))
+                                        .child(s.display_status()),
+                                )
+                                .child(
+                                    div()
+                                        .id(("mcp-srv-trust", idx))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(6.0))
+                                        .bg(c(t.surface_2))
+                                        .hover(|st| st.bg(hover_bg(t)))
+                                        .text_size(px(11.0))
+                                        .text_color(c(t.text_2))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = this.cmd_tx.send(DaemonCommand::SetMcpTrust {
+                                                name: name_trust.clone(),
+                                                trust: next_trust.clone(),
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child("Trust"),
+                                )
+                                .child(
+                                    div()
+                                        .id(("mcp-srv-rm", idx))
+                                        .p_1()
+                                        .rounded(px(6.0))
+                                        .hover(|st| st.bg(c(t.bad_soft)))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.state.pending_confirm =
+                                                Some(ConfirmAction::RemoveMcpServer {
+                                                    name: name_rm.clone(),
+                                                });
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::Trash, 12.0, t.text_3)),
+                                ),
                         ),
                 );
             }
@@ -2497,17 +4392,20 @@ impl GoodVibesDesktop {
             ));
         } else {
             for (tidx, tool) in matching_tools.iter().take(40).enumerate() {
-                let srv_blk = tool.server_name.clone();
-                let tn_blk = tool.tool_name.clone();
-                let srv_unblk = tool.server_name.clone();
-                let tn_unblk = tool.tool_name.clone();
+                let is_blocked = self.state.blocked_mcp_tools.iter().any(|b| {
+                    b == &tool.qualified_name
+                        || b == &tool.tool_name
+                        || b == &format!("{}:{}", tool.server_name, tool.tool_name)
+                });
+                let srv = tool.server_name.clone();
+                let tn = tool.tool_name.clone();
                 tools_list = tools_list.child(
                     div()
                         .p_2p5()
                         .rounded(px(8.0))
                         .bg(c(t.surface))
                         .border_1()
-                        .border_color(c(t.line))
+                        .border_color(c(if is_blocked { t.bad } else { t.line }))
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -2521,59 +4419,39 @@ impl GoodVibesDesktop {
                                     div()
                                         .flex_1()
                                         .min_w(px(0.0))
+                                        .font_family("monospace")
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(c(t.accent))
+                                        .text_color(c(if is_blocked { t.bad } else { t.accent }))
                                         .child(tool.qualified_name.clone()),
                                 )
                                 .child(
                                     div()
-                                        .flex()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .id(("mcp-tool-blk", tidx))
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(px(5.0))
-                                                .bg(c(t.bad_soft))
-                                                .text_xs()
-                                                .text_color(c(t.bad))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let _ = this.cmd_tx.send(
-                                                        DaemonCommand::BlockMcpTool {
-                                                            server_name: srv_blk.clone(),
-                                                            tool_name: tn_blk.clone(),
-                                                        },
-                                                    );
-                                                    cx.notify();
-                                                }))
-                                                .child("Block"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("mcp-tool-unblk", tidx))
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(px(5.0))
-                                                .bg(c(t.surface_2))
-                                                .text_xs()
-                                                .text_color(c(t.text_2))
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let _ = this.cmd_tx.send(
-                                                        DaemonCommand::UnblockMcpTool {
-                                                            server_name: srv_unblk.clone(),
-                                                            tool_name: tn_unblk.clone(),
-                                                        },
-                                                    );
-                                                    cx.notify();
-                                                }))
-                                                .child("Allow"),
-                                        ),
+                                        .id(("mcp-tool-toggle", tidx))
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded(px(6.0))
+                                        .bg(c(if is_blocked { t.ok_soft } else { t.bad_soft }))
+                                        .text_xs()
+                                        .text_color(c(if is_blocked { t.ok } else { t.bad }))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let cmd = if is_blocked {
+                                                DaemonCommand::UnblockMcpTool {
+                                                    server_name: srv.clone(),
+                                                    tool_name: tn.clone(),
+                                                }
+                                            } else {
+                                                DaemonCommand::BlockMcpTool {
+                                                    server_name: srv.clone(),
+                                                    tool_name: tn.clone(),
+                                                }
+                                            };
+                                            let _ = this.cmd_tx.send(cmd);
+                                            cx.notify();
+                                        }))
+                                        .child(if is_blocked { "Blocked · Allow" } else { "Block" }),
                                 ),
                         )
                         .child(
@@ -2586,12 +4464,107 @@ impl GoodVibesDesktop {
             }
         }
 
+        let add_mcp_box = if self.state.adding_mcp_open {
+            let (nm, nm_ph) = self.mcp_name_buf.display_with_caret(
+                "Server name (e.g. filesystem)…",
+                self.active_input == ActiveInput::McpName,
+            );
+            let (cm, cm_ph) = self.mcp_cmd_buf.display_with_caret(
+                "Stdio command (e.g. npx -y @modelcontextprotocol/server-filesystem)…",
+                self.active_input == ActiveInput::McpCommand,
+            );
+            Some(
+                div()
+                    .p_3()
+                    .rounded(px(10.0))
+                    .bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(t.accent))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("mcp-add-name")
+                            .w(px(180.0))
+                            .flex_none()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(7.0))
+                            .bg(c(t.code))
+                            .text_size(px(12.5))
+                            .text_color(c(if nm_ph { t.text_3 } else { t.text }))
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.active_input = ActiveInput::McpName;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(nm),
+                    )
+                    .child(
+                        div()
+                            .id("mcp-add-cmd")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(7.0))
+                            .bg(c(t.code))
+                            .text_size(px(12.5))
+                            .text_color(c(if cm_ph { t.text_3 } else { t.text }))
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.active_input = ActiveInput::McpCommand;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .child(cm),
+                    )
+                    .child(
+                        div()
+                            .id("mcp-add-save")
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(7.0))
+                            .bg(c(t.primary_bg))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.primary_fg))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let name = this.mcp_name_buf.value.trim().to_string();
+                                let cmd = this.mcp_cmd_buf.value.trim().to_string();
+                                if !name.is_empty() && !cmd.is_empty() {
+                                    let _ = this.cmd_tx.send(DaemonCommand::UpsertMcpServer {
+                                        name,
+                                        command: cmd,
+                                    });
+                                    this.mcp_name_buf.clear();
+                                    this.mcp_cmd_buf.clear();
+                                    this.state.adding_mcp_open = false;
+                                    this.active_input = ActiveInput::Composer;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Add"),
+                    ),
+            )
+        } else {
+            None
+        };
+
         div()
             .flex_1()
             .min_h(px(0.0))
             .flex()
             .flex_col()
             .gap_3()
+            .children(add_mcp_box)
             .when(!self.state.mcp_drifted.is_empty(), |el| el.child(drifted_box))
             .child(
                 div()
@@ -2604,7 +4577,8 @@ impl GoodVibesDesktop {
                     .child(
                         div()
                             .id("mcp-servers-scroll")
-                            .flex_1()
+                            .when(!stacked, |el| el.w(px(360.0)).flex_none())
+                            .when(stacked, |el| el.flex_1())
                             .min_h(px(0.0))
                             .overflow_y_scroll()
                             .child(servers),
@@ -2612,7 +4586,7 @@ impl GoodVibesDesktop {
                     .child(
                         div()
                             .id("mcp-tools-scroll")
-                            .when(!stacked, |el| el.w(px(340.0)).flex_none())
+                            .when(!stacked, |el| el.flex_1().min_w(px(0.0)))
                             .when(stacked, |el| el.w_full().flex_1())
                             .min_h(px(0.0))
                             .overflow_y_scroll()
@@ -2760,6 +4734,56 @@ impl GoodVibesDesktop {
                     }))
                     .child(cap_q),
             )
+            .when_some(self.state.capability_result.clone(), |el, (cid, out)| {
+                el.child(
+                    div()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(t.line_strong))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .font_family("monospace")
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c(t.text))
+                                        .child(format!("Result · {cid}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("cap-res-dismiss")
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.state.capability_result = None;
+                                            cx.notify();
+                                        }))
+                                        .child(icon(Icon::X, 13.0, t.text_3)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("cap-res-scroll")
+                                .max_h(px(180.0))
+                                .overflow_y_scroll()
+                                .p_2p5()
+                                .rounded(px(7.0))
+                                .bg(c(t.code))
+                                .font_family("monospace")
+                                .text_size(px(11.5))
+                                .text_color(c(t.text_2))
+                                .child(out),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("caps-list-scroll")
@@ -2884,7 +4908,30 @@ impl GoodVibesDesktop {
                                         cx.notify();
                                     }))
                                     .child("Setup"),
-                            ),
+                            )
+                            .child({
+                                let p_discard = wt.path.clone();
+                                div()
+                                    .id(("wt-discard", idx))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.surface_2))
+                                    .hover(|s| s.bg(c(t.bad_soft)))
+                                    .text_size(px(11.5))
+                                    .text_color(c(t.bad))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.pending_confirm =
+                                            Some(ConfirmAction::DiscardWorktree {
+                                                path: p_discard.clone(),
+                                                project: this.state.active_project.clone(),
+                                            });
+                                        cx.notify();
+                                    }))
+                                    .child("Discard")
+                            }),
                     ),
             );
         }
@@ -3074,6 +5121,152 @@ impl GoodVibesDesktop {
                                     )
                                 }),
                         ),
+                );
+            }
+        }
+
+        // Pairing Tokens & Relay Codes (pairing.tokens.* & relay.codes.*)
+        content = content.child(
+            div()
+                .pt_3()
+                .border_t_1()
+                .border_color(c(t.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text))
+                        .child(format!("Pairing Tokens ({})", self.state.pairing_tokens.len())),
+                )
+                .child(
+                    div()
+                        .id("create-pairing-token-btn")
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(7.0))
+                        .bg(c(t.surface))
+                        .hover(|s| s.bg(hover_bg(t)))
+                        .border_1()
+                        .border_color(c(t.line_strong))
+                        .text_size(px(12.0))
+                        .text_color(c(t.text))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, _| {
+                            let _ = this.cmd_tx.send(DaemonCommand::CreatePairingToken(
+                                "Desktop pairing token".into(),
+                            ));
+                        }))
+                        .child("+ Create token"),
+                ),
+        );
+        for (tidx, tok) in self.state.pairing_tokens.iter().take(12).enumerate() {
+            let tid = tok
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let label = tok
+                .get("label")
+                .or_else(|| tok.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&tid)
+                .to_string();
+            let label_for_confirm = label.clone();
+            content = content.child(
+                div()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(c(t.line))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_size(px(13.0)).text_color(c(t.text)).child(label))
+                    .when(!tid.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id(("del-pair-tok", tidx))
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.0))
+                                .bg(c(t.bad_soft))
+                                .text_size(px(11.5))
+                                .text_color(c(t.bad))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.state.pending_confirm =
+                                        Some(ConfirmAction::DeletePairingToken {
+                                            id: tid.clone(),
+                                            name: label_for_confirm.clone(),
+                                        });
+                                    cx.notify();
+                                }))
+                                .child("Revoke"),
+                        )
+                    }),
+            );
+        }
+        if !self.state.relay_codes.is_empty() {
+            content = content.child(
+                div()
+                    .pt_2()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text))
+                    .child(format!("Relay Codes ({})", self.state.relay_codes.len())),
+            );
+            for (ridx, rc) in self.state.relay_codes.iter().take(12).enumerate() {
+                let rc_id = rc
+                    .get("id")
+                    .or_else(|| rc.get("code"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let rc_display = rc
+                    .get("code")
+                    .or_else(|| rc.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&rc_id)
+                    .to_string();
+                let rc_id_rev = rc_id.clone();
+                content = content.child(
+                    div()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_family("monospace")
+                                .text_size(px(12.5))
+                                .text_color(c(t.text))
+                                .child(rc_display),
+                        )
+                        .when(!rc_id.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .id(("rev-relay-code", ridx))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.0))
+                                    .bg(c(t.bad_soft))
+                                    .text_size(px(11.5))
+                                    .text_color(c(t.bad))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.pending_confirm =
+                                            Some(ConfirmAction::RevokeRelayCode {
+                                                id: rc_id_rev.clone(),
+                                            });
+                                        cx.notify();
+                                    }))
+                                    .child("Revoke"),
+                            )
+                        }),
                 );
             }
         }

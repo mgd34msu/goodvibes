@@ -4544,11 +4544,11 @@ describe('Round-4 Track A security & runtime hardening', () => {
     const observedDecisions: Array<{ id: string; acpKind: unknown; approved: boolean }> = [];
     const responsesDone = new Promise<void>((resolveAll) => {
       const acpHarness = {
-        id: 'antigravity' as const,
-        agentId: 'antigravity',
-        title: 'Agy',
+        id: 'acp' as const,
+        agentId: 'acp',
+        title: 'ACP CLI',
         transport: 'acp' as const,
-        binaryPath: '/bin/agy',
+        binaryPath: '/bin/cursor-agent',
         args: ['acp'],
         available: true,
       };
@@ -4590,6 +4590,7 @@ describe('Round-4 Track A security & runtime hardening', () => {
       );
       cleanups.push(() => session.stop());
       void session.initialize().then(() => {
+        void session.prompt('test').catch(() => {});
         const opts = [
           { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
           { optionId: 'deny', name: 'Deny', kind: 'reject_once' },
@@ -4821,11 +4822,11 @@ describe('Round-4 Track A security & runtime hardening', () => {
     const acpResults: Array<{ id: string; approved: boolean; hasAuthLocations: boolean }> = [];
     const acpDone = new Promise<void>((resolveAll) => {
       const acpHarness = {
-        id: 'antigravity' as const,
-        agentId: 'antigravity',
-        title: 'Agy',
+        id: 'acp' as const,
+        agentId: 'acp',
+        title: 'ACP CLI',
         transport: 'acp' as const,
-        binaryPath: '/bin/agy',
+        binaryPath: '/bin/cursor-agent',
         args: ['acp'],
         available: true,
       };
@@ -4867,6 +4868,7 @@ describe('Round-4 Track A security & runtime hardening', () => {
       );
       cleanups.push(() => session.stop());
       void session.initialize().then(() => {
+        void session.prompt('test').catch(() => {});
         const opts = [
           { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
           { optionId: 'deny', name: 'Deny', kind: 'reject_once' },

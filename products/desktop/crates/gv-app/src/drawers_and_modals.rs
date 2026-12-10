@@ -1,6 +1,6 @@
 //! Right-hand Collapsible Drawers (`Fleet`, `Diff` + Checkpoints & Rewind,
 //! `Approvals`, `Embedded PTY Terminal`), unified `Ctrl+K` Command Palette,
-//! and the full 12-Topic Settings Dialog matching GoodVibes WebUI.
+//! and the full 13-Topic Settings Dialog matching GoodVibes WebUI.
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -9,12 +9,33 @@ use gpui::{
 };
 use gv_diff::{DiffLineKind, format_review_comments_prompt};
 use gv_protocol::HarnessSelectionId;
-use gv_state::{NavSection, RightPanel, SettingsPage};
+use gv_state::{ConfirmAction, NavSection, RightPanel, SettingsPage};
 use gv_theme::{Density, ThemeMode, ThemeTokens, glyphs, layout};
 
 use crate::daemon_worker::DaemonCommand;
-use crate::views::{c, empty_state, hover_bg, stat_tile};
+use crate::icons::{Icon, icon};
+use crate::views::{
+    c, empty_state, hover_bg, kbd_chip, modal_shadow, stat_tile, status_dot, toggle_switch,
+};
 use crate::{ActiveInput, GoodVibesDesktop, filtered_palette_commands};
+
+fn settings_page_icon(page: SettingsPage) -> Icon {
+    match page {
+        SettingsPage::LookAndFeel => Icon::Sliders,
+        SettingsPage::Models => Icon::Cpu,
+        SettingsPage::DecisionModels => Icon::Zap,
+        SettingsPage::Safety => Icon::ShieldCheck,
+        SettingsPage::Credentials => Icon::Key,
+        SettingsPage::Tools => Icon::Wrench,
+        SettingsPage::Sessions => Icon::Layers,
+        SettingsPage::Memory => Icon::BookOpen,
+        SettingsPage::Account => Icon::User,
+        SettingsPage::Channels => Icon::Mail,
+        SettingsPage::Automation => Icon::Clock,
+        SettingsPage::Payments => Icon::CreditCard,
+        SettingsPage::Daemon => Icon::Globe,
+    }
+}
 
 impl GoodVibesDesktop {
     pub(crate) fn render_right_drawer(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Option<Div> {
@@ -39,14 +60,14 @@ impl GoodVibesDesktop {
             .items_center()
             .justify_between()
             .gap_2()
-            .pb_2()
+            .pb_2p5()
             .border_b_1()
             .border_color(c(t.line))
             .child(
                 div()
-                    .text_xs()
+                    .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(t.text_2))
+                    .text_color(c(t.text))
                     .child(title.into()),
             )
             .child(
@@ -58,32 +79,31 @@ impl GoodVibesDesktop {
                     .child(
                         div()
                             .id("close-right-drawer")
-                            .w(px(24.0))
-                            .h(px(24.0))
+                            .w(px(26.0))
+                            .h(px(26.0))
                             .rounded(px(6.0))
                             .hover(|s| s.bg(hover_bg(t)))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
-                            .text_color(c(t.text_3))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_panel(this.state.right_panel, cx);
                             }))
-                            .child("×"),
+                            .child(icon(Icon::X, 14.0, t.text_3)),
                     ),
             )
     }
 
     fn render_fleet_drawer(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
         let rows = self.state.fleet_tree_rows();
+        let hidden_bg = self.state.hidden_background_fleet_count();
         let mut list = div().flex().flex_col().gap_2();
         if rows.is_empty() {
             list = list.child(empty_state(
                 t,
-                "No active fleet nodes",
-                "Spawn agents or contracts to watch their live process tree here.",
+                "Nothing running right now",
+                "Active agents, contracts, and open external harnesses appear here.",
             ));
         } else {
             for (idx, row) in rows.iter().enumerate() {
@@ -93,9 +113,14 @@ impl GoodVibesDesktop {
                 let nid_steer = n.id.clone();
                 let nid_stop = n.id.clone();
                 let (glyph, col) = match n.state.as_str() {
-                    "completed" => (glyphs::SUCCESS, t.ok),
-                    "failed" => (glyphs::FAILURE, t.bad),
-                    "waiting-approval" | "waiting-user" => (glyphs::WARN, t.warn),
+                    "done" | "completed" => (glyphs::SUCCESS, t.ok),
+                    "failed" | "killed" | "interrupted" | "cancelled" | "stopped" => {
+                        (glyphs::FAILURE, t.bad)
+                    }
+                    "awaiting-approval" | "waiting-approval" | "waiting-user" | "stalled" => {
+                        (glyphs::WARN, t.warn)
+                    }
+                    "idle" | "paused" => (glyphs::ACTIVE, t.text_3),
                     _ => (glyphs::ACTIVE, t.accent),
                 };
                 list = list.child(
@@ -132,7 +157,11 @@ impl GoodVibesDesktop {
                                             div()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(c(t.text))
+                                                .text_color(c(if n.is_hidden_background_by_default() {
+                                                    t.text_2
+                                                } else {
+                                                    t.text
+                                                }))
                                                 .child(n.label.clone()),
                                         ),
                                 )
@@ -152,13 +181,16 @@ impl GoodVibesDesktop {
                                     div()
                                         .text_xs()
                                         .text_color(c(t.text_3))
-                                        .child(n.provider.clone().unwrap_or_else(|| "native".into())),
+                                        .child(n.display_subtitle()),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .gap_1()
-                                        .when(n.capabilities.steerable, |el| {
+                                        .when(
+                                            n.capabilities.steerable
+                                                && n.kind != "observed-external",
+                                            |el| {
                                             el.child(
                                                 div()
                                                     .id(("drawer-steer", idx))
@@ -184,7 +216,7 @@ impl GoodVibesDesktop {
                                                     .child("Steer"),
                                             )
                                         })
-                                        .when(n.capabilities.killable, |el| {
+                                        .when(n.capabilities.killable && !n.is_system_service(), |el| {
                                             el.child(
                                                 div()
                                                     .id(("drawer-stop", idx))
@@ -211,6 +243,32 @@ impl GoodVibesDesktop {
                         ),
                 );
             }
+        }
+        if hidden_bg > 0 {
+            let showing = self.state.show_system_fleet;
+            let toggle_label = if showing {
+                format!("Hide background services ({hidden_bg}) ⌄")
+            } else {
+                format!("Background services ({hidden_bg} hidden) ›")
+            };
+            list = list.child(
+                div()
+                    .id("fleet-drawer-toggle-system")
+                    .mt_1()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(7.0))
+                    .hover(|s| s.bg(hover_bg(t)))
+                    .text_xs()
+                    .text_color(c(t.text_3))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state.show_system_fleet = !this.state.show_system_fleet;
+                        this.prune_stale_fleet_targets();
+                        cx.notify();
+                    }))
+                    .child(toggle_label),
+            );
         }
 
         let steer_box = self.steer_target_id.as_ref().map(|target| {
@@ -306,7 +364,7 @@ impl GoodVibesDesktop {
             .gap_3()
             .child(self.drawer_header(
                 t,
-                "FLEET PROCESS TREE",
+                "Fleet",
                 Some(clean_btn.into_any_element()),
                 cx,
             ))
@@ -330,7 +388,13 @@ impl GoodVibesDesktop {
                 "Uncommitted git changes appear here. Click any diff line to attach a file:line review comment.",
             ));
         } else {
-            for (f_idx, file) in self.state.diff_files.iter().take(20).enumerate() {
+            let total_files = self.state.diff_files.len();
+            let file_limit = if self.state.diff_show_all_files {
+                total_files
+            } else {
+                20
+            };
+            for (f_idx, file) in self.state.diff_files.iter().take(file_limit).enumerate() {
                 let is_expanded =
                     (f_idx < 2) ^ self.state.expanded_diff_files.contains(&file.path);
                 let toggle_path = file.path.clone();
@@ -351,8 +415,9 @@ impl GoodVibesDesktop {
                             .justify_between()
                             .gap_2()
                             .py_0p5()
+                            .px_1()
                             .rounded(px(5.0))
-                            .hover(|s| s.bg(c(t.surface)))
+                            .hover(|s| s.bg(hover_bg(t)))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -365,27 +430,57 @@ impl GoodVibesDesktop {
                                 div()
                                     .flex_1()
                                     .min_w(px(0.0))
-                                    .font_family("monospace")
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(c(t.text))
-                                    .child(format!(
-                                        "{} {}",
-                                        if is_expanded { "-" } else { "+" },
-                                        file.path
-                                    )),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(icon(
+                                        if is_expanded {
+                                            Icon::ChevronDown
+                                        } else {
+                                            Icon::ChevronRight
+                                        },
+                                        13.0,
+                                        t.text_3,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .font_family("monospace")
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(t.text))
+                                            .child(file.path.clone()),
+                                    ),
                             )
                             .child(
                                 div()
                                     .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .font_family("monospace")
-                                    .text_xs()
-                                    .text_color(c(t.ok))
-                                    .child(format!("+{} -{}", file.additions, file.deletions)),
+                                    .text_size(px(11.5))
+                                    .child(
+                                        div()
+                                            .text_color(c(t.ok))
+                                            .child(format!("+{}", file.additions)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(c(t.bad))
+                                            .child(format!("-{}", file.deletions)),
+                                    ),
                             ),
                     );
                 if is_expanded {
-                    for (h_idx, hunk) in file.hunks.iter().take(4).enumerate() {
+                    let max_hunks = if self.state.diff_show_all_files {
+                        file.hunks.len()
+                    } else {
+                        8
+                    };
+                    for (h_idx, hunk) in file.hunks.iter().take(max_hunks).enumerate() {
                         let mut raw_hunk = String::new();
                         raw_hunk.push_str(&hunk.header);
                         raw_hunk.push('\n');
@@ -407,7 +502,7 @@ impl GoodVibesDesktop {
                                 .items_center()
                                 .justify_between()
                                 .py_0p5()
-                                .px_1()
+                                .px_1p5()
                                 .rounded(px(4.0))
                                 .bg(c(t.surface))
                                 .child(
@@ -415,7 +510,7 @@ impl GoodVibesDesktop {
                                         .flex_1()
                                         .min_w(px(0.0))
                                         .font_family("monospace")
-                                        .text_xs()
+                                        .text_size(px(11.5))
                                         .text_color(c(t.text_3))
                                         .child(hunk.header.clone()),
                                 )
@@ -427,7 +522,7 @@ impl GoodVibesDesktop {
                                         .rounded(px(5.0))
                                         .bg(c(t.surface_2))
                                         .hover(|s| s.bg(c(t.warn_soft)))
-                                        .text_xs()
+                                        .text_size(px(11.5))
                                         .text_color(c(t.warn))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -446,23 +541,36 @@ impl GoodVibesDesktop {
                                         .child("Revert…"),
                                 ),
                         );
-                        for (l_idx, line) in hunk.lines.iter().take(24).enumerate() {
+                        let max_lines = if self.state.diff_show_all_files {
+                            hunk.lines.len()
+                        } else {
+                            40
+                        };
+                        let mut lines_wrap = div()
+                            .id(("diff-hunk-scroll", f_idx * 100 + h_idx))
+                            .w_full()
+                            .overflow_x_scroll()
+                            .flex()
+                            .flex_col();
+                        for (l_idx, line) in hunk.lines.iter().take(max_lines).enumerate() {
                             let (prefix, color) = match line.kind {
                                 DiffLineKind::Add => ("+", t.ok),
                                 DiffLineKind::Remove => ("-", t.bad),
-                                DiffLineKind::Context => (" ", t.text_3),
+                                DiffLineKind::Context => (" ", t.text_2),
                             };
                             let line_num = line.new_line.or(line.old_line).unwrap_or(1);
                             let file_path = file.path.clone();
                             let row_id = f_idx * 10000 + h_idx * 1000 + l_idx;
-                            hunk_box = hunk_box.child(
+                            lines_wrap = lines_wrap.child(
                                 div()
                                     .id(("diff-ln", row_id))
                                     .px_1()
                                     .rounded(px(4.0))
-                                    .hover(|s| s.bg(c(t.surface)))
+                                    .hover(|s| s.bg(hover_bg(t)))
                                     .font_family("monospace")
-                                    .text_xs()
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .whitespace_nowrap()
                                     .text_color(c(color))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -476,9 +584,48 @@ impl GoodVibesDesktop {
                                     .child(format!("{line_num:>4} {prefix} {}", line.text)),
                             );
                         }
+                        hunk_box = hunk_box.child(lines_wrap);
+                        if hunk.lines.len() > max_lines {
+                            hunk_box = hunk_box.child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .text_size(px(11.5))
+                                    .text_color(c(t.text_3))
+                                    .child(format!(
+                                        "… {} more lines (expand full diff below)",
+                                        hunk.lines.len() - max_lines
+                                    )),
+                            );
+                        }
                     }
                 }
                 files_col = files_col.child(hunk_box);
+            }
+            if total_files > 20 || self.state.diff_show_all_files {
+                files_col = files_col.child(
+                    div()
+                        .id("diff-toggle-show-all")
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(8.0))
+                        .bg(c(t.surface))
+                        .hover(|s| s.bg(hover_bg(t)))
+                        .border_1()
+                        .border_color(c(t.line))
+                        .text_size(px(12.0))
+                        .text_color(c(t.text_2))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.diff_show_all_files = !this.state.diff_show_all_files;
+                            cx.notify();
+                        }))
+                        .child(if self.state.diff_show_all_files {
+                            "Collapse diff limits".to_string()
+                        } else {
+                            format!("Show all {total_files} files & full hunks")
+                        }),
+                );
             }
         }
 
@@ -525,6 +672,7 @@ impl GoodVibesDesktop {
             let sid = plan.session_id.clone();
             let scope = plan.scope.clone();
             let token = plan.token.clone();
+            let turn_id = plan.turn_id.clone();
             let files_summary = plan
                 .files
                 .as_ref()
@@ -579,6 +727,7 @@ impl GoodVibesDesktop {
                                         session_id: sid.clone(),
                                         scope: scope.clone(),
                                         confirm_token: token.clone(),
+                                        turn_id: turn_id.clone(),
                                     });
                                     cx.notify();
                                 }))
@@ -605,12 +754,71 @@ impl GoodVibesDesktop {
 
         let comment_count = self.state.review_comments.len();
         let can_rewind = self.state.active_session_id.is_some();
+        let mut scope_seg = div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(c(t.surface_2));
+        for (sidx, (sval, slbl)) in [("both", "Both"), ("files", "Files"), ("conversation", "Chat")]
+            .into_iter()
+            .enumerate()
+        {
+            let active = self.state.rewind_scope == sval;
+            let sval_owned = sval.to_string();
+            scope_seg = scope_seg.child(
+                div()
+                    .id(("rewind-scope", sidx))
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(5.0))
+                    .bg(c(if active { t.surface } else { t.surface_2 }))
+                    .text_size(px(11.0))
+                    .text_color(c(if active { t.text } else { t.text_3 }))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state.rewind_scope = sval_owned.clone();
+                        cx.notify();
+                    }))
+                    .child(slbl),
+            );
+        }
         let actions = div()
             .flex()
             .items_center()
             .gap_1()
+            .when(
+                can_rewind && self.state.rewind_undo_snapshot_id.is_some(),
+                |el| {
+                    el.child(
+                        div()
+                            .id("undo-rewind-btn")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.0))
+                            .bg(c(t.surface_2))
+                            .hover(|s| s.bg(hover_bg(t)))
+                            .text_size(px(11.5))
+                            .text_color(c(t.accent))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, _| {
+                                if let Some(sid) = this.state.active_session_id.clone()
+                                    && let Some(snap_id) =
+                                        this.state.rewind_undo_snapshot_id.clone()
+                                {
+                                    let _ = this.cmd_tx.send(DaemonCommand::UndoRewind {
+                                        session_id: sid,
+                                        undo_snapshot_id: snap_id,
+                                    });
+                                }
+                            }))
+                            .child("Undo"),
+                    )
+                },
+            )
             .when(can_rewind, |el| {
-                el.child(
+                el.child(scope_seg).child(
                     div()
                         .id("preview-rewind-btn")
                         .px_2()
@@ -620,14 +828,15 @@ impl GoodVibesDesktop {
                         .hover(|s| s.bg(hover_bg(t)))
                         .border_1()
                         .border_color(c(t.line))
-                        .text_xs()
+                        .text_size(px(11.5))
                         .text_color(c(t.text_2))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, _| {
                             if let Some(sid) = this.state.active_session_id.clone() {
                                 let _ = this.cmd_tx.send(DaemonCommand::PreviewRewind {
                                     session_id: sid,
-                                    scope: "both".into(),
+                                    scope: this.state.rewind_scope.clone(),
+                                    turn_id: None,
                                 });
                             }
                         }))
@@ -650,7 +859,7 @@ impl GoodVibesDesktop {
                             let comments = std::mem::take(&mut this.state.review_comments);
                             let prompt = format_review_comments_prompt(&comments);
                             this.state.active_section = NavSection::Chat;
-                            this.submit_chat_prompt(prompt, cx);
+                            this.send_new_chat_prompt(prompt, cx);
                         }))
                         .child(format!("Send {comment_count}")),
                 )
@@ -806,7 +1015,7 @@ impl GoodVibesDesktop {
             .gap_3()
             .child(self.drawer_header(
                 t,
-                format!("DIFF ({} files)", self.state.diff_files.len()),
+                format!("Diff ({} files)", self.state.diff_files.len()),
                 Some(actions.into_any_element()),
                 cx,
             ))
@@ -825,14 +1034,105 @@ impl GoodVibesDesktop {
     }
 
     fn render_approvals_drawer(&self, t: ThemeTokens, cx: &mut Context<Self>) -> Div {
+        let fleet_attn = self.state.fleet_attention_nodes();
         let mut list = div().flex().flex_col().gap_2();
-        if self.state.approvals.is_empty() {
+        if self.state.approvals.is_empty() && fleet_attn.is_empty() {
             list = list.child(empty_state(
                 t,
                 "No pending approvals",
-                "Commands and risky edits needing your confirmation appear here.",
+                "Commands, risky edits, and services needing your attention appear here.",
             ));
         } else {
+            for (idx, node) in fleet_attn.iter().enumerate() {
+                let nid_open = node.id.clone();
+                let nid_resume = node.id.clone();
+                let detail = node
+                    .needs_attention
+                    .as_ref()
+                    .map(|a| a.detail.clone())
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if node.state == "stalled" {
+                            format!("{} stopped answering", node.label)
+                        } else {
+                            format!("{} is {}", node.label, node.state)
+                        }
+                    });
+                let border_col = if node.state == "failed" { t.bad } else { t.warn };
+                list = list.child(
+                    div()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(border_col))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text))
+                                .child(node.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .p_2()
+                                .rounded(px(6.0))
+                                .bg(c(t.code))
+                                .text_xs()
+                                .text_color(c(t.text_2))
+                                .child(detail),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id(("appr-fleet-open", idx))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.0))
+                                        .bg(c(t.surface_2))
+                                        .hover(|s| s.bg(hover_bg(t)))
+                                        .text_xs()
+                                        .text_color(c(t.text))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.selected_fleet_node_id =
+                                                Some(nid_open.clone());
+                                            this.state.right_panel = RightPanel::Fleet;
+                                            cx.notify();
+                                        }))
+                                        .child("Inspect"),
+                                )
+                                .when(node.capabilities.resumable, |el| {
+                                    el.child(
+                                        div()
+                                            .id(("appr-fleet-resume", idx))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.accent_soft))
+                                            .hover(|s| s.bg(hover_bg(t)))
+                                            .text_xs()
+                                            .text_color(c(t.accent))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::ResumeFleetNode(
+                                                        nid_resume.clone(),
+                                                    ),
+                                                );
+                                            }))
+                                            .child("Restart"),
+                                    )
+                                }),
+                        ),
+                );
+            }
             for (idx, item) in self.state.approvals.iter().enumerate() {
                 let id_once = item.id.clone();
                 let id_always = item.id.clone();
@@ -884,6 +1184,7 @@ impl GoodVibesDesktop {
                                                 id: id_once.clone(),
                                                 expected_revision: rev,
                                                 remember: false,
+                                                remember_tier: None,
                                             });
                                         }))
                                         .child("Yes, once"),
@@ -904,6 +1205,7 @@ impl GoodVibesDesktop {
                                                 id: id_always.clone(),
                                                 expected_revision: rev,
                                                 remember: true,
+                                                remember_tier: Some("session".into()),
                                             });
                                         }))
                                         .child("Remember"),
@@ -923,6 +1225,7 @@ impl GoodVibesDesktop {
                                             let _ = this.cmd_tx.send(DaemonCommand::DenyItem {
                                                 id: id_deny.clone(),
                                                 expected_revision: rev,
+                                                reason: None,
                                             });
                                         }))
                                         .child("No"),
@@ -943,7 +1246,7 @@ impl GoodVibesDesktop {
             .flex()
             .flex_col()
             .gap_3()
-            .child(self.drawer_header(t, "WAITING FOR YOU", None, cx))
+            .child(self.drawer_header(t, "Waiting for you", None, cx))
             .child(
                 div()
                     .id("approvals-scroll")
@@ -980,7 +1283,7 @@ impl GoodVibesDesktop {
                     .child("Starting interactive PTY shell…"),
             );
         } else {
-            for line in self.pty_lines.iter().rev().take(36).rev() {
+            for line in self.pty_lines.iter().rev().take(60).rev() {
                 lines_box = lines_box.child(
                     div()
                         .font_family("monospace")
@@ -1067,7 +1370,7 @@ impl GoodVibesDesktop {
                         if let Some(pty) = &this.pty {
                             let tail = pty.format_tail_for_agent(40);
                             this.state.active_section = NavSection::Chat;
-                            this.submit_chat_prompt(tail, cx);
+                            this.send_new_chat_prompt(tail, cx);
                         }
                     }))
                     .child("Send to agent"),
@@ -1107,7 +1410,7 @@ impl GoodVibesDesktop {
             .gap_2()
             .child(self.drawer_header(
                 t,
-                "TERMINAL",
+                "Terminal",
                 Some(term_actions.into_any_element()),
                 cx,
             ))
@@ -1169,7 +1472,7 @@ impl GoodVibesDesktop {
             .palette_selected_idx
             .min(commands.len().saturating_sub(1));
 
-        let mut items = div().flex().flex_col().gap_1();
+        let mut items = div().flex().flex_col().gap(px(2.0));
         for (idx, (cmd_id, title, desc)) in commands.into_iter().enumerate() {
             let selected = idx == sel_idx;
             items = items.child(
@@ -1178,8 +1481,9 @@ impl GoodVibesDesktop {
                     .px_3()
                     .py_2()
                     .rounded(px(8.0))
+                    .border_l_2()
+                    .border_color(c(if selected { t.accent } else { t.glass_solid }))
                     .bg(c(if selected { t.surface_2 } else { t.glass_solid }))
-                    .when(selected, |el| el.border_1().border_color(c(t.accent)))
                     .hover(|s| s.bg(hover_bg(t)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1189,12 +1493,88 @@ impl GoodVibesDesktop {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().text_color(c(t.text)).child(title))
-                    .child(div().text_xs().text_color(c(t.text_3)).child(desc)),
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(if selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(c(t.text))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(c(t.text_3))
+                            .child(desc),
+                    ),
             );
         }
 
-        let dialog_w = (viewport_w - 40.0).clamp(320.0, 620.0);
+        if !self.palette_buf.value.trim().is_empty() && !self.state.session_search_hits.is_empty() {
+            items = items.child(
+                div()
+                    .pt_2()
+                    .pb_1()
+                    .px_3()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(t.text_3))
+                    .child("Matching chats"),
+            );
+            for (hidx, hit) in self.state.session_search_hits.iter().take(8).enumerate() {
+                let sid = hit.session_id.clone();
+                let snippet = if !hit.snippet.trim().is_empty() {
+                    hit.snippet.clone()
+                } else {
+                    hit.session_id.clone()
+                };
+                items = items.child(
+                    div()
+                        .id(("pal-hit", hidx))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.0))
+                        .hover(|s| s.bg(hover_bg(t)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.command_palette_open = false;
+                            this.state.session_search_hits.clear();
+                            this.state.renaming_session_id = None;
+                            this.state.active_section = NavSection::Chat;
+                            this.active_input = ActiveInput::Composer;
+                            let _ = this.cmd_tx.send(DaemonCommand::SelectSession {
+                                session_id: sid.clone(),
+                            });
+                            cx.notify();
+                        }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(13.0))
+                                .text_color(c(t.text))
+                                .child(snippet),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(c(t.text_3))
+                                .child("Chat"),
+                        ),
+                );
+            }
+        }
+
+        let dialog_w = (viewport_w - 40.0).clamp(340.0, 620.0);
         let left_x = ((viewport_w - dialog_w) / 2.0).max(20.0);
 
         Some(
@@ -1206,9 +1586,12 @@ impl GoodVibesDesktop {
                         .id("palette-scrim")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .bg(c(t.scrim))
                         .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
                             this.state.command_palette_open = false;
+                            this.state.session_search_hits.clear();
                             this.active_input = ActiveInput::Composer;
                             cx.notify();
                         })),
@@ -1220,14 +1603,16 @@ impl GoodVibesDesktop {
                         .top(px(64.0))
                         .left(px(left_x))
                         .w(px(dialog_w))
-                        .p_4()
+                        .p_3p5()
                         .rounded(px(16.0))
                         .bg(c(t.glass_solid))
                         .border_1()
                         .border_color(c(t.line_strong))
+                        .shadow(modal_shadow())
+                        .occlude()
                         .flex()
                         .flex_col()
-                        .gap_3()
+                        .gap_2p5()
                         .on_click(cx.listener(|_, _, _, cx| {
                             cx.stop_propagation();
                         }))
@@ -1240,7 +1625,10 @@ impl GoodVibesDesktop {
                                 .bg(c(t.code))
                                 .border_1()
                                 .border_color(c(t.accent))
-                                .text_sm()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(14.0))
                                 .text_color(c(if is_ph { t.text_3 } else { t.text }))
                                 .cursor_text()
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1249,6 +1637,7 @@ impl GoodVibesDesktop {
                                     window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 }))
+                                .child(icon(Icon::Search, 15.0, t.text_3))
                                 .child(query_text),
                         )
                         .child(
@@ -1257,6 +1646,28 @@ impl GoodVibesDesktop {
                                 .max_h(px(360.0))
                                 .overflow_y_scroll()
                                 .child(items),
+                        )
+                        .child(
+                            div()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(c(t.line))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .text_size(px(11.5))
+                                .text_color(c(t.text_3))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(kbd_chip("↑↓", t))
+                                        .child("Navigate")
+                                        .child(kbd_chip("↵", t))
+                                        .child("Open"),
+                                )
+                                .child(kbd_chip("Esc", t)),
                         ),
                 ),
         )
@@ -1295,25 +1706,86 @@ impl GoodVibesDesktop {
             nav_col = nav_col.child(
                 div()
                     .id(("set-nav", idx))
-                    .px_3()
+                    .px_2p5()
                     .py_2()
                     .rounded(px(8.0))
                     .bg(c(if active { t.surface_2 } else { t.sidebar }))
-                    .hover(|s| s.bg(hover_bg(t)))
-                    .text_xs()
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(c(if active { t.text } else { t.text_2 }))
+                    .hover(|s| s.bg(if active { c(t.surface_2) } else { hover_bg(t) }))
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         this.state.settings_page = page;
+                        if page != SettingsPage::Models {
+                            this.state.harness_code_target = None;
+                            if matches!(
+                                this.active_input,
+                                ActiveInput::HarnessAuthCode | ActiveInput::SettingsModelSearch
+                            ) {
+                                this.active_input = ActiveInput::Composer;
+                            }
+                        }
+                        if !matches!(
+                            page,
+                            SettingsPage::DecisionModels
+                                | SettingsPage::Memory
+                                | SettingsPage::Daemon
+                        ) && matches!(
+                            this.active_input,
+                            ActiveInput::ConfigKey | ActiveInput::ConfigValue
+                        ) {
+                            this.active_input = ActiveInput::Composer;
+                        }
+                        if page != SettingsPage::Credentials
+                            && matches!(
+                                this.active_input,
+                                ActiveInput::CredentialKey | ActiveInput::CredentialVal
+                            )
+                        {
+                            this.active_input = ActiveInput::Composer;
+                        }
+                        if page != SettingsPage::Account
+                            && matches!(
+                                this.active_input,
+                                ActiveInput::ProfileVal | ActiveInput::PrincipalName
+                            )
+                        {
+                            this.active_input = ActiveInput::Composer;
+                        }
                         cx.notify();
                     }))
-                    .child(page.label()),
+                    .child(icon(
+                        settings_page_icon(page),
+                        15.0,
+                        if active { t.text } else { t.text_3 },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(if active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(c(if active { t.text } else { t.text_2 }))
+                                    .child(page.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(c(t.text_3))
+                                    .child(page.subtitle()),
+                            ),
+                    ),
             );
         }
 
@@ -1332,10 +1804,11 @@ impl GoodVibesDesktop {
                         .id("settings-scrim")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .bg(c(t.scrim))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.settings_open = false;
-                            this.active_input = ActiveInput::Composer;
+                            cx.stop_propagation();
+                            this.close_settings_modal();
                             cx.notify();
                         })),
                 )
@@ -1351,6 +1824,8 @@ impl GoodVibesDesktop {
                         .bg(c(t.glass_solid))
                         .border_1()
                         .border_color(c(t.line_strong))
+                        .shadow(modal_shadow())
+                        .occlude()
                         .overflow_hidden()
                         .flex()
                         .flex_row()
@@ -1438,14 +1913,15 @@ impl GoodVibesDesktop {
                                                 .gap_0p5()
                                                 .child(
                                                     div()
-                                                        .text_base()
+                                                        .text_size(px(20.0))
+                                                        .line_height(px(26.0))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(c(t.text))
                                                         .child(self.state.settings_page.label()),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(px(13.0))
                                                         .text_color(c(t.text_3))
                                                         .child(self.state.settings_page.description()),
                                                 ),
@@ -1453,22 +1929,56 @@ impl GoodVibesDesktop {
                                         .child(
                                             div()
                                                 .id("close-settings")
-                                                .px_3()
-                                                .py_1()
+                                                .w(px(30.0))
+                                                .h(px(30.0))
                                                 .rounded(px(8.0))
-                                                .bg(c(t.surface))
                                                 .hover(|s| s.bg(hover_bg(t)))
-                                                .text_xs()
-                                                .text_color(c(t.text_2))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.state.settings_open = false;
-                                                    this.active_input = ActiveInput::Composer;
+                                                    this.close_settings_modal();
                                                     cx.notify();
                                                 }))
-                                                .child("Done"),
+                                                .child(icon(Icon::X, 16.0, t.text_3)),
                                         ),
                                 )
+                                .when_some(self.state.status_notice.clone(), |col, notice| {
+                                    col.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(8.0))
+                                            .bg(c(t.surface_2))
+                                            .border_1()
+                                            .border_color(c(t.line_strong))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(c(t.text_2))
+                                                    .child(notice),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("dismiss-settings-notice")
+                                                    .px_1p5()
+                                                    .text_xs()
+                                                    .text_color(c(t.text_3))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.state.status_notice = None;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("×"),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("settings-body-scroll")
@@ -1486,25 +1996,34 @@ impl GoodVibesDesktop {
         let mut body = div().flex().flex_col().gap_4();
         match self.state.settings_page {
             SettingsPage::LookAndFeel => {
-                let mut theme_row = div().flex().gap_2();
+                // Unified WebUI recessed segmented control for Theme
+                let mut theme_track = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(3.0))
+                    .rounded(px(9.0))
+                    .bg(c(t.surface_2));
                 for (idx, mode) in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Neon]
                     .into_iter()
                     .enumerate()
                 {
                     let active = self.state.theme_mode == mode;
-                    theme_row = theme_row.child(
+                    theme_track = theme_track.child(
                         div()
                             .id(("set-theme", idx))
-                            .px_4()
-                            .py_2()
-                            .rounded(px(8.0))
-                            .bg(c(if active { t.primary_bg } else { t.surface }))
-                            .hover(|s| s.opacity(0.9))
-                            .border_1()
-                            .border_color(c(t.line_strong))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(if active { t.primary_fg } else { t.text }))
+                            .px_3p5()
+                            .py_1p5()
+                            .rounded(px(7.0))
+                            .bg(c(if active { t.surface } else { t.surface_2 }))
+                            .hover(|s| s.bg(if active { c(t.surface) } else { hover_bg(t) }))
+                            .text_size(px(13.0))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(c(if active { t.text } else { t.text_3 }))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.state.theme_mode = mode;
@@ -1513,7 +2032,13 @@ impl GoodVibesDesktop {
                             .child(mode.label()),
                     );
                 }
-                let mut density_row = div().flex().gap_2();
+                let mut density_track = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(3.0))
+                    .rounded(px(9.0))
+                    .bg(c(t.surface_2));
                 for (idx, d) in [Density::Comfortable, Density::Compact]
                     .into_iter()
                     .enumerate()
@@ -1523,17 +2048,21 @@ impl GoodVibesDesktop {
                         Density::Comfortable => "Comfortable",
                         Density::Compact => "Compact",
                     };
-                    density_row = density_row.child(
+                    density_track = density_track.child(
                         div()
                             .id(("set-density", idx))
-                            .px_4()
-                            .py_2()
-                            .rounded(px(8.0))
-                            .bg(c(if active { t.surface_2 } else { t.surface }))
-                            .border_1()
-                            .border_color(c(if active { t.accent } else { t.line }))
-                            .text_xs()
-                            .text_color(c(if active { t.accent } else { t.text_2 }))
+                            .px_3p5()
+                            .py_1p5()
+                            .rounded(px(7.0))
+                            .bg(c(if active { t.surface } else { t.surface_2 }))
+                            .hover(|s| s.bg(if active { c(t.surface) } else { hover_bg(t) }))
+                            .text_size(px(13.0))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(c(if active { t.text } else { t.text_3 }))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.state.density = d;
@@ -1542,93 +2071,99 @@ impl GoodVibesDesktop {
                             .child(label),
                     );
                 }
+
+                let settings_row = |title: &'static str, desc: &'static str, control: AnyElement| {
+                    div()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(c(t.line))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(c(t.text))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(c(t.text_3))
+                                        .child(desc),
+                                ),
+                        )
+                        .child(control)
+                };
+
+                let show_thinking = self.state.show_thinking;
+                let show_lines = self.state.show_code_line_numbers;
                 body = body
-                    .child(
+                    .child(settings_row(
+                        "Appearance",
+                        "Choose Dark, Light, or GoodVibes Neon.",
+                        theme_track.into_any_element(),
+                    ))
+                    .child(settings_row(
+                        "Interface density",
+                        "Tighten padding across navigation, lists, and messages.",
+                        density_track.into_any_element(),
+                    ))
+                    .child(settings_row(
+                        "Keep sidebar open alongside drawers",
+                        "Pin the left sidebar open even when Fleet, Diff, or Terminal is expanded.",
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_xs().text_color(c(t.text_2)).child("Theme"))
-                            .child(theme_row),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().text_xs().text_color(c(t.text_2)).child("Density"))
-                            .child(density_row),
-                    )
-                    .child(
-                        div()
-                            .p_3()
-                            .rounded(px(10.0))
-                            .bg(c(t.surface))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(c(t.text))
-                                    .child("Keep sidebar open alongside drawers (Pin)"),
-                            )
-                            .child(
-                                div()
-                                    .id("set-pin-toggle")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(7.0))
-                                    .bg(c(if self.state.sidebar_pinned {
-                                        t.accent_soft
-                                    } else {
-                                        t.surface_2
-                                    }))
-                                    .text_xs()
-                                    .text_color(c(if self.state.sidebar_pinned {
-                                        t.accent
-                                    } else {
-                                        t.text_2
-                                    }))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.sidebar_pinned = !this.state.sidebar_pinned;
-                                        cx.notify();
-                                    }))
-                                    .child(if self.state.sidebar_pinned { "Pinned" } else { "Auto" }),
-                            ),
-                    );
-            }
-            SettingsPage::Models => {
-                let mut sess_chips = div().flex().flex_wrap().gap_2();
-                for (idx, h) in self.state.harnesses.iter().enumerate() {
-                    let active = self.state.session_harness == h.id;
-                    let hid = h.id;
-                    sess_chips = sess_chips.child(
-                        div()
-                            .id(("set-sess-h", idx))
-                            .px_3()
-                            .py_1p5()
-                            .rounded(px(8.0))
-                            .bg(c(if active { t.primary_bg } else { t.surface }))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .text_xs()
-                            .text_color(c(if active { t.primary_fg } else { t.text }))
+                            .id("set-pin-toggle")
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let _ = this.cmd_tx.send(DaemonCommand::SetDefaultHarness(hid));
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.sidebar_pinned = !this.state.sidebar_pinned;
                                 cx.notify();
                             }))
-                            .child(format!(
-                                "{} {}",
-                                if h.available { glyphs::ACTIVE } else { glyphs::IDLE },
-                                h.title
-                            )),
-                    );
-                }
+                            .child(toggle_switch(self.state.sidebar_pinned, t))
+                            .into_any_element(),
+                    ))
+                    .child(settings_row(
+                        "Show model reasoning & thinking",
+                        "Display thinking blocks in chat turns (syncs display.showThinking).",
+                        div()
+                            .id("set-thinking-toggle")
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let next = !show_thinking;
+                                this.state.show_thinking = next;
+                                let _ = this.cmd_tx.send(DaemonCommand::SetConfigKey {
+                                    key: "display.showThinking".into(),
+                                    raw_json: if next { "true" } else { "false" }.into(),
+                                });
+                                cx.notify();
+                            }))
+                            .child(toggle_switch(show_thinking, t))
+                            .into_any_element(),
+                    ))
+                    .child(settings_row(
+                        "Code block line numbers",
+                        "Show line numbers inside fenced code blocks.",
+                        div()
+                            .id("set-code-lines-toggle")
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.show_code_line_numbers = !show_lines;
+                                cx.notify();
+                            }))
+                            .child(toggle_switch(show_lines, t))
+                            .into_any_element(),
+                    ));
+            }
+            SettingsPage::Models => {
                 let (msearch, mph) = self.settings_model_search_buf.display_with_caret(
                     "Search all models (e.g. sol, gpt, claude, gemini)…",
                     self.active_input == ActiveInput::SettingsModelSearch,
@@ -1727,14 +2262,538 @@ impl GoodVibesDesktop {
                     .as_deref()
                     .map(|r| format!(" · via {r}"))
                     .unwrap_or_default();
+
+                // Subscription Harnesses (Claude Code SDK-over-CLI, Muse Code MSP):
+                // in-app OAuth sign-in / code paste / sign-out (Claude Code), live quota bars,
+                // and dynamic model + effort/thinking discovery. Antigravity is paused.
+                let mut sub_cards = div().flex().flex_col().gap_2();
+                for (sidx, (sub_harness, sub_provider, sub_label, supports_in_app_auth)) in [
+                    (
+                        HarnessSelectionId::ClaudeCode,
+                        "anthropic",
+                        "Claude Code (claude-agent-sdk)",
+                        true,
+                    ),
+                    (
+                        HarnessSelectionId::Muse,
+                        "meta",
+                        "Muse Code (muse serve)",
+                        false,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let hkey = sub_harness.as_str();
+                    let status = self.state.harness_auth_status.get(hkey).cloned();
+                    let flow = self.state.harness_auth_flows.get(hkey).cloned();
+                    let usage = self.state.harness_usage.get(hkey).cloned();
+                    let discovered_models = self
+                        .state
+                        .harness_models
+                        .get(hkey)
+                        .cloned()
+                        .unwrap_or_default();
+                    let is_available = status.as_ref().map_or_else(
+                        || {
+                            self.state
+                                .harnesses
+                                .iter()
+                                .any(|h| h.id == sub_harness && h.available)
+                        },
+                        |s| s.available,
+                    );
+                    let is_logged_in = status.as_ref().is_some_and(|s| s.logged_in);
+                    let plan_badge = status
+                        .as_ref()
+                        .and_then(|s| s.account.as_ref())
+                        .and_then(|a| {
+                            a.plan_label
+                                .clone()
+                                .or_else(|| a.email.clone())
+                                .or_else(|| a.subscription_type.clone())
+                        })
+                        .unwrap_or_else(|| {
+                            if !is_available {
+                                "CLI not installed".to_string()
+                            } else if !supports_in_app_auth {
+                                "CLI ready (muse login)".to_string()
+                            } else if is_logged_in {
+                                "Signed in".to_string()
+                            } else {
+                                "Not signed in".to_string()
+                            }
+                        });
+
+                    let mut card = div()
+                        .id(("sub-harness-card", sidx))
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(c(t.surface))
+                        .border_1()
+                        .border_color(c(if is_logged_in { t.ok } else { t.line }))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(c(t.text))
+                                                .child(sub_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded(px(6.0))
+                                                .bg(c(if is_logged_in {
+                                                    t.ok_soft
+                                                } else {
+                                                    t.surface_2
+                                                }))
+                                                .text_xs()
+                                                .text_color(c(if is_logged_in {
+                                                    t.ok
+                                                } else {
+                                                    t.text_3
+                                                }))
+                                                .child(plan_badge),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id(("sub-refresh", sidx))
+                                                .flex_none()
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.surface_2))
+                                                .hover(|s| s.bg(c(t.line_strong)))
+                                                .text_xs()
+                                                .text_color(c(t.text))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::RefreshHarnessSubscription {
+                                                            harness: sub_harness,
+                                                            force_refresh: true,
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("↻ Limits & models"),
+                                        )
+                                        .when(supports_in_app_auth && is_available && !is_logged_in, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(("sub-signin", sidx))
+                                                    .flex_none()
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded(px(6.0))
+                                                    .bg(c(t.primary_bg))
+                                                    .text_xs()
+                                                    .text_color(c(t.primary_fg))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let method = match sub_harness {
+                                                                HarnessSelectionId::ClaudeCode => {
+                                                                    Some("claudeai".to_string())
+                                                                }
+                                                                _ => None,
+                                                            };
+                                                            let _ = this.cmd_tx.send(
+                                                                DaemonCommand::StartHarnessAuth {
+                                                                    harness: sub_harness,
+                                                                    method_id: method,
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("Sign in"),
+                                            )
+                                        })
+                                        .when(supports_in_app_auth && is_logged_in, |row| {
+                                            row.child(
+                                                div()
+                                                    .id(("sub-signout", sidx))
+                                                    .flex_none()
+                                                    .px_2()
+                                                    .py_1()
+                                                    .rounded(px(6.0))
+                                                    .bg(c(t.surface_2))
+                                                    .hover(|s| s.bg(c(t.bad_soft)))
+                                                    .text_xs()
+                                                    .text_color(c(t.bad))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let _ = this.cmd_tx.send(
+                                                                DaemonCommand::LogoutHarnessAuth {
+                                                                    harness: sub_harness,
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("Sign out"),
+                                            )
+                                        }),
+                                ),
+                        );
+
+                    // Status message for terminal-authenticated harnesses (e.g. Muse Code `muse login`)
+                    if !supports_in_app_auth
+                        && let Some(msg) = status.as_ref().and_then(|s| s.message.as_deref())
+                    {
+                        card = card.child(
+                            div()
+                                .text_xs()
+                                .text_color(c(t.text_3))
+                                .child(msg.to_string()),
+                        );
+                    }
+
+                    // Failed OAuth flow banner so errors never silently vanish
+                    if let Some(failed_flow) = flow.as_ref()
+                        && failed_flow.phase == "failed"
+                        && let Some(msg) = failed_flow.message.as_deref()
+                    {
+                        card = card.child(
+                            div()
+                                .p_2()
+                                .rounded(px(8.0))
+                                .bg(c(t.surface_2))
+                                .border_1()
+                                .border_color(c(t.bad))
+                                .text_xs()
+                                .text_color(c(t.bad))
+                                .child(msg.to_string()),
+                        );
+                    }
+
+                    // Active OAuth flow controls (strictly validated HTTPS URL + per-harness code paste + cancel)
+                    if supports_in_app_auth
+                        && let Some(active_flow) = flow
+                        && matches!(
+                            active_flow.phase.as_str(),
+                            "starting" | "waiting" | "verifying"
+                        )
+                    {
+                        let flow_id_for_cancel = active_flow.flow_id.clone();
+                        let flow_id_for_code = active_flow.flow_id.clone();
+                        let flow_id_for_submit = active_flow.flow_id.clone();
+                        let mut flow_box = div()
+                            .p_2()
+                            .rounded(px(8.0))
+                            .bg(c(t.surface_2))
+                            .flex()
+                            .flex_col()
+                            .gap_1p5();
+                        if let Some(msg) = active_flow.message.as_deref() {
+                            flow_box = flow_box
+                                .child(div().text_xs().text_color(c(t.text_2)).child(msg.to_string()));
+                        }
+                        let mut flow_actions = div().flex().flex_wrap().items_center().gap_2();
+                        if let Some(raw_url) = active_flow.authorization_url.as_deref()
+                            && let Some(validated_url) = safe_harness_auth_url(sub_harness, raw_url)
+                        {
+                            flow_actions = flow_actions.child(
+                                div()
+                                    .id(("sub-open-url", sidx))
+                                    .flex_none()
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .bg(c(t.primary_bg))
+                                    .text_xs()
+                                    .text_color(c(t.primary_fg))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.open_url(&validated_url);
+                                    }))
+                                    .child("Open sign-in page"),
+                            );
+                        }
+                        flow_actions = flow_actions.child(
+                            div()
+                                .id(("sub-cancel-auth", sidx))
+                                .flex_none()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.0))
+                                .bg(c(t.surface))
+                                .text_xs()
+                                .text_color(c(t.text_2))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.cmd_tx.send(DaemonCommand::CancelHarnessAuth {
+                                        harness: sub_harness,
+                                        flow_id: Some(flow_id_for_cancel.clone()),
+                                    });
+                                    cx.notify();
+                                }))
+                                .child("Cancel"),
+                        );
+                        flow_box = flow_box.child(flow_actions);
+
+                        if active_flow.accepts_code
+                            && active_flow.phase == "waiting"
+                            && let Some(code_buf) = self.harness_code_buf(sub_harness)
+                        {
+                            let is_focused = self.active_input == ActiveInput::HarnessAuthCode
+                                && self
+                                    .state
+                                    .harness_code_target
+                                    .as_ref()
+                                    .is_some_and(|(h, _)| *h == sub_harness);
+                            let (code_display, code_ph) = code_buf.display_with_caret(
+                                "Paste sign-in code or callback URL…",
+                                is_focused,
+                            );
+                            flow_box = flow_box.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id(("sub-code-input", sidx))
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.code))
+                                            .border_1()
+                                            .border_color(c(if is_focused {
+                                                t.accent
+                                            } else {
+                                                t.line
+                                            }))
+                                            .text_xs()
+                                            .text_color(c(if code_ph { t.text_3 } else { t.text }))
+                                            .cursor_text()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.state.harness_code_target = Some((
+                                                    sub_harness,
+                                                    flow_id_for_code.clone(),
+                                                ));
+                                                this.active_input = ActiveInput::HarnessAuthCode;
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(code_display),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("sub-code-submit", sidx))
+                                            .flex_none()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.ok_soft))
+                                            .border_1()
+                                            .border_color(c(t.ok))
+                                            .text_xs()
+                                            .text_color(c(t.ok))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let Some(code) = this
+                                                    .harness_code_buf(sub_harness)
+                                                    .map(|buf| buf.value.trim().to_string())
+                                                else {
+                                                    return;
+                                                };
+                                                if !code.is_empty() {
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::SubmitHarnessAuthCode {
+                                                            harness: sub_harness,
+                                                            flow_id: flow_id_for_submit.clone(),
+                                                            code,
+                                                        },
+                                                    );
+                                                    this.clear_harness_code_input(sub_harness);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child("Submit code"),
+                                    ),
+                            );
+                        }
+                        card = card.child(flow_box);
+                    }
+
+                    // Live subscription quota bars (5h / weekly / per-model / spend)
+                    if let Some(limits) = usage {
+                        if !limits.windows.is_empty() {
+                            let mut bars = div().flex().flex_col().gap_1();
+                            for w in limits.windows.iter() {
+                                let pct = w.used_percent.clamp(0.0, 100.0);
+                                let bar_color = if pct >= 90.0 {
+                                    t.bad
+                                } else if pct >= 70.0 {
+                                    t.warn
+                                } else {
+                                    t.ok
+                                };
+                                let reset_note = w
+                                    .resets_at
+                                    .as_deref()
+                                    .map(|r| format!(" · resets {r}"))
+                                    .unwrap_or_default();
+                                bars = bars.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .text_xs()
+                                                .child(
+                                                    div()
+                                                        .text_color(c(t.text_2))
+                                                        .child(format!("{}{reset_note}", w.label)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(c(bar_color))
+                                                        .child(format!("{pct:.0}%")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(4.0))
+                                                .w_full()
+                                                .rounded(px(2.0))
+                                                .bg(c(t.surface_2))
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(gpui::relative((pct / 100.0) as f32))
+                                                        .rounded(px(2.0))
+                                                        .bg(c(bar_color)),
+                                                ),
+                                        ),
+                                );
+                            }
+                            card = card.child(bars);
+                        } else if let Some(msg) = limits.message.as_deref() {
+                            card = card.child(
+                                div().text_xs().text_color(c(t.text_3)).child(msg.to_string()),
+                            );
+                        }
+                    }
+
+                    // Dynamically discovered models & effort/thinking levels
+                    if !discovered_models.is_empty() {
+                        let mut dm_chips = div().flex().flex_wrap().gap_1();
+                        for (midx, dm) in discovered_models.iter().enumerate() {
+                            let raw_model = dm
+                                .resolved_model
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&dm.id);
+                            let bare_model = raw_model
+                                .split_once(':')
+                                .map(|(_, rest)| rest)
+                                .unwrap_or(raw_model);
+                            let canonical_key = self
+                                .state
+                                .models
+                                .iter()
+                                .find(|m| {
+                                    gv_state::canonicalize_harness_provider_id(&m.provider)
+                                        == sub_provider
+                                        && m.id.eq_ignore_ascii_case(bare_model)
+                                })
+                                .map(|m| m.qualified_id())
+                                .unwrap_or_else(|| format!("{sub_provider}:{bare_model}"));
+                            let efforts_hint = dm
+                                .effort_levels
+                                .as_ref()
+                                .filter(|e| !e.is_empty())
+                                .map(|e| format!(" ({})", e.join("/")))
+                                .unwrap_or_default();
+                            dm_chips = dm_chips.child(
+                                div()
+                                    .id(("sub-dm", sidx * 100 + midx))
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded(px(6.0))
+                                    .bg(c(t.surface_2))
+                                    .hover(|s| s.bg(c(t.line_strong)))
+                                    .text_xs()
+                                    .text_color(c(t.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.session_model_override = None;
+                                        this.state.session_effort_override = None;
+                                        this.state.current_model = Some(canonical_key.clone());
+                                        let _ = this.cmd_tx.send(DaemonCommand::SelectModel {
+                                            registry_key: canonical_key.clone(),
+                                            effort: this.state.current_model_effort.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(format!("{}{efforts_hint}", dm.name)),
+                            );
+                        }
+                        card = card.child(dm_chips);
+                    }
+
+                    sub_cards = sub_cards.child(card);
+                }
+
                 body = body
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(div().text_xs().text_color(c(t.text_2)).child("Session Harness (provider.harness)"))
-                            .child(sess_chips),
+                            .child(div().text_xs().text_color(c(t.text_2)).child("Subscription Harnesses (Claude Code & Muse)"))
+                            .child(sub_cards),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_xs().text_color(c(t.text_2)).child("Provider Harness Routing (provider.harnesses — default is GoodVibes Native)"))
+                            .child(self.render_provider_harness_cards(t, "mod-prov-h", cx)),
                     )
                     .child(
                         div()
@@ -1808,13 +2867,55 @@ impl GoodVibesDesktop {
                     );
             }
             SettingsPage::DecisionModels => {
+                let mut quick = div().flex().flex_wrap().gap_1p5();
+                for (qidx, (label, key)) in [
+                    ("Enabled", "judgment.enabled"),
+                    ("Model", "judgment.model"),
+                    ("Backend", "judgment.backend"),
+                    ("Policy", "judgment.policy"),
+                    ("Timeout (ms)", "judgment.timeoutMs"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let k = key.to_string();
+                    quick = quick.child(
+                        div()
+                            .id(("jev-quick", qidx))
+                            .px_2p5()
+                            .py_1()
+                            .rounded(px(7.0))
+                            .bg(c(t.surface))
+                            .hover(|s| s.bg(hover_bg(t)))
+                            .border_1()
+                            .border_color(c(t.line))
+                            .text_size(px(12.0))
+                            .text_color(c(t.text_2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.config_key_buf.set(k.clone());
+                                let _ = this.cmd_tx.send(DaemonCommand::InspectConfigKey(k.clone()));
+                                cx.notify();
+                            }))
+                            .child(label),
+                    );
+                }
                 body = body
-                    .child(empty_state(
-                        t,
-                        "Jev Decision Layer",
-                        "Inspect or update any `judgment.*` setting (e.g. `judgment.enabled`, `judgment.mode`) using the live daemon config editor below.",
-                    ))
-                    .child(self.render_raw_config_editor(t, "judgment.enabled", cx));
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(t.text))
+                                    .child("Judgment Settings"),
+                            )
+                            .child(quick),
+                    )
+                    .child(self.render_raw_config_editor(t, "judgment.model", cx));
             }
             SettingsPage::Safety => {
                 let modes = [
@@ -1824,22 +2925,24 @@ impl GoodVibesDesktop {
                     ("just-vibes", "Just vibes", "Auto-approve workspace edits; guard destructive ops"),
                     ("yolo", "YOLO", "Run without interactive confirmation"),
                 ];
-                let mut cards = div().flex().flex_col().gap_2();
+                // Balanced 2-column radio card grid matching WebUI permission-modes.css
+                let mut grid = div().flex().flex_wrap().gap_2p5();
                 for (idx, (id, label, desc)) in modes.iter().enumerate() {
                     let active = self.state.permission_mode == *id;
                     let m = (*id).to_string();
-                    cards = cards.child(
+                    grid = grid.child(
                         div()
                             .id(("set-perm-card", idx))
-                            .p_3()
-                            .rounded(px(10.0))
+                            .w(px(290.0))
+                            .p_3p5()
+                            .rounded(px(12.0))
                             .bg(c(if active { t.surface_2 } else { t.surface }))
                             .hover(|s| s.bg(hover_bg(t)))
                             .border_1()
                             .border_color(c(if active { t.accent } else { t.line }))
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .items_start()
+                            .gap_2p5()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.state.permission_mode = m.clone();
@@ -1850,212 +2953,571 @@ impl GoodVibesDesktop {
                             }))
                             .child(
                                 div()
+                                    .mt_0p5()
+                                    .w(px(15.0))
+                                    .h(px(15.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(c(if active { t.accent } else { t.line_strong }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(active, |el| el.child(status_dot(t.accent, 7.0))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
-                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(c(t.text)).child(*label))
-                                    .child(div().text_xs().text_color(c(t.text_3)).child(*desc)),
-                            )
-                            .when(active, |el| el.child(div().text_xs().text_color(c(t.accent)).child("Active"))),
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(t.text))
+                                            .child(*label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .line_height(px(17.0))
+                                            .text_color(c(t.text_3))
+                                            .child(*desc),
+                                    ),
+                            ),
                     );
                 }
-                body = body.child(cards);
-                if !self.state.security_settings.is_empty() {
+                body = body.child(grid);
+
+                // Durable Permission Rules (permissions.rules.list / delete)
+                body = body.child(
+                    div()
+                        .pt_2()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(t.text_2))
+                        .child(format!(
+                            "Remembered Permission Rules ({})",
+                            self.state.permission_rules.len()
+                        )),
+                );
+                if self.state.permission_rules.is_empty() {
                     body = body.child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(t.text_2))
-                            .child("Security Posture Audit (security.settings)"),
+                            .text_size(px(12.5))
+                            .text_color(c(t.text_3))
+                            .child("No standing remembered rules yet."),
                     );
-                    for s in self.state.security_settings.iter().take(15) {
-                        body = body.child(
+                } else {
+                    let mut rules_list = div().flex().flex_col();
+                    for (ridx, rule) in self.state.permission_rules.iter().take(20).enumerate() {
+                        let rid = rule
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let label = rule
+                            .get("description")
+                            .or_else(|| rule.get("summary"))
+                            .or_else(|| rule.get("pattern"))
+                            .or_else(|| rule.get("tool"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Remembered rule")
+                            .to_string();
+                        let effect = rule
+                            .get("effect")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("allow")
+                            .to_string();
+                        let tier = rule
+                            .get("tier")
+                            .or_else(|| rule.get("scope"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("rule")
+                            .to_string();
+                        let effect_color = match effect.as_str() {
+                            "deny" => t.bad,
+                            "ask" => t.warn,
+                            _ => t.ok,
+                        };
+                        let rid_del = rid.clone();
+                        let label_del = label.clone();
+                        rules_list = rules_list.child(
                             div()
-                                .p_2p5()
-                                .rounded(px(8.0))
-                                .bg(c(t.surface))
-                                .border_1()
-                                .border_color(c(if s.insecure { t.warn } else { t.line }))
+                                .py_2()
+                                .border_b_1()
+                                .border_color(c(t.line))
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
                                         .flex()
                                         .flex_col()
-                                        .child(div().text_xs().text_color(c(t.text)).child(s.key.clone()))
-                                        .child(div().text_xs().text_color(c(t.text_3)).child(s.summary.clone())),
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py_0p5()
+                                                        .rounded(px(4.0))
+                                                        .bg(c(t.surface_2))
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(c(effect_color))
+                                                        .child(effect),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .font_family("monospace")
+                                                        .text_size(px(12.5))
+                                                        .text_color(c(t.text))
+                                                        .child(label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(c(t.text_3))
+                                                .child(tier),
+                                        ),
+                                )
+                                .when(!rid.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .id(("del-perm-rule", ridx))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.surface_2))
+                                            .hover(|s| s.bg(c(t.bad_soft)))
+                                            .text_size(px(11.5))
+                                            .text_color(c(t.bad))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.pending_confirm =
+                                                    Some(ConfirmAction::DeletePermissionRule {
+                                                        id: rid_del.clone(),
+                                                        label: label_del.clone(),
+                                                    });
+                                                cx.notify();
+                                            }))
+                                            .child("Revoke"),
+                                    )
+                                }),
+                        );
+                    }
+                    body = body.child(rules_list);
+                }
+
+                if !self.state.security_settings.is_empty() {
+                    body = body.child(
+                        div()
+                            .pt_2()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text_2))
+                            .child("Security Posture Audit"),
+                    );
+                    let mut sec_rows = div().flex().flex_col();
+                    for s in self.state.security_settings.iter().take(15) {
+                        sec_rows = sec_rows.child(
+                            div()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(c(t.line))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .text_color(c(t.text))
+                                                .child(s.key.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(c(t.text_3))
+                                                .child(s.summary.clone()),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .flex_none()
+                                        .text_size(px(12.0))
                                         .text_color(c(if s.insecure { t.warn } else { t.ok }))
                                         .child(s.current_state.clone()),
                                 ),
                         );
                     }
+                    body = body.child(sec_rows);
                 }
             }
             SettingsPage::Credentials => {
-                body = body.child(stat_tile(
-                    t,
-                    "Local Operator Auth",
-                    if self.state.daemon_authenticated {
-                        "Authenticated (operator-tokens.json / env)"
-                    } else {
-                        "Unauthenticated"
-                    },
-                ));
+                let (ckey, ckey_ph) = self.cred_key_buf.display_with_caret(
+                    "Provider or secret key (e.g. openai, anthropic)…",
+                    self.active_input == ActiveInput::CredentialKey,
+                );
+                let cred_focused = self.active_input == ActiveInput::CredentialVal;
+                let (cval, cval_ph) = if self.cred_val_buf.value.is_empty() {
+                    (
+                        if cred_focused {
+                            "│ API key or secret value…".to_string()
+                        } else {
+                            "API key or secret value…".to_string()
+                        },
+                        true,
+                    )
+                } else {
+                    let bullets = "•".repeat(self.cred_val_buf.value.chars().count().min(32));
+                    (
+                        if cred_focused {
+                            format!("{bullets}│")
+                        } else {
+                            bullets
+                        },
+                        false,
+                    )
+                };
+                body = body
+                    .child(stat_tile(
+                        t,
+                        "Local Operator Auth",
+                        if self.state.daemon_authenticated {
+                            "Authenticated"
+                        } else {
+                            "Unauthenticated"
+                        },
+                    ))
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded(px(10.0))
+                            .bg(c(t.surface))
+                            .border_1()
+                            .border_color(c(t.line))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(t.text))
+                                    .child("Save API Key or Credential"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("cred-key-input")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.code))
+                                            .border_1()
+                                            .border_color(c(
+                                                if self.active_input == ActiveInput::CredentialKey {
+                                                    t.accent
+                                                } else {
+                                                    t.line
+                                                },
+                                            ))
+                                            .text_size(px(12.5))
+                                            .text_color(c(if ckey_ph { t.text_3 } else { t.text }))
+                                            .cursor_text()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.active_input = ActiveInput::CredentialKey;
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(ckey),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("cred-val-input")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.code))
+                                            .border_1()
+                                            .border_color(c(
+                                                if self.active_input == ActiveInput::CredentialVal {
+                                                    t.accent
+                                                } else {
+                                                    t.line
+                                                },
+                                            ))
+                                            .text_size(px(12.5))
+                                            .text_color(c(if cval_ph { t.text_3 } else { t.text }))
+                                            .cursor_text()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.active_input = ActiveInput::CredentialVal;
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(cval),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("cred-save-apikey-btn")
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.primary_bg))
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(t.primary_fg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let k = this.cred_key_buf.value.trim().to_string();
+                                                let v = this.cred_val_buf.value.trim().to_string();
+                                                if !k.is_empty() && !v.is_empty() {
+                                                    if matches!(
+                                                        k.as_str(),
+                                                        "openai"
+                                                            | "anthropic"
+                                                            | "google"
+                                                            | "openrouter"
+                                                            | "xai"
+                                                            | "groq"
+                                                    ) {
+                                                        let _ = this.cmd_tx.send(
+                                                            DaemonCommand::SetProviderApiKey {
+                                                                provider: k,
+                                                                api_key: v,
+                                                            },
+                                                        );
+                                                    } else {
+                                                        let _ = this.cmd_tx.send(
+                                                            DaemonCommand::SetCredential {
+                                                                key: k,
+                                                                value: v,
+                                                            },
+                                                        );
+                                                    }
+                                                    this.cred_key_buf.clear();
+                                                    this.cred_val_buf.clear();
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("Save"),
+                                    ),
+                            ),
+                    );
                 if self.state.account_providers.is_empty() {
                     body = body.child(empty_state(
                         t,
-                        "No API-key provider snapshots loaded",
-                        "CLI subscription harnesses (Claude Code, Codex, Antigravity, OpenCode) use their own CLI login.",
+                        "No API-key providers configured yet",
+                        "Add a provider API key above or sign into a CLI subscription harness under Models & Harnesses.",
                     ));
                 } else {
+                    let mut prov_rows = div().flex().flex_col();
                     for p in &self.state.account_providers {
-                        body = body.child(
+                        prov_rows = prov_rows.child(
                             div()
-                                .p_3()
-                                .rounded(px(10.0))
-                                .bg(c(t.surface))
-                                .border_1()
+                                .py_2p5()
+                                .border_b_1()
                                 .border_color(c(t.line))
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(13.0))
                                         .text_color(c(t.text))
-                                        .child(format!("{} ({} models)", p.provider_id, p.model_count)),
+                                        .child(format!(
+                                            "{} ({} models)",
+                                            p.provider_id, p.model_count
+                                        )),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(12.0))
                                         .text_color(c(if p.configured { t.ok } else { t.text_3 }))
                                         .child(format!("{} · {}", p.active_route, p.auth_freshness)),
                                 ),
                         );
                     }
+                    body = body.child(prov_rows);
+                }
+                // Configured credential keys from daemon secret store with confirmed Delete action
+                if let Some(snap) = &self.state.credentials_snapshot {
+                    let mut cred_keys: Vec<String> = Vec::new();
+                    if let Some(arr) = snap
+                        .get("credentials")
+                        .or_else(|| snap.get("keys"))
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        for item in arr {
+                            let is_configured = item
+                                .get("configured")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(true);
+                            if !is_configured {
+                                continue;
+                            }
+                            if let Some(k) = item
+                                .as_str()
+                                .or_else(|| item.get("key").and_then(serde_json::Value::as_str))
+                                .or_else(|| item.get("name").and_then(serde_json::Value::as_str))
+                            {
+                                cred_keys.push(k.to_string());
+                            }
+                        }
+                    } else if let Some(obj) = snap.as_object() {
+                        for (k, v) in obj {
+                            if k == "ok" || k == "count" {
+                                continue;
+                            }
+                            let is_configured = v
+                                .get("configured")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(true);
+                            if is_configured {
+                                cred_keys.push(k.clone());
+                            }
+                        }
+                    }
+                    if !cred_keys.is_empty() {
+                        let mut cred_list = div().flex().flex_col().gap_1().child(
+                            div()
+                                .pt_2()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text_2))
+                                .child(format!("Stored Secret Keys ({})", cred_keys.len())),
+                        );
+                        for (cidx, key) in cred_keys.into_iter().take(24).enumerate() {
+                            let key_del = key.clone();
+                            cred_list = cred_list.child(
+                                div()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(c(t.line))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family("monospace")
+                                            .text_size(px(12.5))
+                                            .text_color(c(t.text))
+                                            .child(key),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("del-cred-key", cidx))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.bad_soft))
+                                            .text_size(px(11.5))
+                                            .text_color(c(t.bad))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.pending_confirm =
+                                                    Some(ConfirmAction::DeleteCredential {
+                                                        key: key_del.clone(),
+                                                    });
+                                                cx.notify();
+                                            }))
+                                            .child("Delete"),
+                                    ),
+                            );
+                        }
+                        body = body.child(cred_list);
+                    }
                 }
             }
             SettingsPage::Tools => {
-                let mut provider_rows = div().flex().flex_col().gap_2();
-                let provider_specs: [(&str, &str, &[HarnessSelectionId]); 3] = [
-                    (
-                        "openai",
-                        "OpenAI models",
-                        &[
-                            HarnessSelectionId::Native,
-                            HarnessSelectionId::Codex,
-                            HarnessSelectionId::OpenCode,
-                            HarnessSelectionId::Acp,
-                        ],
-                    ),
-                    (
-                        "anthropic",
-                        "Anthropic (Claude) models",
-                        &[
-                            HarnessSelectionId::Native,
-                            HarnessSelectionId::ClaudeCode,
-                            HarnessSelectionId::OpenCode,
-                            HarnessSelectionId::Acp,
-                        ],
-                    ),
-                    (
-                        "google",
-                        "Google (Gemini) models",
-                        &[
-                            HarnessSelectionId::Native,
-                            HarnessSelectionId::Antigravity,
-                            HarnessSelectionId::OpenCode,
-                            HarnessSelectionId::Acp,
-                        ],
-                    ),
-                ];
-                for (pidx, (prov_key, prov_label, allowed)) in provider_specs.into_iter().enumerate()
-                {
-                    let current = self.state.provider_harness(prov_key);
-                    let mut chips = div().flex().flex_wrap().gap_2();
-                    for (hidx, &hid) in allowed.iter().enumerate() {
-                        let active = current == hid;
-                        let available = self
-                            .state
-                            .harnesses
-                            .iter()
-                            .find(|h| h.id == hid)
-                            .is_some_and(|h| h.available);
-                        let is_secondary = matches!(
-                            hid,
-                            HarnessSelectionId::OpenCode | HarnessSelectionId::Acp
-                        );
-                        if is_secondary && !available && !active {
-                            continue;
-                        }
-                        let prov_owned = prov_key.to_string();
-                        let label = match hid {
-                            HarnessSelectionId::Native => "GoodVibes Native",
-                            HarnessSelectionId::ClaudeCode => "Claude Code CLI",
-                            HarnessSelectionId::Codex => "Codex CLI",
-                            HarnessSelectionId::Antigravity => "Antigravity (agy)",
-                            HarnessSelectionId::OpenCode => "OpenCode",
-                            HarnessSelectionId::Acp => "ACP",
-                        };
-                        let dot = if available { glyphs::ACTIVE } else { glyphs::IDLE };
-                        chips = chips.child(
-                            div()
-                                .id(("set-prov-h", pidx * 10 + hidx))
-                                .px_3()
-                                .py_1p5()
-                                .rounded(px(8.0))
-                                .bg(c(if active { t.primary_bg } else { t.surface }))
-                                .border_1()
-                                .border_color(c(t.line))
-                                .text_xs()
-                                .text_color(c(if active { t.primary_fg } else { t.text }))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let _ = this.cmd_tx.send(DaemonCommand::SetProviderHarness {
-                                        provider: prov_owned.clone(),
-                                        harness: hid,
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(format!("{dot} {label}")),
-                        );
-                    }
-                    provider_rows = provider_rows.child(
-                        div()
-                            .p_2p5()
-                            .rounded(px(10.0))
-                            .bg(c(t.surface))
-                            .border_1()
-                            .border_color(c(t.line))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().text_xs().text_color(c(t.text)).child(prov_label))
-                            .child(chips),
-                    );
-                }
+                let provider_rows = self.render_provider_harness_cards(t, "set-prov-h", cx);
                 body = body
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .child(div().text_xs().text_color(c(t.text_2)).child("Per-Provider CLI Harnesses (provider.harnesses — runs subscriptions concurrently)"))
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(t.text))
+                                    .child("Per-Provider CLI Harnesses"),
+                            )
                             .child(provider_rows),
                     )
                     .child(
                         div()
                             .flex()
                             .gap_3()
-                            .child(stat_tile(t, "MCP Servers", format!("{}", self.state.mcp_servers.len())))
-                            .child(stat_tile(t, "MCP Tools", format!("{}", self.state.mcp_tools.len())))
-                            .child(stat_tile(t, "Worktrees", format!("{}", self.state.local_worktrees.len()))),
+                            .child(stat_tile(
+                                t,
+                                "MCP Servers",
+                                format!("{}", self.state.mcp_servers.len()),
+                            ))
+                            .child(stat_tile(
+                                t,
+                                "MCP Tools",
+                                format!("{}", self.state.mcp_tools.len()),
+                            ))
+                            .child(stat_tile(
+                                t,
+                                "Worktrees",
+                                format!("{}", self.state.local_worktrees.len()),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("set-open-mcp-workbench")
+                            .px_3()
+                            .py_2()
+                            .rounded(px(8.0))
+                            .bg(c(t.surface))
+                            .hover(|s| s.bg(hover_bg(t)))
+                            .border_1()
+                            .border_color(c(t.line))
+                            .text_size(px(12.5))
+                            .text_color(c(t.accent))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_settings_modal();
+                                this.state.active_section = NavSection::Places;
+                                this.state.places_tab = gv_state::PlacesTab::Mcp;
+                                cx.notify();
+                            }))
+                            .child("Open MCP Workbench in Places →"),
                     );
             }
             SettingsPage::Sessions => {
@@ -2063,8 +3525,16 @@ impl GoodVibesDesktop {
                     div()
                         .flex()
                         .gap_3()
-                        .child(stat_tile(t, "Companion Sessions", format!("{}", self.state.sessions.len())))
-                        .child(stat_tile(t, "Checkpoints", format!("{}", self.state.checkpoints.len()))),
+                        .child(stat_tile(
+                            t,
+                            "Companion Sessions",
+                            format!("{}", self.state.sessions.len()),
+                        ))
+                        .child(stat_tile(
+                            t,
+                            "Checkpoints",
+                            format!("{}", self.state.checkpoints.len()),
+                        )),
                 );
             }
             SettingsPage::Memory => {
@@ -2073,34 +3543,399 @@ impl GoodVibesDesktop {
                         div()
                             .flex()
                             .gap_3()
-                            .child(stat_tile(t, "Memory Records", format!("{}", self.state.memory_records.len())))
-                            .child(stat_tile(t, "Knowledge Nodes", format!("{}", self.state.knowledge_nodes.len()))),
+                            .child(stat_tile(
+                                t,
+                                "Memory Records",
+                                format!("{}", self.state.memory_records.len()),
+                            ))
+                            .child(stat_tile(
+                                t,
+                                "Knowledge Nodes",
+                                format!("{}", self.state.knowledge_nodes.len()),
+                            ))
+                            .child(stat_tile(
+                                t,
+                                "Snapshots",
+                                format!("{}", self.state.memory_snapshots.len()),
+                            )),
                     )
-                    .child(self.render_raw_config_editor(t, "memory.enabled", cx));
-            }
-            SettingsPage::Account => {
-                if self.state.principals.is_empty() {
-                    body = body.child(empty_state(
-                        t,
-                        "Operator Account",
-                        "No additional principals configured on this daemon.",
-                    ));
-                } else {
-                    for p in &self.state.principals {
-                        body = body.child(
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("mem-vec-rebuild")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.surface))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .border_1()
+                                    .border_color(c(t.line))
+                                    .text_size(px(12.5))
+                                    .text_color(c(t.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        let _ = this
+                                            .cmd_tx
+                                            .send(DaemonCommand::RebuildMemoryVectors);
+                                    }))
+                                    .child("Rebuild vector index"),
+                            )
+                            .child(
+                                div()
+                                    .id("mem-run-doctor")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.surface))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .border_1()
+                                    .border_color(c(t.line))
+                                    .text_size(px(12.5))
+                                    .text_color(c(t.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        let _ = this.cmd_tx.send(DaemonCommand::RunMemoryDoctor);
+                                    }))
+                                    .child("Run memory doctor"),
+                            ),
+                    )
+                    .when_some(self.state.memory_vector_stats.clone(), |el, stats| {
+                        el.child(
                             div()
                                 .p_3()
                                 .rounded(px(10.0))
-                                .bg(c(t.surface))
+                                .bg(c(t.code))
                                 .border_1()
+                                .border_color(c(t.line))
+                                .font_family("monospace")
+                                .text_size(px(11.5))
+                                .text_color(c(t.text_2))
+                                .child(stats),
+                        )
+                    })
+                    .when(!self.state.memory_snapshots.is_empty(), |el| {
+                        let mut snap_col = div().flex().flex_col().gap_1().child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c(t.text_2))
+                                .child(format!(
+                                    "Memory Snapshots ({})",
+                                    self.state.memory_snapshots.len()
+                                )),
+                        );
+                        for (sidx, snap) in
+                            self.state.memory_snapshots.iter().take(10).enumerate()
+                        {
+                            let snap_name = snap
+                                .get("name")
+                                .or_else(|| snap.get("id"))
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            let reason = snap
+                                .get("reason")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("");
+                            let count = snap
+                                .get("recordCount")
+                                .and_then(serde_json::Value::as_u64);
+                            let subtitle = match (reason.is_empty(), count) {
+                                (false, Some(n)) => format!("{reason} · {n} records"),
+                                (false, None) => reason.to_string(),
+                                (true, Some(n)) => format!("{n} records"),
+                                (true, None) => String::new(),
+                            };
+                            let snap_restore = snap_name.clone();
+                            snap_col = snap_col.child(
+                                div()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(c(t.line))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .font_family("monospace")
+                                                    .text_size(px(12.5))
+                                                    .text_color(c(t.text))
+                                                    .child(snap_name.clone()),
+                                            )
+                                            .when(!subtitle.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(c(t.text_3))
+                                                        .child(subtitle),
+                                                )
+                                            }),
+                                    )
+                                    .when(!snap_name.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .id(("restore-mem-snap", sidx))
+                                                .px_2p5()
+                                                .py_0p5()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.surface_2))
+                                                .hover(|s| s.bg(hover_bg(t)))
+                                                .text_size(px(11.5))
+                                                .text_color(c(t.text))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.state.pending_confirm = Some(
+                                                        ConfirmAction::RestoreMemorySnapshot {
+                                                            snapshot: snap_restore.clone(),
+                                                        },
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child("Restore"),
+                                        )
+                                    }),
+                            );
+                        }
+                        el.child(snap_col)
+                    })
+                    .child(self.render_raw_config_editor(t, "memory.enabled", cx));
+            }
+            SettingsPage::Account => {
+                let (prof_val, prof_ph) = self.profile_val_buf.display_with_caret(
+                    "Update owner display name…",
+                    self.active_input == ActiveInput::ProfileVal,
+                );
+                let (prin_val, prin_ph) = self.principal_name_buf.display_with_caret(
+                    "Add new principal name…",
+                    self.active_input == ActiveInput::PrincipalName,
+                );
+                body = body
+                    .child(
+                        div()
+                            .p_3()
+                            .rounded(px(10.0))
+                            .bg(c(t.surface))
+                            .border_1()
+                            .border_color(c(t.line))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(t.text))
+                                    .child("Owner Profile"),
+                            )
+                            .when_some(self.state.owner_profile_text.clone(), |el, raw| {
+                                el.child(
+                                    div()
+                                        .p_2()
+                                        .rounded(px(7.0))
+                                        .bg(c(t.code))
+                                        .font_family("monospace")
+                                        .text_size(px(11.5))
+                                        .text_color(c(t.text_2))
+                                        .child(raw),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("owner-profile-input")
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.code))
+                                            .border_1()
+                                            .border_color(c(
+                                                if self.active_input == ActiveInput::ProfileVal {
+                                                    t.accent
+                                                } else {
+                                                    t.line
+                                                },
+                                            ))
+                                            .text_size(px(12.5))
+                                            .text_color(c(if prof_ph { t.text_3 } else { t.text }))
+                                            .cursor_text()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.active_input = ActiveInput::ProfileVal;
+                                                window.focus(&this.focus_handle, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(prof_val),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("owner-profile-save")
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(7.0))
+                                            .bg(c(t.primary_bg))
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(c(t.primary_fg))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let v = this.profile_val_buf.value.trim().to_string();
+                                                if !v.is_empty() {
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::SetOwnerProfile {
+                                                            key: "identity.name".into(),
+                                                            value: v,
+                                                        },
+                                                    );
+                                                    this.profile_val_buf.clear();
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("Save"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("principal-add-input")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.code))
+                                    .border_1()
+                                    .border_color(c(
+                                        if self.active_input == ActiveInput::PrincipalName {
+                                            t.accent
+                                        } else {
+                                            t.line
+                                        },
+                                    ))
+                                    .text_size(px(12.5))
+                                    .text_color(c(if prin_ph { t.text_3 } else { t.text }))
+                                    .cursor_text()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.active_input = ActiveInput::PrincipalName;
+                                        window.focus(&this.focus_handle, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(prin_val),
+                            )
+                            .child(
+                                div()
+                                    .id("principal-add-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(7.0))
+                                    .bg(c(t.surface))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .border_1()
+                                    .border_color(c(t.line))
+                                    .text_size(px(12.5))
+                                    .text_color(c(t.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let name =
+                                            this.principal_name_buf.value.trim().to_string();
+                                        if !name.is_empty() {
+                                            let _ = this
+                                                .cmd_tx
+                                                .send(DaemonCommand::CreatePrincipal(name));
+                                            this.principal_name_buf.clear();
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Add principal"),
+                            ),
+                    );
+                if self.state.principals.is_empty() {
+                    body = body.child(empty_state(
+                        t,
+                        "No principals configured",
+                        "Add a principal above to represent people or delegated agents.",
+                    ));
+                } else {
+                    let mut p_rows = div().flex().flex_col();
+                    for (pidx, p) in self.state.principals.iter().enumerate() {
+                        let pid = p.id.clone();
+                        let pname = p.name.clone();
+                        p_rows = p_rows.child(
+                            div()
+                                .py_2p5()
+                                .border_b_1()
                                 .border_color(c(t.line))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_xs().text_color(c(t.text)).child(p.name.clone()))
-                                .child(div().text_xs().text_color(c(t.text_3)).child(p.kind.clone())),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .text_color(c(t.text))
+                                                .child(p.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(c(t.text_3))
+                                                .child(p.kind.clone()),
+                                        ),
+                                )
+                                .when(!pid.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .id(("del-principal", pidx))
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.surface_2))
+                                            .hover(|s| s.bg(c(t.bad_soft)))
+                                            .text_size(px(11.5))
+                                            .text_color(c(t.bad))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.state.pending_confirm =
+                                                    Some(ConfirmAction::DeletePrincipal {
+                                                        id: pid.clone(),
+                                                        name: pname.clone(),
+                                                    });
+                                                cx.notify();
+                                            }))
+                                            .child("Remove"),
+                                    )
+                                }),
                         );
                     }
+                    body = body.child(p_rows);
                 }
             }
             SettingsPage::Channels => {
@@ -2117,44 +3952,385 @@ impl GoodVibesDesktop {
                         "Channel Route Bindings",
                         format!("{}", self.state.route_bindings.len()),
                     ));
+                let mut rows = div().flex().flex_col();
                 for b in &self.state.route_bindings {
-                    body = body.child(
+                    rows = rows.child(
                         div()
-                            .p_2p5()
-                            .rounded(px(8.0))
-                            .bg(c(t.surface))
-                            .border_1()
+                            .py_2p5()
+                            .border_b_1()
                             .border_color(c(t.line))
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_xs().text_color(c(t.text)).child(b.title.clone().unwrap_or_else(|| b.id.clone())))
-                            .child(div().text_xs().text_color(c(t.accent)).child(b.surface_kind.clone())),
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(c(t.text))
+                                    .child(b.title.clone().unwrap_or_else(|| b.id.clone())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(c(t.accent))
+                                    .child(b.surface_kind.clone()),
+                            ),
                     );
                 }
+                body = body.child(rows);
             }
             SettingsPage::Automation => {
+                let checkin_enabled = self
+                    .state
+                    .checkin_config_json
+                    .as_ref()
+                    .and_then(|v| {
+                        v.get("enabled")
+                            .or_else(|| v.get("config").and_then(|c| c.get("enabled")))
+                            .and_then(serde_json::Value::as_bool)
+                    })
+                    .unwrap_or(false);
+                body = body
+                    .child(
+                        div()
+                            .flex()
+                            .gap_3()
+                            .child(stat_tile(
+                                t,
+                                "Automation Jobs",
+                                format!("{}", self.state.automation_jobs.len()),
+                            ))
+                            .child(stat_tile(
+                                t,
+                                "Schedules",
+                                format!("{}", self.state.automation_schedules.len()),
+                            ))
+                            .child(stat_tile(
+                                t,
+                                "Check-in Receipts",
+                                format!("{}", self.state.checkin_receipts.len()),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .py_3()
+                            .border_b_1()
+                            .border_color(c(t.line))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(t.text))
+                                            .child("Proactive check-ins"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(c(t.text_3))
+                                            .child("Allow GoodVibes to send periodic check-ins."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("set-checkin-toggle")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let _ = this.cmd_tx.send(
+                                            DaemonCommand::SetCheckinEnabled(!checkin_enabled),
+                                        );
+                                    }))
+                                    .child(toggle_switch(checkin_enabled, t)),
+                            ),
+                    );
+                for (jidx, j) in self.state.automation_jobs.iter().enumerate() {
+                    let jid_run = j.id.clone();
+                    let jid_tog = j.id.clone();
+                    let jid_del = j.id.clone();
+                    let enabled = j.enabled;
+                    body = body.child(
+                        div()
+                            .py_2p5()
+                            .border_b_1()
+                            .border_color(c(t.line))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(c(t.text))
+                                            .child(j.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(c(if enabled { t.ok } else { t.text_3 }))
+                                            .child(j.status.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(("job-run", jidx))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.surface_2))
+                                            .hover(|s| s.bg(hover_bg(t)))
+                                            .text_size(px(11.5))
+                                            .text_color(c(t.text))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::AutomationJobAction {
+                                                        id: jid_run.clone(),
+                                                        action: "run".into(),
+                                                    },
+                                                );
+                                            }))
+                                            .child("Run"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("job-tog", jidx))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.surface_2))
+                                            .hover(|s| s.bg(hover_bg(t)))
+                                            .text_size(px(11.5))
+                                            .text_color(c(t.text_2))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, _| {
+                                                let _ = this.cmd_tx.send(
+                                                    DaemonCommand::AutomationJobAction {
+                                                        id: jid_tog.clone(),
+                                                        action: if enabled {
+                                                            "disable"
+                                                        } else {
+                                                            "enable"
+                                                        }
+                                                        .into(),
+                                                    },
+                                                );
+                                            }))
+                                            .child(if enabled { "Disable" } else { "Enable" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("job-del", jidx))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.0))
+                                            .bg(c(t.surface_2))
+                                            .hover(|s| s.bg(c(t.bad_soft)))
+                                            .text_size(px(11.5))
+                                            .text_color(c(t.bad))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener({
+                                                let jname = j.name.clone();
+                                                move |this, _, _, cx| {
+                                                    this.state.pending_confirm =
+                                                        Some(ConfirmAction::DeleteAutomationJob {
+                                                            id: jid_del.clone(),
+                                                            name: jname.clone(),
+                                                        });
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child("Delete"),
+                                    ),
+                            ),
+                    );
+                }
+                if !self.state.automation_schedules.is_empty() {
+                    body = body.child(
+                        div()
+                            .pt_2()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(t.text_2))
+                            .child("Schedules"),
+                    );
+                    for (sidx, sched) in self.state.automation_schedules.iter().take(15).enumerate()
+                    {
+                        let sid = sched
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let label = sched
+                            .get("name")
+                            .or_else(|| sched.get("title"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(&sid)
+                            .to_string();
+                        let paused = sched
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|st| st == "paused")
+                            || sched
+                                .get("enabled")
+                                .and_then(serde_json::Value::as_bool)
+                                .is_some_and(|en| !en)
+                            || sched
+                                .get("paused")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false);
+                        let sid_run = sid.clone();
+                        let sid_tog = sid.clone();
+                        body = body.child(
+                            div()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(c(t.line))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(c(t.text))
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id(("sched-run", sidx))
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.surface_2))
+                                                .text_size(px(11.5))
+                                                .text_color(c(t.text))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::AutomationScheduleAction {
+                                                            id: sid_run.clone(),
+                                                            action: "run".into(),
+                                                        },
+                                                    );
+                                                }))
+                                                .child("Run"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("sched-tog", sidx))
+                                                .px_2()
+                                                .py_1()
+                                                .rounded(px(6.0))
+                                                .bg(c(t.surface_2))
+                                                .text_size(px(11.5))
+                                                .text_color(c(t.text_2))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    let _ = this.cmd_tx.send(
+                                                        DaemonCommand::AutomationScheduleAction {
+                                                            id: sid_tog.clone(),
+                                                            action: if paused {
+                                                                "resume"
+                                                            } else {
+                                                                "pause"
+                                                            }
+                                                            .into(),
+                                                        },
+                                                    );
+                                                }))
+                                                .child(if paused { "Resume" } else { "Pause" }),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+            }
+            SettingsPage::Payments => {
                 body = body.child(
                     div()
                         .flex()
                         .gap_3()
-                        .child(stat_tile(t, "Automation Jobs", format!("{}", self.state.automation_jobs.len())))
-                        .child(stat_tile(t, "CI Watches", format!("{}", self.state.ci_watches.len())))
-                        .child(stat_tile(t, "Check-in Receipts", format!("{}", self.state.checkin_receipts.len()))),
+                        .child(stat_tile(
+                            t,
+                            "Saved Payment Cards",
+                            format!("{}", self.state.payment_cards.len()),
+                        ))
+                        .child(stat_tile(
+                            t,
+                            "Provider Accounts",
+                            format!("{}", self.state.account_providers.len()),
+                        )),
                 );
-                for j in &self.state.automation_jobs {
+                if self.state.payment_cards.is_empty() {
+                    body = body.child(empty_state(
+                        t,
+                        "No payment cards on file",
+                        "Payment guardrails and saved cards managed by the daemon appear here.",
+                    ));
+                } else {
+                    for card in &self.state.payment_cards {
+                        let label = card
+                            .get("label")
+                            .or_else(|| card.get("last4"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("Saved card")
+                            .to_string();
+                        body = body.child(
+                            div()
+                                .py_2p5()
+                                .border_b_1()
+                                .border_color(c(t.line))
+                                .text_size(px(13.0))
+                                .text_color(c(t.text))
+                                .child(label),
+                        );
+                    }
+                }
+                if let Some(cost) = self.state.cost_attribution_summary.clone() {
                     body = body.child(
                         div()
-                            .p_3()
-                            .rounded(px(10.0))
-                            .bg(c(t.surface))
-                            .border_1()
-                            .border_color(c(t.line))
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_xs().text_color(c(t.text)).child(j.name.clone()))
-                            .child(div().text_xs().text_color(c(if j.enabled { t.ok } else { t.text_3 })).child(j.status.clone())),
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(t.text))
+                                    .child("Cost Attribution & Usage"),
+                            )
+                            .child(
+                                div()
+                                    .p_3()
+                                    .rounded(px(10.0))
+                                    .bg(c(t.code))
+                                    .border_1()
+                                    .border_color(c(t.line))
+                                    .font_family("monospace")
+                                    .text_size(px(11.5))
+                                    .text_color(c(t.text_2))
+                                    .child(cost),
+                            ),
                     );
                 }
             }
@@ -2193,47 +4369,309 @@ impl GoodVibesDesktop {
                                     .and_then(|s| s.version.clone())
                                     .unwrap_or_else(|| "offline".into()),
                             ))
-                            .child(stat_tile(t, "Paired Peers", format!("{}", self.state.remote_peers.len()))),
+                            .child(stat_tile(
+                                t,
+                                "Paired Peers",
+                                format!("{}", self.state.remote_peers.len()),
+                            )),
                     )
                     .children(metrics_row)
                     .child(
                         div()
-                            .p_3()
-                            .rounded(px(10.0))
-                            .bg(c(t.surface))
-                            .border_1()
+                            .py_3()
+                            .border_b_1()
                             .border_color(c(t.line))
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(c(t.text))
-                                    .child("Keep machine awake while daemon works (power.keepAwake)"),
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(c(t.text))
+                                            .child("Keep machine awake while daemon works"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(c(t.text_3))
+                                            .child("Prevent system sleep during active agent runs."),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("set-keep-awake")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(7.0))
-                                    .bg(c(if keep_awake_on { t.ok_soft } else { t.surface_2 }))
-                                    .text_xs()
-                                    .text_color(c(if keep_awake_on { t.ok } else { t.text_2 }))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, _| {
                                         let _ = this
                                             .cmd_tx
                                             .send(DaemonCommand::SetKeepAwake(!keep_awake_on));
                                     }))
-                                    .child(if keep_awake_on { "Enabled" } else { "Off" }),
+                                    .child(toggle_switch(keep_awake_on, t)),
                             ),
                     )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("daemon-check-update")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.surface))
+                                    .hover(|s| s.bg(hover_bg(t)))
+                                    .border_1()
+                                    .border_color(c(t.line))
+                                    .text_size(px(12.5))
+                                    .text_color(c(t.text))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        let _ =
+                                            this.cmd_tx.send(DaemonCommand::CheckDaemonUpdate);
+                                    }))
+                                    .child("Check for updates"),
+                            )
+                            .child(
+                                div()
+                                    .id("daemon-restart-btn")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(c(t.surface_2))
+                                    .hover(|s| s.bg(c(t.warn_soft)))
+                                    .text_size(px(12.5))
+                                    .text_color(c(t.warn))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.pending_confirm =
+                                            Some(ConfirmAction::RestartDaemonService);
+                                        cx.notify();
+                                    }))
+                                    .child("Restart daemon"),
+                            ),
+                    )
+                    .when_some(self.state.daemon_update_info.clone(), |el, upd| {
+                        el.child(
+                            div()
+                                .p_2p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.code))
+                                .font_family("monospace")
+                                .text_size(px(11.5))
+                                .text_color(c(t.text_3))
+                                .child(format!("Updates: {upd}")),
+                        )
+                    })
+                    .when_some(self.state.tailscale_info.clone(), |el, ts| {
+                        el.child(
+                            div()
+                                .p_2p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.code))
+                                .font_family("monospace")
+                                .text_size(px(11.5))
+                                .text_color(c(t.text_3))
+                                .child(format!("Tailscale: {ts}")),
+                        )
+                    })
+                    .when_some(self.state.cloudflare_info.clone(), |el, cf| {
+                        el.child(
+                            div()
+                                .p_2p5()
+                                .rounded(px(8.0))
+                                .bg(c(t.code))
+                                .font_family("monospace")
+                                .text_size(px(11.5))
+                                .text_color(c(t.text_3))
+                                .child(format!("Cloudflare Tunnel: {cf}")),
+                        )
+                    })
                     .child(self.render_raw_config_editor(t, "provider.harnesses", cx));
             }
         }
         body
+    }
+
+    /// Pixel-aligned per-provider harness routing cards (`provider.harnesses`).
+    /// Shared by the composer harness popover and Settings (Models & Tools) so
+    /// every provider row stacks cleanly with a single-line segmented control.
+    pub(crate) fn render_provider_harness_cards(
+        &self,
+        t: ThemeTokens,
+        id_prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut provider_rows = div().flex().flex_col().gap_1p5();
+        let provider_specs: [(&str, &str, &[HarnessSelectionId]); 4] = [
+            (
+                "openai",
+                "OpenAI",
+                &[
+                    HarnessSelectionId::Native,
+                    HarnessSelectionId::Codex,
+                    HarnessSelectionId::OpenCode,
+                    HarnessSelectionId::Acp,
+                ],
+            ),
+            (
+                "anthropic",
+                "Anthropic",
+                &[
+                    HarnessSelectionId::Native,
+                    HarnessSelectionId::ClaudeCode,
+                    HarnessSelectionId::OpenCode,
+                    HarnessSelectionId::Acp,
+                ],
+            ),
+            (
+                "google",
+                "Google",
+                &[
+                    HarnessSelectionId::Native,
+                    HarnessSelectionId::OpenCode,
+                    HarnessSelectionId::Acp,
+                ],
+            ),
+            (
+                "meta",
+                "Meta AI",
+                &[
+                    HarnessSelectionId::Native,
+                    HarnessSelectionId::Muse,
+                    HarnessSelectionId::OpenCode,
+                    HarnessSelectionId::Acp,
+                ],
+            ),
+        ];
+
+        let short_label = |hid: HarnessSelectionId| match hid {
+            HarnessSelectionId::Native => "Native",
+            HarnessSelectionId::ClaudeCode => "Claude Code",
+            HarnessSelectionId::Codex => "Codex",
+            HarnessSelectionId::Antigravity => "Antigravity",
+            HarnessSelectionId::Muse => "Muse",
+            HarnessSelectionId::OpenCode => "OpenCode",
+            HarnessSelectionId::Acp => "ACP",
+        };
+
+        for (pidx, (prov_key, prov_label, allowed)) in provider_specs.into_iter().enumerate() {
+            let current = self.state.provider_harness(prov_key);
+            let mut segments = div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .p_0p5()
+                .rounded(px(7.0))
+                .bg(c(t.surface_2));
+
+            for (hidx, &hid) in allowed.iter().enumerate() {
+                let selected = current == hid;
+                let available = hid == HarnessSelectionId::Native
+                    || self.state.harnesses.is_empty()
+                    || self
+                        .state
+                        .harnesses
+                        .iter()
+                        .find(|h| h.id == hid)
+                        .is_some_and(|h| h.available);
+                let is_secondary = matches!(
+                    hid,
+                    HarnessSelectionId::OpenCode | HarnessSelectionId::Acp
+                );
+                if is_secondary && !available && !selected {
+                    continue;
+                }
+                let prov_owned = prov_key.to_string();
+                let clickable = available || selected;
+                segments = segments.child(
+                    div()
+                        .id((id_prefix, pidx * 10 + hidx))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(5.0))
+                        .bg(c(if selected { t.ok_soft } else { t.surface_2 }))
+                        .border_1()
+                        .border_color(c(if selected { t.ok } else { t.surface_2 }))
+                        .text_xs()
+                        .font_weight(if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(c(if selected {
+                            t.ok
+                        } else if available {
+                            t.text_2
+                        } else {
+                            t.text_3
+                        }))
+                        .when(!clickable, |el| el.opacity(0.45))
+                        .when(clickable, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(if selected { c(t.ok_soft) } else { hover_bg(t) }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = this.cmd_tx.send(DaemonCommand::SetProviderHarness {
+                                        provider: prov_owned.clone(),
+                                        harness: hid,
+                                    });
+                                    cx.notify();
+                                }))
+                        })
+                        .child(short_label(hid)),
+                );
+            }
+
+            provider_rows = provider_rows.child(
+                div()
+                    .p_2()
+                    .rounded(px(9.0))
+                    .bg(c(t.surface))
+                    .border_1()
+                    .border_color(c(t.line))
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(t.text))
+                                    .child(prov_label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(c(if current == HarnessSelectionId::Native {
+                                        t.text_3
+                                    } else {
+                                        t.ok
+                                    }))
+                                    .child(short_label(current)),
+                            ),
+                    )
+                    .child(segments),
+            );
+        }
+
+        provider_rows
     }
 
     /// Raw daemon config inspector (`config.get` / `config.set`) so literally ANY
@@ -2310,6 +4748,9 @@ impl GoodVibesDesktop {
                         div()
                             .id("cfg-key-input")
                             .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .px_2p5()
                             .py_1p5()
                             .rounded(px(7.0))
@@ -2334,6 +4775,9 @@ impl GoodVibesDesktop {
                         div()
                             .id("cfg-val-input")
                             .flex_1()
+                            .min_w(px(0.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .px_2p5()
                             .py_1p5()
                             .rounded(px(7.0))
@@ -2401,18 +4845,128 @@ impl GoodVibesDesktop {
                                 }
                             }))
                             .child("Save"),
+                    )
+                    .child(
+                        div()
+                            .id("cfg-reset-btn")
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(7.0))
+                            .bg(c(t.surface_2))
+                            .hover(|s| s.bg(c(t.warn_soft)))
+                            .text_size(px(12.0))
+                            .text_color(c(t.text_2))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                let k = if this.config_key_buf.value.trim().is_empty() {
+                                    placeholder_key.to_string()
+                                } else {
+                                    this.config_key_buf.value.trim().to_string()
+                                };
+                                let _ = this.cmd_tx.send(DaemonCommand::ResetConfigKey(k));
+                            }))
+                            .child("Reset"),
                     ),
             )
             .when_some(self.state.config_inspect_result.clone(), |el, out| {
                 el.child(
                     div()
-                        .p_2()
+                        .p_2p5()
                         .rounded(px(7.0))
                         .bg(c(t.code))
-                        .text_xs()
-                        .text_color(c(t.accent))
+                        .font_family("monospace")
+                        .text_size(px(11.5))
+                        .text_color(c(t.text_2))
                         .child(out),
                 )
             })
+    }
+}
+
+/// Validates an OAuth/sign-in URL emitted by a CLI harness before opening it in
+/// the user's system browser. Enforces `https:`, rejects embedded credentials or
+/// whitespace, and restricts hostnames strictly per harness.
+pub(crate) fn safe_harness_auth_url(harness: HarnessSelectionId, raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let allowed = match harness {
+        HarnessSelectionId::ClaudeCode => {
+            matches!(
+                host.as_str(),
+                "claude.ai" | "claude.com" | "anthropic.com"
+            ) || host.ends_with(".claude.ai")
+                || host.ends_with(".claude.com")
+                || host.ends_with(".anthropic.com")
+        }
+        _ => false,
+    };
+    allowed.then(|| parsed.to_string())
+}
+
+#[cfg(test)]
+mod harness_auth_url_tests {
+    use super::*;
+
+    #[test]
+    fn safe_harness_auth_url_enforces_https_and_per_harness_host_allowlist() {
+        assert!(safe_harness_auth_url(
+            HarnessSelectionId::ClaudeCode,
+            "https://claude.ai/oauth/authorize?client_id=abc",
+        )
+        .is_some());
+        assert!(safe_harness_auth_url(
+            HarnessSelectionId::ClaudeCode,
+            "https://console.anthropic.com/oauth/authorize",
+        )
+        .is_some());
+        // Paused Antigravity harness is rejected even for accounts.google.com.
+        assert!(safe_harness_auth_url(
+            HarnessSelectionId::Antigravity,
+            "https://accounts.google.com/o/oauth2/v2/auth?scope=openid",
+        )
+        .is_none());
+        // Cross-harness & phishing hosts, non-HTTPS, credentials, and whitespace are rejected.
+        assert!(safe_harness_auth_url(
+            HarnessSelectionId::ClaudeCode,
+            "https://accounts.google.com/o/oauth2/v2/auth",
+        )
+        .is_none());
+        assert!(safe_harness_auth_url(
+            HarnessSelectionId::Antigravity,
+            "https://claude.ai/oauth/authorize",
+        )
+        .is_none());
+        assert!(safe_harness_auth_url(
+            HarnessSelectionId::Muse,
+            "https://claude.ai/oauth/authorize",
+        )
+        .is_none());
+        assert!(safe_harness_auth_url(
+            HarnessSelectionId::ClaudeCode,
+            "https://evil-claude.ai.attacker.test/phish",
+        )
+        .is_none());
+        assert!(safe_harness_auth_url(
+            HarnessSelectionId::ClaudeCode,
+            "http://claude.ai/oauth/authorize",
+        )
+        .is_none());
+        assert!(safe_harness_auth_url(
+            HarnessSelectionId::ClaudeCode,
+            "https://user:pass@claude.ai/oauth/authorize",
+        )
+        .is_none());
+        assert!(safe_harness_auth_url(
+            HarnessSelectionId::ClaudeCode,
+            "file:///etc/passwd",
+        )
+        .is_none());
     }
 }

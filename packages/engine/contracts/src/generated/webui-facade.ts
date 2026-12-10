@@ -9,8 +9,8 @@ import type { OperatorMethodId } from './operator-method-ids.js';
  * webui keeps its ergonomic wrappers (route interpolation, per-family typed
  * call sites) hand-written on top of these generated primitives.
  *
- * Contract product version: 3.11.0
- * Methods: 689 total, 550 REST-routed, 139 ws-only invoke.
+ * Contract product version: 3.11.1
+ * Methods: 696 total, 550 REST-routed, 146 ws-only invoke.
  */
 
 export type WebuiHttpMethod = 'GET' | 'POST' | 'PATCH' | 'DELETE';
@@ -2332,6 +2332,13 @@ export const WEBUI_WS_INVOKE_METHOD_IDS: readonly string[] = [
   "permissions.rules.delete",
   "permissions.rules.list",
   "context.windows.learned.post",
+  "harnesses.auth.cancel",
+  "harnesses.auth.logout",
+  "harnesses.auth.start",
+  "harnesses.auth.status",
+  "harnesses.auth.submitCode",
+  "harnesses.models",
+  "harnesses.usage",
   "providers.apiKey.set",
   "providers.subscription.signIn.begin",
   "providers.subscription.signIn.finish",
@@ -2879,6 +2886,13 @@ export const WEBUI_METHOD_DISPOSITION: Readonly<Record<string, WebuiMethodDispos
   "profile.status": "rest",
   "profile.undo": "rest",
   "context.windows.learned.post": "ws-invoke",
+  "harnesses.auth.cancel": "ws-invoke",
+  "harnesses.auth.logout": "ws-invoke",
+  "harnesses.auth.start": "ws-invoke",
+  "harnesses.auth.status": "ws-invoke",
+  "harnesses.auth.submitCode": "ws-invoke",
+  "harnesses.models": "ws-invoke",
+  "harnesses.usage": "ws-invoke",
   "models.current.get": "rest",
   "models.current.set": "rest",
   "models.list": "rest",
@@ -29158,6 +29172,151 @@ export const WEBUI_METHOD_SAMPLES: Readonly<Record<string, WebuiMethodSample>> =
     },
     "output": {
       "kept": false
+    }
+  },
+  "harnesses.auth.cancel": {
+    "input": {
+      "harness": "claude-code",
+      "flowId": "sample",
+      "profileId": "sample"
+    },
+    "output": {
+      "cancelled": false
+    }
+  },
+  "harnesses.auth.logout": {
+    "input": {
+      "harness": "claude-code",
+      "profileId": "sample"
+    },
+    "output": {
+      "ok": false,
+      "message": "sample"
+    }
+  },
+  "harnesses.auth.start": {
+    "input": {
+      "harness": "claude-code",
+      "methodId": "sample",
+      "profileId": "sample",
+      "sameMachine": false
+    },
+    "output": {
+      "flowId": "sample",
+      "harnessId": "claude-code",
+      "profileId": "sample",
+      "methodId": "sample",
+      "phase": "idle",
+      "authorizationUrl": "sample",
+      "acceptsCode": false,
+      "message": "sample",
+      "expiresAt": "sample"
+    }
+  },
+  "harnesses.auth.status": {
+    "input": {
+      "harness": "claude-code",
+      "profileId": "sample"
+    },
+    "output": {
+      "harnessId": "claude-code",
+      "profileId": "sample",
+      "loggedIn": false,
+      "available": false,
+      "binaryPath": "sample",
+      "account": {
+        "email": "sample",
+        "subscriptionType": "sample",
+        "planLabel": "sample",
+        "tokenSource": "sample",
+        "apiKeySource": "sample"
+      },
+      "authMethods": [
+        {
+          "id": "sample",
+          "name": "sample",
+          "description": "sample"
+        }
+      ],
+      "activeFlow": {
+        "flowId": "sample",
+        "harnessId": "claude-code",
+        "profileId": "sample",
+        "methodId": "sample",
+        "phase": "idle",
+        "authorizationUrl": "sample",
+        "acceptsCode": false,
+        "message": "sample",
+        "expiresAt": "sample"
+      },
+      "message": "sample"
+    }
+  },
+  "harnesses.auth.submitCode": {
+    "input": {
+      "harness": "claude-code",
+      "flowId": "sample",
+      "code": "sample",
+      "profileId": "sample"
+    },
+    "output": {
+      "flowId": "sample",
+      "harnessId": "claude-code",
+      "profileId": "sample",
+      "methodId": "sample",
+      "phase": "idle",
+      "authorizationUrl": "sample",
+      "acceptsCode": false,
+      "message": "sample",
+      "expiresAt": "sample"
+    }
+  },
+  "harnesses.models": {
+    "input": {
+      "harness": "claude-code",
+      "profileId": "sample",
+      "forceRefresh": false
+    },
+    "output": {
+      "harnessId": "claude-code",
+      "profileId": "sample",
+      "models": [
+        {
+          "id": "sample",
+          "resolvedModel": "sample",
+          "name": "sample",
+          "description": "sample",
+          "isDefault": false,
+          "effortLevels": [
+            "sample"
+          ],
+          "defaultEffort": "sample"
+        }
+      ]
+    }
+  },
+  "harnesses.usage": {
+    "input": {
+      "harness": "claude-code",
+      "profileId": "sample",
+      "forceRefresh": false
+    },
+    "output": {
+      "harnessId": "claude-code",
+      "profileId": "sample",
+      "checkedAt": "sample",
+      "windows": [
+        {
+          "id": "sample",
+          "kind": "session",
+          "label": "sample",
+          "usedPercent": 0,
+          "resetsAt": "sample",
+          "windowDurationMins": 0
+        }
+      ],
+      "unavailableReason": "unsupported",
+      "message": "sample"
     }
   },
   "models.current.get": {

@@ -5,6 +5,7 @@
  */
 
 import type { GatePresetName } from '../gate/presets.js';
+import { HostedHarnessPausedError, isHarnessPaused } from '../harnesses/routing.js';
 import { markedInputParty, withoutInputMark } from '../security/turn-input-party.js';
 import { summarizeError } from '../utils/error-display.js';
 import { logger } from '../utils/logger.js';
@@ -79,6 +80,9 @@ async function createSession(
   deliverInitialPrompt: (sessionId: string, text: string, delivery: HostedSubmitOptions) => Promise<void>,
 ): Promise<HostedSessionRecord> {
   assertUsable(state);
+  if (isHarnessPaused(input.harness)) {
+    throw new HostedHarnessPausedError('antigravity');
+  }
   const workspaceRoot = requireWorkspace(state, input.workspaceRoot);
   assertSessionCapacity(state);
 

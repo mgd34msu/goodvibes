@@ -337,6 +337,7 @@ export class CompanionChatSessionStore {
       const harness = session.harnessSession;
       session.harnessSession = null;
       session.harnessSessionId = null;
+      session.harnessSessionModel = undefined;
       await harness.stop().catch(() => {});
     }
   }

@@ -6,6 +6,7 @@
 
 import { Buffer as Buffer_2 } from 'node:buffer';
 import { CallOptions } from '@goodvibes/judgment';
+import { Connection } from '@muse-code/sdk';
 import { Database } from 'bun:sqlite';
 import type { Fidelity } from '@goodvibes/judgment';
 import { JevContinuation } from '@goodvibes/judgment/decisions';
@@ -18,10 +19,16 @@ import type { JudgmentBackendSettings } from '@goodvibes/judgment/decisions';
 import { JudgmentPort } from '@goodvibes/judgment';
 import type { JudgmentPort as JudgmentPort_2 } from '@goodvibes/judgment/decisions';
 import { JudgmentRetryProgress } from '@goodvibes/judgment';
+import { Options } from '@anthropic-ai/claude-agent-sdk';
 import type { Outcome } from '@goodvibes/judgment';
+import { ProcessExit } from '@muse-code/sdk';
+import { Query } from '@anthropic-ai/claude-agent-sdk';
 import type { Questions } from '@goodvibes/judgment/decisions';
 import type { ReplyReadingName } from '@goodvibes/judgment';
+import { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { SimpleGit } from 'simple-git';
+import { SpawnedMspConnection } from '@muse-code/sdk';
+import { SpawnMspConnectionOptions } from '@muse-code/sdk';
 import { SqliteDecisionLog } from '@goodvibes/judgment';
 import type { Stakes } from '@goodvibes/judgment';
 import { StatisticalDriftOptions } from '@goodvibes/judgment';

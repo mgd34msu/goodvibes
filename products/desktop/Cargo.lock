@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "gv-app"
-version = "3.11.0"
+version = "3.11.1"
 dependencies = [
  "anyhow",
  "gpui-ce",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "gv-auth"
-version = "3.11.0"
+version = "3.11.1"
 dependencies = [
  "gv-protocol",
  "serde",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "gv-client"
-version = "3.11.0"
+version = "3.11.1"
 dependencies = [
  "futures-util",
  "gv-auth",
@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "gv-diff"
-version = "3.11.0"
+version = "3.11.1"
 dependencies = [
  "gv-markdown",
  "serde",
@@ -2577,7 +2577,7 @@ dependencies = [
 
 [[package]]
 name = "gv-markdown"
-version = "3.11.0"
+version = "3.11.1"
 dependencies = [
  "serde",
  "url",
@@ -2585,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "gv-protocol"
-version = "3.11.0"
+version = "3.11.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2593,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "gv-pty"
-version = "3.11.0"
+version = "3.11.1"
 dependencies = [
  "gv-markdown",
  "portable-pty",
@@ -2602,17 +2602,18 @@ dependencies = [
 
 [[package]]
 name = "gv-state"
-version = "3.11.0"
+version = "3.11.1"
 dependencies = [
  "gv-diff",
  "gv-protocol",
  "gv-theme",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "gv-theme"
-version = "3.11.0"
+version = "3.11.1"
 dependencies = [
  "serde",
 ]

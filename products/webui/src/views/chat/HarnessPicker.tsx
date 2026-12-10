@@ -40,6 +40,7 @@ const COMPACT_LABELS: Readonly<Record<HostedHarnessSelectionId, string>> = {
   'claude-code': 'Claude Code',
   codex: 'Codex',
   antigravity: 'Antigravity',
+  muse: 'Muse',
   opencode: 'OpenCode',
   acp: 'ACP',
 };
@@ -66,13 +67,16 @@ export function HarnessPicker({
   // When harness discovery fails (errorMessage is set and no options loaded),
   // never fall back to DEFAULT_HARNESS_OPTIONS which would falsely label every
   // CLI as "Not installed". Keep Native selectable and show the real error.
+  const effectiveActiveHarness: HostedHarnessSelectionId =
+    activeHarness === 'antigravity' ? 'native' : activeHarness;
   const items = useMemo(
-    () => (options.length > 0 ? options : errorMessage ? NATIVE_ONLY_FALLBACK : DEFAULT_HARNESS_OPTIONS),
+    () => (options.length > 0 ? options : errorMessage ? NATIVE_ONLY_FALLBACK : DEFAULT_HARNESS_OPTIONS)
+      .filter((item) => item.id !== 'antigravity'),
     [options, errorMessage],
   );
   const activeOption = useMemo(
-    () => items.find((item) => item.id === activeHarness) ?? items[0],
-    [items, activeHarness],
+    () => items.find((item) => item.id === effectiveActiveHarness) ?? items[0],
+    [items, effectiveActiveHarness],
   );
 
   const close = useCallback(() => {
@@ -99,13 +103,13 @@ export function HarnessPicker({
       .map((item, idx) => (item.available ? idx : -1))
       .filter((idx) => idx >= 0);
     if (enabledIndices.length === 0) return undefined;
-    const selectedIdx = items.findIndex((item) => item.id === activeHarness && item.available);
+    const selectedIdx = items.findIndex((item) => item.id === effectiveActiveHarness && item.available);
     const targetIdx = selectedIdx >= 0 ? selectedIdx : enabledIndices[0]!;
     const raf = window.requestAnimationFrame(() => {
       optionRefs.current[targetIdx]?.focus();
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [open, items, activeHarness]);
+  }, [open, items, effectiveActiveHarness]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -179,12 +183,12 @@ export function HarnessPicker({
     if (!item.available || pending) return;
     close();
     triggerRef.current?.focus();
-    if (item.id !== activeHarness) {
+    if (item.id !== effectiveActiveHarness) {
       onSelect(item.id);
     }
   };
 
-  const compactLabel = (Object.hasOwn(COMPACT_LABELS, activeHarness) ? COMPACT_LABELS[activeHarness] : undefined)
+  const compactLabel = (Object.hasOwn(COMPACT_LABELS, effectiveActiveHarness) ? COMPACT_LABELS[effectiveActiveHarness] : undefined)
     ?? activeOption?.title
     ?? 'Native';
 
@@ -203,7 +207,7 @@ export function HarnessPicker({
             ? `Harness: ${activeOption.title} (${activeOption.binaryPath})`
             : `Harness: ${activeOption?.title ?? compactLabel}`
         }
-        data-active-harness={activeHarness}
+        data-active-harness={effectiveActiveHarness}
         data-pending={pending ? 'true' : undefined}
         disabled={disabled || pending}
         onClick={() => setOpen((current) => !current)}
@@ -249,7 +253,7 @@ export function HarnessPicker({
           )}
           <div className="harness-picker__list">
             {items.map((item, idx) => {
-              const selected = item.id === activeHarness;
+              const selected = item.id === effectiveActiveHarness;
               return (
                 <button
                   key={item.id}

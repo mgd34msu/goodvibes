@@ -35,3 +35,8 @@ export function admitOnSession(invocation: GatewayMethodInvocation, effects: rea
 export function mayReadSession(invocation: GatewayMethodInvocation, owners: readonly string[]): boolean {
   return admitEffects(actorOf(invocation), ['session.transcript.read'], { owners }).kind === 'allowed';
 }
+
+/** Whether the caller may read non-transcript session metadata (such as active harness selection) for a session. */
+export function mayReadSessionMetadata(invocation: GatewayMethodInvocation, owners: readonly string[]): boolean {
+  return admitEffects(actorOf(invocation), ['chat.read'], { owners }).kind === 'allowed';
+}

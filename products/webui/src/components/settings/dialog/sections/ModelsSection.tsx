@@ -16,6 +16,7 @@ import { modelOptionsSourceOf, useProviderModelOptions, type ModelOptionsSource 
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { SubscriptionSignIn } from '../../SubscriptionSignIn';
+import { HarnessSubscriptionsPanel } from '../../HarnessSubscriptionsPanel';
 import { createPortal } from 'react-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { client as platformClient } from '../../../../lib/goodvibes';
@@ -146,6 +147,13 @@ export function ModelsSection() {
                 </Button>
               </div>
             )}
+          </SettingsBlock>
+
+          <SettingsBlock
+            title="Subscription CLI Harnesses"
+            description="Sign in to locally installed Claude Code or Muse Code subscriptions, check live 5-hour and weekly quota limits, and discover offered models."
+          >
+            <HarnessSubscriptionsPanel />
           </SettingsBlock>
 
           <SettingsBlock title="Providers" description="A sign-in that needs you first, then the configured providers, then the rest. Open one for its models and sign-in routes.">

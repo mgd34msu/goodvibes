@@ -350,6 +350,8 @@ export interface ClientRuntimeServicesOptions {
   readonly workingDir: string;
   readonly homeDirectory: string;
   readonly featureFlags?: FeatureFlagManager | undefined;
+  /** Optional shared hosted-harness provider service (live quota/models/profiles) owned by the daemon host. */
+  readonly hostedHarnessProviderService?: import('../harnesses/provider-service.js').HostedHarnessProviderService | undefined;
   /**
    * How an ask reaches whoever answers it. A surface with an adopted daemon
    * posts `approvals.raise` and prompts locally; an embedded surface passes its
@@ -747,6 +749,9 @@ function composeClientRuntimeServices(
     fleetCapacity: nativeAgentFleetCapacity(configManager, agents.agentManager),
   });
   const hostedHarnesses = new HostedHarnessManager({
+    ...(options.hostedHarnessProviderService !== undefined
+      ? { providerService: options.hostedHarnessProviderService }
+      : {}),
     defaultApprovalRouter: {
       getPermissionMode: () => permissionManager.getMode(),
       checkPolicyDeny: createHostedHarnessPolicyDenyCheck({

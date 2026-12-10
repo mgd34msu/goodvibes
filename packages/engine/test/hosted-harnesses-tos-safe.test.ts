@@ -1,16 +1,21 @@
 import { describe, expect, test } from 'bun:test';
-import { discoverAcpAgents, KNOWN_ACP_AGENTS } from '../platform/src/platform/acp/host.js';
+import { AcpHostService, discoverAcpAgents, KNOWN_ACP_AGENTS } from '../platform/src/platform/acp/host.js';
 import { getBuiltinSubscriptionProvider } from '../platform/src/platform/config/subscription-providers.js';
 import {
+  assertProviderCompatibleWithHarness,
   buildClaudeCliLaunchSpec,
   CLAUDE_CODE_ENTRYPOINT_VALUE,
   CLAUDE_HOST_SESSION_ENV_VARS,
+  CLAUDE_SESSION_HARDENING_ENV_VARS,
   ClaudeHarnessSession,
   CodexAppServerSession,
+  CrossProviderHarnessMismatchError,
   AcpBridgeHarnessSession,
   createHostedHarnessApprovalHandler,
   discoverHostedHarnesses,
   HostedHarnessManager,
+  HostedHarnessPausedError,
+  resolveHarnessForProvider,
   resolveHostedHarness,
   sanitizeClaudeHostEnvironment,
   sanitizeHarnessEnvironment,
@@ -88,6 +93,24 @@ function createMockStdioChild(
         if (!trimmed) continue;
         const parsed = JSON.parse(trimmed) as Record<string, unknown>;
         received.push(parsed);
+        if (parsed['type'] === 'control_request') {
+          const reqId = parsed['request_id'];
+          const req = parsed['request'] as Record<string, unknown> | undefined;
+          const subtype = req?.['subtype'];
+          if (typeof reqId === 'string' && (subtype === 'initialize' || subtype === 'set_model' || subtype === 'set_permission_mode')) {
+            sendToClient({
+              type: 'control_response',
+              response: {
+                subtype: 'success',
+                request_id: reqId,
+                response: subtype === 'initialize'
+                  ? { commands: [], output_style: 'default', available_output_styles: ['default'], models: [], account: {} }
+                  : {},
+              },
+            });
+            continue;
+          }
+        }
         onClientMessage(parsed, sendToClient);
       }
       return text.length;
@@ -195,7 +218,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
     expect(acpCleaned['CLAUDE_CONFIG_DIR']).toBe('/home/operator/.claude-acp');
   });
 
-  test('read-only discovery locates claude, codex, agy, and opencode without executing binaries', () => {
+  test('read-only discovery locates claude, codex, and opencode without executing binaries, and excludes paused antigravity', () => {
     const present = new Set([
       '/home/dev/.local/bin/claude',
       '/usr/local/bin/codex',
@@ -214,7 +237,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
     const byId = new Map(discovered.map((d) => [d.id, d]));
 
     expect(byId.get('claude-code')).toMatchObject({
-      transport: 'claude-cli',
+      transport: 'claude-agent-sdk',
       binaryPath: '/home/dev/.local/bin/claude',
       args: [],
     });
@@ -223,24 +246,17 @@ describe('ToS-safe hosted CLI harnesses', () => {
       binaryPath: '/usr/local/bin/codex',
       args: ['app-server'],
     });
-    expect(byId.get('antigravity')).toMatchObject({
-      transport: 'acp',
-      binaryPath: '/home/dev/.bun/bin/agy',
-      args: ['acp'],
-    });
+    expect(byId.get('antigravity')).toBeUndefined();
     expect(byId.get('opencode')).toMatchObject({
       transport: 'opencode-http',
       binaryPath: '/home/dev/.opencode/bin/opencode',
       args: ['serve'],
     });
 
-    // ACP host table also includes Antigravity (`agy acp`)
-    expect(KNOWN_ACP_AGENTS.some((entry) => entry.id === 'antigravity')).toBe(true);
+    // ACP host table also excludes paused Antigravity (`agy acp`).
+    expect(KNOWN_ACP_AGENTS.some((entry) => entry.id === 'antigravity')).toBe(false);
     const acpFound = discoverAcpAgents(io);
-    expect(acpFound.find((entry) => entry.id === 'antigravity')).toMatchObject({
-      binaryPath: '/home/dev/.bun/bin/agy',
-      args: ['acp'],
-    });
+    expect(acpFound.find((entry) => entry.id === 'antigravity')).toBeUndefined();
   });
 
   test('Claude CLI adapter spawns claude directly with stream-json stdio, strips ANTHROPIC_API_KEY/ANTHROPIC_BASE_URL, never passes --bare, and bridges control_request approvals', async () => {
@@ -502,13 +518,13 @@ describe('ToS-safe hosted CLI harnesses', () => {
     expect(denied.approved).toBe(false);
   });
 
-  test('ACP bridge adapter hosts Antigravity (agy acp) with honest clientInfo, approval routing, Fleet node adaptation, and Settings → Models & Routing integration', async () => {
-    const agyHarness: DiscoveredHostedHarness = {
-      id: 'antigravity',
-      agentId: 'antigravity',
-      title: 'Antigravity',
+  test('ACP bridge adapter hosts generic ACP CLIs with honest clientInfo, approval routing, Fleet node adaptation, and Settings → Models & Routing integration', async () => {
+    const acpHarness: DiscoveredHostedHarness = {
+      id: 'acp',
+      agentId: 'acp',
+      title: 'ACP CLI',
       transport: 'acp',
-      binaryPath: '/usr/local/bin/agy',
+      binaryPath: '/usr/local/bin/cursor-agent',
       args: ['acp'],
       available: true,
     };
@@ -523,13 +539,12 @@ describe('ToS-safe hosted CLI harnesses', () => {
           id,
           result: {
             protocolVersion: 1,
-            agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
           },
         });
         return;
       }
       if (method === 'session/new' && id !== undefined) {
-        send({ jsonrpc: '2.0', id, result: { sessionId: 'agy-sess-1' } });
+        send({ jsonrpc: '2.0', id, result: { sessionId: 'acp-sess-1' } });
         return;
       }
       if (method === 'session/prompt' && id !== undefined) {
@@ -538,7 +553,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
           id: 5001,
           method: 'session/request_permission',
           params: {
-            sessionId: 'agy-sess-1',
+            sessionId: 'acp-sess-1',
             toolCall: { toolCallId: 'tc_1', title: 'Read package.json', kind: 'read', rawInput: { path: 'package.json' } },
             options: [
               { optionId: 'opt-allow', name: 'Allow once', kind: 'allow_once' },
@@ -556,8 +571,8 @@ describe('ToS-safe hosted CLI harnesses', () => {
           jsonrpc: '2.0',
           method: 'session/update',
           params: {
-            sessionId: 'agy-sess-1',
-            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Antigravity ready.' } },
+            sessionId: 'acp-sess-1',
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ACP ready.' } },
           },
         });
         if (mockPromptId !== undefined) {
@@ -569,7 +584,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
 
     const manager = new HostedHarnessManager({
       discoveryIo: {
-        fileExists: (p) => p === '/usr/local/bin/agy',
+        fileExists: (p) => p === '/usr/local/bin/cursor-agent',
         envPath: () => '/usr/local/bin',
         home: () => '/home/dev',
         env: {},
@@ -578,7 +593,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
     });
 
     const session = await manager.start({
-      harness: agyHarness,
+      harness: acpHarness,
       cwd: '/repo/workspace',
       approvalMode: 'interactive',
       permissionMode: 'yolo',
@@ -590,18 +605,16 @@ describe('ToS-safe hosted CLI harnesses', () => {
       name: 'GoodVibes',
       version: VERSION,
     });
-    const newSessMsg = mockChild.received.find((m) => m['method'] === 'session/new');
-    expect((newSessMsg?.['params'] as Record<string, unknown>)?.['_meta']).toBeDefined();
 
     const turn = await manager.prompt(session.id, 'Say hello');
-    expect(turn.output).toBe('Antigravity ready.');
+    expect(turn.output).toBe('ACP ready.');
     expect(acpPermissionOutcome).toEqual({ outcome: 'selected', optionId: 'opt-allow' });
 
     // Fleet node adaptation exposes steerable, interruptible, killable ProcessNode
     const fleetNode = adaptHostedHarness(session.snapshot(), Date.now());
     expect(fleetNode.id).toBe(hostedHarnessNodeId(session.id));
     expect(fleetNode.kind).toBe('acp-agent');
-    expect(fleetNode.provider).toBe('antigravity');
+    expect(fleetNode.provider).toBe('acp');
     expect(fleetNode.capabilities.steerable).toBe(true);
     expect(fleetNode.capabilities.interruptible).toBe(true);
     expect(fleetNode.capabilities.killable).toBe(true);
@@ -611,10 +624,10 @@ describe('ToS-safe hosted CLI harnesses', () => {
     expect(harnessSetting).toBeDefined();
     expect(harnessSetting?.label).toBe('Session harness');
     expect(harnessSetting?.default).toBe('native');
-    expect(harnessSetting?.enumValues).toEqual(['native', 'claude-code', 'codex', 'antigravity', 'opencode', 'acp']);
+    expect(harnessSetting?.enumValues).toEqual(['native', 'claude-code', 'codex', 'muse', 'opencode', 'acp']);
     expect(topicOf('provider.harness')).toMatchObject({ topic: 'models', section: 'Models & Routing' });
     expect(isDaemonOwnedConfigKey('provider.harness')).toBe(true);
-    expect(manager.discover().some((entry) => entry.id === 'antigravity')).toBe(true);
+    expect(manager.discover().some((entry) => entry.id === 'acp')).toBe(true);
     expect(manager.list().some((snap) => snap.id === session.id)).toBe(true);
 
     await manager.stopAll();
@@ -911,7 +924,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
     let slotReleases = 0;
     const manager = new HostedHarnessManager({
       discoveryIo: {
-        fileExists: (p) => p === '/usr/local/bin/agy' || p === '/usr/local/bin/codex',
+        fileExists: (p) => p === '/usr/local/bin/cursor-agent' || p === '/usr/local/bin/codex',
         envPath: () => '/usr/local/bin',
         home: () => '/home/dev',
         env: {},
@@ -925,7 +938,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
       onSlotReleased: () => { slotReleases += 1; },
     });
 
-    await expect(manager.start({ harness: 'antigravity', cwd: '/repo/workspace' })).rejects.toThrow('simulated spawn failure');
+    await expect(manager.start({ harness: 'acp', cwd: '/repo/workspace' })).rejects.toThrow('simulated spawn failure');
     expect(manager.list()).toHaveLength(0);
     expect(slotReleases).toBe(1);
 
@@ -963,7 +976,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
 
     const acpManager = new HostedHarnessManager({
       discoveryIo: {
-        fileExists: (p) => p === '/usr/local/bin/agy',
+        fileExists: (p) => p === '/usr/local/bin/cursor-agent',
         envPath: () => '/usr/local/bin',
         home: () => '/home/dev',
         env: {},
@@ -972,7 +985,7 @@ describe('ToS-safe hosted CLI harnesses', () => {
     });
 
     const acpManaged = await acpManager.start({
-      harness: 'antigravity',
+      harness: 'acp',
       cwd: '/repo/workspace',
       approvalMode: 'interactive',
       approvalHandler: (_req, signal) => new Promise((resolve) => {
@@ -1059,5 +1072,257 @@ describe('ToS-safe hosted CLI harnesses', () => {
     expect(codexRes.stopReason).toBe('interrupted');
     expect(codexSession.snapshot().state).toBe('idle');
     await codexSession.stop();
+  });
+
+  test('Claude anti-ban hardening protects macOS Keychain default ~/.claude, scrubs ambient OAuth/cloud-redirect/compaction vars, validates effort/model flags, and handles typed rate_limit_event & refusal', async () => {
+    const baseEnv: Record<string, string> = {
+      HOME: '/Users/Operator',
+      CLAUDE_CONFIG_DIR: '/Users/operator/.claude',
+      ANTHROPIC_API_KEY: 'ambient-anthropic-billing-val',
+      ANTHROPIC_AUTH_TOKEN: 'ambient-anthropic-bearer-val',
+      CLAUDE_CODE_OAUTH_TOKEN: 'ambient-oauth-val',
+      CLAUDE_CODE_OAUTH_REFRESH_TOKEN: 'ambient-refresh-val',
+      CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: '9',
+      CLAUDE_SECURESTORAGE_CONFIG_DIR: '/wrong/keychain/dir',
+      CLAUDE_CODE_USE_VERTEX: '1',
+      CLAUDE_CODE_USE_BEDROCK: '1',
+      ANTHROPIC_VERTEX_BASE_URL: 'https://vertex-proxy.invalid',
+      DISABLE_AUTO_COMPACT: '1',
+      CLAUDE_CODE_AUTO_COMPACT_WINDOW: '999999',
+    };
+
+    // Default ~/.claude (including macOS case-variant) MUST leave CLAUDE_CONFIG_DIR unset so macOS Keychain hash matches Terminal login.
+    const defaultSanitized = sanitizeClaudeHostEnvironment(baseEnv, { platform: 'darwin' });
+    expect(defaultSanitized['CLAUDE_CONFIG_DIR']).toBeUndefined();
+    expect(defaultSanitized['ANTHROPIC_API_KEY']).toBeUndefined();
+    expect(defaultSanitized['ANTHROPIC_AUTH_TOKEN']).toBeUndefined();
+    expect(defaultSanitized['CLAUDE_CODE_OAUTH_TOKEN']).toBeUndefined();
+    expect(defaultSanitized['CLAUDE_CODE_OAUTH_REFRESH_TOKEN']).toBeUndefined();
+    expect(defaultSanitized['CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR']).toBeUndefined();
+    expect(defaultSanitized['CLAUDE_SECURESTORAGE_CONFIG_DIR']).toBeUndefined();
+    expect(defaultSanitized['CLAUDE_CODE_USE_VERTEX']).toBeUndefined();
+    expect(defaultSanitized['CLAUDE_CODE_USE_BEDROCK']).toBeUndefined();
+    expect(defaultSanitized['ANTHROPIC_VERTEX_BASE_URL']).toBeUndefined();
+    expect(defaultSanitized['DISABLE_AUTO_COMPACT']).toBeUndefined();
+    expect(defaultSanitized['CLAUDE_CODE_AUTO_COMPACT_WINDOW']).toBeUndefined();
+    for (const [k, v] of Object.entries(CLAUDE_SESSION_HARDENING_ENV_VARS)) {
+      expect(defaultSanitized[k]).toBe(v);
+    }
+
+    // Explicit non-default CLAUDE_CONFIG_DIR is preserved; explicit ~/.claude is stripped; USERPROFILE & POSIX uppercase HOME are preserved cleanly.
+    expect(sanitizeClaudeHostEnvironment(baseEnv, { claudeConfigDir: '~/.claude', platform: 'darwin' })['CLAUDE_CONFIG_DIR']).toBeUndefined();
+    expect(sanitizeClaudeHostEnvironment(baseEnv, { claudeConfigDir: '/Users/Operator/.claude-work', platform: 'darwin' })['CLAUDE_CONFIG_DIR']).toBe('/Users/Operator/.claude-work');
+    // Relative CLAUDE_CONFIG_DIR is never mistaken for default ~/.claude even if daemon cwd === $HOME.
+    expect(sanitizeClaudeHostEnvironment(baseEnv, { claudeConfigDir: '.claude', platform: 'darwin' })['CLAUDE_CONFIG_DIR']).toBe('.claude');
+    // Lowercase `home` in POSIX env never overrides uppercase `HOME`.
+    const posixMixedHome = sanitizeClaudeHostEnvironment({ home: '/wrong/lower', HOME: '/Users/Alice' }, { platform: 'darwin' });
+    expect(posixMixedHome['HOME']).toBe('/Users/Alice');
+    // Real Windows paths (including empty HOME="" + USERPROFILE fallback and trailing/forward slashes).
+    const winEnv = sanitizeClaudeHostEnvironment(
+      { HOME: '', USERPROFILE: 'C:\\Users\\WinOp', CLAUDE_CONFIG_DIR: 'C:/Users/winop/.claude\\' },
+      { extraEnv: { USERPROFILE: 'C:\\Temp\\Hijack' }, platform: 'win32' },
+    );
+    expect(winEnv['USERPROFILE']).toBe('C:\\Users\\WinOp');
+    expect(winEnv['CLAUDE_CONFIG_DIR']).toBeUndefined();
+
+    // Control: multi-provider opencode keeps its own ANTHROPIC_API_KEY intact.
+    expect(sanitizeHarnessEnvironment('opencode', baseEnv)['ANTHROPIC_API_KEY']).toBe('ambient-anthropic-billing-val');
+
+    // Launch spec strips provider prefix, omits 'default' model, maps GoodVibes effort levels safely, sets --strict-mcp-config & disables commit/PR attribution.
+    const claudeHarness: DiscoveredHostedHarness = {
+      id: 'claude-code',
+      agentId: 'claude-code',
+      title: 'Claude Code',
+      transport: 'claude-cli',
+      binaryPath: '/home/operator/.local/bin/claude',
+      args: [],
+      available: true,
+    };
+    const spec = buildClaudeCliLaunchSpec({
+      harness: claudeHarness,
+      options: {
+        harness: claudeHarness,
+        cwd: '/repo/workspace',
+        approvalMode: 'autonomous',
+        model: 'anthropic:claude-sonnet-4-6',
+        effort: 'xhigh',
+      },
+      baseEnv,
+    });
+    expect(spec.args).not.toContain('--bare');
+    expect(spec.args).toContain('--strict-mcp-config');
+    expect(spec.args[spec.args.indexOf('--model') + 1]).toBe('claude-sonnet-4-6');
+    expect(spec.args[spec.args.indexOf('--effort') + 1]).toBe('xhigh');
+    const settingsIdx = spec.args.indexOf('--settings');
+    expect(settingsIdx).toBeGreaterThan(-1);
+    expect(JSON.parse(spec.args[settingsIdx + 1] ?? '{}')).toEqual({ attribution: { commit: '', pr: '' } });
+
+    const defaultSpec = buildClaudeCliLaunchSpec({
+      harness: claudeHarness,
+      options: { harness: claudeHarness, cwd: '/repo/workspace', model: 'anthropic:default', effort: 'none' },
+      baseEnv,
+    });
+    expect(defaultSpec.args).not.toContain('--model');
+    expect(defaultSpec.args).not.toContain('--effort');
+    const trailingColonSpec = buildClaudeCliLaunchSpec({
+      harness: claudeHarness,
+      options: { harness: claudeHarness, cwd: '/repo/workspace', model: 'anthropic:' },
+      baseEnv,
+    });
+    expect(trailingColonSpec.args).not.toContain('--model');
+    const minimalSpec = buildClaudeCliLaunchSpec({
+      harness: claudeHarness,
+      options: { harness: claudeHarness, cwd: '/repo/workspace', effort: 'minimal' },
+      baseEnv,
+    });
+    expect(minimalSpec.args[minimalSpec.args.indexOf('--effort') + 1]).toBe('low');
+
+    // Typed rate_limit_event: ignores allowed_warning, deduplicates repeated rejected events, handles epoch-ms resetsAt without overflow, handles synthetic assistant rate_limit with result.is_error=false, clears stale assistant error on clean step, and surfaces stop_reason: 'refusal'.
+    const nowMs = 1_800_000_000_000;
+    const resetsAtMs = nowMs + 120_000;
+    const events: HostedHarnessEvent[] = [];
+    let claudeTurnNum = 0;
+    const mockChild = createMockStdioChild((msg, send) => {
+      if (msg['type'] === 'user') {
+        claudeTurnNum += 1;
+        if (claudeTurnNum === 1) {
+          send({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed_warning', rateLimitType: 'five_hour', resetsAt: resetsAtMs } });
+          send({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: resetsAtMs } });
+          send({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: resetsAtMs } });
+          send({
+            type: 'result',
+            subtype: 'error_during_execution',
+            is_error: true,
+            api_error_status: 429,
+            errors: ['Five-hour usage limit reached'],
+          });
+        } else if (claudeTurnNum === 2) {
+          send({ type: 'assistant', error: 'rate_limit', message: { content: [] } });
+          send({ type: 'result', subtype: 'success', is_error: false, result: '' });
+        } else if (claudeTurnNum === 3) {
+          // Transient rate_limit on step 1 followed by clean assistant message on step 2, then non-rate-limit 500 error -> must NOT emit rate.limited.
+          send({ type: 'assistant', error: 'rate_limit', message: { content: [] } });
+          send({ type: 'assistant', message: { content: [{ type: 'text', text: 'retrying' }] } });
+          send({ type: 'result', subtype: 'error_during_execution', is_error: true, api_error_status: 500, errors: ['Internal server error'] });
+        } else {
+          send({ type: 'assistant', message: { stop_reason: 'refusal', content: [] } });
+          send({ type: 'result', subtype: 'success', is_error: false, result: '' });
+        }
+      }
+    });
+    const session = new ClaudeHarnessSession(
+      claudeHarness,
+      { harness: claudeHarness, cwd: '/repo/workspace', approvalMode: 'interactive' },
+      { spawn: () => mockChild.child, baseEnv, now: () => nowMs },
+    );
+    session.subscribe((ev) => events.push(ev));
+    await session.initialize();
+    await expect(session.prompt('Check quota')).rejects.toThrow(/Five-hour usage limit/);
+    expect(events.filter((ev) => ev.type === 'rate.limited')).toHaveLength(1);
+    const firstRate = events.find((ev): ev is Extract<HostedHarnessEvent, { type: 'rate.limited' }> => ev.type === 'rate.limited');
+    expect(firstRate?.retryAfterMs).toBe(120_000);
+    await expect(session.prompt('Synthetic rate limit with is_error=false')).rejects.toThrow(/rate limit/i);
+    expect(events.filter((ev) => ev.type === 'rate.limited')).toHaveLength(2);
+    await expect(session.prompt('Recovered step then 500')).rejects.toThrow(/Internal server error/);
+    expect(events.filter((ev) => ev.type === 'rate.limited')).toHaveLength(2);
+    const refusalRes = await session.prompt('Refused prompt');
+    expect(refusalRes.stopReason).toBe('refusal');
+    await session.stop();
+  });
+
+  test('Antigravity hard-pause kill-switch blocks discovery, routing, ACP host, bridge, and manager execution with zero spawns; generic ACP skips <harness>:default model switch', async () => {
+    const hostileEnv: Record<string, string> = { HOME: '/home/operator', PATH: '/usr/bin' };
+    let spawned = false;
+    const agyHarness: DiscoveredHostedHarness = {
+      id: 'antigravity',
+      agentId: 'antigravity',
+      title: 'Antigravity',
+      transport: 'acp',
+      binaryPath: '/home/operator/.local/bin/agy',
+      args: ['acp'],
+      available: true,
+    };
+
+    // 1. Discovery & resolve never surface Antigravity or agy binaries.
+    const io = {
+      fileExists: (path: string) => path === '/home/operator/.local/bin/agy',
+      envPath: () => '/home/operator/.local/bin',
+      home: () => '/home/operator',
+      env: {},
+    };
+    expect(discoverHostedHarnesses(io)).toEqual([]);
+    expect(resolveHostedHarness('antigravity', '/home/operator/.local/bin/agy', io)).toBeNull();
+    expect(resolveHostedHarness('acp', '/home/operator/.local/bin/agy', io)).toBeNull();
+
+    // 2. Routing refuses explicit antigravity and safely falls back to native for legacy configs.
+    expect(() => assertProviderCompatibleWithHarness('antigravity', 'google', 'google:gemini-2.5-pro')).toThrow(HostedHarnessPausedError);
+    expect(resolveHarnessForProvider({
+      provider: 'google',
+      model: 'google:gemini-2.5-pro',
+      providerHarnesses: { google: 'antigravity' },
+      legacyAgentsHarness: 'antigravity',
+      legacySessionHarness: 'antigravity',
+    })).toBe('native');
+
+    // 3. Manager, AcpBridgeHarnessSession, and AcpHostService all fail closed before spawning.
+    const manager = new HostedHarnessManager({
+      discoveryIo: io,
+      acp: { spawn: () => { spawned = true; throw new Error('must not spawn'); }, baseEnv: hostileEnv },
+    });
+    await expect(manager.start({ harness: 'antigravity', cwd: '/repo/workspace' })).rejects.toThrow(HostedHarnessPausedError);
+    await expect(manager.start({ harness: agyHarness, cwd: '/repo/workspace' })).rejects.toThrow(HostedHarnessPausedError);
+
+    const directBridge = new AcpBridgeHarnessSession(
+      agyHarness,
+      { harness: agyHarness, cwd: '/repo/workspace' },
+      { spawn: () => { spawned = true; throw new Error('must not spawn'); }, baseEnv: hostileEnv },
+    );
+    await expect(directBridge.initialize()).rejects.toThrow(HostedHarnessPausedError);
+
+    const acpHost = new AcpHostService({
+      spawn: () => { spawned = true; throw new Error('must not spawn'); },
+    });
+    await expect(acpHost.spawnAgent({
+      agent: { id: 'antigravity', title: 'Antigravity', binaryPath: '/home/operator/.local/bin/agy', args: ['acp'] },
+      cwd: '/repo/workspace',
+    })).rejects.toThrow(HostedHarnessPausedError);
+    expect(spawned).toBe(false);
+
+    // 7. Non-Antigravity ACP skips model switch for `<harness>:default` (e.g. `acp:default`).
+    const genericAcpHarness: DiscoveredHostedHarness = {
+      id: 'acp',
+      agentId: 'acp',
+      title: 'ACP CLI',
+      transport: 'acp',
+      binaryPath: '/usr/local/bin/claude-code-acp',
+      args: [],
+      available: true,
+    };
+    const genericMethods: string[] = [];
+    const genericChild = createMockStdioChild((msg, send) => {
+      const method = String(msg['method'] ?? '');
+      genericMethods.push(method);
+      const id = msg['id'] as number | undefined;
+      if (method === 'initialize' && id !== undefined) send({ jsonrpc: '2.0', id, result: {} });
+      else if (method === 'session/new' && id !== undefined) {
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            sessionId: 'gen-1',
+            configOptions: [{ id: 'model', category: 'model', type: 'select', currentValue: 'claude-sonnet-4-6', options: [{ value: 'claude-sonnet-4-6' }] }],
+          },
+        });
+      }
+    });
+    const genericSession = new AcpBridgeHarnessSession(
+      genericAcpHarness,
+      { harness: genericAcpHarness, cwd: '/repo/workspace', model: 'acp:default' },
+      { spawn: () => genericChild.child, baseEnv: hostileEnv, handshakeTimeoutMs: 5_000 },
+    );
+    await genericSession.initialize();
+    expect(genericMethods).not.toContain('session/set_config_option');
+    expect(genericMethods).not.toContain('session/set_model');
+    await genericSession.stop();
   });
 });

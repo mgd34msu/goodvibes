@@ -255,12 +255,12 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "appliesWhen": "next-session",
     "type": "enum",
     "default": "native",
-    "description": "Default interactive session harness. Always defaults to 'native' (GoodVibes Native). To run multiple vendor subscriptions concurrently (e.g. OpenAI in GoodVibes Native, Claude in Claude Code CLI, Gemini in Antigravity), leave this as 'native' and configure provider.harnesses instead.",
+    "description": "Default interactive session harness. Always defaults to 'native' (GoodVibes Native). To run multiple vendor subscriptions concurrently (e.g. OpenAI in GoodVibes Native, Claude in Claude Code CLI, Meta AI in Muse Code), leave this as 'native' and configure provider.harnesses instead. Antigravity (agy) is temporarily disabled.",
     "enumValues": [
       "native",
       "claude-code",
       "codex",
-      "antigravity",
+      "muse",
       "opencode",
       "acp"
     ],
@@ -268,7 +268,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
       "native": "GoodVibes Native",
       "claude-code": "Claude Code",
       "codex": "Codex CLI",
-      "antigravity": "Antigravity (agy)",
+      "muse": "Muse Code (muse)",
       "opencode": "OpenCode",
       "acp": "ACP bridge"
     }
@@ -279,8 +279,8 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "appliesWhen": "now",
     "type": "object",
     "default": {},
-    "description": "Map each model provider to GoodVibes Native or its own locally installed CLI subscription harness so multiple subscriptions run concurrently (for example { openai: 'native', anthropic: 'claude-code', google: 'antigravity' }). GoodVibes Native is always the default for unmapped providers, and mismatched vendor pairings are refused.",
-    "validationHint": "{ openai?: 'native' | 'codex' | 'opencode' | 'acp', anthropic?: 'native' | 'claude-code' | 'opencode' | 'acp', google?: 'native' | 'antigravity' | 'opencode' | 'acp' }"
+    "description": "Map each model provider to GoodVibes Native or its own locally installed CLI subscription harness so multiple subscriptions run concurrently (for example { openai: 'native', anthropic: 'claude-code', meta: 'muse' }). GoodVibes Native is always the default for unmapped providers, mismatched vendor pairings are refused, and Antigravity (agy) is temporarily disabled.",
+    "validationHint": "{ openai?: 'native' | 'codex' | 'opencode' | 'acp', anthropic?: 'native' | 'claude-code' | 'opencode' | 'acp', google?: 'native' | 'opencode' | 'acp', meta?: 'native' | 'muse' | 'opencode' | 'acp' }"
   },
   {
     "key": "provider.embeddingProvider",
@@ -5360,13 +5360,13 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
     "appliesWhen": "now",
     "type": "enum",
     "default": "inherit",
-    "description": "Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'antigravity', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in.",
+    "description": "Which harness executes spawned fleet subagents and contract units. 'inherit' follows provider.harness (defaulting to GoodVibes Native), 'native' always uses GoodVibes's built-in engine, and 'claude-code', 'codex', 'muse', 'opencode', or 'acp' fans out fleet and contract workers onto your locally installed CLI harness using your own sign-in. Antigravity (agy) is temporarily disabled.",
     "enumValues": [
       "inherit",
       "native",
       "claude-code",
       "codex",
-      "antigravity",
+      "muse",
       "opencode",
       "acp"
     ],
@@ -5375,7 +5375,7 @@ export const CONFIG_SCHEMA_ENTRIES: readonly ConfigSchemaEntry[] = [
       "native": "GoodVibes Native",
       "claude-code": "Claude Code",
       "codex": "Codex CLI",
-      "antigravity": "Antigravity (agy)",
+      "muse": "Muse Code (muse)",
       "opencode": "OpenCode",
       "acp": "ACP bridge"
     }

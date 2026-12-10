@@ -238,6 +238,8 @@ export interface RuntimeServices {
   /** Start the group layer and then the election, in that order. Idempotent. */
   readonly startCluster: () => Promise<void>;
   readonly remoteRunnerRegistry: RemoteRunnerRegistry;
+  /** Unified manager for ToS-safe hosted CLI harnesses (`claude-code`, `codex`, `antigravity`, `muse`, `opencode`, `acp`). */
+  readonly hostedHarnesses?: import('@goodvibes/engine/platform/platform/harnesses').HostedHarnessManager | undefined;
   readonly remoteSupervisor: RemoteSupervisor;
   readonly sessionMemoryStore: SessionMemoryStore;
   readonly sessionLineageTracker: SessionLineageTracker;

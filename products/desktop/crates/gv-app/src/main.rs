@@ -6,6 +6,7 @@ mod chat_view;
 mod daemon_worker;
 mod destinations;
 mod drawers_and_modals;
+mod icons;
 mod text_input;
 mod views;
 
@@ -16,8 +17,8 @@ use std::time::Duration;
 use daemon_worker::{DaemonCommand, DaemonUpdate, spawn_daemon_worker};
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, Div, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString, Styled, Window,
-    WindowBounds, WindowOptions, div, px, size,
+    IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use gv_auth::discover_local_daemon;
 use gv_client::DaemonClient;
@@ -25,8 +26,8 @@ use gv_diff::InlineReviewComment;
 use gv_protocol::{ChatMessage, ChatRole};
 use gv_pty::EmbeddedPty;
 use gv_state::{
-    DaemonConnectionState, DesktopState, NavSection, PersonalTab, PlacesTab, RightPanel,
-    SettingsPage, WorkTab,
+    ConfirmAction, DaemonConnectionState, DesktopState, NavSection, PersonalTab, PlacesTab,
+    RightPanel, SettingsPage, WorkTab,
 };
 use gv_theme::ThemeTokens;
 use text_input::{CommandHistory, KeyAction, TextBuffer};
@@ -42,16 +43,29 @@ pub(crate) enum ActiveInput {
     CommandPalette,
     ModelSearch,
     RenameSession,
-    SessionSearch,
     MemorySearch,
     MemoryAdd,
+    MemoryEdit,
     KnowledgeQuery,
     CalendarTitle,
     CapabilitySearch,
     SettingsFilter,
     SettingsModelSearch,
+    HarnessAuthCode,
     ConfigKey,
     ConfigValue,
+    DenyReason,
+    WorkCreate,
+    MailTo,
+    MailSubject,
+    MailBody,
+    McpName,
+    McpCommand,
+    CredentialKey,
+    CredentialVal,
+    ProfileVal,
+    OccasionTitle,
+    PrincipalName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +97,7 @@ const PALETTE_COMMANDS: &[(PaletteCommandId, &str, &str)] = &[
     (PaletteCommandId::Diff, "Toggle Diff Drawer", "Git diff multibuffer, inline comments, rewind"),
     (PaletteCommandId::Terminal, "Toggle Embedded Terminal", "Native PTY shell in active project"),
     (PaletteCommandId::Approvals, "Toggle Approvals Drawer", "Pending confirmations waiting for you"),
-    (PaletteCommandId::Settings, "Settings", "All 12 GoodVibes settings topics & config editor"),
+    (PaletteCommandId::Settings, "Settings", "All 13 GoodVibes settings topics & config editor"),
     (PaletteCommandId::CycleTheme, "Switch Theme", "Cycle Dark / Light / Neon"),
 ];
 
@@ -119,20 +133,34 @@ pub(crate) struct GoodVibesDesktop {
     pub(crate) palette_buf: TextBuffer,
     pub(crate) model_search_buf: TextBuffer,
     pub(crate) rename_buf: TextBuffer,
-    pub(crate) session_search_buf: TextBuffer,
     pub(crate) memory_search_buf: TextBuffer,
     pub(crate) memory_add_buf: TextBuffer,
+    pub(crate) memory_edit_buf: TextBuffer,
     pub(crate) knowledge_query_buf: TextBuffer,
     pub(crate) calendar_title_buf: TextBuffer,
     pub(crate) cap_search_buf: TextBuffer,
     pub(crate) settings_filter_buf: TextBuffer,
     pub(crate) settings_model_search_buf: TextBuffer,
+    pub(crate) claude_auth_code_buf: TextBuffer,
     pub(crate) config_key_buf: TextBuffer,
     pub(crate) config_val_buf: TextBuffer,
+    pub(crate) deny_reason_buf: TextBuffer,
+    pub(crate) work_create_buf: TextBuffer,
+    pub(crate) mail_to_buf: TextBuffer,
+    pub(crate) mail_subject_buf: TextBuffer,
+    pub(crate) mail_body_buf: TextBuffer,
+    pub(crate) mcp_name_buf: TextBuffer,
+    pub(crate) mcp_cmd_buf: TextBuffer,
+    pub(crate) cred_key_buf: TextBuffer,
+    pub(crate) cred_val_buf: TextBuffer,
+    pub(crate) profile_val_buf: TextBuffer,
+    pub(crate) occasion_title_buf: TextBuffer,
+    pub(crate) principal_name_buf: TextBuffer,
 
     pub(crate) pty: Option<EmbeddedPty>,
     pub(crate) pty_lines: Vec<String>,
     pub(crate) pty_error: Option<String>,
+    pub(crate) last_viewport_width_px: f32,
 }
 
 impl GoodVibesDesktop {
@@ -168,7 +196,7 @@ impl GoodVibesDesktop {
                     if view.state.right_panel == RightPanel::Terminal
                         && let Some(pty) = &view.pty
                     {
-                        let next_lines = pty.snapshot_lines(40);
+                        let next_lines = pty.snapshot_lines(60);
                         if next_lines != view.pty_lines {
                             view.pty_lines = next_lines;
                             cx.notify();
@@ -198,19 +226,59 @@ impl GoodVibesDesktop {
             palette_buf: TextBuffer::new(),
             model_search_buf: TextBuffer::new(),
             rename_buf: TextBuffer::new(),
-            session_search_buf: TextBuffer::new(),
             memory_search_buf: TextBuffer::new(),
             memory_add_buf: TextBuffer::new(),
+            memory_edit_buf: TextBuffer::new(),
             knowledge_query_buf: TextBuffer::new(),
             calendar_title_buf: TextBuffer::new(),
             cap_search_buf: TextBuffer::new(),
             settings_filter_buf: TextBuffer::new(),
             settings_model_search_buf: TextBuffer::new(),
+            claude_auth_code_buf: TextBuffer::new(),
             config_key_buf: TextBuffer::new(),
             config_val_buf: TextBuffer::new(),
+            deny_reason_buf: TextBuffer::new(),
+            work_create_buf: TextBuffer::new(),
+            mail_to_buf: TextBuffer::new(),
+            mail_subject_buf: TextBuffer::new(),
+            mail_body_buf: TextBuffer::new(),
+            mcp_name_buf: TextBuffer::new(),
+            mcp_cmd_buf: TextBuffer::new(),
+            cred_key_buf: TextBuffer::new(),
+            cred_val_buf: TextBuffer::new(),
+            profile_val_buf: TextBuffer::new(),
+            occasion_title_buf: TextBuffer::new(),
+            principal_name_buf: TextBuffer::new(),
             pty: None,
             pty_lines: Vec::new(),
             pty_error: None,
+            last_viewport_width_px: 1280.0,
+        }
+    }
+
+    pub(crate) fn prune_stale_fleet_targets(&mut self) {
+        let is_visible = |id: &str| {
+            self.state
+                .fleet_nodes
+                .iter()
+                .find(|n| n.id == id)
+                .is_some_and(|n| {
+                    self.state.show_system_fleet || !n.is_hidden_background_by_default()
+                })
+        };
+        if let Some(sel) = self.state.selected_fleet_node_id.as_deref()
+            && !is_visible(sel)
+        {
+            self.state.selected_fleet_node_id = None;
+        }
+        if let Some(target) = self.steer_target_id.as_deref()
+            && !is_visible(target)
+        {
+            self.steer_target_id = None;
+            self.steer_buf.clear();
+            if self.active_input == ActiveInput::FleetSteer {
+                self.active_input = ActiveInput::Composer;
+            }
         }
     }
 
@@ -221,10 +289,31 @@ impl GoodVibesDesktop {
                 self.state.daemon_status = Some(core.status);
                 self.state.daemon_error = None;
                 if let Some(list) = core.harnesses {
-                    self.state.harnesses = list;
+                    self.state.harnesses = list
+                        .into_iter()
+                        .filter(|h| !h.id.is_paused())
+                        .collect();
                 }
-                if let Some(active) = core.active_harness {
-                    self.state.session_harness = active;
+                if let Some(active) = core.active_harness
+                    && core.active_harness_session_id.is_some()
+                    && core.active_harness_session_id == self.state.active_session_id
+                {
+                    self.state.session_harness = if active.is_paused() {
+                        gv_protocol::HarnessSelectionId::Native
+                    } else {
+                        active
+                    };
+                }
+                if let Some(default_h) = core.default_harness {
+                    let safe_default = if default_h.is_paused() {
+                        gv_protocol::HarnessSelectionId::Native
+                    } else {
+                        default_h
+                    };
+                    self.state.default_harness = safe_default;
+                    if self.state.active_session_id.is_none() && !self.state.draft_harness_pinned {
+                        self.state.session_harness = safe_default;
+                    }
                 }
                 if let Some(ph) = core.provider_harnesses {
                     self.state.provider_harnesses = ph;
@@ -234,11 +323,21 @@ impl GoodVibesDesktop {
                 }
                 if let Some(nodes) = core.fleet {
                     self.state.fleet_nodes = nodes;
+                    self.prune_stale_fleet_targets();
                 }
                 if let Some(works) = core.work_items {
                     self.state.work_items = works;
                 }
                 if let Some(items) = core.approvals {
+                    if let Some(denying_id) = &self.state.denying_approval_id
+                        && !items.iter().any(|a| &a.id == denying_id)
+                    {
+                        self.state.denying_approval_id = None;
+                        self.deny_reason_buf.clear();
+                        if self.active_input == ActiveInput::DenyReason {
+                            self.active_input = ActiveInput::Composer;
+                        }
+                    }
                     self.state.approvals = items;
                 }
                 if let Some(list) = core.projects {
@@ -253,13 +352,17 @@ impl GoodVibesDesktop {
                 if let Some(list) = core.models {
                     self.state.models = list;
                 }
-                if let Some(model) = core.current_model {
+                if let Some(model) = core.current_model
+                    && self.state.session_model_override.is_none()
+                {
                     self.state.current_model = Some(model);
                 }
                 if let Some(route) = core.current_model_route {
                     self.state.current_model_route = Some(route);
                 }
-                if let Some(effort) = core.current_model_effort {
+                if let Some(effort) = core.current_model_effort
+                    && self.state.session_effort_override.is_none()
+                {
                     self.state.current_model_effort = Some(effort);
                 }
                 if let Some(cps) = core.checkpoints {
@@ -336,6 +439,78 @@ impl GoodVibesDesktop {
                 if let Some(rm) = ext.runtime_metrics {
                     self.state.runtime_metrics = Some(rm);
                 }
+                if let Some(v) = ext.runtime_tasks {
+                    self.state.runtime_tasks = v;
+                }
+                if let Some(v) = ext.contract_summaries {
+                    self.state.contract_summaries = v;
+                }
+                if let Some(v) = ext.inbox_questions {
+                    self.state.inbox_questions = v;
+                }
+                if let Some(v) = ext.work_plan_tasks {
+                    self.state.work_plan_tasks = v;
+                }
+                if let Some(v) = ext.memory_review_queue {
+                    self.state.memory_review_queue = v;
+                }
+                if let Some(v) = ext.memory_snapshots {
+                    self.state.memory_snapshots = v;
+                }
+                if let Some(v) = ext.consolidation_receipts {
+                    self.state.consolidation_receipts = v;
+                }
+                if let Some(v) = ext.knowledge_candidates {
+                    self.state.knowledge_candidates = v;
+                }
+                if let Some(v) = ext.checkin_config {
+                    self.state.checkin_config_json = Some(v);
+                }
+                if let Some(v) = ext.pairing_tokens {
+                    self.state.pairing_tokens = v;
+                }
+                if let Some(v) = ext.relay_codes {
+                    self.state.relay_codes = v;
+                }
+                if let Some(v) = ext.permission_rules {
+                    self.state.permission_rules = v;
+                }
+                if let Some(v) = ext.credentials_snapshot {
+                    self.state.credentials_snapshot = Some(v);
+                }
+                if let Some(v) = ext.owner_profile_text {
+                    self.state.owner_profile_text = Some(v);
+                }
+                if let Some(v) = ext.memory_vector_stats {
+                    self.state.memory_vector_stats = Some(v);
+                }
+                if let Some(v) = ext.automation_schedules {
+                    self.state.automation_schedules = v;
+                }
+                if let Some(v) = ext.daemon_update_info {
+                    self.state.daemon_update_info = Some(v);
+                }
+                if let Some(v) = ext.tailscale_info {
+                    self.state.tailscale_info = Some(v);
+                }
+                if let Some(v) = ext.cloudflare_info {
+                    self.state.cloudflare_info = Some(v);
+                }
+                if let Some(v) = ext.payment_cards {
+                    self.state.payment_cards = v;
+                }
+                if let Some(v) = ext.cost_attribution_summary {
+                    self.state.cost_attribution_summary = Some(v);
+                }
+                if let Some(uv) = ext.email_uid_validity {
+                    self.state.email_uid_validity = Some(uv);
+                }
+                if let Some(blocked) = ext.blocked_mcp_tools {
+                    self.state.blocked_mcp_tools = blocked;
+                }
+                if let Some(trust) = ext.mcp_server_trust {
+                    self.state.mcp_server_trust = trust;
+                }
             }
             DaemonUpdate::MemoryUpdated(records) => {
                 self.state.memory_records = records;
@@ -343,14 +518,99 @@ impl GoodVibesDesktop {
             DaemonUpdate::CapabilitiesUpdated(caps) => {
                 self.state.capabilities = caps;
             }
+            DaemonUpdate::CapabilityResult { id, output } => {
+                self.state.capability_result = Some((id, output));
+            }
+            DaemonUpdate::AttachmentCreated { artifact_id, name } => {
+                self.state.pending_attachments.push((artifact_id, name));
+            }
+            DaemonUpdate::ContextUsageUpdated { pct, label } => {
+                self.state.context_usage_pct = pct;
+                self.state.context_usage_label = label;
+            }
+            DaemonUpdate::KnowledgeDetailLoaded(text) => {
+                self.state.selected_knowledge_detail = Some(text);
+            }
+            DaemonUpdate::SessionModelUpdated { model, effort } => {
+                self.state.session_model_override = Some(model.clone());
+                self.state.current_model = Some(model);
+                if let Some(eff) = effort {
+                    self.state.session_effort_override = Some(eff.clone());
+                    self.state.current_model_effort = Some(eff);
+                }
+            }
+            DaemonUpdate::GlobalModelUpdated => {
+                self.state.session_model_override = None;
+                self.state.session_effort_override = None;
+            }
+            DaemonUpdate::RewindApplied { undo_snapshot_id } => {
+                self.state.rewind_undo_snapshot_id = undo_snapshot_id;
+                self.state.pending_rewind_plan = None;
+            }
             DaemonUpdate::ConfigInspected(text) => {
                 self.state.config_inspect_result = Some(text);
             }
             DaemonUpdate::ProviderHarnessesUpdated(map) => {
                 self.state.provider_harnesses = map;
             }
+            DaemonUpdate::HarnessAuthStatusUpdated(status) => {
+                let harness_id = status.harness_id;
+                let key = harness_id.as_str().to_string();
+                let waiting_for_code = status
+                    .active_flow
+                    .as_ref()
+                    .is_some_and(|f| f.accepts_code && f.phase == "waiting");
+                if let Some(flow) = status.active_flow.clone() {
+                    self.state.harness_auth_flows.insert(key.clone(), flow);
+                } else {
+                    self.state.harness_auth_flows.remove(&key);
+                }
+                if !waiting_for_code {
+                    self.clear_harness_code_input(harness_id);
+                }
+                if !status.logged_in {
+                    self.state.harness_usage.remove(&key);
+                    self.state.harness_models.remove(&key);
+                }
+                self.state.harness_auth_status.insert(key, status);
+            }
+            DaemonUpdate::HarnessAuthFlowUpdated(flow) => {
+                let harness_id = flow.harness_id;
+                let key = harness_id.as_str().to_string();
+                if !(flow.accepts_code && flow.phase == "waiting") {
+                    self.clear_harness_code_input(harness_id);
+                }
+                self.state.harness_auth_flows.insert(key, flow);
+            }
+            DaemonUpdate::HarnessLoggedOut(harness_id) => {
+                let key = harness_id.as_str().to_string();
+                self.state.harness_usage.remove(&key);
+                self.state.harness_models.remove(&key);
+                self.state.harness_auth_flows.remove(&key);
+                self.clear_harness_code_input(harness_id);
+            }
+            DaemonUpdate::HarnessFlowCleared(harness_id) => {
+                let key = harness_id.as_str().to_string();
+                self.state.harness_auth_flows.remove(&key);
+                self.clear_harness_code_input(harness_id);
+            }
+            DaemonUpdate::HarnessUsageUpdated(usage) => {
+                let key = usage.harness_id.as_str().to_string();
+                self.state.harness_usage.insert(key, usage);
+            }
+            DaemonUpdate::HarnessModelsUpdated(res) => {
+                let key = res.harness_id.as_str().to_string();
+                self.state.harness_models.insert(key, res.models);
+            }
             DaemonUpdate::SessionHarnessSynced(harness) => {
-                self.state.session_harness = harness;
+                self.state.session_harness = if harness.is_paused() {
+                    gv_protocol::HarnessSelectionId::Native
+                } else {
+                    harness
+                };
+                if self.state.active_session_id.is_none() {
+                    self.state.draft_harness_pinned = true;
+                }
             }
             DaemonUpdate::RewindPlanned(plan) => {
                 self.state.pending_rewind_plan = Some(plan);
@@ -365,6 +625,9 @@ impl GoodVibesDesktop {
                 self.state.pending_restore_preview = Some(preview);
             }
             DaemonUpdate::EmailBodyLoaded(body) => {
+                if let Some(uv) = body.uid_validity {
+                    self.state.email_uid_validity = Some(uv);
+                }
                 if self.state.selected_email_uid == Some(body.uid) {
                     self.state.selected_email_body = Some(body);
                 }
@@ -373,7 +636,9 @@ impl GoodVibesDesktop {
                 self.state.knowledge_query_result = Some(text);
             }
             DaemonUpdate::ChatSearchResults(hits) => {
-                self.state.session_search_hits = hits;
+                if self.state.command_palette_open && self.palette_buf.value.trim().len() >= 2 {
+                    self.state.session_search_hits = hits;
+                }
             }
             DaemonUpdate::QueuedMessagesLoaded(items) => {
                 self.state.queued_messages = items;
@@ -420,36 +685,87 @@ impl GoodVibesDesktop {
                 session_id,
                 harness,
             } => {
+                let is_different =
+                    self.state.active_session_id.as_deref() != Some(session_id.as_str());
+                if is_different {
+                    self.state.clear_session_ephemeral_state();
+                    self.deny_reason_buf.clear();
+                    if self.active_input == ActiveInput::DenyReason {
+                        self.active_input = ActiveInput::Composer;
+                    }
+                }
                 self.state.active_session_id = Some(session_id);
-                self.state.session_harness = harness;
+                self.state.session_harness = harness
+                    .filter(|h| !h.is_paused())
+                    .unwrap_or(self.state.default_harness);
+                self.state.draft_harness_pinned = false;
                 self.state.pending_rewind_plan = None;
+            }
+            DaemonUpdate::SendFailedRestorePrompt { prompt, error } => {
+                self.state.is_turn_in_flight = false;
+                self.state.streaming_assistant = None;
+                self.state.live_tool_activities.clear();
+                // Pop the optimistic user message and restore the prompt so the user's text is never lost.
+                if self
+                    .state
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.role == ChatRole::User && m.content == prompt)
+                {
+                    self.state.messages.pop();
+                }
+                if self.composer_buf.value.is_empty() {
+                    self.composer_buf.set(prompt);
+                }
+                self.state.status_notice = Some(error);
             }
             DaemonUpdate::SessionLoaded {
                 session_id,
                 messages,
                 harness,
             } => {
+                let switching =
+                    self.state.active_session_id.as_deref() != Some(session_id.as_str());
+                if switching {
+                    self.state.clear_session_ephemeral_state();
+                    self.deny_reason_buf.clear();
+                    if self.active_input == ActiveInput::DenyReason {
+                        self.active_input = ActiveInput::Composer;
+                    }
+                } else {
+                    self.state.streaming_assistant = None;
+                    self.state.live_tool_activities.clear();
+                    self.state.pending_rewind_plan = None;
+                }
                 self.state.active_session_id = Some(session_id);
                 self.state.messages = messages;
-                if let Some(h) = harness {
-                    self.state.session_harness = h;
-                }
-                self.state.streaming_assistant = None;
+                self.state.session_harness = harness
+                    .filter(|h| !h.is_paused())
+                    .unwrap_or(self.state.default_harness);
+                self.state.draft_harness_pinned = false;
                 self.state.is_turn_in_flight = false;
-                self.state.live_tool_activities.clear();
-                self.state.pending_rewind_plan = None;
                 self.chat_scroll.scroll_to_bottom();
             }
             DaemonUpdate::SessionDeleted(deleted_id) => {
                 self.state.sessions.retain(|s| s.id != deleted_id);
+                if self.state.renaming_session_id.as_deref() == Some(deleted_id.as_str()) {
+                    self.state.renaming_session_id = None;
+                    if self.active_input == ActiveInput::RenameSession {
+                        self.active_input = ActiveInput::Composer;
+                    }
+                }
                 if self.state.active_session_id.as_deref() == Some(deleted_id.as_str()) {
                     self.state.active_session_id = None;
+                    self.state.session_harness = self.state.default_harness;
+                    self.state.draft_harness_pinned = false;
                     self.state.messages.clear();
-                    self.state.streaming_assistant = None;
                     self.state.is_turn_in_flight = false;
-                    self.state.live_tool_activities.clear();
-                    self.state.queued_messages.clear();
                     self.state.pending_rewind_plan = None;
+                    self.state.clear_session_ephemeral_state();
+                    self.deny_reason_buf.clear();
+                    if self.active_input == ActiveInput::DenyReason {
+                        self.active_input = ActiveInput::Composer;
+                    }
                 }
             }
             DaemonUpdate::LocalGitUpdated {
@@ -505,7 +821,11 @@ impl GoodVibesDesktop {
                         });
                     }
                     self.state.is_turn_in_flight = false;
-                    self.state.live_tool_activities.clear();
+                    if !self.state.live_tool_activities.is_empty() {
+                        self.state.completed_tool_activities =
+                            std::mem::take(&mut self.state.live_tool_activities);
+                        self.state.tool_activity_expanded = false;
+                    }
                     self.chat_scroll.scroll_to_bottom();
                     if self.state.active_session_id.is_none()
                         && let Some(sid) = session_id
@@ -532,11 +852,17 @@ impl GoodVibesDesktop {
         self.state.active_section = NavSection::Chat;
         self.state.pending_rewind_plan = None;
         self.state.renaming_session_id = None;
+        self.state.clear_session_ephemeral_state();
         self.active_input = ActiveInput::Composer;
         window.focus(&self.focus_handle, cx);
+        let draft_harness = if self.state.draft_harness_pinned {
+            Some(self.state.session_harness)
+        } else {
+            None
+        };
         let _ = self.cmd_tx.send(DaemonCommand::NewChat {
             project: self.state.active_project.clone(),
-            harness: self.state.session_harness,
+            harness: draft_harness,
         });
         cx.notify();
     }
@@ -545,10 +871,52 @@ impl GoodVibesDesktop {
         self.state.close_all_popovers();
         self.state.command_palette_open = true;
         self.state.palette_selected_idx = 0;
+        self.state.session_search_hits.clear();
         self.palette_buf.clear();
         self.active_input = ActiveInput::CommandPalette;
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    pub(crate) fn dispatch_confirmed_action(&mut self, action: ConfirmAction) {
+        let cmd = match action {
+            ConfirmAction::DeleteSession { id, .. } => {
+                DaemonCommand::DeleteSession { session_id: id }
+            }
+            ConfirmAction::DeleteMemory { id } => DaemonCommand::DeleteMemory(id),
+            ConfirmAction::DeleteCredential { key } => DaemonCommand::DeleteCredential(key),
+            ConfirmAction::RestoreMemorySnapshot { snapshot } => {
+                DaemonCommand::RestoreMemorySnapshot(snapshot)
+            }
+            ConfirmAction::DeletePrincipal { id, .. } => DaemonCommand::DeletePrincipal(id),
+            ConfirmAction::DeleteAutomationJob { id, .. } => DaemonCommand::AutomationJobAction {
+                id,
+                action: "delete".into(),
+            },
+            ConfirmAction::RestartDaemonService => DaemonCommand::RestartDaemonService,
+            ConfirmAction::DeletePermissionRule { id, .. } => {
+                DaemonCommand::DeletePermissionRule(id)
+            }
+            ConfirmAction::DeleteCalendarEvent { id, .. } => {
+                DaemonCommand::DeleteCalendarEvent(id)
+            }
+            ConfirmAction::DeleteEmail { uid, .. } => DaemonCommand::UpdateEmailTriage {
+                uid,
+                action: "delete".into(),
+                uid_validity: self.state.email_uid_validity,
+            },
+            ConfirmAction::RemoveOccasion { id, line, .. } => {
+                DaemonCommand::RemoveOccasion { id, line }
+            }
+            ConfirmAction::RemoveMcpServer { name } => DaemonCommand::RemoveMcpServer(name),
+            ConfirmAction::DiscardWorktree { path, project } => {
+                DaemonCommand::DiscardWorktree { path, project }
+            }
+            ConfirmAction::DeletePairingToken { id, .. } => DaemonCommand::DeletePairingToken(id),
+            ConfirmAction::RevokeRelayCode { id } => DaemonCommand::RevokeRelayCode(id),
+            ConfirmAction::DeleteCiWatch { id, .. } => DaemonCommand::DeleteCiWatch(id),
+        };
+        let _ = self.cmd_tx.send(cmd);
     }
 
     pub(crate) fn ensure_pty(&mut self) {
@@ -607,6 +975,21 @@ impl GoodVibesDesktop {
         cx.notify();
     }
 
+    pub(crate) fn clear_hidden_rename_if_needed(&mut self) {
+        let Some(renaming_id) = self.state.renaming_session_id.as_deref() else {
+            return;
+        };
+        let header_visible = self.state.active_section == NavSection::Chat
+            && self.state.active_session_id.as_deref() == Some(renaming_id);
+        let sidebar_visible = !self.state.is_sidebar_collapsed(self.last_viewport_width_px);
+        if !header_visible && !sidebar_visible {
+            self.state.renaming_session_id = None;
+            if self.active_input == ActiveInput::RenameSession {
+                self.active_input = ActiveInput::Composer;
+            }
+        }
+    }
+
     pub(crate) fn toggle_panel(&mut self, panel: RightPanel, cx: &mut Context<Self>) {
         self.state.right_panel = if self.state.right_panel == panel {
             RightPanel::None
@@ -632,15 +1015,67 @@ impl GoodVibesDesktop {
                 self.active_input = ActiveInput::Composer;
             }
         }
+        self.clear_hidden_rename_if_needed();
+        cx.notify();
+    }
+
+    pub(crate) fn steer_active_turn(&mut self, cx: &mut Context<Self>) {
+        let Some(sid) = self.state.active_session_id.clone() else {
+            return;
+        };
+        let text = std::mem::take(&mut self.composer_buf.value);
+        self.composer_buf.cursor = 0;
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let _ = self.cmd_tx.send(DaemonCommand::SteerChat {
+            session_id: sid,
+            content: trimmed,
+        });
         cx.notify();
     }
 
     pub(crate) fn submit_chat_prompt(&mut self, text: String, cx: &mut Context<Self>) {
         let trimmed = text.trim().to_string();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && self.state.pending_attachments.is_empty() {
             return;
         }
-        self.composer_history.push(trimmed.clone());
+        if !trimmed.is_empty() {
+            if let Some(qid) = self.state.editing_queued_id.take()
+                && let Some(sid) = self.state.active_session_id.clone()
+            {
+                let _ = self.cmd_tx.send(DaemonCommand::EditQueuedMessage {
+                    session_id: sid,
+                    queued_id: qid,
+                    content: trimmed,
+                });
+                cx.notify();
+                return;
+            }
+            if let Some(mid) = self.state.editing_message_id.take()
+                && let Some(sid) = self.state.active_session_id.clone()
+            {
+                let _ = self.cmd_tx.send(DaemonCommand::EditMessage {
+                    session_id: sid,
+                    message_id: mid,
+                    content: trimmed,
+                });
+                cx.notify();
+                return;
+            }
+        }
+        self.send_new_chat_prompt(text, cx);
+    }
+
+    pub(crate) fn send_new_chat_prompt(&mut self, text: String, cx: &mut Context<Self>) {
+        let trimmed = text.trim().to_string();
+        if trimmed.is_empty() && self.state.pending_attachments.is_empty() {
+            return;
+        }
+        if !trimmed.is_empty() {
+            self.composer_history.push(trimmed.clone());
+        }
 
         // Built-in desktop slash commands for fast keyboard control
         if trimmed.starts_with('/') {
@@ -694,12 +1129,16 @@ impl GoodVibesDesktop {
                 "/clear" | "/new" => {
                     self.state.active_session_id = None;
                     self.state.messages.clear();
-                    self.state.streaming_assistant = None;
-                    self.state.live_tool_activities.clear();
                     self.state.is_turn_in_flight = false;
+                    self.state.clear_session_ephemeral_state();
+                    let draft_harness = if self.state.draft_harness_pinned {
+                        Some(self.state.session_harness)
+                    } else {
+                        None
+                    };
                     let _ = self.cmd_tx.send(DaemonCommand::NewChat {
                         project: self.state.active_project.clone(),
-                        harness: self.state.session_harness,
+                        harness: draft_harness,
                     });
                     cx.notify();
                     return;
@@ -713,39 +1152,76 @@ impl GoodVibesDesktop {
                     cx.notify();
                     return;
                 }
-                _ => {}
+                _ => {
+                    // Hold unknown single-word /command typos so they aren't accidentally sent to the LLM.
+                    if !trimmed.chars().any(char::is_whitespace) {
+                        self.state.status_notice = Some(format!(
+                            "Unknown command {cmd}. Type / to see available commands."
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                }
             }
         }
 
+        let attachment_ids: Vec<String> = self
+            .state
+            .pending_attachments
+            .drain(..)
+            .map(|(id, _)| id)
+            .collect();
+        let content_to_send = if trimmed.is_empty() {
+            "See attached file(s).".to_string()
+        } else {
+            trimmed
+        };
+
         if self.state.is_turn_in_flight {
-            // Queue behind the active turn without wiping the in-flight stream or inverting message order.
             self.state.status_notice = Some("Follow-up queued behind active turn".into());
+            let draft_harness = if self.state.active_session_id.is_none()
+                && self.state.draft_harness_pinned
+            {
+                Some(self.state.session_harness)
+            } else {
+                None
+            };
             let _ = self.cmd_tx.send(DaemonCommand::SendMessage {
                 session_id: self.state.active_session_id.clone(),
                 project: self.state.active_project.clone(),
-                harness: self.state.session_harness,
-                content: trimmed,
+                harness: draft_harness,
+                content: content_to_send,
+                attachment_ids,
             });
             cx.notify();
             return;
         }
 
         self.state.messages.push(ChatMessage {
-            id: format!("user-{}", self.state.messages.len() + 1),
+            id: format!("local-user-{}", self.state.messages.len() + 1),
             role: ChatRole::User,
-            content: trimmed.clone(),
+            content: content_to_send.clone(),
             harness: Some(self.state.session_harness),
             tool_summary: None,
         });
         self.state.is_turn_in_flight = true;
         self.state.live_tool_activities.clear();
+        self.state.completed_tool_activities.clear();
         self.state.streaming_assistant = Some(String::new());
         self.chat_scroll.scroll_to_bottom();
+        let draft_harness = if self.state.active_session_id.is_none()
+            && self.state.draft_harness_pinned
+        {
+            Some(self.state.session_harness)
+        } else {
+            None
+        };
         let _ = self.cmd_tx.send(DaemonCommand::SendMessage {
             session_id: self.state.active_session_id.clone(),
             project: self.state.active_project.clone(),
-            harness: self.state.session_harness,
-            content: trimmed,
+            harness: draft_harness,
+            content: content_to_send,
+            attachment_ids,
         });
         cx.notify();
     }
@@ -801,52 +1277,158 @@ impl GoodVibesDesktop {
         cx.notify();
     }
 
-    fn active_buffer_mut(&mut self) -> (&mut TextBuffer, bool) {
+    pub(crate) fn harness_code_buf(
+        &self,
+        harness: gv_protocol::HarnessSelectionId,
+    ) -> Option<&TextBuffer> {
+        match harness {
+            gv_protocol::HarnessSelectionId::ClaudeCode => Some(&self.claude_auth_code_buf),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn harness_code_buf_mut(
+        &mut self,
+        harness: gv_protocol::HarnessSelectionId,
+    ) -> Option<&mut TextBuffer> {
+        match harness {
+            gv_protocol::HarnessSelectionId::ClaudeCode => Some(&mut self.claude_auth_code_buf),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clear_harness_code_input(&mut self, harness: gv_protocol::HarnessSelectionId) {
+        match harness {
+            gv_protocol::HarnessSelectionId::ClaudeCode => self.claude_auth_code_buf.clear(),
+            _ => return,
+        }
+        if self
+            .state
+            .harness_code_target
+            .as_ref()
+            .is_some_and(|(h, _)| *h == harness)
+        {
+            self.state.harness_code_target = None;
+            if self.active_input == ActiveInput::HarnessAuthCode {
+                self.active_input = ActiveInput::Composer;
+            }
+        }
+    }
+
+    pub(crate) fn close_settings_modal(&mut self) {
+        self.state.settings_open = false;
+        self.state.harness_code_target = None;
+        self.claude_auth_code_buf.clear();
+        self.cred_key_buf.clear();
+        self.cred_val_buf.clear();
+        self.settings_filter_buf.clear();
+        self.settings_model_search_buf.clear();
+        self.active_input = ActiveInput::Composer;
+    }
+
+    fn active_buffer_mut(&mut self) -> Option<(&mut TextBuffer, bool)> {
         match self.active_input {
-            ActiveInput::Composer => (&mut self.composer_buf, true),
-            ActiveInput::FleetSteer => (&mut self.steer_buf, false),
-            ActiveInput::DiffComment => (&mut self.diff_comment_buf, false),
-            ActiveInput::Terminal => (&mut self.terminal_buf, false),
-            ActiveInput::CommandPalette => (&mut self.palette_buf, false),
-            ActiveInput::ModelSearch => (&mut self.model_search_buf, false),
-            ActiveInput::RenameSession => (&mut self.rename_buf, false),
-            ActiveInput::SessionSearch => (&mut self.session_search_buf, false),
-            ActiveInput::MemorySearch => (&mut self.memory_search_buf, false),
-            ActiveInput::MemoryAdd => (&mut self.memory_add_buf, false),
-            ActiveInput::KnowledgeQuery => (&mut self.knowledge_query_buf, false),
-            ActiveInput::CalendarTitle => (&mut self.calendar_title_buf, false),
-            ActiveInput::CapabilitySearch => (&mut self.cap_search_buf, false),
-            ActiveInput::SettingsFilter => (&mut self.settings_filter_buf, false),
-            ActiveInput::SettingsModelSearch => (&mut self.settings_model_search_buf, false),
-            ActiveInput::ConfigKey => (&mut self.config_key_buf, false),
-            ActiveInput::ConfigValue => (&mut self.config_val_buf, false),
+            ActiveInput::Composer => Some((&mut self.composer_buf, true)),
+            ActiveInput::FleetSteer => Some((&mut self.steer_buf, false)),
+            ActiveInput::DiffComment => Some((&mut self.diff_comment_buf, false)),
+            ActiveInput::Terminal => Some((&mut self.terminal_buf, false)),
+            ActiveInput::CommandPalette => Some((&mut self.palette_buf, false)),
+            ActiveInput::ModelSearch => Some((&mut self.model_search_buf, false)),
+            ActiveInput::RenameSession => Some((&mut self.rename_buf, false)),
+            ActiveInput::MemorySearch => Some((&mut self.memory_search_buf, false)),
+            ActiveInput::MemoryAdd => Some((&mut self.memory_add_buf, false)),
+            ActiveInput::MemoryEdit => Some((&mut self.memory_edit_buf, false)),
+            ActiveInput::KnowledgeQuery => Some((&mut self.knowledge_query_buf, false)),
+            ActiveInput::CalendarTitle => Some((&mut self.calendar_title_buf, false)),
+            ActiveInput::CapabilitySearch => Some((&mut self.cap_search_buf, false)),
+            ActiveInput::SettingsFilter => Some((&mut self.settings_filter_buf, false)),
+            ActiveInput::SettingsModelSearch => Some((&mut self.settings_model_search_buf, false)),
+            ActiveInput::HarnessAuthCode => {
+                let (target, _) = self.state.harness_code_target.as_ref()?;
+                let target = *target;
+                self.harness_code_buf_mut(target).map(|buf| (buf, false))
+            }
+            ActiveInput::ConfigKey => Some((&mut self.config_key_buf, false)),
+            ActiveInput::ConfigValue => Some((&mut self.config_val_buf, false)),
+            ActiveInput::DenyReason => Some((&mut self.deny_reason_buf, false)),
+            ActiveInput::WorkCreate => Some((&mut self.work_create_buf, false)),
+            ActiveInput::MailTo => Some((&mut self.mail_to_buf, false)),
+            ActiveInput::MailSubject => Some((&mut self.mail_subject_buf, false)),
+            ActiveInput::MailBody => Some((&mut self.mail_body_buf, true)),
+            ActiveInput::McpName => Some((&mut self.mcp_name_buf, false)),
+            ActiveInput::McpCommand => Some((&mut self.mcp_cmd_buf, false)),
+            ActiveInput::CredentialKey => Some((&mut self.cred_key_buf, false)),
+            ActiveInput::CredentialVal => Some((&mut self.cred_val_buf, false)),
+            ActiveInput::ProfileVal => Some((&mut self.profile_val_buf, false)),
+            ActiveInput::OccasionTitle => Some((&mut self.occasion_title_buf, false)),
+            ActiveInput::PrincipalName => Some((&mut self.principal_name_buf, false)),
         }
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_viewport_width_px = window.viewport_size().width.into();
+        if self.active_input == ActiveInput::RenameSession {
+            self.clear_hidden_rename_if_needed();
+        }
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
+
+        // Top-most destructive confirmation modal owns ALL keyboard input while open.
+        if self.state.pending_confirm.is_some() {
+            if key == "escape" {
+                self.state.pending_confirm = None;
+                cx.notify();
+            }
+            return;
+        }
 
         // Settings modal intercept: block global shortcuts and non-Settings inputs.
         if self.state.settings_open {
             if key == "escape" {
-                self.state.settings_open = false;
-                self.active_input = ActiveInput::Composer;
+                if self.active_input == ActiveInput::SettingsFilter
+                    && !self.settings_filter_buf.value.is_empty()
+                {
+                    self.settings_filter_buf.clear();
+                } else if self.active_input == ActiveInput::SettingsModelSearch
+                    && !self.settings_model_search_buf.value.is_empty()
+                {
+                    self.settings_model_search_buf.clear();
+                } else {
+                    self.close_settings_modal();
+                }
                 cx.notify();
                 return;
             }
-            if !matches!(
-                self.active_input,
-                ActiveInput::SettingsFilter
-                    | ActiveInput::SettingsModelSearch
-                    | ActiveInput::ConfigKey
-                    | ActiveInput::ConfigValue
-            ) {
+            let settings_input_allowed = match self.active_input {
+                ActiveInput::SettingsFilter => true,
+                ActiveInput::ConfigKey | ActiveInput::ConfigValue => matches!(
+                    self.state.settings_page,
+                    gv_state::SettingsPage::DecisionModels
+                        | gv_state::SettingsPage::Memory
+                        | gv_state::SettingsPage::Daemon
+                ),
+                ActiveInput::SettingsModelSearch => {
+                    self.state.settings_page == gv_state::SettingsPage::Models
+                }
+                ActiveInput::HarnessAuthCode => {
+                    self.state.settings_page == gv_state::SettingsPage::Models
+                        && self.state.harness_code_target.is_some()
+                }
+                ActiveInput::CredentialKey | ActiveInput::CredentialVal => {
+                    self.state.settings_page == gv_state::SettingsPage::Credentials
+                }
+                ActiveInput::ProfileVal | ActiveInput::PrincipalName => {
+                    self.state.settings_page == gv_state::SettingsPage::Account
+                }
+                _ => false,
+            };
+            if !settings_input_allowed {
                 return;
             }
         } else if self.state.command_palette_open {
             if key == "escape" || ((mods.control || mods.platform) && key == "k") {
                 self.state.command_palette_open = false;
+                self.state.session_search_hits.clear();
                 self.active_input = ActiveInput::Composer;
                 cx.notify();
                 return;
@@ -883,6 +1465,7 @@ impl GoodVibesDesktop {
                     self.state.sidebar_pinned = true;
                 } else {
                     self.state.sidebar_pinned = !self.state.sidebar_pinned;
+                    self.clear_hidden_rename_if_needed();
                 }
                 cx.notify();
                 return;
@@ -969,6 +1552,69 @@ impl GoodVibesDesktop {
             }
         }
 
+        // Ctrl/Cmd+Enter steers an active turn immediately from the composer
+        // Do not route keystrokes to the hidden Chat composer while viewing another section.
+        if !self.state.settings_open
+            && !self.state.command_palette_open
+            && !self.state.has_any_popover()
+            && self.active_input == ActiveInput::Composer
+            && self.state.active_section != NavSection::Chat
+        {
+            return;
+        }
+
+        if self.active_input == ActiveInput::Composer
+            && self.state.is_turn_in_flight
+            && (mods.control || mods.platform)
+            && key == "enter"
+        {
+            self.steer_active_turn(cx);
+            return;
+        }
+
+        // Floating Slash Command keyboard navigation (Up/Down/Tab/Enter/Escape)
+        if self.active_input == ActiveInput::Composer
+            && self.state.editing_message_id.is_none()
+            && self.state.editing_queued_id.is_none()
+            && self.composer_buf.value.starts_with('/')
+        {
+            let matches = chat_view::matching_slash_commands(&self.composer_buf.value);
+            if !matches.is_empty() {
+                if key == "escape" {
+                    self.composer_buf.clear();
+                    self.state.slash_selected_idx = 0;
+                    cx.notify();
+                    return;
+                }
+                if key == "down" {
+                    let cur = self.state.slash_selected_idx.min(matches.len() - 1);
+                    self.state.slash_selected_idx = (cur + 1) % matches.len();
+                    cx.notify();
+                    return;
+                }
+                if key == "up" {
+                    let cur = self.state.slash_selected_idx.min(matches.len() - 1);
+                    self.state.slash_selected_idx = if cur == 0 { matches.len() - 1 } else { cur - 1 };
+                    cx.notify();
+                    return;
+                }
+                if key == "tab" {
+                    let cur = self.state.slash_selected_idx.min(matches.len() - 1);
+                    self.composer_buf.set(matches[cur].0.to_string());
+                    cx.notify();
+                    return;
+                }
+                if key == "enter" && !mods.shift {
+                    let cur = self.state.slash_selected_idx.min(matches.len() - 1);
+                    let chosen = matches[cur].0.to_string();
+                    self.composer_buf.clear();
+                    self.state.slash_selected_idx = 0;
+                    self.submit_chat_prompt(chosen, cx);
+                    return;
+                }
+            }
+        }
+
         // Composer Up/Down history when buffer is empty or actively browsing history
         if self.active_input == ActiveInput::Composer && !self.composer_buf.value.contains('\n') {
             if key == "up"
@@ -993,10 +1639,19 @@ impl GoodVibesDesktop {
         if (mods.control || mods.platform) && !mods.shift && key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let active = self.active_input;
-                let (buf, multiline) = self.active_buffer_mut();
-                if buf.push_sanitized(&text, multiline) {
+                if let Some((buf, multiline)) = self.active_buffer_mut()
+                    && buf.push_sanitized(&text, multiline)
+                {
                     match active {
-                        ActiveInput::CommandPalette => self.state.palette_selected_idx = 0,
+                        ActiveInput::CommandPalette => {
+                            self.state.palette_selected_idx = 0;
+                            let q = self.palette_buf.value.trim().to_string();
+                            if q.len() >= 2 {
+                                let _ = self.cmd_tx.send(DaemonCommand::SearchChatMessages(q));
+                            } else {
+                                self.state.session_search_hits.clear();
+                            }
+                        }
                         ActiveInput::ModelSearch => self.state.model_picker_selected_idx = 0,
                         ActiveInput::Composer => self.composer_history.reset_cursor(),
                         ActiveInput::Terminal => self.terminal_history.reset_cursor(),
@@ -1008,21 +1663,30 @@ impl GoodVibesDesktop {
             return;
         }
         if (mods.control || mods.platform) && !mods.shift && key == "c" {
-            let (buf, _) = self.active_buffer_mut();
-            let current = buf.value.clone();
-            if !current.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(current));
+            if let Some((buf, _)) = self.active_buffer_mut() {
+                let current = buf.value.clone();
+                if !current.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(current));
+                }
             }
             return;
         }
 
         let active = self.active_input;
-        let (buf, multiline) = self.active_buffer_mut();
+        let Some((buf, multiline)) = self.active_buffer_mut() else {
+            return;
+        };
         let action = buf.handle_key_down(event, multiline);
 
         match (active, action) {
             (ActiveInput::CommandPalette, KeyAction::Changed) => {
                 self.state.palette_selected_idx = 0;
+                let q = self.palette_buf.value.trim().to_string();
+                if q.len() >= 2 {
+                    let _ = self.cmd_tx.send(DaemonCommand::SearchChatMessages(q));
+                } else {
+                    self.state.session_search_hits.clear();
+                }
                 cx.notify();
             }
             (ActiveInput::ModelSearch, KeyAction::Changed) => {
@@ -1031,6 +1695,7 @@ impl GoodVibesDesktop {
             }
             (ActiveInput::Composer, KeyAction::Changed) => {
                 self.composer_history.reset_cursor();
+                self.state.slash_selected_idx = 0;
                 cx.notify();
             }
             (ActiveInput::Terminal, KeyAction::Changed) => {
@@ -1072,7 +1737,8 @@ impl GoodVibesDesktop {
                 if let Some(found) = picked {
                     let qid = found.qualified_id();
                     self.state.current_model = Some(qid.clone());
-                    let _ = self.cmd_tx.send(DaemonCommand::SelectModel {
+                    let _ = self.cmd_tx.send(DaemonCommand::SelectSessionModel {
+                        session_id: self.state.active_session_id.clone(),
                         registry_key: qid,
                         effort: self.state.current_model_effort.clone(),
                     });
@@ -1099,17 +1765,6 @@ impl GoodVibesDesktop {
                     }
                 }
                 self.active_input = ActiveInput::Composer;
-                cx.notify();
-            }
-            (ActiveInput::SessionSearch, KeyAction::Escape) => {
-                self.session_search_buf.clear();
-                self.state.session_search_hits.clear();
-                self.active_input = ActiveInput::Composer;
-                cx.notify();
-            }
-            (ActiveInput::SessionSearch, KeyAction::Submit) => {
-                let q = self.session_search_buf.value.clone();
-                let _ = self.cmd_tx.send(DaemonCommand::SearchChatMessages(q));
                 cx.notify();
             }
             (ActiveInput::MemorySearch, KeyAction::Escape) => {
@@ -1222,6 +1877,28 @@ impl GoodVibesDesktop {
                 }
                 cx.notify();
             }
+            (ActiveInput::HarnessAuthCode, KeyAction::Submit) => {
+                if let Some((harness, _)) = self.state.harness_code_target.clone()
+                    && let Some(code_buf) = self.harness_code_buf(harness)
+                {
+                    let code = code_buf.value.trim().to_string();
+                    // Resolve the live flow_id from current state and only submit while waiting for a code.
+                    if !code.is_empty()
+                        && let Some(flow) = self.state.harness_auth_flows.get(harness.as_str())
+                        && flow.accepts_code
+                        && flow.phase == "waiting"
+                    {
+                        let flow_id = flow.flow_id.clone();
+                        let _ = self.cmd_tx.send(DaemonCommand::SubmitHarnessAuthCode {
+                            harness,
+                            flow_id,
+                            code,
+                        });
+                        self.clear_harness_code_input(harness);
+                    }
+                }
+                cx.notify();
+            }
             (ActiveInput::ConfigKey | ActiveInput::ConfigValue, KeyAction::Submit) => {
                 let key_str = self.config_key_buf.value.trim().to_string();
                 let val_str = self.config_val_buf.value.trim().to_string();
@@ -1235,6 +1912,12 @@ impl GoodVibesDesktop {
                         });
                     }
                 }
+                cx.notify();
+            }
+            (ActiveInput::HarnessAuthCode, KeyAction::Escape) => {
+                self.state.harness_code_target = None;
+                self.state.settings_open = false;
+                self.active_input = ActiveInput::Composer;
                 cx.notify();
             }
             (ActiveInput::ConfigKey | ActiveInput::ConfigValue, KeyAction::Escape) => {
@@ -1283,6 +1966,179 @@ impl GoodVibesDesktop {
                 self.active_input = ActiveInput::Composer;
                 cx.notify();
             }
+            (ActiveInput::DenyReason, KeyAction::Submit) => {
+                if let Some(target_id) = self.state.denying_approval_id.take()
+                    && let Some(item) = self.state.approvals.iter().find(|a| a.id == target_id)
+                {
+                    let rev = item.revision;
+                    let reason = std::mem::take(&mut self.deny_reason_buf.value);
+                    self.deny_reason_buf.cursor = 0;
+                    let trimmed = reason.trim().to_string();
+                    let _ = self.cmd_tx.send(DaemonCommand::DenyItem {
+                        id: target_id,
+                        expected_revision: rev,
+                        reason: if trimmed.is_empty() { None } else { Some(trimmed) },
+                    });
+                } else {
+                    self.deny_reason_buf.clear();
+                }
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::DenyReason, KeyAction::Escape) => {
+                self.state.denying_approval_id = None;
+                self.deny_reason_buf.clear();
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::MemoryEdit, KeyAction::Submit) => {
+                if let Some(mem_id) = self.state.memory_editing_id.take() {
+                    let summary = std::mem::take(&mut self.memory_edit_buf.value);
+                    self.memory_edit_buf.cursor = 0;
+                    let trimmed = summary.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let _ = self.cmd_tx.send(DaemonCommand::UpdateMemory {
+                            id: mem_id,
+                            summary: trimmed,
+                            detail: None,
+                        });
+                    }
+                }
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::MemoryEdit, KeyAction::Escape) => {
+                self.state.memory_editing_id = None;
+                self.memory_edit_buf.clear();
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::WorkCreate, KeyAction::Submit) => {
+                let title = std::mem::take(&mut self.work_create_buf.value);
+                self.work_create_buf.cursor = 0;
+                let trimmed = title.trim().to_string();
+                if !trimmed.is_empty() {
+                    let _ = self.cmd_tx.send(DaemonCommand::CreateTask {
+                        title: trimmed,
+                        description: None,
+                    });
+                }
+                self.state.new_work_open = false;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::WorkCreate, KeyAction::Escape) => {
+                self.state.new_work_open = false;
+                self.work_create_buf.clear();
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::OccasionTitle, KeyAction::Submit) => {
+                let title = std::mem::take(&mut self.occasion_title_buf.value);
+                self.occasion_title_buf.cursor = 0;
+                let trimmed = title.trim().to_string();
+                if !trimmed.is_empty() {
+                    let (start, _) = default_event_iso_window();
+                    let date = start.get(0..10).unwrap_or("2026-12-31").to_string();
+                    let _ = self.cmd_tx.send(DaemonCommand::ProposeOccasion {
+                        title: trimmed,
+                        date,
+                    });
+                }
+                self.state.adding_occasion_open = false;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::OccasionTitle, KeyAction::Escape) => {
+                self.state.adding_occasion_open = false;
+                self.occasion_title_buf.clear();
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::PrincipalName, KeyAction::Submit) => {
+                let name = std::mem::take(&mut self.principal_name_buf.value);
+                self.principal_name_buf.cursor = 0;
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() {
+                    let _ = self.cmd_tx.send(DaemonCommand::CreatePrincipal(trimmed));
+                }
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::PrincipalName | ActiveInput::ProfileVal | ActiveInput::CredentialKey | ActiveInput::CredentialVal | ActiveInput::MailTo | ActiveInput::MailSubject | ActiveInput::MailBody | ActiveInput::McpName | ActiveInput::McpCommand, KeyAction::Escape) => {
+                self.state.composing_mail_open = false;
+                self.state.adding_mcp_open = false;
+                self.active_input = ActiveInput::Composer;
+                cx.notify();
+            }
+            (ActiveInput::ProfileVal, KeyAction::Submit) => {
+                let val = std::mem::take(&mut self.profile_val_buf.value);
+                self.profile_val_buf.cursor = 0;
+                let trimmed = val.trim().to_string();
+                if !trimmed.is_empty() {
+                    let _ = self.cmd_tx.send(DaemonCommand::SetOwnerProfile {
+                        key: "identity.name".into(),
+                        value: trimmed,
+                    });
+                }
+                cx.notify();
+            }
+            (ActiveInput::CredentialKey | ActiveInput::CredentialVal, KeyAction::Submit) => {
+                let k = self.cred_key_buf.value.trim().to_string();
+                let v = self.cred_val_buf.value.trim().to_string();
+                if !k.is_empty() && !v.is_empty() {
+                    if matches!(
+                        k.as_str(),
+                        "openai" | "anthropic" | "google" | "openrouter" | "xai" | "groq"
+                    ) {
+                        let _ = self.cmd_tx.send(DaemonCommand::SetProviderApiKey {
+                            provider: k,
+                            api_key: v,
+                        });
+                    } else {
+                        let _ = self.cmd_tx.send(DaemonCommand::SetCredential { key: k, value: v });
+                    }
+                    self.cred_key_buf.clear();
+                    self.cred_val_buf.clear();
+                }
+                cx.notify();
+            }
+            (ActiveInput::MailTo | ActiveInput::MailSubject | ActiveInput::MailBody, KeyAction::Submit) => {
+                let to = self.mail_to_buf.value.trim().to_string();
+                let subject = self.mail_subject_buf.value.trim().to_string();
+                let body = self.mail_body_buf.value.trim().to_string();
+                if !to.is_empty() && !subject.is_empty() && !body.is_empty() {
+                    let _ = self.cmd_tx.send(DaemonCommand::SendEmail {
+                        to,
+                        subject,
+                        text: body,
+                    });
+                    self.mail_to_buf.clear();
+                    self.mail_subject_buf.clear();
+                    self.mail_body_buf.clear();
+                    self.state.composing_mail_open = false;
+                    self.active_input = ActiveInput::Composer;
+                } else {
+                    self.state.status_notice =
+                        Some("Fill in To, Subject, and Message body before sending.".into());
+                }
+                cx.notify();
+            }
+            (ActiveInput::McpName | ActiveInput::McpCommand, KeyAction::Submit) => {
+                let name = self.mcp_name_buf.value.trim().to_string();
+                let cmd = self.mcp_cmd_buf.value.trim().to_string();
+                if !name.is_empty() && !cmd.is_empty() {
+                    let _ = self.cmd_tx.send(DaemonCommand::UpsertMcpServer {
+                        name,
+                        command: cmd,
+                    });
+                    self.mcp_name_buf.clear();
+                    self.mcp_cmd_buf.clear();
+                    self.state.adding_mcp_open = false;
+                    self.active_input = ActiveInput::Composer;
+                }
+                cx.notify();
+            }
             (ActiveInput::Terminal, KeyAction::Submit) => {
                 let cmd = std::mem::take(&mut self.terminal_buf.value);
                 self.terminal_buf.cursor = 0;
@@ -1305,7 +2161,13 @@ impl GoodVibesDesktop {
                 self.submit_chat_prompt(prompt, cx);
             }
             (ActiveInput::Composer, KeyAction::Escape) => {
-                if self.state.has_any_popover() {
+                if self.state.editing_message_id.is_some()
+                    || self.state.editing_queued_id.is_some()
+                {
+                    self.state.editing_message_id = None;
+                    self.state.editing_queued_id = None;
+                    self.composer_buf.clear();
+                } else if self.state.has_any_popover() {
                     self.state.close_all_popovers();
                 } else if self.state.is_turn_in_flight {
                     if let Some(sid) = self.state.active_session_id.clone() {
@@ -1337,6 +2199,7 @@ impl Render for GoodVibesDesktop {
         let vp = window.viewport_size();
         let width_px: f32 = vp.width.into();
         let height_px: f32 = vp.height.into();
+        self.last_viewport_width_px = width_px;
         let collapsed = self.state.is_sidebar_collapsed(width_px);
         let sidebar_w = if collapsed {
             gv_theme::layout::SIDEBAR_RAIL_WIDTH_PX
@@ -1381,6 +2244,80 @@ impl Render for GoodVibesDesktop {
             .children(self.render_popovers(t, width_px, height_px, sidebar_w, cx))
             .children(self.render_command_palette(t, width_px, cx))
             .children(self.render_settings_modal(t, width_px, height_px, cx))
+            .children(self.render_confirm_modal(t, width_px, cx))
+            .children(self.render_floating_toast(t, cx))
+    }
+}
+
+impl GoodVibesDesktop {
+    fn render_floating_toast(
+        &self,
+        t: ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<Div>> {
+        let notice = self.state.status_notice.as_ref()?;
+        if self.state.settings_open {
+            return None;
+        }
+        Some(
+            div()
+                .id("floating-status-toast")
+                .absolute()
+                .top(px(58.0))
+                .right(px(20.0))
+                .max_w(px(380.0))
+                .px_3p5()
+                .py_2p5()
+                .rounded(px(12.0))
+                .bg(c(t.glass_solid))
+                .border_1()
+                .border_color(c(t.line_strong))
+                .shadow(views::popover_shadow())
+                .occlude()
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                }))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(views::status_dot(t.accent, 6.5))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(c(t.text))
+                                .child(notice.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("floating-toast-dismiss")
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded(px(5.0))
+                        .hover(|s| s.bg(views::hover_bg(t)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.status_notice = None;
+                            cx.notify();
+                        }))
+                        .child(icons::icon(icons::Icon::X, 12.5, t.text_3)),
+                ),
+        )
     }
 }
 

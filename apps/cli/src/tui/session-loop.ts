@@ -7,7 +7,6 @@ import {
   REASONING_EFFORTS,
   type DriverId,
   type EventEnvelope,
-  type FleetNodeRecord,
   type PermissionMode,
   type SessionRecord,
 } from '@goodvibes/contracts';
@@ -106,7 +105,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
   let themeId = deps.initialThemeId;
   let activeModeOverride = deps.initialModeOverride;
   let fleetPaneOpen = deps.initialAgentPaneOpen;
-  let fleetNodes: FleetNodeRecord[] = [];
   let statusMessage: string | undefined;
   let statusClearTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingYoloConfirmUntil = 0;
@@ -260,7 +258,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
       pendingApproval,
       queued,
       fleetPaneOpen,
-      fleetNodes,
+      fleetNodes: st.fleet.filter((n) => !n.isBackgroundService),
       modal,
       search,
       theme: getTheme(),
@@ -593,10 +591,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if (picked.id === '__modal:fleet') {
       fleetPaneOpen = !fleetPaneOpen;
-      if (fleetPaneOpen) {
-        const f = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {}).catch(() => ({ nodes: [] }));
-        fleetNodes = f.nodes;
-      }
       renderNow();
       return;
     }
@@ -782,14 +776,7 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     }
     if ((ev.ctrl && ev.name === 'o') || ev.name === 'f2') {
       fleetPaneOpen = !fleetPaneOpen;
-      if (fleetPaneOpen) {
-        void client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {}).then((f) => {
-          fleetNodes = f.nodes;
-          renderNow();
-        }).catch(() => renderNow());
-      } else {
-        renderNow();
-      }
+      renderNow();
       return;
     }
     if (ev.name === 'tab' && ev.shift) {
@@ -1033,11 +1020,6 @@ export async function runFullScreenTuiSession(deps: FullScreenTuiDeps): Promise<
     syncSpinner();
     renderNow();
   });
-
-  if (fleetPaneOpen) {
-    const f = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {}).catch(() => ({ nodes: [] }));
-    fleetNodes = f.nodes;
-  }
 
   const onStdinData = (buf: Buffer | string): void => {
     const chunk = typeof buf === 'string' ? buf : buf.toString('utf8');

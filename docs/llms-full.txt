@@ -194,6 +194,7 @@ The importer is strictly read-only (`{ readonly: true }` for SQLite; zero writes
 - `/providers [filter]` — List all 50 built-in native model providers and configuration status (model)
 - `/mode <ask|jev-decides|plan|just-vibes|yolo>` — Switch permission mode (permissions)
 - `/permissions [never-run list|never-run add <pattern>|never-run remove <id>]` — Inspect permission mode, durable rules, and owner never-run patterns (permissions)
+- `/exposure [clear]` — Inspect or explicitly clear untrusted external-content exposure for the active session (permissions)
 - `/rules [list|add <allow|deny> <tool> [workspace|always]|revoke <id>]` — List, add, or revoke remembered permission rules (permissions)
 - `/approve <id> [once|session|workspace]` — Approve a pending policy request (permissions)
 - `/deny <id>` — Deny a pending policy request (permissions)

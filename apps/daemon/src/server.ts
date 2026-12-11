@@ -241,6 +241,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   sink.recoverInterruptedWork();
 
   const secrets = new EncryptedSecretsStore(dataDir);
+  const secretValuesProvider = (): readonly string[] => secrets.allSecretValuesForRedaction();
   const exposure = new ExposureTracker({
     loadAll: () => sink.listExposures(),
     save: (sessionId, entry) => sink.saveExposure(sessionId, entry),
@@ -354,7 +355,6 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     },
   });
   const engine = new SessionEngine(sink, policy);
-  const secretValuesProvider = (): readonly string[] => secrets.allSecretValuesForRedaction();
   engine.setSecretValuesProvider(secretValuesProvider);
   const tools = new ToolRegistry();
   const registry = new ModuleRegistry(sink, {

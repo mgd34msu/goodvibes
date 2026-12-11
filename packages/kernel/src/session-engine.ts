@@ -641,6 +641,7 @@ export class SessionEngine {
       command: input.command,
       targetPaths: input.targetPaths,
       mode,
+      ...(input.signal ? { signal: input.signal } : {}),
     });
     if (decision.action === 'allow') return { allowed: true, reason: decision.reason };
     if (decision.action === 'deny') return { allowed: false, reason: decision.reason };

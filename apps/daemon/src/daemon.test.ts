@@ -277,4 +277,100 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       rmSync(wsDir, { recursive: true, force: true });
     }
   });
+
+  test('boots with active System One / Jev decision evaluator from persisted decision.baseUrl without TDZ failure', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'gv-daemon-jev-boot-'));
+    const wsDir = mkdtempSync(join(tmpdir(), 'gv-daemon-jev-ws-'));
+    let jevCalls = 0;
+    const mockJevServer = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req) {
+        jevCalls += 1;
+        const body = (await req.json()) as { model?: string; questions?: Record<string, unknown> };
+        const answers: Record<string, { type: 'noul'; noul: number }> = {};
+        for (const key of Object.keys(body.questions ?? {})) {
+          answers[key] = { type: 'noul', noul: 0.96 };
+        }
+        return Response.json({
+          model: body.model ?? 'jev-latest',
+          answers,
+          usage: { input_tokens: 10, output_tokens: 2 },
+        });
+      },
+    });
+    try {
+      // First boot: persist decision.baseUrl and stop
+      const d1 = await startDaemon({ port: 0, dataDir, writeDiscoveryFile: false });
+      try {
+        d1.sink.setSetting('decision.baseUrl', `http://127.0.0.1:${mockJevServer.port}`);
+        d1.sink.setSetting('permissions.mode', 'jev-decides');
+      } finally {
+        await d1.stop();
+      }
+
+      // Second boot: verify startDaemon builds the live Jev evaluator at startup
+      const approvalDriver: AgentDriver = {
+        id: 'native',
+        displayName: 'GoodVibes Native',
+        capabilities: { streaming: true, tools: true, steer: true, rollback: false, usageProbe: false },
+        async probeStatus() {
+          return { id: 'native', displayName: 'GoodVibes Native', installed: true, authenticated: true, models: ['stub'], capabilities: this.capabilities };
+        },
+        async startSession(opts) {
+          return {
+            driverId: 'native',
+            sessionId: opts.sessionId,
+            async sendTurn(_prompt, cb) {
+              const allowed = await cb.onApproval({
+                callId: 'c_jev_boot',
+                toolName: 'exec',
+                riskClass: 'exec',
+                summary: 'Run bun test',
+                command: 'bun run test',
+              });
+              return { content: `jev-allowed=${allowed}`, cancelled: false };
+            },
+            async interrupt() {},
+            async stop() {},
+          };
+        },
+      };
+
+      const d2 = await startDaemon({
+        port: 0,
+        dataDir,
+        writeDiscoveryFile: false,
+        customDrivers: [approvalDriver],
+      });
+      try {
+        const client = new GoodVibesClient({ wsUrl: d2.wsUrl, token: d2.token });
+        await client.connect();
+        try {
+          const proj = await client.call<{ id: string }>('project.upsert', { name: 'jev-boot', path: wsDir });
+          const sess = await client.call<{ id: string }>('session.create', { projectId: proj.id, title: 'Jev Boot' });
+          const done = new Promise<string>((resolveDone) => {
+            const unsub = client.subscribeEvents((env) => {
+              if (env.sessionId === sess.id && env.event.type === 'turn.completed') {
+                unsub();
+                resolveDone(env.event.content);
+              }
+            });
+          });
+          await client.call('turn.send', { sessionId: sess.id, content: 'test jev on boot' });
+          const out = await done;
+          expect(jevCalls).toBeGreaterThanOrEqual(1);
+          expect(out).toBe('jev-allowed=true');
+        } finally {
+          client.disconnect();
+        }
+      } finally {
+        await d2.stop();
+      }
+    } finally {
+      mockJevServer.stop(true);
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
 });

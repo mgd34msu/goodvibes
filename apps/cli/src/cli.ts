@@ -1834,6 +1834,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     const mdStream = new StreamingMarkdownRenderer(getEffectiveTheme);
     const persistedHistory = loadCliHistory(dataDir);
     const prevSession = snapshot.sessions.find((s) => s.id !== activeSessionId);
+    const liveToolsRes = await activeClient.call<{ tools: unknown[] }>('tools.list', {}).catch(() => null);
+    const liveToolCount = Array.isArray(liveToolsRes?.tools) ? liveToolsRes.tools.length : 16;
 
     const executeSharedInteractiveLine = async (
       line: string,
@@ -1932,7 +1934,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         noColor: Boolean(parsed.noColor),
         quiet: Boolean(parsed.quiet),
         verbose: Boolean(parsed.verbose),
-        toolCount: 16,
+        toolCount: liveToolCount,
         lastSessionId: prevSession?.id,
         initialHistory: persistedHistory,
         commands,
@@ -2023,7 +2025,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         workingDir: cwd,
         model: session.model ?? 'default',
         provider: session.driverId,
-        toolCount: 16,
+        toolCount: liveToolCount,
         lastSessionId: prevSession?.id,
         version: CLI_VERSION,
         noColor: parsed.noColor,

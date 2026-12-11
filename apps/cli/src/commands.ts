@@ -729,6 +729,36 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       },
     }),
     defineCommand({
+      name: 'exposure',
+      category: 'permissions',
+      summary: 'Inspect or explicitly clear untrusted external-content exposure for the active session',
+      usage: '/exposure [clear]',
+      complete: (a) => (a.length <= 1 ? ['clear'] : []),
+      async run(args, ctx) {
+        if ((args[0] ?? '').toLowerCase() === 'clear') {
+          const res = await ctx.client.call<{ cleared: boolean }>('exposure.clear', { sessionId: ctx.sessionId });
+          ctx.write(res.cleared
+            ? `Cleared untrusted-content exposure for session ${ctx.sessionId}.\n`
+            : `Session ${ctx.sessionId} had no active untrusted-content exposure.\n`);
+          return;
+        }
+        const res = await ctx.client.call<{
+          sessionId: string;
+          exposures: Array<{ surface: string; origin: string; at: number }>;
+        }>('exposure.list', { sessionId: ctx.sessionId });
+        const exposures = res.exposures ?? [];
+        if (exposures.length === 0) {
+          ctx.write(`Session ${ctx.sessionId} has no untrusted external-content exposure.\n`);
+          return;
+        }
+        ctx.write(`Session ${ctx.sessionId} is externally exposed (${exposures.length} origin${exposures.length === 1 ? '' : 's'}):\n`);
+        for (const e of exposures) {
+          ctx.write(`  - [${e.surface}] ${e.origin} (${new Date(e.at).toISOString()})\n`);
+        }
+        ctx.write('Run `/exposure clear` to explicitly reset exposure.\n');
+      },
+    }),
+    defineCommand({
       name: 'rules',
       category: 'permissions',
       summary: 'List, add, or revoke remembered permission rules',

@@ -115,6 +115,7 @@ export function SettingsModal(props: {
   const [providers, setProviders] = useState<ProviderEntry[]>([]);
   const [rules, setRules] = useState<PolicyRuleEntry[]>([]);
   const [neverRunPatterns, setNeverRunPatterns] = useState<NeverRunEntry[]>([]);
+  const [sessionExposures, setSessionExposures] = useState<Array<{ surface: string; origin: string; at: number }>>([]);
   const [driverUsage, setDriverUsage] = useState<DriverUsageEntry[]>([]);
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
   const [importStatus, setImportStatus] = useState('');
@@ -167,6 +168,14 @@ export function SettingsModal(props: {
     void client.call<{ providers: ProviderEntry[] }>('providers.list', {}).then((r) => setProviders(r.providers)).catch(() => {});
     void client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {}).then((r) => setRules(r.rules)).catch(() => {});
     void client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).then((r) => setNeverRunPatterns(r.patterns ?? [])).catch(() => {});
+    if (activeSessionId) {
+      void client
+        .call<{ sessionId: string; exposures: Array<{ surface: string; origin: string; at: number }> }>('exposure.list', { sessionId: activeSessionId })
+        .then((r) => setSessionExposures(r.exposures ?? []))
+        .catch(() => setSessionExposures([]));
+    } else {
+      setSessionExposures([]);
+    }
     void client.call<{ value: unknown }>('settings.get', { key: 'decision.baseUrl' }).then((r) => setJevEndpoint(typeof r.value === 'string' ? r.value : '')).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'decision.model' }).then((r) => setJevModel(typeof r.value === 'string' ? r.value : '')).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'decision.fallbacks' }).then((r) => {
@@ -184,7 +193,7 @@ export function SettingsModal(props: {
     void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).then((r) => setVoicePrefProvider(typeof r.value === 'string' ? r.value : '')).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => setVoicePrefName(typeof r.value === 'string' && r.value.trim() ? r.value : 'alloy')).catch(() => {});
     void refreshUsage();
-  }, [open, client, state.connection]);
+  }, [open, client, state.connection, activeSessionId]);
 
   if (!open) return null;
 
@@ -715,6 +724,45 @@ export function SettingsModal(props: {
                       )}
                     </div>
                   ))}
+                </div>
+
+                <div className="gv-card">
+                  <div className="gv-row-between">
+                    <strong>Untrusted-Content Exposure ({sessionExposures.length})</strong>
+                    {activeSessionId && sessionExposures.length > 0 && (
+                      <button
+                        type="button"
+                        className="gv-btn gv-btn-danger"
+                        onClick={async () => {
+                          if (!client || !activeSessionId) return;
+                          try {
+                            await client.call('exposure.clear', { sessionId: activeSessionId });
+                            setSessionExposures([]);
+                            onNotify('Cleared untrusted-content exposure for active session', 'success');
+                          } catch (err) {
+                            onNotify(errMsg(err), 'error');
+                          }
+                        }}
+                      >
+                        Clear Untrusted Exposure
+                      </button>
+                    )}
+                  </div>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    Sessions reading external web, email, CI, channel, or MCP content remain tainted across turns until explicitly cleared by the owner.
+                  </div>
+                  {!activeSessionId ? (
+                    <div className="gv-muted" style={{ fontSize: 12 }}>No active session selected.</div>
+                  ) : sessionExposures.length === 0 ? (
+                    <div className="gv-muted" style={{ fontSize: 12 }}>Active session is clean (no external untrusted exposure).</div>
+                  ) : (
+                    sessionExposures.map((ex, idx) => (
+                      <div key={`${ex.surface}-${ex.origin}-${idx}`} className="gv-row-between" style={{ fontSize: 12 }}>
+                        <span><span className="gv-pill">{ex.surface}</span> <code>{ex.origin}</code></span>
+                        <span className="gv-muted">{new Date(ex.at).toLocaleTimeString()}</span>
+                      </div>
+                    ))
+                  )}
                 </div>
               </div>
             )}

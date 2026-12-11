@@ -2,8 +2,9 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import type { FleetNodeRecord } from '@goodvibes/contracts';
+import type { DriverId, FleetNodeRecord, PermissionMode } from '@goodvibes/contracts';
 import { runContained } from '@goodvibes/sandbox';
+import { runInteractivePicker } from './tui/palette.ts';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 
 function escapeXml(value: string): string {
@@ -182,27 +183,66 @@ export async function handleExtendedSubcommand(input: {
   readonly wide?: boolean | undefined;
   readonly flat?: boolean | undefined;
   readonly quiet?: boolean | undefined;
+  readonly watch?: boolean | undefined;
   readonly sortBy?: string | undefined;
   readonly timeoutMs?: number | undefined;
   readonly readStdin?: boolean | undefined;
   readonly stdinText?: string | undefined;
+  readonly isTty?: boolean | undefined;
   readonly output: 'text' | 'json' | 'stream-json';
   readonly cwd: string;
   readonly client: GoodVibesClient;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<number | null> {
-  const { command, subArgs, showAll, wide, flat, quiet, sortBy, timeoutMs, readStdin, stdinText, output, cwd, client, out, errOut } = input;
+  const { command, subArgs, showAll, wide, flat, quiet, watch, sortBy, timeoutMs, readStdin, stdinText, isTty, output, cwd, client, out, errOut } = input;
   const printVal = (val: unknown): void => {
     out(`${JSON.stringify(val, null, 2)}\n`);
   };
 
   if (command === 'setup') {
-    const [provs, drvs, snap] = await Promise.all([
+    let [provs, drvs, snap] = await Promise.all([
       client.call<{ providers: Array<{ id: string; configured: boolean }> }>('providers.list', {}),
       client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean }> }>('drivers.status', {}),
       client.call<{ permissionMode: string; defaultDriver: string }>('shell.snapshot', {}),
     ]);
+    const interactive = Boolean(isTty && output === 'text' && (subArgs[0] ?? '').toLowerCase() !== 'status');
+    if (interactive) {
+      const driverChoices = drvs.drivers
+        .filter((d) => d.id !== 'antigravity' && (d.id === 'native' || d.installed))
+        .map((d) => ({
+          id: d.id,
+          label: d.id === 'native' ? 'GoodVibes Native (recommended default)' : `${d.id} (CLI harness)`,
+          category: d.authenticated ? 'Ready' : 'Installed',
+          detail: d.id === snap.defaultDriver ? 'current' : undefined,
+        }));
+      const pickedDriver = await runInteractivePicker({
+        title: 'GoodVibes Quick Setup (1/2) — Default Driver',
+        items: driverChoices,
+        out,
+      });
+      if (pickedDriver && pickedDriver.id !== snap.defaultDriver) {
+        await client.call('drivers.setDefault', { driverId: pickedDriver.id as DriverId });
+      }
+      const pickedMode = await runInteractivePicker({
+        title: 'GoodVibes Quick Setup (2/2) — Permission Mode',
+        items: [
+          { id: 'jev-decides', label: 'jev-decides (recommended)', category: 'Policy', detail: 'System One decision model' },
+          { id: 'ask', label: 'ask', category: 'Policy', detail: 'Prompt on writes, commands, and network' },
+          { id: 'just-vibes', label: 'just-vibes', category: 'Policy', detail: 'Auto-allow in-workspace writes and commands' },
+          { id: 'plan', label: 'plan', category: 'Policy', detail: 'Read-only planning mode' },
+        ],
+        out,
+      });
+      if (pickedMode && pickedMode.id !== snap.permissionMode) {
+        await client.call('permissions.setMode', { mode: pickedMode.id as PermissionMode });
+      }
+      [provs, drvs, snap] = await Promise.all([
+        client.call<{ providers: Array<{ id: string; configured: boolean }> }>('providers.list', {}),
+        client.call<{ drivers: Array<{ id: string; installed: boolean; authenticated: boolean }> }>('drivers.status', {}),
+        client.call<{ permissionMode: string; defaultDriver: string }>('shell.snapshot', {}),
+      ]);
+    }
     const configuredProviders = provs.providers.filter((p) => p.configured).map((p) => p.id);
     const installedDrivers = drvs.drivers.filter((d) => d.installed).map((d) => d.id);
     const summary = {
@@ -418,28 +458,69 @@ export async function handleExtendedSubcommand(input: {
         unsubState();
       }
     }
-    const includeBackground = Boolean(showAll) || subArgs.includes('--all');
-    const res = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
-    const sorted = [...res.nodes].sort((a, b) => {
-      if (sortBy === 'label') return a.label.localeCompare(b.label);
-      if (sortBy === 'kind') return a.kind.localeCompare(b.kind);
-      if (sortBy === 'status') return a.status.localeCompare(b.status);
-      return 0;
-    });
-    if (output === 'json') { printVal({ nodes: sorted }); return 0; }
-    if (quiet) {
-      for (const n of sorted) out(`${n.id}\n`);
-      return 0;
-    }
-    if (wide || flat) {
-      for (const n of sorted) {
-        const prefix = !flat && n.parentId ? '  └─ ' : '';
-        out(`${prefix}${n.id.padEnd(20)} ${n.status.padEnd(10)} ${(n.driverId ?? n.kind).padEnd(14)} ${n.label}${wide && n.sessionId ? ` [session:${n.sessionId}]` : ''}\n`);
+    const includeBackground = Boolean(showAll) || subArgs.includes('--all') || subArgs.includes('-a');
+    const renderFleetOnce = (nodes: readonly FleetNodeRecord[]): void => {
+      const sorted = [...nodes].sort((a, b) => {
+        if (sortBy === 'label') return a.label.localeCompare(b.label);
+        if (sortBy === 'kind') return a.kind.localeCompare(b.kind);
+        if (sortBy === 'status') return a.status.localeCompare(b.status);
+        return 0;
+      });
+      if (output === 'json') { printVal({ nodes: sorted }); return; }
+      if (quiet) {
+        for (const n of sorted) out(`${n.id}\n`);
+        return;
       }
-      if (sorted.length === 0) out('(no active fleet nodes)\n');
-      return 0;
+      if (wide || flat) {
+        for (const n of sorted) {
+          const prefix = !flat && n.parentId ? '  └─ ' : '';
+          out(`${prefix}${n.id.padEnd(20)} ${n.status.padEnd(10)} ${(n.driverId ?? n.kind).padEnd(14)} ${n.label}${wide && n.sessionId ? ` [session:${n.sessionId}]` : ''}\n`);
+        }
+        if (sorted.length === 0) out('(no active fleet nodes)\n');
+        return;
+      }
+      out(renderAgentCockpitPane(true, sorted));
+    };
+
+    const res = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
+    renderFleetOnce(res.nodes);
+
+    if (watch) {
+      await new Promise<void>((resolveWatch) => {
+        let done = false;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const finishWatch = (): void => {
+          if (done) return;
+          done = true;
+          if (timer) clearTimeout(timer);
+          unsub();
+          unsubState();
+          process.off('SIGINT', finishWatch);
+          process.off('SIGTERM', finishWatch);
+          resolveWatch();
+        };
+        const unsub = client.subscribeEvents((env) => {
+          if (env.event.type === 'fleet.upserted' || env.event.type === 'fleet.removed') {
+            void client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground })
+              .then((next) => {
+                if (!done) {
+                  if (output === 'text' && isTty) out('\x1b[2J\x1b[H');
+                  renderFleetOnce(next.nodes);
+                }
+              })
+              .catch(() => {});
+          }
+        });
+        const unsubState = client.subscribeState((st) => {
+          if (st.connection === 'disconnected') finishWatch();
+        });
+        process.on('SIGINT', finishWatch);
+        process.on('SIGTERM', finishWatch);
+        if (timeoutMs && timeoutMs > 0) {
+          timer = setTimeout(finishWatch, timeoutMs);
+        }
+      });
     }
-    out(renderAgentCockpitPane(true, sorted));
     return 0;
   }
 

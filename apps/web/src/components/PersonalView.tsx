@@ -25,10 +25,24 @@ export function PersonalView(props: {
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
   const [emails, setEmails] = useState<Array<{ id: string; fromAddr: string; subject: string; body: string }>>([]);
+  const [selectedEmail, setSelectedEmail] = useState<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(null);
   const [events, setEvents] = useState<Array<{ id: string; title: string; startIso: string; endIso: string; location?: string }>>([]);
   const [occasions, setOccasions] = useState<Array<{ id: string; title: string; month: number; day: number }>>([]);
   const [checkins, setCheckins] = useState<Array<{ id: string; mood?: string; note: string; createdAt: number }>>([]);
   const [cards, setCards] = useState<Array<{ id: string; label: string; last4: string; spendLimitUsd: number }>>([]);
+  const [addresses, setAddresses] = useState<Array<{ id: string; label: string; recipient: string; street: string; city: string; region: string; postalCode: string; country: string }>>([]);
+  const [standingRules, setStandingRules] = useState<Array<{ id: string; merchantPattern: string; maxAmountUsd: number; profileId: string }>>([]);
+  const [budgetView, setBudgetView] = useState<{ profileLabel: string; dailySpentUsd: number; monthlySpentUsd: number; recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number }> } | null>(null);
+  const [addrLabel, setAddrLabel] = useState('');
+  const [addrRecipient, setAddrRecipient] = useState('');
+  const [addrStreet, setAddrStreet] = useState('');
+  const [addrCity, setAddrCity] = useState('');
+  const [addrRegion, setAddrRegion] = useState('');
+  const [addrPostal, setAddrPostal] = useState('');
+  const [addrCountry, setAddrCountry] = useState('US');
+  const [ruleMerchant, setRuleMerchant] = useState('');
+  const [ruleMaxAmt, setRuleMaxAmt] = useState('50');
+  const [ruleProfileId, setRuleProfileId] = useState('');
   const [haStates, setHaStates] = useState<Array<{ entity_id: string; state: string }>>([]);
 
   // Quick-add form states
@@ -78,8 +92,15 @@ export function PersonalView(props: {
         const res = await client.call<{ checkins: typeof checkins }>('checkins.list', {});
         setCheckins(res.checkins ?? []);
       } else if (tab === 'payments') {
-        const res = await client.call<{ profiles: typeof cards }>('payments.listProfiles', {});
-        setCards(res.profiles ?? []);
+        const [profRes, addrRes, ruleRes] = await Promise.all([
+          client.call<{ profiles: typeof cards }>('payments.listProfiles', {}),
+          client.call<{ addresses: typeof addresses }>('payments.addresses.list', {}).catch(() => ({ addresses: [] })),
+          client.call<{ rules: typeof standingRules }>('payments.standing.list', {}).catch(() => ({ rules: [] })),
+        ]);
+        setCards(profRes.profiles ?? []);
+        setAddresses(addrRes.addresses ?? []);
+        setStandingRules(ruleRes.rules ?? []);
+        if (!ruleProfileId && profRes.profiles?.[0]) setRuleProfileId(profRes.profiles[0].id);
       } else if (tab === 'profile') {
         const res = await client.call<{ profile: { displayName?: string; email?: string; timezone?: string } | null }>('owner.get', {});
         setOwnerName(res.profile?.displayName ?? '');
@@ -312,11 +333,56 @@ export function PersonalView(props: {
                 ) : (
                   emails.map((em) => (
                     <div key={em.id} className="gv-card">
-                      <strong>{em.subject}</strong>
+                      <div className="gv-row-between">
+                        <strong>{em.subject}</strong>
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          onClick={async () => {
+                            if (!client) return;
+                            try {
+                              const full = await client.call<{ id: string; fromAddr: string; toAddr?: string; subject: string; body: string; createdAt?: number } | null>(
+                                'email.read',
+                                { id: em.id },
+                              );
+                              if (full) setSelectedEmail(full);
+                            } catch (err) {
+                              onNotify(errMsg(err), 'error');
+                            }
+                          }}
+                        >
+                          Read
+                        </button>
+                      </div>
                       <div className="gv-muted" style={{ fontSize: 12 }}>From: {em.fromAddr}</div>
-                      <div>{em.body.slice(0, 240)}</div>
+                      <div>{em.body.slice(0, 180)}</div>
                     </div>
                   ))
+                )}
+                {selectedEmail && (
+                  <div className="gv-card" style={{ borderColor: 'var(--accent)' }}>
+                    <div className="gv-row-between">
+                      <strong>{selectedEmail.subject}</strong>
+                      <div className="gv-row">
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          onClick={() => {
+                            setMailTo(selectedEmail.fromAddr);
+                            setMailSubject(selectedEmail.subject.startsWith('Re:') ? selectedEmail.subject : `Re: ${selectedEmail.subject}`);
+                            onNotify('Prefilled reply composer', 'info');
+                          }}
+                        >
+                          Reply
+                        </button>
+                        <button type="button" className="gv-btn" onClick={() => setSelectedEmail(null)}>Close</button>
+                      </div>
+                    </div>
+                    <div className="gv-muted" style={{ fontSize: 12 }}>
+                      From: {selectedEmail.fromAddr}{selectedEmail.toAddr ? ` · To: ${selectedEmail.toAddr}` : ''}
+                    </div>
+                    <pre className="gv-code" style={{ whiteSpace: 'pre-wrap', maxHeight: 240, overflowY: 'auto' }}>{selectedEmail.body}</pre>
+                  </div>
                 )}
               </div>
             </div>
@@ -476,6 +542,23 @@ export function PersonalView(props: {
                       >
                         Check Cap
                       </button>
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        onClick={async () => {
+                          if (!client) return;
+                          try {
+                            const status = await client.call<{
+                              dailySpentUsd: number;
+                              monthlySpentUsd: number;
+                              recent: Array<{ id: string; merchant: string; amountUsd: number; createdAt: number }>;
+                            }>('payments.budgetStatus', { profileId: c.id });
+                            setBudgetView({ profileLabel: c.label, ...status });
+                          } catch (err) { onNotify(errMsg(err), 'error'); }
+                        }}
+                      >
+                        Budget
+                      </button>
                       <button type="button" className="gv-icon-btn" onClick={() => void client?.call('payments.deleteProfile', { id: c.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
                         <Trash2 size={12} />
                       </button>
@@ -483,6 +566,107 @@ export function PersonalView(props: {
                   </div>
                 ))}
                 {payCheckResult && <div className="gv-pill">{payCheckResult}</div>}
+                {budgetView && (
+                  <div className="gv-card">
+                    <div className="gv-row-between">
+                      <strong>Budget Status: {budgetView.profileLabel}</strong>
+                      <button type="button" className="gv-btn" onClick={() => setBudgetView(null)}>Close</button>
+                    </div>
+                    <div className="gv-muted" style={{ fontSize: 12 }}>
+                      Daily spent: ${budgetView.dailySpentUsd.toFixed(2)} · Monthly spent: ${budgetView.monthlySpentUsd.toFixed(2)}
+                    </div>
+                    {budgetView.recent.length === 0 ? (
+                      <div className="gv-muted" style={{ fontSize: 12 }}>No recorded purchases yet.</div>
+                    ) : (
+                      budgetView.recent.slice(0, 5).map((r) => (
+                        <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                          <span>{r.merchant}</span>
+                          <span>${r.amountUsd.toFixed(2)}</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                <div className="gv-section-label">Shipping Addresses ({addresses.length})</div>
+                <div className="gv-row-wrap">
+                  <input className="gv-input" placeholder="Label (Home)" value={addrLabel} onChange={(e) => setAddrLabel(e.target.value)} />
+                  <input className="gv-input" placeholder="Recipient" value={addrRecipient} onChange={(e) => setAddrRecipient(e.target.value)} />
+                  <input className="gv-input" placeholder="Street" value={addrStreet} onChange={(e) => setAddrStreet(e.target.value)} />
+                  <input className="gv-input" placeholder="City" value={addrCity} onChange={(e) => setAddrCity(e.target.value)} />
+                  <input className="gv-input" placeholder="State/Region" value={addrRegion} onChange={(e) => setAddrRegion(e.target.value)} />
+                  <input className="gv-input" placeholder="Postal" value={addrPostal} onChange={(e) => setAddrPostal(e.target.value)} />
+                  <input className="gv-input" placeholder="Country" value={addrCountry} onChange={(e) => setAddrCountry(e.target.value)} />
+                </div>
+                <button
+                  type="button"
+                  className="gv-btn"
+                  disabled={!addrLabel.trim() || !addrRecipient.trim() || !addrStreet.trim() || !addrCity.trim() || !addrRegion.trim() || !addrPostal.trim() || !addrCountry.trim()}
+                  onClick={async () => {
+                    if (!client) return;
+                    try {
+                      await client.call('payments.addresses.add', {
+                        label: addrLabel.trim(),
+                        recipient: addrRecipient.trim(),
+                        street: addrStreet.trim(),
+                        city: addrCity.trim(),
+                        region: addrRegion.trim(),
+                        postalCode: addrPostal.trim(),
+                        country: addrCountry.trim(),
+                      });
+                      setAddrLabel(''); setAddrRecipient(''); setAddrStreet(''); setAddrCity(''); setAddrRegion(''); setAddrPostal('');
+                      await loadTab();
+                      onNotify('Saved shipping address', 'success');
+                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                  }}
+                >
+                  Add Shipping Address
+                </button>
+                {addresses.map((a) => (
+                  <div key={a.id} className="gv-muted" style={{ fontSize: 12 }}>
+                    <strong>{a.label}</strong>: {a.recipient}, {a.street}, {a.city} {a.region} {a.postalCode} {a.country}
+                  </div>
+                ))}
+
+                <div className="gv-section-label">Standing Merchant Rules ({standingRules.length})</div>
+                <div className="gv-row-wrap">
+                  <input className="gv-input" placeholder="Merchant pattern (e.g. cloudflare)" value={ruleMerchant} onChange={(e) => setRuleMerchant(e.target.value)} />
+                  <input className="gv-input" type="number" min={1} style={{ width: 90 }} placeholder="Max $" value={ruleMaxAmt} onChange={(e) => setRuleMaxAmt(e.target.value)} />
+                  <select className="gv-select" value={ruleProfileId} onChange={(e) => setRuleProfileId(e.target.value)}>
+                    <option value="">Select card...</option>
+                    {cards.map((c) => <option key={c.id} value={c.id}>{c.label} (•••• {c.last4})</option>)}
+                  </select>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    disabled={!ruleMerchant.trim() || !ruleProfileId || !Number.isFinite(Number(ruleMaxAmt)) || Number(ruleMaxAmt) <= 0}
+                    onClick={async () => {
+                      if (!client) return;
+                      const maxAmountUsd = Number(ruleMaxAmt);
+                      if (!Number.isFinite(maxAmountUsd) || maxAmountUsd <= 0) {
+                        onNotify('Standing rule max amount must be a positive number', 'error');
+                        return;
+                      }
+                      try {
+                        await client.call('payments.standing.add', {
+                          merchantPattern: ruleMerchant.trim(),
+                          maxAmountUsd,
+                          profileId: ruleProfileId,
+                        });
+                        setRuleMerchant('');
+                        await loadTab();
+                        onNotify('Added standing merchant rule', 'success');
+                      } catch (err) { onNotify(errMsg(err), 'error'); }
+                    }}
+                  >
+                    Add Rule
+                  </button>
+                </div>
+                {standingRules.map((r) => (
+                  <div key={r.id} className="gv-muted" style={{ fontSize: 12 }}>
+                    <code>{r.merchantPattern}</code> — max ${r.maxAmountUsd.toFixed(2)}
+                  </div>
+                ))}
               </div>
             </div>
           )}

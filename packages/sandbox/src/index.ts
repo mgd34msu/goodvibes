@@ -715,3 +715,43 @@ export async function runContained(
     }
   }
 }
+
+/**
+ * Run an interactive owner-initiated TTY command (such as `$EDITOR` or `xdg-open`)
+ * with inherited stdio and no shell interpolation.
+ */
+export function runInteractiveTtyCommand(
+  cmd: readonly string[],
+  options?: { readonly cwd?: string | undefined; readonly env?: Readonly<Record<string, string | undefined>> | undefined },
+): number {
+  if (cmd.length === 0 || !cmd[0]?.trim()) {
+    throw new Error('Interactive command argv must not be empty');
+  }
+  const proc = Bun.spawnSync([...cmd], {
+    cwd: options?.cwd ?? process.cwd(),
+    env: options?.env ? buildSanitizedEnv(options.env) : buildSanitizedEnv(process.env),
+    stdin: 'inherit',
+    stdout: 'inherit',
+    stderr: 'inherit',
+  });
+  return proc.exitCode ?? 1;
+}
+
+/**
+ * Launch a detached owner-initiated desktop helper (such as `xdg-open` / `open` for `--open`)
+ * with ignored stdio and `unref()` so it never blocks or gets killed after a short timeout.
+ */
+export function launchDetachedCommand(
+  cmd: readonly string[],
+  options?: { readonly cwd?: string | undefined; readonly env?: Readonly<Record<string, string | undefined>> | undefined },
+): void {
+  if (cmd.length === 0 || !cmd[0]?.trim()) return;
+  const proc = Bun.spawn([...cmd], {
+    cwd: options?.cwd ?? process.cwd(),
+    env: options?.env ? buildSanitizedEnv(options.env) : buildSanitizedEnv(process.env),
+    stdin: 'ignore',
+    stdout: 'ignore',
+    stderr: 'ignore',
+  });
+  proc.unref();
+}

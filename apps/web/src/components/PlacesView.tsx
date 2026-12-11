@@ -407,9 +407,74 @@ export function PlacesView(props: {
                   </div>
                 )}
 
-                <div className="gv-section-label">Register HTTPS Push Relay</div>
-                <input className="gv-input" placeholder="Device ID" value={pushDeviceId} onChange={(e) => setPushDeviceId(e.target.value)} />
-                <input className="gv-input" placeholder="https://push.example.com/hook" value={pushEndpoint} onChange={(e) => setPushEndpoint(e.target.value)} />
+                <div className="gv-section-label">Register HTTPS / Browser Web Push</div>
+                <input className="gv-input" placeholder="Device ID (from Paired Devices)" value={pushDeviceId} onChange={(e) => setPushDeviceId(e.target.value)} />
+                <div className="gv-row-wrap">
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    disabled={!pushDeviceId.trim()}
+                    onClick={async () => {
+                      if (!client) return;
+                      if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+                        onNotify('Browser Web Push is not supported in this context', 'error');
+                        return;
+                      }
+                      try {
+                        const perm = await Notification.requestPermission();
+                        if (perm !== 'granted') {
+                          onNotify('Notification permission was not granted', 'error');
+                          return;
+                        }
+                        let reg = await navigator.serviceWorker.getRegistration();
+                        if (!reg) {
+                          reg = await navigator.serviceWorker.register('/sw.js');
+                        }
+                        if (!reg?.pushManager) {
+                          onNotify('Service Worker registration is unavailable for Web Push', 'error');
+                          return;
+                        }
+                        const { publicKeyBase64Url } = await client.call<{ publicKeyBase64Url: string }>('remote.vapidKey', {});
+                        const b64 = publicKeyBase64Url.replace(/-/g, '+').replace(/_/g, '/');
+                        const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+                        const bin = atob(padded);
+                        const keyBytes = new Uint8Array(bin.length);
+                        for (let i = 0; i < bin.length; i += 1) keyBytes[i] = bin.charCodeAt(i);
+                        const existingSub = await reg.pushManager.getSubscription();
+                        if (existingSub) {
+                          const existingKey = existingSub.options.applicationServerKey;
+                          const existingBytes = existingKey ? new Uint8Array(existingKey) : null;
+                          const sameKey = Boolean(
+                            existingBytes
+                            && existingBytes.length === keyBytes.length
+                            && existingBytes.every((v, idx) => v === keyBytes[idx]),
+                          );
+                          if (!sameKey) {
+                            await existingSub.unsubscribe().catch(() => {});
+                          }
+                        }
+                        const sub = await reg.pushManager.subscribe({
+                          userVisibleOnly: true,
+                          applicationServerKey: keyBytes,
+                        });
+                        const subJson = sub.toJSON();
+                        const p256dh = subJson.keys?.p256dh;
+                        const auth = subJson.keys?.auth;
+                        await client.call('remote.registerPush', {
+                          deviceId: pushDeviceId.trim(),
+                          endpoint: sub.endpoint,
+                          ...(p256dh && auth ? { p256dh, auth } : {}),
+                        });
+                        onNotify('Subscribed this browser to encrypted VAPID Web Push', 'success');
+                      } catch (err) {
+                        onNotify(errMsg(err), 'error');
+                      }
+                    }}
+                  >
+                    Subscribe This Browser (VAPID)
+                  </button>
+                </div>
+                <input className="gv-input" placeholder="OR manual HTTPS endpoint (https://push.example.com/hook)" value={pushEndpoint} onChange={(e) => setPushEndpoint(e.target.value)} />
                 <button
                   type="button"
                   className="gv-btn"
@@ -423,7 +488,7 @@ export function PlacesView(props: {
                     } catch (err) { onNotify(errMsg(err), 'error'); }
                   }}
                 >
-                  Register Push
+                  Register Manual Endpoint
                 </button>
               </div>
 

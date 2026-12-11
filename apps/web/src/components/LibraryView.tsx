@@ -260,7 +260,25 @@ export function LibraryView(props: {
                 )}
               </div>
               <div className="gv-card">
-                <strong>Knowledge Nodes ({nodes.length})</strong>
+                <div className="gv-row-between">
+                  <strong>Knowledge Nodes ({nodes.length})</strong>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={async () => {
+                      if (!client) return;
+                      try {
+                        const res = await client.call<{ merged: number }>('knowledge.consolidate', {});
+                        await loadActive();
+                        onNotify(res.merged > 0 ? `Consolidated ${res.merged} duplicate node(s)` : 'No duplicate knowledge nodes found', 'info');
+                      } catch (err) {
+                        onNotify(errMsg(err), 'error');
+                      }
+                    }}
+                  >
+                    Consolidate Duplicates
+                  </button>
+                </div>
                 {nodes.map((n) => (
                   <div key={n.id} className="gv-card">
                     <div className="gv-row-between">

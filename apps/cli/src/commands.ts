@@ -48,6 +48,7 @@ export interface SlashCommandContext {
   readonly setTheme: (themeId: string) => void;
   readonly onModeChanged?: ((mode: PermissionMode) => Promise<void> | void) | undefined;
   readonly openPalette?: (() => Promise<void>) | undefined;
+  readonly clearScreen?: (() => void) | undefined;
   readonly pushUndoPrompt?: (prompt: string) => void;
   readonly popUndoPrompt?: () => string | undefined;
   readonly refreshStatus?: () => void;
@@ -479,7 +480,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           title: 'New terminal chat',
         });
         ctx.setSessionId(fresh.id);
+        if (ctx.clearScreen) {
+        ctx.clearScreen();
+      } else {
         ctx.write('\x1b[2J\x1b[H');
+      }
         ctx.refreshStatus?.();
         ctx.write(`Started fresh session ${fresh.id}.\n`);
       },

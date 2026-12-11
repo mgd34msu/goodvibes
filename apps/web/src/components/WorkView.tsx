@@ -62,6 +62,8 @@ export function WorkView(props: {
   const [newTaskDep, setNewTaskDep] = useState('');
   const [compareLeftId, setCompareLeftId] = useState('');
   const [compareRightId, setCompareRightId] = useState('');
+  const [bestOfCount, setBestOfCount] = useState<number>(2);
+  const [bestOfDrivers, setBestOfDrivers] = useState<string[]>(['native', 'native', 'native', 'native']);
   const [usage, setUsage] = useState<UsageSummaryView | null>(null);
 
   const loadContracts = async (): Promise<void> => {
@@ -216,28 +218,58 @@ export function WorkView(props: {
               <div className="gv-row-between">
                 <strong>DAG Tasks &amp; Best-of-N Attempts</strong>
                 {selectedContractId && (
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-accent"
-                    onClick={async () => {
-                      if (!client) return;
-                      try {
-                        await client.call('contracts.run', {
-                          contractId: selectedContractId,
-                          candidates: [
-                            { label: 'Attempt 1', driverId: state.defaultDriver },
-                            { label: 'Attempt 2', driverId: state.defaultDriver },
-                          ],
-                        });
-                        await loadContractDetail(selectedContractId);
-                        onNotify('Launched parallel Best-of-N contract run', 'success');
-                      } catch (err) {
-                        onNotify(errMsg(err), 'error');
-                      }
-                    }}
-                  >
-                    Run Best-of-N
-                  </button>
+                  <div className="gv-row-wrap" style={{ gap: 6 }}>
+                    <select
+                      aria-label="Candidate count"
+                      className="gv-select"
+                      value={String(bestOfCount)}
+                      onChange={(e) => setBestOfCount(Math.max(2, Math.min(4, Number(e.target.value) || 2)))}
+                    >
+                      <option value="2">2 candidates</option>
+                      <option value="3">3 candidates</option>
+                      <option value="4">4 candidates</option>
+                    </select>
+                    {Array.from({ length: bestOfCount }, (_, idx) => (
+                      <select
+                        key={idx}
+                        aria-label={`Candidate ${idx + 1} driver`}
+                        className="gv-select"
+                        value={bestOfDrivers[idx] ?? state.defaultDriver}
+                        onChange={(e) => {
+                          const next = [...bestOfDrivers];
+                          next[idx] = e.target.value;
+                          setBestOfDrivers(next);
+                        }}
+                      >
+                        {(['native', 'claude-code', 'codex', 'opencode', 'muse', 'acp'] as const).map((drv) => (
+                          <option key={drv} value={drv}>#{idx + 1}: {drv}</option>
+                        ))}
+                      </select>
+                    ))}
+                    <button
+                      type="button"
+                      className="gv-btn gv-btn-accent"
+                      onClick={async () => {
+                        if (!client) return;
+                        try {
+                          const candidates = Array.from({ length: bestOfCount }, (_, idx) => ({
+                            label: `Attempt ${idx + 1}`,
+                            driverId: bestOfDrivers[idx] || state.defaultDriver,
+                          }));
+                          await client.call('contracts.run', {
+                            contractId: selectedContractId,
+                            candidates,
+                          });
+                          await loadContractDetail(selectedContractId);
+                          onNotify(`Launched Best-of-${bestOfCount} contract run`, 'success');
+                        } catch (err) {
+                          onNotify(errMsg(err), 'error');
+                        }
+                      }}
+                    >
+                      Run Best-of-{bestOfCount}
+                    </button>
+                  </div>
                 )}
               </div>
               {selectedContractId ? (

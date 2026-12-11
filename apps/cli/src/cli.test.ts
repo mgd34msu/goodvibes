@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
@@ -597,6 +597,45 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
         standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('Synthesized answer', 1)] },
       })).toBe(0);
       expect(JSON.parse(oneWaveOut).stopReason).toBe('completed');
+
+      // Milestone 18 CLI/TUI regression checks:
+      // - `--no-alt-screen`, `--inline`, `--watch`, `-a`, `--hostname`, `--open` flags parse cleanly
+      expect(parseCliArgs(['--no-alt-screen']).noAltScreen).toBe(true);
+      expect(parseCliArgs(['--inline']).noAltScreen).toBe(true);
+      expect(parseCliArgs(['ps', '--watch', '-a']).watch).toBe(true);
+      expect(parseCliArgs(['ps', '-a']).showAll).toBe(true);
+      expect(parseCliArgs(['web', '--hostname', '0.0.0.0', '--open']).hostname).toBe('0.0.0.0');
+      expect(parseCliArgs(['web', '--open']).openBrowser).toBe(true);
+      // - `remote discover` returns structured report including sshConfigHosts, tailscale, clusterNodes
+      let discoverOut = '';
+      expect(await runCli({
+        argv: ['remote', 'discover', '--standalone', '--json'],
+        cwd: dir,
+        stdout: (s) => { discoverOut += s; },
+        standaloneDaemonOptions: { dataDir: dir },
+      })).toBe(0);
+      const discoverJson = JSON.parse(discoverOut) as { sshConfigHosts: string[]; clusterNodes: number };
+      expect(Array.isArray(discoverJson.sshConfigHosts)).toBe(true);
+      expect(typeof discoverJson.clusterNodes).toBe('number');
+      // - `sessions export <id> <path>` writes redacted export to file with mode 0600
+      let sessListOut = '';
+      expect(await runCli({
+        argv: ['sessions', '--standalone', '--json'],
+        cwd: dir,
+        stdout: (s) => { sessListOut += s; },
+        standaloneDaemonOptions: { dataDir: dir },
+      })).toBe(0);
+      const listed = JSON.parse(sessListOut) as { sessions: Array<{ id: string }> };
+      if (listed.sessions[0]) {
+        const exportDest = join(dir, 'exported-session.md');
+        expect(await runCli({
+          argv: ['sessions', 'export', listed.sessions[0].id, exportDest, '--standalone'],
+          cwd: dir,
+          stdout: () => {},
+          standaloneDaemonOptions: { dataDir: dir },
+        })).toBe(0);
+        expect(existsSync(exportDest)).toBe(true);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -275,6 +275,18 @@ export class StreamingMarkdownRenderer {
     return output;
   }
 
+  /** Return live preview lines for incomplete buffered text / pending Markdown table rows (never containing raw newlines). */
+  peekPendingLines(): string[] {
+    const out: string[] = [];
+    for (const row of this.tableBuf) {
+      out.push(...row.replace(/\r/g, '').split('\n'));
+    }
+    if (this.buffer.length > 0) {
+      out.push(...this.buffer.replace(/\r/g, '').split('\n'));
+    }
+    return out;
+  }
+
   flush(): string {
     const theme = this.getTheme();
     const width = getTerminalWidth(this.columns);

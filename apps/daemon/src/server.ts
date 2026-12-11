@@ -2386,8 +2386,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   });
 
   const actualPort = server.port ?? requestedPort;
-  const httpUrl = `http://${host}:${actualPort}`;
-  const wsUrl = `ws://${host}:${actualPort}/ws`;
+  const connectableHost = host === '0.0.0.0'
+    ? '127.0.0.1'
+    : host === '::' || host === '[::]'
+      ? '[::1]'
+      : host.includes(':') && !host.startsWith('[')
+        ? `[${host}]`
+        : host;
+  const httpUrl = `http://${connectableHost}:${actualPort}`;
+  const wsUrl = `ws://${connectableHost}:${actualPort}/ws`;
   const discoveryPath = join(dataDir, 'daemon.json');
 
   if (options.writeDiscoveryFile !== false) {

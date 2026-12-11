@@ -1,0 +1,168 @@
+import { emitKeypressEvents } from 'node:readline';
+import { getTerminalWidth } from './renderer.ts';
+import { ansiBold, ansiWrap, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
+
+export interface PickerItem {
+  readonly id: string;
+  readonly label: string;
+  readonly category?: string | undefined;
+  readonly detail?: string | undefined;
+}
+
+/** Case-insensitive subsequence/substring score for instant fuzzy filtering in TUI modals. */
+export function fuzzyScore(query: string, text: string): number {
+  const q = query.trim().toLowerCase();
+  if (!q) return 1;
+  const t = text.toLowerCase();
+  const idx = t.indexOf(q);
+  if (idx === 0) return 100;
+  if (idx > 0) return 75 - Math.min(idx, 30);
+  let qi = 0;
+  for (let ti = 0; ti < t.length && qi < q.length; ti += 1) {
+    if (t[ti] === q[qi]) qi += 1;
+  }
+  return qi === q.length ? 30 : 0;
+}
+
+export function filterPickerItems(items: readonly PickerItem[], query: string): PickerItem[] {
+  const q = query.trim();
+  if (!q) return [...items];
+  return items
+    .map((item) => {
+      const hay = `${item.label} ${item.category ?? ''} ${item.detail ?? ''} ${item.id}`;
+      return { item, score: fuzzyScore(q, hay) };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.item);
+}
+
+/**
+ * Crisp, zero-chord interactive TUI modal picker (`Ctrl+K` Command Palette, `Ctrl+R` History Search,
+ * Sessions, Models, Themes, Modules). Type to filter, ↑/↓ move, Enter selects, Esc cancels.
+ */
+export async function runInteractivePicker(options: {
+  readonly title: string;
+  readonly items: readonly PickerItem[];
+  readonly placeholder?: string | undefined;
+  readonly theme?: TuiThemePalette | undefined;
+  readonly out: (s: string) => void;
+}): Promise<PickerItem | null> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
+  const theme = options.theme ?? resolveTuiTheme();
+  const colorOn = Boolean(theme.accent);
+  let query = '';
+  let cursor = 0;
+  const maxVisible = 10;
+  const width = getTerminalWidth();
+  let renderedLines = 0;
+
+  const render = (): void => {
+    const filtered = filterPickerItems(options.items, query);
+    if (cursor >= filtered.length) cursor = Math.max(0, filtered.length - 1);
+    const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), Math.max(0, filtered.length - maxVisible)));
+    const visible = filtered.slice(start, start + maxVisible);
+
+    const lines: string[] = [];
+    const head = `─ ${options.title} `;
+    lines.push(ansiWrap(theme.accent, `┌${head}${'─'.repeat(Math.max(4, width - head.length - 2))}┐`));
+    const searchLine = query
+      ? `│ Filter: ${ansiBold(query, colorOn)}▌`
+      : `│ Filter: ${ansiWrap(theme.muted, options.placeholder ?? 'Type to filter...')}`;
+    lines.push(searchLine);
+    lines.push(ansiWrap(theme.border, `├${'─'.repeat(Math.max(4, width - 2))}┤`));
+    if (visible.length === 0) {
+      lines.push(`│ ${ansiWrap(theme.muted, '(no matching items)')}`);
+    } else {
+      visible.forEach((item, i) => {
+        const active = start + i === cursor;
+        const prefix = active ? ansiWrap(theme.accent, '▸ ') : '  ';
+        const cat = item.category ? ansiWrap(theme.muted, `[${item.category}] `) : '';
+        const det = item.detail ? ansiWrap(theme.muted, ` — ${item.detail.slice(0, Math.max(16, width - item.label.length - 22))}`) : '';
+        const label = active ? ansiBold(item.label, colorOn) : item.label;
+        lines.push(`│ ${prefix}${cat}${label}${det}`);
+      });
+    }
+    lines.push(ansiWrap(theme.border, `├${'─'.repeat(Math.max(4, width - 2))}┤`));
+    lines.push(`│ ${ansiWrap(theme.muted, `↑↓ Move · Enter Select · Esc Cancel · ${filtered.length}/${options.items.length}`)}`);
+    lines.push(ansiWrap(theme.accent, `└${'─'.repeat(Math.max(4, width - 2))}┘`));
+
+    if (renderedLines > 0) {
+      options.out(`\x1b[${renderedLines}A\x1b[J`);
+    }
+    options.out(`${lines.join('\n')}\n`);
+    renderedLines = lines.length;
+  };
+
+  return new Promise<PickerItem | null>((resolvePicker) => {
+    const stdin = process.stdin;
+    const prevRaw = stdin.isRaw;
+    let settled = false;
+    try { stdin.setRawMode(true); } catch { /* ignore */ }
+    emitKeypressEvents(stdin);
+    stdin.resume();
+
+    const finish = (choice: PickerItem | null): void => {
+      if (settled) return;
+      settled = true;
+      stdin.off('keypress', onKey);
+      stdin.off('end', onAbort);
+      stdin.off('close', onAbort);
+      process.off('SIGTERM', onAbort);
+      try { stdin.setRawMode(Boolean(prevRaw)); } catch { /* ignore */ }
+      if (renderedLines > 0) {
+        try { options.out(`\x1b[${renderedLines}A\x1b[J`); } catch { /* ignore */ }
+      }
+      resolvePicker(choice);
+    };
+
+    const onAbort = (): void => { finish(null); };
+
+    const onKey = (str: string, key?: { name?: string; ctrl?: boolean; meta?: boolean }): void => {
+      try {
+        const filtered = filterPickerItems(options.items, query);
+        if (key?.name === 'escape' || (key?.ctrl && key.name === 'c')) {
+          finish(null);
+          return;
+        }
+        if (key?.name === 'return' || key?.name === 'enter') {
+          finish(filtered[cursor] ?? null);
+          return;
+        }
+        if (key?.name === 'down' || (key?.ctrl && key.name === 'n')) {
+          if (filtered.length > 0) cursor = (cursor + 1) % filtered.length;
+          render();
+          return;
+        }
+        if (key?.name === 'up' || (key?.ctrl && key.name === 'p')) {
+          if (filtered.length > 0) cursor = (cursor - 1 + filtered.length) % filtered.length;
+          render();
+          return;
+        }
+        if (key?.name === 'backspace') {
+          query = query.slice(0, -1);
+          cursor = 0;
+          render();
+          return;
+        }
+        if (str && !key?.ctrl && !key?.meta && str >= ' ' && str !== '\x7f') {
+          query += str;
+          cursor = 0;
+          render();
+        }
+      } catch {
+        finish(null);
+      }
+    };
+
+    stdin.on('keypress', onKey);
+    stdin.once('end', onAbort);
+    stdin.once('close', onAbort);
+    process.once('SIGTERM', onAbort);
+    try {
+      render();
+    } catch {
+      finish(null);
+    }
+  });
+}

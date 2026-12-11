@@ -1,9 +1,37 @@
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import type { FleetNodeRecord } from '@goodvibes/contracts';
+import { runContained } from '@goodvibes/sandbox';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function escapeSystemdExecArg(value: string): string {
+  if (/[\x00-\x1f\x7f]/.test(value)) {
+    throw new Error('Service binary path contains invalid control characters');
+  }
+  const escaped = value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/%/g, '%%')
+    .replace(/\$/g, () => '$$');
+  return /[\s'"]/.test(value) ? `"${escaped}"` : escaped;
+}
 
 /** Generate a user-level systemd unit or macOS launchd plist for `goodvibes daemon`. */
 export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'goodvibes'): string {
+  if (/[\x00-\x1f\x7f]/.test(binPath) || !binPath.trim()) {
+    throw new Error('Invalid service binary path');
+  }
   if (kind === 'launchd') {
     return [
       '<?xml version="1.0" encoding="UTF-8"?>',
@@ -13,7 +41,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
       '  <key>Label</key><string>dev.goodvibes.daemon</string>',
       '  <key>ProgramArguments</key>',
       '  <array>',
-      `    <string>${binPath}</string>`,
+      `    <string>${escapeXml(binPath)}</string>`,
       '    <string>daemon</string>',
       '  </array>',
       '  <key>RunAtLoad</key><true/>',
@@ -30,7 +58,7 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     '',
     '[Service]',
     'Type=simple',
-    `ExecStart=${binPath} daemon`,
+    `ExecStart=${escapeSystemdExecArg(binPath)} daemon`,
     'Restart=on-failure',
     'RestartSec=3',
     '',
@@ -38,6 +66,90 @@ export function generateServiceConfig(kind: 'systemd' | 'launchd', binPath = 'go
     'WantedBy=default.target',
     '',
   ].join('\n');
+}
+
+/** Resolve default user-level systemd unit or macOS launchd plist path. */
+export function resolveServiceFilePath(kind: 'systemd' | 'launchd'): string {
+  if (kind === 'launchd') {
+    return join(homedir(), 'Library', 'LaunchAgents', 'dev.goodvibes.daemon.plist');
+  }
+  return join(homedir(), '.config', 'systemd', 'user', 'goodvibes-daemon.service');
+}
+
+/** Manage user-level daemon service (`print|status|check|install|start|stop|restart|uninstall`). */
+export async function handleServiceSubcommand(
+  subArgs: readonly string[],
+  cwd: string,
+  out: (s: string) => void,
+  errOut: (s: string) => void,
+): Promise<number> {
+  const action = (subArgs[0] ?? 'print').toLowerCase();
+  const explicitKind = subArgs.find((a) => a === 'systemd' || a === 'launchd') as 'systemd' | 'launchd' | undefined;
+  const kind: 'systemd' | 'launchd' = explicitKind ?? (process.platform === 'darwin' ? 'launchd' : 'systemd');
+  const unitPath = resolveServiceFilePath(kind);
+  const binPath = Bun.which('goodvibes') ?? 'goodvibes';
+
+  if (action === 'print' || action === 'systemd' || action === 'launchd') {
+    out(generateServiceConfig(kind, binPath));
+    return 0;
+  }
+  if (action === 'check') {
+    const installed = existsSync(unitPath);
+    out(`Service (${kind}): ${installed ? `installed at ${unitPath}` : `not installed (${unitPath})`}\n`);
+    return installed ? 0 : 1;
+  }
+  if (action === 'install') {
+    const resolvedBin = Bun.which('goodvibes');
+    if (!resolvedBin || !resolvedBin.startsWith('/')) {
+      errOut('Cannot install service: `goodvibes` executable not found as an absolute path in PATH.\n');
+      return 1;
+    }
+    mkdirSync(dirname(unitPath), { recursive: true, mode: 0o700 });
+    writeFileSync(unitPath, generateServiceConfig(kind, resolvedBin), { encoding: 'utf8', mode: 0o600 });
+    if (kind === 'systemd' && Bun.which('systemctl')) {
+      await runContained(['systemctl', '--user', 'daemon-reload'], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
+    }
+    out(`Installed ${kind} service at ${unitPath}\n`);
+    return 0;
+  }
+  if (action === 'uninstall') {
+    if (kind === 'systemd' && Bun.which('systemctl')) {
+      await runContained(['systemctl', '--user', 'disable', '--now', 'goodvibes-daemon.service'], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
+    } else if (kind === 'launchd' && Bun.which('launchctl') && existsSync(unitPath)) {
+      await runContained(['launchctl', 'unload', unitPath], { cwd, useBubblewrap: false, timeoutMs: 10_000 }).catch(() => {});
+    }
+    if (existsSync(unitPath)) rmSync(unitPath, { force: true });
+    out(`Removed ${kind} service (${unitPath}).\n`);
+    return 0;
+  }
+  if (action === 'status' || action === 'start' || action === 'stop' || action === 'restart') {
+    if (kind === 'systemd') {
+      if (!Bun.which('systemctl')) { errOut('systemctl not found in PATH\n'); return 1; }
+      const res = await runContained(['systemctl', '--user', action, 'goodvibes-daemon.service'], { cwd, useBubblewrap: false, timeoutMs: 15_000 });
+      if (res.stdout) out(res.stdout);
+      if (res.stderr) errOut(res.stderr);
+      return res.exitCode;
+    }
+    if (!Bun.which('launchctl')) { errOut('launchctl not found in PATH\n'); return 1; }
+    if (action === 'restart') {
+      await runContained(['launchctl', 'unload', unitPath], { cwd, useBubblewrap: false, timeoutMs: 15_000 }).catch(() => {});
+      const loadRes = await runContained(['launchctl', 'load', '-w', unitPath], { cwd, useBubblewrap: false, timeoutMs: 15_000 });
+      if (loadRes.stdout) out(loadRes.stdout);
+      if (loadRes.stderr) errOut(loadRes.stderr);
+      return loadRes.exitCode;
+    }
+    const cmdArgs = action === 'start'
+      ? ['launchctl', 'load', '-w', unitPath]
+      : action === 'stop'
+        ? ['launchctl', 'unload', unitPath]
+        : ['launchctl', 'list', 'dev.goodvibes.daemon'];
+    const res = await runContained(cmdArgs, { cwd, useBubblewrap: false, timeoutMs: 15_000 });
+    if (res.stdout) out(res.stdout);
+    if (res.stderr) errOut(res.stderr);
+    return res.exitCode;
+  }
+  errOut(`Unknown service action "${action}" (expected print|status|check|install|start|stop|restart|uninstall)\n`);
+  return 2;
 }
 
 async function ensureModuleRpc<T>(
@@ -67,6 +179,10 @@ export async function handleExtendedSubcommand(input: {
   readonly command: string;
   readonly subArgs: readonly string[];
   readonly showAll?: boolean | undefined;
+  readonly wide?: boolean | undefined;
+  readonly flat?: boolean | undefined;
+  readonly quiet?: boolean | undefined;
+  readonly sortBy?: string | undefined;
   readonly timeoutMs?: number | undefined;
   readonly output: 'text' | 'json' | 'stream-json';
   readonly cwd: string;
@@ -74,7 +190,7 @@ export async function handleExtendedSubcommand(input: {
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<number | null> {
-  const { command, subArgs, showAll, timeoutMs, output, cwd, client, out, errOut } = input;
+  const { command, subArgs, showAll, wide, flat, quiet, sortBy, timeoutMs, output, cwd, client, out, errOut } = input;
   const printVal = (val: unknown): void => {
     out(`${JSON.stringify(val, null, 2)}\n`);
   };
@@ -147,9 +263,29 @@ export async function handleExtendedSubcommand(input: {
 
   if (command === 'fleet') {
     const action = subArgs[0] ?? 'list';
+    const resolveNodePrefix = async (prefix: string): Promise<FleetNodeRecord | { ambiguous: string[] } | null> => {
+      const list = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground: true });
+      const exact = list.nodes.find((n) => n.id === prefix);
+      if (exact) return exact;
+      const matches = list.nodes.filter((n) => n.id.startsWith(prefix));
+      if (matches.length === 1) return matches[0]!;
+      if (matches.length > 1) return { ambiguous: matches.map((m) => m.id) };
+      return null;
+    };
+
+    if (action === 'inspect' && subArgs[1]) {
+      const found = await resolveNodePrefix(subArgs[1]);
+      if (!found) { errOut(`Fleet node not found: ${subArgs[1]}\n`); return 2; }
+      if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${subArgs[1]}": ${found.ambiguous.join(', ')}\n`); return 2; }
+      printVal(found);
+      return 0;
+    }
     if (action === 'stop' && subArgs[1]) {
-      const res = await client.call('fleet.stop', { nodeId: subArgs[1] });
-      out(output === 'json' ? `${JSON.stringify(res)}\n` : `Stopped fleet node ${subArgs[1]}.\n`);
+      const found = await resolveNodePrefix(subArgs[1]);
+      if (!found) { errOut(`Fleet node not found: ${subArgs[1]}\n`); return 2; }
+      if ('ambiguous' in found) { errOut(`Ambiguous node prefix "${subArgs[1]}": ${found.ambiguous.join(', ')}\n`); return 2; }
+      const res = await client.call('fleet.stop', { nodeId: found.id });
+      out(output === 'json' ? `${JSON.stringify(res)}\n` : `Stopped fleet node ${found.id}.\n`);
       return 0;
     }
     if (action === 'clean') {
@@ -158,7 +294,9 @@ export async function handleExtendedSubcommand(input: {
       return 0;
     }
     if (action === 'wait' && subArgs[1]) {
-      const targetId = subArgs[1];
+      const prefix = subArgs[1];
+      let resolvedTargetId: string | null = null;
+      const bufferedEvents: Array<{ readonly kind: 'upserted'; readonly id: string; readonly status: string } | { readonly kind: 'removed'; readonly id: string }> = [];
       let settledWait = false;
       let finishWait!: (code: number, msg?: string) => void;
       const waitPromise = new Promise<{ readonly code: number; readonly msg?: string }>((resolveWait) => {
@@ -168,12 +306,26 @@ export async function handleExtendedSubcommand(input: {
           resolveWait(msg ? { code, msg } : { code });
         };
       });
-      // Subscribe BEFORE calling fleet.list to eliminate lost-wakeup races
+      const checkBufferedEvent = (ev: { readonly kind: 'upserted'; readonly id: string; readonly status: string } | { readonly kind: 'removed'; readonly id: string }): void => {
+        if (!resolvedTargetId || ev.id !== resolvedTargetId) return;
+        if (ev.kind === 'removed') {
+          finishWait(0);
+          return;
+        }
+        if (ev.status !== 'running' && ev.status !== 'waiting') {
+          finishWait(ev.status === 'error' ? 1 : 0, ev.status === 'error' ? `Fleet node ${ev.id} failed` : undefined);
+        }
+      };
+      // Subscribe BEFORE calling fleet.list to eliminate lost-wakeup races, buffering until exact targetId resolves
       const unsubEvents = client.subscribeEvents((env) => {
-        if (env.event.type === 'fleet.upserted' && env.event.node.id === targetId && env.event.node.status !== 'running' && env.event.node.status !== 'waiting') {
-          finishWait(0);
-        } else if (env.event.type === 'fleet.removed' && env.event.nodeId === targetId) {
-          finishWait(0);
+        if (env.event.type === 'fleet.upserted') {
+          const item = { kind: 'upserted' as const, id: env.event.node.id, status: env.event.node.status };
+          if (resolvedTargetId) checkBufferedEvent(item);
+          else bufferedEvents.push(item);
+        } else if (env.event.type === 'fleet.removed') {
+          const item = { kind: 'removed' as const, id: env.event.nodeId };
+          if (resolvedTargetId) checkBufferedEvent(item);
+          else bufferedEvents.push(item);
         }
       });
       const unsubState = client.subscribeState((st) => {
@@ -185,33 +337,40 @@ export async function handleExtendedSubcommand(input: {
       process.on('SIGINT', onSig);
       process.on('SIGTERM', onSig);
       const timer = timeoutMs && timeoutMs > 0
-        ? setTimeout(() => finishWait(124, `Timed out waiting on fleet node ${targetId}`), timeoutMs)
+        ? setTimeout(() => finishWait(124, `Timed out waiting on fleet node ${prefix}`), timeoutMs)
         : null;
       try {
-        const check = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground: true });
-        const node = check.nodes.find((n) => n.id === targetId);
-        if (!node) {
+        const found = await resolveNodePrefix(prefix);
+        if (!found) {
           if (output === 'json' || output === 'stream-json') {
-            out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'usage_error', error: `Fleet node not found: ${targetId}` })}\n`);
+            out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'usage_error', error: `Fleet node not found: ${prefix}` })}\n`);
           } else {
-            errOut(`Fleet node not found: ${targetId}\n`);
+            errOut(`Fleet node not found: ${prefix}\n`);
           }
           return 2;
         }
-        if (node.status !== 'running' && node.status !== 'waiting') {
-          out(output === 'json' ? `${JSON.stringify(node)}\n` : `Node ${targetId} already settled (${node.status}).\n`);
-          return 0;
+        if ('ambiguous' in found) {
+          errOut(`Ambiguous node prefix "${prefix}": ${found.ambiguous.join(', ')}\n`);
+          return 2;
+        }
+        resolvedTargetId = found.id;
+        for (const ev of bufferedEvents) checkBufferedEvent(ev);
+        bufferedEvents.length = 0;
+        if (found.status !== 'running' && found.status !== 'waiting') {
+          const exitCode = found.status === 'error' ? 1 : 0;
+          out(output === 'json' ? `${JSON.stringify(found)}\n` : `Node ${resolvedTargetId} already settled (${found.status}).\n`);
+          return exitCode;
         }
         const waited = await waitPromise;
         if (waited.code !== 0) {
           if (output === 'json' || output === 'stream-json') {
-            out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: waited.code === 124 ? 'timeout' : waited.code === 130 ? 'cancelled' : 'disconnected', error: waited.msg })}\n`);
+            out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: waited.code === 124 ? 'timeout' : waited.code === 130 ? 'cancelled' : waited.code === 1 ? 'failed' : 'disconnected', error: waited.msg })}\n`);
           } else if (waited.msg) {
             errOut(`${waited.msg}\n`);
           }
           return waited.code;
         }
-        out(output === 'json' ? `${JSON.stringify({ ok: true, nodeId: targetId })}\n` : `Node ${targetId} completed.\n`);
+        out(output === 'json' ? `${JSON.stringify({ ok: true, nodeId: resolvedTargetId })}\n` : `Node ${resolvedTargetId} completed.\n`);
         return 0;
       } finally {
         if (timer) clearTimeout(timer);
@@ -223,8 +382,26 @@ export async function handleExtendedSubcommand(input: {
     }
     const includeBackground = Boolean(showAll) || subArgs.includes('--all');
     const res = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
-    if (output === 'json') printVal(res);
-    else out(renderAgentCockpitPane(true, res.nodes));
+    const sorted = [...res.nodes].sort((a, b) => {
+      if (sortBy === 'label') return a.label.localeCompare(b.label);
+      if (sortBy === 'kind') return a.kind.localeCompare(b.kind);
+      if (sortBy === 'status') return a.status.localeCompare(b.status);
+      return 0;
+    });
+    if (output === 'json') { printVal({ nodes: sorted }); return 0; }
+    if (quiet) {
+      for (const n of sorted) out(`${n.id}\n`);
+      return 0;
+    }
+    if (wide || flat) {
+      for (const n of sorted) {
+        const prefix = !flat && n.parentId ? '  └─ ' : '';
+        out(`${prefix}${n.id.padEnd(20)} ${n.status.padEnd(10)} ${(n.driverId ?? n.kind).padEnd(14)} ${n.label}${wide && n.sessionId ? ` [session:${n.sessionId}]` : ''}\n`);
+      }
+      if (sorted.length === 0) out('(no active fleet nodes)\n');
+      return 0;
+    }
+    out(renderAgentCockpitPane(true, sorted));
     return 0;
   }
 

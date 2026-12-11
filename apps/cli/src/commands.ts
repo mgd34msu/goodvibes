@@ -12,21 +12,42 @@ import {
 } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
-import { BUNDLED_TUI_THEMES, TUI_THEME_IDS } from './tui/themes.ts';
+import { getAllTuiThemes, TUI_THEME_IDS } from './tui/themes.ts';
 import { copyToClipboard } from './tui-helpers.ts';
 
 export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
+
+/** Essential daily-driver slash commands surfaced in `/help` and top-level autocomplete; all other actions live in the interactive Command Palette (`Ctrl+K` / `/menu`). */
+export const CORE_SLASH_COMMANDS: ReadonlySet<string> = new Set([
+  'help',
+  'menu',
+  'new',
+  'clear',
+  'model',
+  'driver',
+  'mode',
+  'diff',
+  'undo',
+  'redo',
+  'compact',
+  'fleet',
+  'settings',
+  'quit',
+]);
 
 export interface SlashCommandContext {
   readonly client: GoodVibesClient;
   readonly sessionId: string;
   readonly projectId: string;
   readonly cwd: string;
+  readonly dataDir?: string | undefined;
   readonly nextCheckpointNum: () => number;
   readonly write: (text: string) => void;
   readonly toggleAgentPane: () => boolean;
   readonly setSessionId: (id: string) => void;
   readonly setTheme: (themeId: string) => void;
+  readonly onModeChanged?: ((mode: PermissionMode) => Promise<void> | void) | undefined;
+  readonly openPalette?: (() => Promise<void>) | undefined;
   readonly pushUndoPrompt?: (prompt: string) => void;
   readonly popUndoPrompt?: () => string | undefined;
   readonly refreshStatus?: () => void;
@@ -52,17 +73,22 @@ export function defineCommand(cmd: SlashCommandDef): SlashCommandDef {
   return Object.freeze(cmd);
 }
 
-/** Redact sensitive positional arguments before writing a slash command into history or logs. */
+const SENSITIVE_FLAG_INLINE_RE = /(--(?:[a-z-]+-)?(?:token|api-key|password|passwd|passphrase|secret|private-key))(\s*=\s*|\s+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi;
+
+/** Redact sensitive positional arguments and credential flags (including quoted multi-word values) before writing a command line into history or logs. */
 export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<string, SlashCommandDef>): string {
   const trimmed = line.trim();
-  if (!trimmed.startsWith('/')) return redactLocalText(line);
-  const parts = trimmed.split(/\s+/);
-  const name = parts[0]!.slice(1).toLowerCase();
+  const flagRedacted = trimmed.replace(SENSITIVE_FLAG_INLINE_RE, (_m, flag: string, sep: string) =>
+    sep.includes('=') ? `${flag}=[REDACTED]` : `${flag} [REDACTED]`,
+  );
+  if (!trimmed.startsWith('/')) return redactLocalText(flagRedacted);
+  const tokens = flagRedacted.split(/\s+/);
+  const name = tokens[0]!.slice(1).toLowerCase();
   const def = registry.get(name);
   if (!def?.secretArgIndices || def.secretArgIndices.length === 0) {
-    return redactLocalText(line);
+    return redactLocalText(flagRedacted);
   }
-  const masked = [...parts];
+  const masked = [...tokens];
   const minSecretPos = Math.min(...def.secretArgIndices) + 1;
   for (let pos = minSecretPos; pos < masked.length; pos += 1) {
     masked[pos] = '[REDACTED]';
@@ -95,19 +121,41 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       name: 'help',
       aliases: ['?'],
       category: 'system',
-      summary: 'List all available slash commands',
-      usage: '/help [command]',
+      summary: 'Show essential slash commands and navigation shortcuts (use "/help all" for every palette action)',
+      usage: '/help [all|command]',
       run(args, ctx) {
         const filter = args[0]?.replace(/^\//, '').toLowerCase();
-        const list = filter
-          ? commands.filter((c) => c.name === filter || c.aliases?.includes(filter))
-          : commands;
-        if (list.length === 0) {
-          ctx.write(`No command matching "${filter}".\n`);
+        if (filter === 'all') {
+          const lines = commands.map((c) => `  /${c.name.padEnd(14)} ${c.summary} (${c.usage})`);
+          ctx.write(`All GoodVibes Actions (${commands.length} — also searchable via Ctrl+K / /menu):\n${lines.join('\n')}\n`);
           return;
         }
-        const lines = list.map((c) => `  /${c.name.padEnd(14)} ${c.summary} (${c.usage})`);
-        ctx.write(`GoodVibes Slash Commands (${list.length}):\n${lines.join('\n')}\n`);
+        const list = filter
+          ? commands.filter((c) => c.name === filter || c.aliases?.includes(filter))
+          : commands.filter((c) => CORE_SLASH_COMMANDS.has(c.name));
+        if (list.length === 0) {
+          ctx.write(`No command matching "${filter}". Press Ctrl+K (or /menu) to search all actions.\n`);
+          return;
+        }
+        const lines = list.map((c) => `  /${c.name.padEnd(12)} ${c.summary}`);
+        const footer = filter
+          ? ''
+          : '\nShortcuts: Ctrl+K Palette/Modals · Ctrl+R History · Shift+Tab Mode · Ctrl+O Fleet · !cmd Shell (attached) · !!cmd Shell (local)\nRun `/help all` or press Ctrl+K to access sessions, auth, themes, modules, and personal ops.\n';
+        ctx.write(`GoodVibes Core Slash Commands (${list.length}):\n${lines.join('\n')}\n${footer}`);
+      },
+    }),
+    defineCommand({
+      name: 'menu',
+      aliases: ['palette'],
+      category: 'system',
+      summary: 'Open the interactive Command Palette & Modals (Ctrl+K)',
+      usage: '/menu',
+      async run(_args, ctx) {
+        if (ctx.openPalette) {
+          await ctx.openPalette();
+        } else {
+          ctx.write('Interactive palette requires a TTY. Run `/help all` to list all actions.\n');
+        }
       },
     }),
 
@@ -247,7 +295,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'undo',
       category: 'session',
-      summary: 'Undo the last user/assistant exchange in the active session',
+      summary: 'Undo the last turn and restore its pre-turn workspace checkpoint if present',
       usage: '/undo',
       async run(_args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
@@ -257,18 +305,19 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
         }
         if (lastUserIdx <= 0) {
-          ctx.write('Nothing earlier to rewind to (use /new to start fresh).\n');
+          ctx.write('Nothing earlier to rewind to (use /clear or /new to start fresh).\n');
           return;
         }
         const undonePrompt = msgs[lastUserIdx]!.content;
         const anchor = msgs[lastUserIdx - 1]!;
-        const res = await ctx.client.call<{ removedMessages: number }>('session.rewind', {
+        const res = await ctx.client.call<{ removedMessages: number; workspaceRestored?: boolean }>('session.rewind', {
           sessionId: ctx.sessionId,
           upToMessageId: anchor.id,
+          restoreWorkspace: true,
         });
         ctx.pushUndoPrompt?.(undonePrompt);
         await ctx.client.loadSessionDetail(ctx.sessionId);
-        ctx.write(`Undid last turn (${res.removedMessages} messages removed). Use /redo to resend.\n`);
+        ctx.write(`Undid last turn (${res.removedMessages} messages removed${res.workspaceRestored ? ', workspace files restored' : ''}). Use /redo to resend.\n`);
       },
     }),
     defineCommand({
@@ -286,9 +335,9 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'retry',
       category: 'session',
-      summary: 'Regenerate the last assistant response',
-      usage: '/retry',
-      async run(_args, ctx) {
+      summary: 'Regenerate the last assistant response (optionally with a modified prompt)',
+      usage: '/retry [modified prompt]',
+      async run(args, ctx) {
         await ctx.client.loadSessionDetail(ctx.sessionId);
         const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
         let lastUserIdx = -1;
@@ -296,13 +345,18 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
         }
         if (lastUserIdx < 0) { ctx.write('No prior user prompt to retry.\n'); return; }
-        const prompt = msgs[lastUserIdx]!.content;
+        const replacement = args.join(' ').trim();
+        const prompt = replacement || msgs[lastUserIdx]!.content;
         if (lastUserIdx > 0) {
-          await ctx.client.call('session.rewind', { sessionId: ctx.sessionId, upToMessageId: msgs[lastUserIdx - 1]!.id });
+          await ctx.client.call('session.rewind', {
+            sessionId: ctx.sessionId,
+            upToMessageId: msgs[lastUserIdx - 1]!.id,
+            restoreWorkspace: true,
+          });
           await ctx.client.loadSessionDetail(ctx.sessionId);
         }
         await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
-        ctx.write('Retrying last prompt...\n');
+        ctx.write(replacement ? 'Retrying with modified prompt...\n' : 'Retrying last prompt...\n');
       },
     }),
     defineCommand({
@@ -417,10 +471,52 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'clear',
       category: 'session',
-      summary: 'Clear the terminal viewport',
+      summary: 'Clear the terminal viewport and start a fresh chat session',
       usage: '/clear',
-      run(_args, ctx) {
+      async run(_args, ctx) {
+        const fresh = await ctx.client.call<SessionRecord>('session.create', {
+          projectId: ctx.projectId,
+          title: 'New terminal chat',
+        });
+        ctx.setSessionId(fresh.id);
         ctx.write('\x1b[2J\x1b[H');
+        ctx.refreshStatus?.();
+        ctx.write(`Started fresh session ${fresh.id}.\n`);
+      },
+    }),
+    defineCommand({
+      name: 'tree',
+      category: 'session',
+      summary: 'Inspect or navigate the conversation branch tree (show | goto <id> | label <title>)',
+      usage: '/tree [show|goto <sessionId>|label <title>]',
+      complete: (a) => (a.length <= 1 ? ['show', 'goto', 'label'] : []),
+      async run(args, ctx) {
+        const sub = args[0] ?? 'show';
+        if (sub === 'goto' && args[1]) {
+          await ctx.client.loadSessionDetail(args[1]);
+          ctx.setSessionId(args[1]);
+          ctx.refreshStatus?.();
+          ctx.write(`Switched to branch session ${args[1]}.\n`);
+          return;
+        }
+        if (sub === 'label' && args.length >= 2) {
+          const title = args.slice(1).join(' ').trim();
+          await ctx.client.call('session.update', { sessionId: ctx.sessionId, title });
+          ctx.refreshStatus?.();
+          ctx.write(`Labeled branch as "${title}".\n`);
+          return;
+        }
+        const sessions = ctx.client.getState().sessions;
+        const cur = sessions.find((s) => s.id === ctx.sessionId);
+        const rootId = cur?.parentSessionId ?? ctx.sessionId;
+        const family = sessions.filter((s) => s.id === rootId || s.parentSessionId === rootId || s.parentSessionId === ctx.sessionId);
+        const list = family.length > 0 ? family : sessions.slice(0, 10);
+        ctx.write('Conversation Tree:\n');
+        for (const s of list) {
+          const indent = s.parentSessionId ? '  └─ ' : '● ';
+          const marker = s.id === ctx.sessionId ? ' (active)' : '';
+          ctx.write(`${indent}${s.id}  ${s.title} [${s.driverId}]${marker}\n`);
+        }
       },
     }),
 
@@ -593,6 +689,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         await ctx.client.call('permissions.setMode', { mode });
+        await ctx.onModeChanged?.(mode);
         ctx.refreshStatus?.();
         ctx.write(`Permission mode set to "${mode}".\n`);
       },
@@ -1152,19 +1249,66 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       },
     }),
     defineCommand({
+      name: 'login',
+      category: 'model',
+      summary: 'Authenticate a provider via OAuth device flow (e.g. github-copilot) or store an API key',
+      usage: '/login [github-copilot|<ENV_KEY> <value>]',
+      secretArgIndices: [1],
+      complete: (a) => (a.length <= 1 ? ['github-copilot', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY'] : []),
+      async run(args, ctx) {
+        const target = args[0]?.trim() || 'github-copilot';
+        if (target === 'github-copilot') {
+          const flow = await ctx.client.call<{ userCode: string; verificationUri: string; expiresInSec: number }>('auth.deviceFlow.start', { provider: 'github-copilot' });
+          ctx.write(`Open ${flow.verificationUri} and enter code: ${flow.userCode} (expires in ${flow.expiresInSec}s)\n`);
+          return;
+        }
+        if (args[1]) {
+          await ctx.client.call('secrets.set', { key: target, value: args.slice(1).join(' ') });
+          ctx.write(`Stored encrypted credential "${target}".\n`);
+          return;
+        }
+        ctx.write('Usage: /login github-copilot  OR  /login <ENV_KEY> <value>\n');
+      },
+    }),
+    defineCommand({
+      name: 'reload',
+      category: 'system',
+      summary: 'Reload live daemon snapshot, settings, and active module state',
+      usage: '/reload',
+      async run(_args, ctx) {
+        const snap = await ctx.client.call<{ cursor?: number; sessions?: unknown[]; permissionMode?: string }>('shell.snapshot', {});
+        await ctx.client.loadSessionDetail(ctx.sessionId).catch(() => {});
+        ctx.refreshStatus?.();
+        ctx.write(`Reloaded live daemon state (cursor ${snap.cursor ?? 0}, ${snap.sessions?.length ?? 0} sessions, mode ${snap.permissionMode ?? ctx.client.getState().permissionMode}).\n`);
+      },
+    }),
+    defineCommand({
+      name: 'update',
+      category: 'system',
+      summary: 'Check GoodVibes CLI & daemon version status',
+      usage: '/update [check|status]',
+      complete: (a) => (a.length <= 1 ? ['check', 'status'] : []),
+      async run(_args, ctx) {
+        const st = ctx.client.getState();
+        ctx.write(`GoodVibes v4 (4.0.0-alpha.1) · Daemon: ${st.connection} · Update via \`git pull && ./scripts/install-from-checkout.sh\`.\n`);
+      },
+    }),
+    defineCommand({
       name: 'theme',
       category: 'system',
-      summary: 'List or switch terminal ANSI color theme (persisted to display.theme)',
+      summary: 'List or switch terminal ANSI color theme (supports bundled + custom ~/.goodvibes/next/themes/*.json)',
       usage: `/theme [list|${TUI_THEME_IDS.slice(0, 4).join('|')}|...]`,
       complete: (a) => (a.length <= 1 ? ['list', ...TUI_THEME_IDS] : []),
       async run(args, ctx) {
+        const allThemes = getAllTuiThemes(ctx.dataDir);
+        const validIds = [...allThemes.map((t) => t.id), 'system'];
         const next = args[0]?.toLowerCase();
         if (!next || next === 'list') {
-          const lines = BUNDLED_TUI_THEMES.map((t) => `  ${t.id.padEnd(18)} ${t.name}`);
+          const lines = allThemes.map((t) => `  ${t.id.padEnd(18)} ${t.name}`);
           ctx.write(`Themes (plus "system"):\n${lines.join('\n')}\n`);
           return;
         }
-        if (!TUI_THEME_IDS.includes(next)) {
+        if (!validIds.includes(next)) {
           ctx.write(`Unknown theme "${next}". Run /theme list.\n`);
           return;
         }

@@ -12,9 +12,11 @@
     { "path": "../../packages/driver-core" },
     { "path": "../../packages/driver-native" },
     { "path": "../../packages/kernel" },
+    { "path": "../../packages/policy-jev" },
     { "path": "../../packages/import-v3" },
     { "path": "../../packages/redaction" },
     { "path": "../../packages/sandbox" },
+    { "path": "../../packages/tools-core" },
     { "path": "../daemon" }
   ]
 }

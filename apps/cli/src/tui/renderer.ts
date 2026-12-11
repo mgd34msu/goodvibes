@@ -11,11 +11,18 @@ export interface TuiStatusBarInfo {
   readonly activeFleetCount: number;
   readonly pendingApprovals: number;
   readonly queuedCount: number;
+  readonly columns?: number | undefined;
 }
 
-/** Render a persistent compact ANSI status bar for the terminal header/footer. */
+export function getTerminalWidth(explicitColumns?: number): number {
+  const raw = explicitColumns ?? process.stdout.columns ?? 80;
+  return Math.max(40, Math.min(120, raw - 2));
+}
+
+/** Render a persistent compact ANSI status bar with contextual key hints. */
 export function renderStatusBar(info: TuiStatusBarInfo, theme: TuiThemePalette = resolveTuiTheme(info.themeId)): string {
   const colorOn = Boolean(theme.accent);
+  const width = getTerminalWidth(info.columns);
   const parts = [
     ansiWrap(theme.accent, '◆ GoodVibes v4'),
     ansiBold(`${info.driverId}${info.model ? `:${info.model}` : ''}`, colorOn),
@@ -26,7 +33,10 @@ export function renderStatusBar(info: TuiStatusBarInfo, theme: TuiThemePalette =
     ...(info.queuedCount > 0 ? [`queued:${ansiWrap(theme.accent, String(info.queuedCount))}`] : []),
   ];
   const bar = parts.join(ansiWrap(theme.border, ' │ '));
-  return `${ansiWrap(theme.border, '─'.repeat(72))}\n${bar}\n${ansiWrap(theme.border, '─'.repeat(72))}\n`;
+  const hints = info.pendingApprovals > 0
+    ? ansiWrap(theme.warning, 'Keys: y once · a session · w workspace · n deny · Ctrl+K palette')
+    : ansiWrap(theme.muted, 'Ctrl+K Palette · Ctrl+R History · Shift+Tab Mode · Ctrl+O Fleet · /help');
+  return `${ansiWrap(theme.border, '─'.repeat(width))}\n${bar}\n${hints}\n${ansiWrap(theme.border, '─'.repeat(width))}\n`;
 }
 
 /** Render a human-readable ANSI tool activity card (never spurious [REDACTED]). */
@@ -45,11 +55,13 @@ export function renderToolCard(tool: ToolActivitySummary, theme: TuiThemePalette
 
 /** Render an inline terminal approval prompt with single-key shortcuts (`y`/`a`/`w`/`n`). */
 export function renderApprovalCard(approval: ApprovalRecord, theme: TuiThemePalette = resolveTuiTheme()): string {
-  const border = ansiWrap(theme.warning, '┌─ Approval Required ────────────────────────────────────────────────┐');
-  const footer = ansiWrap(theme.warning, '└────────────────────────────────────────────────────────────────────┘');
+  const width = getTerminalWidth();
+  const title = '─ Approval Required ';
+  const border = ansiWrap(theme.warning, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`);
+  const footer = ansiWrap(theme.warning, `└${'─'.repeat(Math.max(4, width - 2))}┘`);
   const summary = redactLocalText(approval.summary);
-  const detail = approval.detail ? `│ ${ansiWrap(theme.muted, redactLocalText(approval.detail).slice(0, 140))}\n` : '';
-  const keys = `│ [${ansiWrap(theme.success, 'y')}] once  [${ansiWrap(theme.accent, 'a')}] session  [${ansiWrap(theme.accent, 'w')}] workspace  [${ansiWrap(theme.danger, 'n')}] deny  (/approve ${approval.id})`;
+  const detail = approval.detail ? `│ ${ansiWrap(theme.muted, redactLocalText(approval.detail).slice(0, Math.max(40, width - 6)))}\n` : '';
+  const keys = `│ [${ansiWrap(theme.success, 'y')}] once  [${ansiWrap(theme.accent, 'a')}] session  [${ansiWrap(theme.accent, 'w')}] workspace  [${ansiWrap(theme.danger, 'n')}] deny  (instant keypress)`;
   return `\n${border}\n│ ${ansiWrap(theme.warning, approval.toolName)} (${approval.riskClass}) — ${summary}\n${detail}${keys}\n${footer}\n`;
 }
 
@@ -60,53 +72,225 @@ export function renderQueuedTray(items: readonly QueuedMessageRecord[], theme: T
   return `\n${ansiWrap(theme.accent, `▸ Queued Follow-Ups (${items.length})`)}\n${lines.join('\n')}\n`;
 }
 
-/** Render styled terminal Markdown (headings, fenced code blocks, inline code, bold, italic, bullets). */
-export function renderMarkdownAnsi(markdown: string, theme: TuiThemePalette = resolveTuiTheme()): string {
+const CODE_KEYWORDS = new Set([
+  'async', 'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'def', 'default', 'elif', 'else',
+  'enum', 'export', 'extends', 'false', 'fn', 'for', 'from', 'function', 'if', 'impl', 'import', 'in', 'interface',
+  'let', 'match', 'mut', 'new', 'null', 'pub', 'readonly', 'return', 'struct', 'switch', 'throw', 'trait', 'true',
+  'try', 'type', 'undefined', 'use', 'var', 'while', 'yield',
+]);
+
+/** Lightweight ANSI syntax highlighter for fenced code lines (TS/JS/Rust/Python/Bash/JSON). */
+function highlightCodeLine(raw: string, lang: string, theme: TuiThemePalette): string {
+  if (!theme.accent) return raw;
+  const trimmed = raw.trimStart();
+  if (trimmed.startsWith('//') || trimmed.startsWith('#') || trimmed.startsWith('-- ')) {
+    return ansiWrap(theme.muted, raw);
+  }
+  const tokenRe = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+  let result = '';
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(raw)) !== null) {
+    if (m.index > last) result += ansiWrap(theme.code, raw.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith('"') || tok.startsWith('\'') || tok.startsWith('`')) {
+      result += ansiWrap(theme.success, tok);
+    } else if (/^\d/.test(tok)) {
+      result += ansiWrap(theme.warning, tok);
+    } else if (lang !== 'json' && CODE_KEYWORDS.has(tok)) {
+      result += ansiWrap(theme.accent, tok);
+    } else {
+      result += ansiWrap(theme.code, tok);
+    }
+    last = m.index + tok.length;
+  }
+  if (last < raw.length) result += ansiWrap(theme.code, raw.slice(last));
+  return result || ansiWrap(theme.code, raw);
+}
+
+function isTableRow(line: string): boolean {
+  const t = line.trim();
+  return t.startsWith('|') && t.endsWith('|') && t.length >= 3;
+}
+
+function isTableSeparator(line: string): boolean {
+  const t = line.trim();
+  return /^\|[\s:-]+(?:\|[\s:-]+)*\|$/.test(t);
+}
+
+function splitTableCells(line: string): string[] {
+  return line.trim().slice(1, -1).split('|').map((c) => c.trim());
+}
+
+function renderMarkdownTable(rows: readonly string[], theme: TuiThemePalette): string[] {
+  const parsed = rows.filter((r) => !isTableSeparator(r)).map(splitTableCells);
+  if (parsed.length === 0) return [];
+  const colCount = Math.max(...parsed.map((r) => r.length));
+  const widths = Array.from({ length: colCount }, (_, ci) =>
+    Math.min(36, Math.max(3, ...parsed.map((r) => (r[ci] ?? '').length))),
+  );
+  const top = ansiWrap(theme.border, `┌${widths.map((w) => '─'.repeat(w + 2)).join('┬')}┐`);
+  const sep = ansiWrap(theme.border, `├${widths.map((w) => '─'.repeat(w + 2)).join('┼')}┤`);
+  const bot = ansiWrap(theme.border, `└${widths.map((w) => '─'.repeat(w + 2)).join('┴')}┘`);
   const colorOn = Boolean(theme.accent);
+  const out = [top];
+  parsed.forEach((cells, rowIdx) => {
+    const rendered = widths.map((w, ci) => {
+      const cell = (cells[ci] ?? '').slice(0, w).padEnd(w);
+      return rowIdx === 0 ? ` ${ansiBold(cell, colorOn)} ` : ` ${cell} `;
+    });
+    out.push(`${ansiWrap(theme.border, '│')}${rendered.join(ansiWrap(theme.border, '│'))}${ansiWrap(theme.border, '│')}`);
+    if (rowIdx === 0 && parsed.length > 1) out.push(sep);
+  });
+  out.push(bot);
+  return out;
+}
+
+function formatMarkdownProseLine(raw: string, theme: TuiThemePalette, width: number): string {
+  const colorOn = Boolean(theme.accent);
+  const headingMatch = /^(#{1,6})\s+(.*)$/.exec(raw);
+  if (headingMatch) return ansiWrap(theme.heading, headingMatch[2]!);
+  if (/^[-*_]{3,}\s*$/.test(raw)) return ansiWrap(theme.border, '─'.repeat(Math.min(width, 72)));
+  let line = raw;
+  if (line.startsWith('> ')) {
+    line = `${ansiWrap(theme.accent, '▎')} ${ansiDim(line.slice(2), colorOn)}`;
+  } else if (/^\s*[-*]\s+/.test(line)) {
+    line = line.replace(/^(\s*)[-*]\s+/, `$1${ansiWrap(theme.accent, '•')} `);
+  }
+  return line
+    .replace(/`([^`]+)`/g, (_m, c: string) => ansiWrap(theme.code, c))
+    .replace(/\*\*([^*]+)\*\*/g, (_m, b: string) => ansiBold(b, colorOn))
+    .replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, (_m, it: string) => ansiItalic(it, colorOn));
+}
+
+/** Render styled terminal Markdown (headings, tables, syntax-highlighted fenced code blocks, inline styles, bullets). */
+export function renderMarkdownAnsi(markdown: string, theme: TuiThemePalette = resolveTuiTheme(), columns?: number): string {
+  const width = getTerminalWidth(columns);
   const lines = markdown.split('\n');
   const out: string[] = [];
   let inCodeFence = false;
+  let codeLang = 'code';
+  let tableBuf: string[] = [];
+
+  const flushTable = (): void => {
+    if (tableBuf.length === 0) return;
+    if (tableBuf.length >= 2 && tableBuf.some(isTableSeparator)) {
+      out.push(...renderMarkdownTable(tableBuf, theme));
+    } else {
+      for (const r of tableBuf) out.push(formatMarkdownProseLine(r, theme, width));
+    }
+    tableBuf = [];
+  };
 
   for (const raw of lines) {
     const fenceMatch = /^```(.*)$/.exec(raw.trimStart());
     if (fenceMatch) {
+      flushTable();
       if (!inCodeFence) {
         inCodeFence = true;
-        const lang = fenceMatch[1]?.trim() || 'code';
-        out.push(ansiWrap(theme.border, `┌─ ${lang} ${'─'.repeat(Math.max(4, 58 - lang.length))}`));
+        codeLang = (fenceMatch[1]?.trim().toLowerCase() || 'code').split(/\s+/)[0]!;
+        out.push(ansiWrap(theme.border, `┌─ ${codeLang} ${'─'.repeat(Math.max(4, width - codeLang.length - 5))}`));
       } else {
         inCodeFence = false;
-        out.push(ansiWrap(theme.border, `└${'─'.repeat(62)}`));
+        out.push(ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`));
       }
       continue;
     }
     if (inCodeFence) {
-      out.push(`${ansiWrap(theme.border, '│')} ${ansiWrap(theme.code, raw)}`);
+      out.push(`${ansiWrap(theme.border, '│')} ${highlightCodeLine(raw, codeLang, theme)}`);
       continue;
     }
-    const headingMatch = /^(#{1,6})\s+(.*)$/.exec(raw);
-    if (headingMatch) {
-      out.push(ansiWrap(theme.heading, headingMatch[2]!));
+    if (isTableRow(raw)) {
+      tableBuf.push(raw);
       continue;
     }
-    if (/^[-*_]{3,}\s*$/.test(raw)) {
-      out.push(ansiWrap(theme.border, '─'.repeat(62)));
-      continue;
-    }
-    let line = raw;
-    if (line.startsWith('> ')) {
-      line = `${ansiWrap(theme.accent, '▎')} ${ansiDim(line.slice(2), colorOn)}`;
-    } else if (/^\s*[-*]\s+/.test(line)) {
-      line = line.replace(/^(\s*)[-*]\s+/, `$1${ansiWrap(theme.accent, '•')} `);
-    }
-    // Inline code, bold, italic
-    line = line
-      .replace(/`([^`]+)`/g, (_m, c: string) => ansiWrap(theme.code, c))
-      .replace(/\*\*([^*]+)\*\*/g, (_m, b: string) => ansiBold(b, colorOn))
-      .replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, (_m, it: string) => ansiItalic(it, colorOn));
-    out.push(line);
+    flushTable();
+    out.push(formatMarkdownProseLine(raw, theme, width));
   }
+  flushTable();
   return out.join('\n');
+}
+
+/** Stateful line-buffered streaming ANSI Markdown renderer for live TUI turns. */
+export class StreamingMarkdownRenderer {
+  private buffer = '';
+  private inCodeFence = false;
+  private codeLang = 'code';
+  private tableBuf: string[] = [];
+
+  constructor(private readonly getTheme: () => TuiThemePalette, private readonly columns?: number) {}
+
+  reset(): void {
+    this.buffer = '';
+    this.inCodeFence = false;
+    this.codeLang = 'code';
+    this.tableBuf = [];
+  }
+
+  private renderCompleteLine(raw: string): string {
+    const theme = this.getTheme();
+    const width = getTerminalWidth(this.columns);
+    const fenceMatch = /^```(.*)$/.exec(raw.trimStart());
+    if (fenceMatch) {
+      const prefix = this.flushTable(theme, width);
+      if (!this.inCodeFence) {
+        this.inCodeFence = true;
+        this.codeLang = (fenceMatch[1]?.trim().toLowerCase() || 'code').split(/\s+/)[0]!;
+        return `${prefix}${ansiWrap(theme.border, `┌─ ${this.codeLang} ${'─'.repeat(Math.max(4, width - this.codeLang.length - 5))}`)}\n`;
+      }
+      this.inCodeFence = false;
+      return `${prefix}${ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)}\n`;
+    }
+    if (this.inCodeFence) {
+      return `${ansiWrap(theme.border, '│')} ${highlightCodeLine(raw, this.codeLang, theme)}\n`;
+    }
+    if (isTableRow(raw)) {
+      this.tableBuf.push(raw);
+      return '';
+    }
+    const prefix = this.flushTable(theme, width);
+    return `${prefix}${formatMarkdownProseLine(raw, theme, width)}\n`;
+  }
+
+  private flushTable(theme: TuiThemePalette, width: number): string {
+    if (this.tableBuf.length === 0) return '';
+    const rows = this.tableBuf;
+    this.tableBuf = [];
+    if (rows.length >= 2 && rows.some(isTableSeparator)) {
+      return `${renderMarkdownTable(rows, theme).join('\n')}\n`;
+    }
+    return `${rows.map((r) => formatMarkdownProseLine(r, theme, width)).join('\n')}\n`;
+  }
+
+  push(delta: string): string {
+    this.buffer += delta;
+    let output = '';
+    while (true) {
+      const nl = this.buffer.indexOf('\n');
+      if (nl === -1) break;
+      const line = this.buffer.slice(0, nl).replace(/\r$/, '');
+      this.buffer = this.buffer.slice(nl + 1);
+      output += this.renderCompleteLine(line);
+    }
+    return output;
+  }
+
+  flush(): string {
+    const theme = this.getTheme();
+    const width = getTerminalWidth(this.columns);
+    let output = '';
+    if (this.buffer.length > 0) {
+      const tail = this.buffer.replace(/\r$/, '');
+      this.buffer = '';
+      output += this.renderCompleteLine(tail);
+    }
+    output += this.flushTable(theme, width);
+    if (this.inCodeFence) {
+      this.inCodeFence = false;
+      output += `${ansiWrap(theme.border, `└${'─'.repeat(Math.max(4, width - 2))}`)}\n`;
+    }
+    return output;
+  }
 }
 
 /** Render the toggleable Agent / Autonomy & Fleet cockpit modal inside the TUI. */
@@ -116,18 +300,21 @@ export function renderAgentCockpitPane(
   extras?: {
     readonly approvals?: readonly ApprovalRecord[] | undefined;
     readonly theme?: TuiThemePalette | undefined;
+    readonly columns?: number | undefined;
   },
 ): string {
   if (!open) return '[Agent/Autonomy cockpit collapsed]\n';
   const theme = extras?.theme ?? resolveTuiTheme();
-  const header = ansiWrap(theme.accent, '┌─ Agent / Autonomy & Fleet Cockpit ─────────────────────┐') + '\n';
+  const width = getTerminalWidth(extras?.columns);
+  const title = '─ Agent / Autonomy & Fleet Cockpit ';
+  const header = `${ansiWrap(theme.accent, `┌${title}${'─'.repeat(Math.max(4, width - title.length - 2))}┐`)}\n`;
   const body = nodes.length === 0
-    ? '│ No active subagents or external harnesses running.     │\n'
+    ? '│ No active subagents or external harnesses running.\n'
     : nodes.map((n) => `│ ${n.status === 'running' ? ansiWrap(theme.success, '●') : ansiWrap(theme.muted, '○')} ${n.label} [${n.status}] (${n.driverId ?? n.kind})`).join('\n') + '\n';
   const approvals = extras?.approvals ?? [];
   const appBlock = approvals.length > 0
     ? `│ ${ansiWrap(theme.warning, `Pending Approvals (${approvals.length}):`)} ${approvals.map((a) => `${a.id}:${a.toolName}`).join(', ')}\n`
     : '';
-  const footer = ansiWrap(theme.accent, '└────────────────────────────────────────────────────────┘') + '\n';
+  const footer = `${ansiWrap(theme.accent, `└${'─'.repeat(Math.max(4, width - 2))}┘`)}\n`;
   return `${header}${body}${appBlock}${footer}`;
 }

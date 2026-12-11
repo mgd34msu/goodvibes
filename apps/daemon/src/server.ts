@@ -1178,21 +1178,30 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           permissionMode: PermissionModeSchema.optional(),
           reasoningEffort: ReasoningEffortSchema.optional(),
           systemPrompt: z.string().optional(),
+          replace: z.boolean().optional(),
           clear: z.boolean().optional(),
         }),
         handler: async (p) => {
+          const previous = engine.getSessionOverrides(p.sessionId);
+          // Evict any cached DriverSession so override changes take effect immediately AND never leak past clear/restore
+          const active = activeDriverSessions.get(p.sessionId);
+          if (active) {
+            activeDriverSessions.delete(p.sessionId);
+            await active.session.stop().catch(() => {});
+          }
           if (p.clear) {
             engine.setSessionOverrides(p.sessionId, undefined);
-            return { ok: true };
+            return { ok: true, previous: previous ?? null };
           }
-          const existing = engine.getSessionOverrides(p.sessionId) ?? {};
-          engine.setSessionOverrides(p.sessionId, {
-            ...existing,
+          const base = p.replace ? {} : (previous ?? {});
+          const next = {
+            ...base,
             ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
             ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
             ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
-          });
-          return { ok: true };
+          };
+          engine.setSessionOverrides(p.sessionId, Object.keys(next).length > 0 ? next : undefined);
+          return { ok: true, previous: previous ?? null };
         },
       });
       ctx.registerRpc({
@@ -1745,12 +1754,27 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         method: 'auth.deviceFlow.start',
         riskClass: 'network',
         description: 'Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub Copilot / OpenAI)',
-        inputSchema: z.object({
-          deviceAuthUrl: z.string().url(),
-          clientId: z.string().min(1),
-          scope: z.string().optional(),
-        }),
-        handler: async (p) => startDeviceCodeOAuth(p),
+        inputSchema: z.union([
+          z.object({
+            provider: z.enum(['github-copilot']),
+            scope: z.string().optional(),
+          }),
+          z.object({
+            deviceAuthUrl: z.string().url(),
+            clientId: z.string().min(1),
+            scope: z.string().optional(),
+          }),
+        ]),
+        handler: async (p) => {
+          if ('provider' in p && p.provider === 'github-copilot') {
+            return startDeviceCodeOAuth({
+              deviceAuthUrl: 'https://github.com/login/device/code',
+              clientId: 'Iv1.b507a08c87ecfe98',
+              scope: p.scope ?? 'read:user',
+            });
+          }
+          return startDeviceCodeOAuth(p as { deviceAuthUrl: string; clientId: string; scope?: string });
+        },
       });
       ctx.registerRpc({
         method: 'drivers.status',

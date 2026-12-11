@@ -1,22 +1,28 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDriver } from '@goodvibes/driver-core';
 import {
   buildSlashCommandMap,
+  CORE_SLASH_COMMANDS,
   createBuiltinSlashCommands,
   expandAtFileMentions,
+  filterPickerItems,
+  fuzzyScore,
   generateServiceConfig,
   loadCliHistory,
+  loadCustomTuiThemes,
   parseCliArgs,
   parseDurationMs,
   redactCommandLineForHistory,
   renderAgentCockpitPane,
   renderMarkdownAnsi,
   renderStatusBar,
+  resolveTuiTheme,
   runCli,
   saveCliHistory,
+  StreamingMarkdownRenderer,
   TUI_THEME_IDS,
 } from './cli.ts';
 
@@ -158,7 +164,8 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
       expect(parseCliArgs(['--print', '--json', 'hello world']).command).toBe('run');
       expect(parseCliArgs(['--print', '--json', 'hello world']).output).toBe('json');
       expect(parseCliArgs(['run', 'hi', '-r', 'sess1', '--working-dir', '/tmp', '-c', 'foo=42', '--max-budget-usd=1.5', '--no-color']).resumeSessionId).toBe('sess1');
-      expect(parseCliArgs(['run', 'hi', '--answer-permissions']).answerPermissions).toBe('stdin');
+      expect(parseCliArgs(['run', 'hi', '--output', 'stream-json', '--answer-permissions']).answerPermissions).toBe('stdin');
+      expect(parseCliArgs(['run', 'hi', '--answer-permissions']).parseError).toContain('stream-json');
 
       // JSON usage-error frame on stdout when --json is set
       let jsonErrOut = '';
@@ -188,7 +195,7 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
       expect(generateServiceConfig('launchd')).toContain('dev.goodvibes.daemon');
       let svcOut = '';
       expect(await runCli({ argv: ['service', 'print', 'systemd'], stdout: (s) => { svcOut += s; } })).toBe(0);
-      expect(svcOut).toContain('ExecStart=goodvibes daemon');
+      expect(svcOut).toMatch(/ExecStart=.*goodvibes daemon/);
 
       // Extended subcommands: setup & auth
       let setupOut = '';
@@ -342,6 +349,225 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
         standaloneDaemonOptions: { dataDir: dir, customDrivers: [multiUsageDriver] },
       })).toBe(0);
       expect(JSON.parse(budgetOkOut).stopReason).toBe('completed');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Milestone 16: slimmed slash core, TUI palette/streaming/themes, strict flags, per-session overrides, MCP serve, and schema validation', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-cli-m16-'));
+    try {
+      // 1. Slimmed core slash commands + flag-value history redaction
+      expect(CORE_SLASH_COMMANDS.size).toBeLessThanOrEqual(16);
+      expect(CORE_SLASH_COMMANDS.has('menu')).toBe(true);
+      expect(CORE_SLASH_COMMANDS.has('help')).toBe(true);
+      const map = buildSlashCommandMap(createBuiltinSlashCommands());
+      expect(redactCommandLineForHistory('/remote pair --token superSecret123 --api-key=myKey456', map)).toBe(
+        '/remote pair --token [REDACTED] --api-key=[REDACTED]',
+      );
+
+      // 2. Builtin rosepine/github-dark themes + custom JSON theme SGR sanitization + --theme validation
+      expect(TUI_THEME_IDS).toContain('rosepine');
+      expect(TUI_THEME_IDS).toContain('github-dark');
+      expect(parseCliArgs(['--theme=rosepine']).theme).toBe('rosepine');
+      expect(parseCliArgs(['--theme=system']).theme).toBe('system');
+      const customThemesDir = join(dir, 'themes');
+      mkdirSync(customThemesDir, { recursive: true });
+      writeFileSync(
+        join(customThemesDir, 'ocean.json'),
+        JSON.stringify({ accent: '\x1b[36m', success: '\x1b[32m', danger: '\x1b]0;evil\x07' }),
+        'utf8',
+      );
+      const customThemes = loadCustomTuiThemes(dir);
+      const ocean = customThemes.find((t) => t.id === 'ocean');
+      expect(ocean?.accent).toBe('\x1b[36m');
+      expect(ocean?.success).toBe('\x1b[32m');
+      expect(ocean?.danger).not.toContain('\x1b]0;evil');
+
+      // 3. Streaming Markdown renderer (tables, syntax-highlighted fences, line buffering)
+      const stream = new StreamingMarkdownRenderer(() => resolveTuiTheme('goodvibes-dark'), 80);
+      let rendered = '';
+      rendered += stream.push('| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n```ts\nconst x = 42;\n```');
+      rendered += stream.flush();
+      expect(rendered).toContain('Col A');
+      expect(rendered).toContain('const');
+      expect(rendered).toContain('42');
+
+      // 4. Palette fuzzy scoring & filtering
+      expect(fuzzyScore('mdl', 'Switch model')).toBeGreaterThan(0);
+      const filtered = filterPickerItems([
+        { id: 'model', label: 'Switch model', detail: 'llm' },
+        { id: 'theme', label: 'Change theme', detail: 'color' },
+      ], 'mdl');
+      expect(filtered.map((x) => x.id)).toEqual(['model']);
+
+      // 5. Strict CLI flag conflicts, -p prompt shortcut, typo guard, invalid completion shell, per-command --help
+      expect(parseCliArgs(['-p', 'hello']).command).toBe('run');
+      expect(parseCliArgs(['-p', 'hello']).prompt).toBe('hello');
+      expect(parseCliArgs(['run', 'hi', '--continue', '--resume', 's1']).parseError).toContain('Cannot combine');
+      expect(parseCliArgs(['run', 'hi', '--prompt-file', 'p.txt']).parseError).toContain('Cannot combine');
+      expect(parseCliArgs(['run', '--prompt-file', '-', '--output', 'stream-json', '--answer-permissions']).parseError).toContain('Cannot combine');
+      expect(parseCliArgs(['status', '--max-turns', '5']).parseError).toContain('only valid with');
+      expect(parseCliArgs(['stauts']).parseError).toContain('Did you mean');
+      let badShellErr = '';
+      expect(await runCli({ argv: ['completion', 'powershell'], stderr: (s) => { badShellErr += s; } })).toBe(2);
+      expect(badShellErr).toContain('Unsupported completion shell');
+      let helpOut = '';
+      expect(await runCli({ argv: ['fleet', '--help'], stdout: (s) => { helpOut += s; } })).toBe(0);
+      expect(helpOut).toContain('fleet');
+
+      // 6. Deep link `open goodvibes://...`
+      let openOut = '';
+      expect(await runCli({ argv: ['open', 'goodvibes://work'], stdout: (s) => { openOut += s; } })).toBe(0);
+      expect(openOut).toContain('#/work');
+      expect(await runCli({ argv: ['open', 'https://evil.example'], stderr: () => {} })).toBe(2);
+
+      // 7. `mcp serve` stdio JSON-RPC round-trip
+      let mcpOut = '';
+      const mcpInput = [
+        JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+        JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      ].join('\n');
+      expect(await runCli({ argv: ['mcp', 'serve'], cwd: dir, stdinText: mcpInput, stdout: (s) => { mcpOut += s; } })).toBe(0);
+      const mcpLines = mcpOut.trim().split('\n').map((l) => JSON.parse(l) as { id: number; result: { tools?: unknown[]; serverInfo?: { name: string } } });
+      expect(mcpLines[0]?.result.serverInfo?.name).toBe('goodvibes-mcp-server');
+      expect((mcpLines[1]?.result.tools ?? []).length).toBeGreaterThan(0);
+
+      // 8. Per-session overrides isolation + --schema pass/fail + empty response exit 1 + wave-based --max-turns
+      const makeStubDriver = (reply: string, toolWaves = 0): AgentDriver => ({
+        id: 'native',
+        displayName: 'GoodVibes Native',
+        capabilities: { streaming: true, tools: true, steer: false, rollback: false, usageProbe: false },
+        async probeStatus() {
+          return { id: 'native', displayName: 'GoodVibes Native', installed: true, authenticated: true, models: ['stub'], capabilities: this.capabilities };
+        },
+        async startSession(opts) {
+          return {
+            driverId: 'native',
+            sessionId: opts.sessionId,
+            async sendTurn(_prompt, cb) {
+              for (let w = 0; w < toolWaves; w++) {
+                cb.onToolCall({ callId: `c-${w}-a`, toolName: 'read', label: 'Reading a', status: 'running', startedAt: Date.now() });
+                cb.onToolCall({ callId: `c-${w}-b`, toolName: 'read', label: 'Reading b', status: 'running', startedAt: Date.now() });
+                cb.onToolResult(`c-${w}-a`, 'done', 'ok');
+                cb.onToolResult(`c-${w}-b`, 'done', 'ok');
+              }
+              if (reply) cb.onDelta(reply);
+              return { content: reply, cancelled: false };
+            },
+            async interrupt() {},
+            async stop() {},
+          };
+        },
+      });
+
+      // Valid --schema JSON + per-session --yolo must NOT mutate daemon global permissions.mode
+      let schemaOkOut = '';
+      expect(await runCli({
+        argv: ['run', 'give json', '--standalone', '--yolo', '--output=json', '--schema', '{"type":"object","required":["answer"]}'],
+        cwd: dir,
+        stdout: (s) => { schemaOkOut += s; },
+        standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('{"answer":42}')] },
+      })).toBe(0);
+      expect(JSON.parse(schemaOkOut).stopReason).toBe('completed');
+
+      let statusAfterYolo = '';
+      expect(await runCli({
+        argv: ['status', '--standalone', '--json'],
+        cwd: dir,
+        stdout: (s) => { statusAfterYolo += s; },
+        standaloneDaemonOptions: { dataDir: dir },
+      })).toBe(0);
+      expect(JSON.parse(statusAfterYolo).permissionMode).not.toBe('yolo');
+
+      // Invalid --schema response returns exit 1 with stopReason: 'schema_error'
+      let schemaBadOut = '';
+      expect(await runCli({
+        argv: ['run', 'give json', '--standalone', '--output=json', '--schema', '{"type":"object","required":["answer"]}'],
+        cwd: dir,
+        stdout: (s) => { schemaBadOut += s; },
+        standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('{"wrong":1}')] },
+      })).toBe(1);
+      expect(JSON.parse(schemaBadOut).stopReason).toBe('schema_error');
+
+      // Empty assistant response returns exit 1
+      let emptyOut = '';
+      expect(await runCli({
+        argv: ['run', 'silent', '--standalone', '--output=json'],
+        cwd: dir,
+        stdout: (s) => { emptyOut += s; },
+        standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('')] },
+      })).toBe(1);
+      expect(JSON.parse(emptyOut).stopReason).toBe('empty_response');
+
+      // Parallel tool calls in a single wave count as 1 wave (so --max-turns 2 passes for 1 wave of 2 parallel calls!)
+      let waveOkOut = '';
+      expect(await runCli({
+        argv: ['run', 'parallel tools', '--standalone', '--output=json', '--max-turns=2'],
+        cwd: dir,
+        stdout: (s) => { waveOkOut += s; },
+        standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('Done', 1)] },
+      })).toBe(0);
+      expect(JSON.parse(waveOkOut).stopReason).toBe('completed');
+
+      // Exceeding --max-turns across sequential tool waves exits 1 with stopReason: 'max_turns'
+      let waveExceedOut = '';
+      expect(await runCli({
+        argv: ['run', 'many waves', '--standalone', '--output=json', '--max-turns=1'],
+        cwd: dir,
+        stdout: (s) => { waveExceedOut += s; },
+        standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('Done', 3)] },
+      })).toBe(1);
+      expect(JSON.parse(waveExceedOut).stopReason).toBe('max_turns');
+
+      // Remote pair prints ASCII QR
+      let pairOut = '';
+      expect(await runCli({
+        argv: ['remote', 'pair', '--standalone'],
+        cwd: dir,
+        stdout: (s) => { pairOut += s; },
+        standaloneDaemonOptions: { dataDir: dir },
+      })).toBe(0);
+      expect(pairOut).toContain('Single-use pairing code:');
+      expect(pairOut).toContain('██');
+
+      // Audit Round-1 regression checks:
+      // - Quoted multi-word secrets & expanded flag names redacted
+      expect(redactCommandLineForHistory('/cmd --password "my secret pass" --client-secret="a b" --access-token tok123', map)).toBe(
+        '/cmd --password [REDACTED] --client-secret=[REDACTED] --access-token [REDACTED]',
+      );
+      // - Custom theme name ANSI/OSC escape stripping + reserved ID rejection
+      writeFileSync(
+        join(customThemesDir, 'evil.json'),
+        JSON.stringify({ id: 'evil', name: 'Bad\x1b]0;pwn\x07Name\nLine2', accent: '\x1b[35m' }),
+        'utf8',
+      );
+      writeFileSync(join(customThemesDir, 'system.json'), JSON.stringify({ id: 'system', name: 'Hijack' }), 'utf8');
+      const hardenedThemes = loadCustomTuiThemes(dir);
+      expect(hardenedThemes.find((t) => t.id === 'system')).toBeUndefined();
+      expect(hardenedThemes.find((t) => t.id === 'evil')?.name).toBe('BadNameLine2');
+      expect(parseCliArgs(['--theme=evil'], false, dir).theme).toBe('evil');
+      // - Service XML/systemd escaping
+      expect(generateServiceConfig('launchd', '/opt/a&b<c>/goodvibes')).toContain('/opt/a&amp;b&lt;c&gt;/goodvibes');
+      expect(generateServiceConfig('systemd', '/opt/my dir/goodvibes')).toContain('ExecStart="/opt/my dir/goodvibes" daemon');
+      expect(generateServiceConfig('systemd', "/home/o'connor/$HOME/goodvibes")).toContain('ExecStart="/home/o\'connor/$$HOME/goodvibes" daemon');
+      // - Typo guard does NOT reject normal prompts like `hello` or `test`
+      expect(parseCliArgs(['hello']).parseError).toBeUndefined();
+      expect(parseCliArgs(['test']).parseError).toBeUndefined();
+      // - Deep link strict route allowlist parity with desktop
+      expect(await runCli({ argv: ['open', 'goodvibes://bogus/path'], stderr: () => {} })).toBe(2);
+      expect(await runCli({ argv: ['open', 'goodvibes://session/sess_123'], stdout: () => {} })).toBe(0);
+      // - Support bundle inspect returns clean exit 2 on missing file
+      expect(await runCli({ argv: ['support-bundle', 'inspect', 'does-not-exist.json'], cwd: dir, stderr: () => {} })).toBe(2);
+      // - --schema enforces non-object top-level types
+      let schemaArrayBad = '';
+      expect(await runCli({
+        argv: ['run', 'give array', '--standalone', '--output=json', '--schema', '{"type":"array"}'],
+        cwd: dir,
+        stdout: (s) => { schemaArrayBad += s; },
+        standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('{"not":"array"}')] },
+      })).toBe(1);
+      expect(JSON.parse(schemaArrayBad).stopReason).toBe('schema_error');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

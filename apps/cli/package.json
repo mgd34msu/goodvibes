@@ -19,7 +19,9 @@
     "@goodvibes/driver-native": "workspace:*",
     "@goodvibes/import-v3": "workspace:*",
     "@goodvibes/kernel": "workspace:*",
+    "@goodvibes/policy-jev": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
-    "@goodvibes/sandbox": "workspace:*"
+    "@goodvibes/sandbox": "workspace:*",
+    "@goodvibes/tools-core": "workspace:*"
   }
 }

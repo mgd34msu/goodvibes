@@ -45,6 +45,17 @@
         "@goodvibes/forge-github": "workspace:*",
         "@goodvibes/import-v3": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
+        "@goodvibes/mod-browser": "workspace:*",
+        "@goodvibes/mod-ci-watch": "workspace:*",
+        "@goodvibes/mod-hooks": "workspace:*",
+        "@goodvibes/mod-knowledge": "workspace:*",
+        "@goodvibes/mod-memory": "workspace:*",
+        "@goodvibes/mod-schedules": "workspace:*",
+        "@goodvibes/mod-skills": "workspace:*",
+        "@goodvibes/mod-templates": "workspace:*",
+        "@goodvibes/mod-triggers": "workspace:*",
+        "@goodvibes/mod-watchers": "workspace:*",
+        "@goodvibes/mod-workflows": "workspace:*",
         "@goodvibes/policy-jev": "workspace:*",
         "@goodvibes/preview": "workspace:*",
         "@goodvibes/pty": "workspace:*",
@@ -75,6 +86,102 @@
         "@types/react-dom": "^19.2.3",
         "@vitejs/plugin-react": "^6.0.2",
         "vite": "^8.3.3",
+      },
+    },
+    "modules/mod-browser": {
+      "name": "@goodvibes/mod-browser",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/policy-jev": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-ci-watch": {
+      "name": "@goodvibes/mod-ci-watch",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/forge-github": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-hooks": {
+      "name": "@goodvibes/mod-hooks",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-knowledge": {
+      "name": "@goodvibes/mod-knowledge",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-memory": {
+      "name": "@goodvibes/mod-memory",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-schedules": {
+      "name": "@goodvibes/mod-schedules",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-skills": {
+      "name": "@goodvibes/mod-skills",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-templates": {
+      "name": "@goodvibes/mod-templates",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-triggers": {
+      "name": "@goodvibes/mod-triggers",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-watchers": {
+      "name": "@goodvibes/mod-watchers",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-workflows": {
+      "name": "@goodvibes/mod-workflows",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "zod": "^3.24.2",
       },
     },
     "packages/client-runtime": {
@@ -294,6 +401,28 @@
     "@goodvibes/judgment": ["@goodvibes/judgment@workspace:packages/judgment"],
 
     "@goodvibes/kernel": ["@goodvibes/kernel@workspace:packages/kernel"],
+
+    "@goodvibes/mod-browser": ["@goodvibes/mod-browser@workspace:modules/mod-browser"],
+
+    "@goodvibes/mod-ci-watch": ["@goodvibes/mod-ci-watch@workspace:modules/mod-ci-watch"],
+
+    "@goodvibes/mod-hooks": ["@goodvibes/mod-hooks@workspace:modules/mod-hooks"],
+
+    "@goodvibes/mod-knowledge": ["@goodvibes/mod-knowledge@workspace:modules/mod-knowledge"],
+
+    "@goodvibes/mod-memory": ["@goodvibes/mod-memory@workspace:modules/mod-memory"],
+
+    "@goodvibes/mod-schedules": ["@goodvibes/mod-schedules@workspace:modules/mod-schedules"],
+
+    "@goodvibes/mod-skills": ["@goodvibes/mod-skills@workspace:modules/mod-skills"],
+
+    "@goodvibes/mod-templates": ["@goodvibes/mod-templates@workspace:modules/mod-templates"],
+
+    "@goodvibes/mod-triggers": ["@goodvibes/mod-triggers@workspace:modules/mod-triggers"],
+
+    "@goodvibes/mod-watchers": ["@goodvibes/mod-watchers@workspace:modules/mod-watchers"],
+
+    "@goodvibes/mod-workflows": ["@goodvibes/mod-workflows@workspace:modules/mod-workflows"],
 
     "@goodvibes/policy-jev": ["@goodvibes/policy-jev@workspace:packages/policy-jev"],
 

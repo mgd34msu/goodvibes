@@ -10,6 +10,7 @@ import type { EventSink } from './event-sink.ts';
 
 export class ModuleRegistry {
   private readonly modules = new Map<string, GoodVibesModule>();
+  private readonly pendingRegistrations = new Map<string, Promise<void>>();
   private readonly moduleRpcNames = new Map<string, string[]>();
   private readonly rpcMethods = new Map<string, RpcMethodRegistration>();
   private readonly sink: EventSink;
@@ -22,23 +23,48 @@ export class ModuleRegistry {
     return this.modules.has(moduleId);
   }
 
+  /** Idempotent concurrency-safe registration: concurrent callers await the same setup promise. */
+  async ensureRegistered(moduleId: string, factory: () => GoodVibesModule): Promise<void> {
+    if (this.modules.has(moduleId)) return;
+    const inflight = this.pendingRegistrations.get(moduleId);
+    if (inflight) {
+      await inflight;
+      return;
+    }
+    await this.register(factory());
+  }
+
   async register(mod: GoodVibesModule): Promise<void> {
-    if (this.modules.has(mod.manifest.id)) {
-      throw new Error(`Duplicate module id: ${mod.manifest.id}`);
+    const id = mod.manifest.id;
+    if (this.modules.has(id) || this.pendingRegistrations.has(id)) {
+      throw new Error(`Duplicate module id: ${id}`);
     }
     const ownedMethods: string[] = [];
-    await mod.setup({
-      registerRpc: (reg) => {
-        if (this.rpcMethods.has(reg.method)) {
-          throw new Error(`Duplicate RPC method: ${reg.method}`);
+    const run = Promise.resolve().then(async () => {
+      try {
+        await mod.setup({
+          registerRpc: (reg) => {
+            if (this.rpcMethods.has(reg.method)) {
+              throw new Error(`Duplicate RPC method: ${reg.method}`);
+            }
+            this.rpcMethods.set(reg.method, reg as RpcMethodRegistration);
+            ownedMethods.push(reg.method);
+          },
+          publishEvent: (event, sessionId) => this.sink.commit([{ event, sessionId }])[0]!,
+        });
+        this.modules.set(id, mod);
+        this.moduleRpcNames.set(id, ownedMethods);
+      } catch (err) {
+        for (const method of ownedMethods) {
+          this.rpcMethods.delete(method);
         }
-        this.rpcMethods.set(reg.method, reg as RpcMethodRegistration);
-        ownedMethods.push(reg.method);
-      },
-      publishEvent: (event, sessionId) => this.sink.commit([{ event, sessionId }])[0]!,
+        throw err;
+      } finally {
+        this.pendingRegistrations.delete(id);
+      }
     });
-    this.modules.set(mod.manifest.id, mod);
-    this.moduleRpcNames.set(mod.manifest.id, ownedMethods);
+    this.pendingRegistrations.set(id, run);
+    await run;
   }
 
   async unregister(moduleId: string): Promise<boolean> {

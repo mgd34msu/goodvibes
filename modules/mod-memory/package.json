@@ -1,0 +1,12 @@
+{
+  "name": "@goodvibes/mod-memory",
+  "version": "4.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": {
+    "@goodvibes/contracts": "workspace:*",
+    "@goodvibes/redaction": "workspace:*",
+    "zod": "^3.24.2"
+  }
+}

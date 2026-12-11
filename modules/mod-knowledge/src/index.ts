@@ -1,0 +1,248 @@
+import { Database } from 'bun:sqlite';
+import { createHash, randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { redactLocalText } from '@goodvibes/redaction';
+
+export interface KnowledgeNode {
+  readonly id: string;
+  readonly space: string;
+  readonly slug: string;
+  readonly title: string;
+  readonly body: string;
+  readonly sourceUri?: string | undefined;
+  readonly revision: number;
+  readonly updatedAt: number;
+}
+
+export interface KnowledgeEdge {
+  readonly id: string;
+  readonly fromId: string;
+  readonly toId: string;
+  readonly relation: string;
+  readonly createdAt: number;
+}
+
+function toSlug(value: string): string {
+  const ascii = value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (ascii.length > 0) return ascii;
+  const hash = createHash('sha256').update(value.trim()).digest('hex').slice(0, 10);
+  return `node-${hash}`;
+}
+
+export class KnowledgeGraphStore {
+  constructor(private readonly db: Database) {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mod_knowledge_nodes (
+        id TEXT PRIMARY KEY,
+        space TEXT NOT NULL,
+        slug TEXT NOT NULL,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        source_uri TEXT,
+        revision INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(space, slug)
+      );
+      CREATE TABLE IF NOT EXISTS mod_knowledge_edges (
+        id TEXT PRIMARY KEY,
+        from_id TEXT NOT NULL REFERENCES mod_knowledge_nodes(id) ON DELETE CASCADE,
+        to_id TEXT NOT NULL REFERENCES mod_knowledge_nodes(id) ON DELETE CASCADE,
+        relation TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_knowledge_edges_from ON mod_knowledge_edges(from_id);
+      CREATE INDEX IF NOT EXISTS idx_knowledge_edges_to ON mod_knowledge_edges(to_id);
+    `);
+  }
+
+  upsertNode(input: {
+    readonly space?: string | undefined;
+    readonly slug?: string | undefined;
+    readonly title: string;
+    readonly body: string;
+    readonly sourceUri?: string | undefined;
+  }): KnowledgeNode {
+    const space = input.space?.trim() || 'default';
+    const title = redactLocalText(input.title.trim());
+    const slug = toSlug(input.slug !== undefined ? redactLocalText(input.slug) : title);
+    const body = redactLocalText(input.body);
+    const safeSourceUri = input.sourceUri !== undefined ? redactLocalText(input.sourceUri.trim()) : undefined;
+    const updatedAt = Date.now();
+    const candidateId = `kn_${randomUUID().slice(0, 10)}`;
+
+    const row = this.db.query<
+      { id: string; revision: number },
+      [string, string, string, string, string, string | null, number]
+    >(`
+      INSERT INTO mod_knowledge_nodes (id, space, slug, title, body, source_uri, revision, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+      ON CONFLICT(space, slug) DO UPDATE SET
+        title = excluded.title,
+        body = excluded.body,
+        source_uri = excluded.source_uri,
+        revision = mod_knowledge_nodes.revision + 1,
+        updated_at = excluded.updated_at
+      RETURNING id, revision
+    `).get(candidateId, space, slug, title, body, safeSourceUri ?? null, updatedAt)!;
+
+    return {
+      id: row.id,
+      space,
+      slug,
+      title,
+      body,
+      ...(safeSourceUri !== undefined ? { sourceUri: safeSourceUri } : {}),
+      revision: row.revision,
+      updatedAt,
+    };
+  }
+
+  link(fromId: string, toId: string, relation: string): KnowledgeEdge {
+    const fromExists = this.db.query<{ id: string }, [string]>('SELECT id FROM mod_knowledge_nodes WHERE id = ?').get(fromId);
+    const toExists = this.db.query<{ id: string }, [string]>('SELECT id FROM mod_knowledge_nodes WHERE id = ?').get(toId);
+    if (!fromExists || !toExists) {
+      throw new Error(`Cannot link unknown knowledge node(s): ${fromId} -> ${toId}`);
+    }
+    const id = `ke_${randomUUID().slice(0, 10)}`;
+    const createdAt = Date.now();
+    const rel = relation.trim();
+    this.db.query('INSERT INTO mod_knowledge_edges (id, from_id, to_id, relation, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(id, fromId, toId, rel, createdAt);
+    return { id, fromId, toId, relation: rel, createdAt };
+  }
+
+  getNode(id: string): { node: KnowledgeNode; edges: KnowledgeEdge[] } | undefined {
+    const r = this.db.query<
+      { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
+      [string]
+    >('SELECT * FROM mod_knowledge_nodes WHERE id = ?').get(id);
+    if (!r) return undefined;
+    const edges = this.db.query<
+      { id: string; from_id: string; to_id: string; relation: string; created_at: number },
+      [string, string]
+    >('SELECT * FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').all(id, id).map((e) => ({
+      id: e.id,
+      fromId: e.from_id,
+      toId: e.to_id,
+      relation: e.relation,
+      createdAt: e.created_at,
+    }));
+    return {
+      node: {
+        id: r.id,
+        space: r.space,
+        slug: r.slug,
+        title: r.title,
+        body: r.body,
+        ...(r.source_uri ? { sourceUri: r.source_uri } : {}),
+        revision: r.revision,
+        updatedAt: r.updated_at,
+      },
+      edges,
+    };
+  }
+
+  search(query: string, space?: string, limit = 20): KnowledgeNode[] {
+    const rows = space
+      ? this.db.query<
+          { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
+          [string]
+        >('SELECT * FROM mod_knowledge_nodes WHERE space = ? ORDER BY updated_at DESC LIMIT 1000').all(space)
+      : this.db.query<
+          { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
+          []
+        >('SELECT * FROM mod_knowledge_nodes ORDER BY updated_at DESC LIMIT 1000').all();
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const nodes: KnowledgeNode[] = rows.map((r) => ({
+      id: r.id,
+      space: r.space,
+      slug: r.slug,
+      title: r.title,
+      body: r.body,
+      ...(r.source_uri ? { sourceUri: r.source_uri } : {}),
+      revision: r.revision,
+      updatedAt: r.updated_at,
+    }));
+    if (terms.length === 0) return nodes.slice(0, limit);
+    return nodes
+      .map((n) => ({
+        n,
+        score: terms.reduce((s, t) => s + (`${n.title} ${n.body} ${n.slug}`.toLowerCase().includes(t) ? 1 : 0), 0),
+      }))
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || b.n.updatedAt - a.n.updatedAt)
+      .slice(0, limit)
+      .map((x) => x.n);
+  }
+
+  deleteNode(id: string): boolean {
+    const tx = this.db.transaction(() => {
+      this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').run(id, id);
+      return this.db.query('DELETE FROM mod_knowledge_nodes WHERE id = ?').run(id).changes > 0;
+    });
+    return tx();
+  }
+}
+
+export function createKnowledgeModule(db: Database): GoodVibesModule {
+  let store: KnowledgeGraphStore | null = null;
+  const getStore = (): KnowledgeGraphStore => {
+    if (!store) store = new KnowledgeGraphStore(db);
+    return store;
+  };
+  return defineModule({
+    manifest: {
+      id: 'mod-knowledge',
+      name: 'Knowledge Graph & Wiki',
+      version: '4.0.0-alpha.1',
+      kind: 'tool-pack',
+      description: 'Versioned knowledge nodes, relations, citations, and passage search',
+      capabilities: ['knowledge.upsertNode', 'knowledge.link', 'knowledge.search', 'knowledge.getNode', 'knowledge.deleteNode'],
+    },
+    setup(ctx) {
+      getStore();
+      ctx.registerRpc({
+        method: 'knowledge.upsertNode',
+        riskClass: 'write',
+        description: 'Create or revise a knowledge graph node',
+        inputSchema: z.object({
+          space: z.string().trim().min(1).optional(),
+          slug: z.string().trim().min(1).optional(),
+          title: z.string().trim().min(1),
+          body: z.string(),
+          sourceUri: z.string().optional(),
+        }),
+        handler: async (p) => getStore().upsertNode(p),
+      });
+      ctx.registerRpc({
+        method: 'knowledge.link',
+        riskClass: 'write',
+        description: 'Link two knowledge nodes with a typed relation',
+        inputSchema: z.object({ fromId: z.string().min(1), toId: z.string().min(1), relation: z.string().trim().min(1) }),
+        handler: async (p) => getStore().link(p.fromId, p.toId, p.relation),
+      });
+      ctx.registerRpc({
+        method: 'knowledge.getNode',
+        riskClass: 'read',
+        description: 'Read a knowledge node and its graph edges',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => getStore().getNode(p.id) ?? null,
+      });
+      ctx.registerRpc({
+        method: 'knowledge.search',
+        riskClass: 'read',
+        description: 'Search knowledge nodes across spaces',
+        inputSchema: z.object({ query: z.string(), space: z.string().optional(), limit: z.number().int().positive().max(100).optional() }),
+        handler: async (p) => ({ nodes: getStore().search(p.query, p.space, p.limit ?? 20) }),
+      });
+      ctx.registerRpc({
+        method: 'knowledge.deleteNode',
+        riskClass: 'write',
+        description: 'Delete a knowledge node and its edges',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => ({ deleted: getStore().deleteNode(p.id) }),
+      });
+    },
+  });
+}

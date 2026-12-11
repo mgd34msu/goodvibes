@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
@@ -29,6 +29,7 @@ import { createPreviewModule, PreviewRegistry } from '@goodvibes/preview';
 import { createPtyModule, PtyManager } from '@goodvibes/pty';
 import { createBuiltinCoreTools, ToolRegistry } from '@goodvibes/tools-core';
 import { createVcsGitModule } from '@goodvibes/vcs-git';
+import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 
 export interface OptInModuleEntry {
   readonly manifest: ModuleManifest;
@@ -214,13 +215,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
   });
 
-  // Opt-in module catalog (Milestones 2–4 plug in right here)
+  // Opt-in module catalog (built-in Milestone 2–4 opt-in modules + any caller-supplied modules)
   const optInMap = new Map<string, OptInModuleEntry>();
+  for (const entry of createDefaultOptInCatalog({ db: sink.db, exposure })) {
+    optInMap.set(entry.manifest.id, entry);
+  }
   for (const entry of options.optInCatalog ?? []) {
     optInMap.set(entry.manifest.id, entry);
   }
 
-  const getEnabledModules = (): string[] => sink.getSetting<string[]>('modules.enabled', []);
+  const getEnabledModules = (): string[] => {
+    const raw = sink.getSetting<unknown>('modules.enabled', []);
+    return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === 'string') : [];
+  };
 
   // Core kernel RPC module
   const coreModule = defineModule({
@@ -427,8 +434,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         method: 'settings.set',
         riskClass: 'admin',
         description: 'Write a daemon setting',
-        inputSchema: z.object({ key: z.string().min(1), value: z.unknown() }),
+        inputSchema: z.object({ key: z.string().min(1), value: z.unknown().refine((v) => v !== undefined, 'value is required') }),
         handler: async (p) => {
+          if (p.key === 'modules.enabled' && (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string'))) {
+            throw new Error('modules.enabled must be an array of module IDs');
+          }
           sink.setSetting(p.key, p.value);
           return { ok: true };
         },
@@ -456,7 +466,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (!entry) throw new Error(`Unknown opt-in module: ${p.moduleId}`);
           const enabledSet = new Set(getEnabledModules());
           if (p.enabled) {
-            if (!registry.has(p.moduleId)) await registry.register(entry.create());
+            await registry.ensureRegistered(p.moduleId, entry.create);
             enabledSet.add(p.moduleId);
           } else {
             await registry.unregister(p.moduleId);
@@ -493,36 +503,68 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
   const hub = new KernelWsHub(sink, registry);
 
-  const isAuthorized = (req: Request): boolean => {
-    const auth = req.headers.get('authorization');
-    if (auth === `Bearer ${token}`) return true;
-    const url = new URL(req.url);
-    return url.searchParams.get('token') === token;
+  const tokenBuf = Buffer.from(token, 'utf8');
+  const safeEqualToken = (candidate: string | null): boolean => {
+    if (!candidate) return false;
+    const candBuf = Buffer.from(candidate, 'utf8');
+    if (candBuf.length !== tokenBuf.length) return false;
+    return timingSafeEqual(candBuf, tokenBuf);
   };
 
+  const isAuthorized = (req: Request, allowQueryToken: boolean): boolean => {
+    const auth = req.headers.get('authorization');
+    if (auth?.startsWith('Bearer ') && safeEqualToken(auth.slice(7))) return true;
+    if (allowQueryToken) {
+      const url = new URL(req.url);
+      return safeEqualToken(url.searchParams.get('token'));
+    }
+    return false;
+  };
+
+  const MAX_RPC_BODY_BYTES = 2 * 1024 * 1024;
   const server = Bun.serve<WsData>({
     hostname: host,
     port: requestedPort,
+    maxRequestBodySize: MAX_RPC_BODY_BYTES,
     fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === '/health') {
         return Response.json({ ok: true, version: '4.0.0-alpha.1', cursor: sink.getCurrentSeq() });
       }
       if (url.pathname === '/ws') {
-        if (!isAuthorized(req)) return new Response('Unauthorized', { status: 401 });
+        if (!isAuthorized(req, true)) return new Response('Unauthorized', { status: 401 });
         const upgraded = srv.upgrade(req, { data: {} });
         return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
       }
       if (url.pathname === '/api/rpc' && req.method === 'POST') {
-        if (!isAuthorized(req)) return new Response('Unauthorized', { status: 401 });
-        return req.json().then(
-          async (body) => {
-            const b = (body && typeof body === 'object' ? body : {}) as { method?: string; params?: unknown; idempotencyKey?: string };
-            const res = await registry.invoke(b.method ?? '', b.params, b.idempotencyKey);
-            return Response.json(res, { status: res.ok ? 200 : res.status });
-          },
-          () => Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 }),
-        );
+        if (!isAuthorized(req, false)) return new Response('Unauthorized', { status: 401 });
+        const cl = Number.parseInt(req.headers.get('content-length') ?? '0', 10);
+        if (Number.isFinite(cl) && cl > MAX_RPC_BODY_BYTES) {
+          return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 });
+        }
+        return req.text().then(async (rawText) => {
+          if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
+            return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 });
+          }
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            return Response.json({ ok: false, code: 'INVALID_JSON', message: 'Malformed JSON body' }, { status: 400 });
+          }
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'RPC payload must be a JSON object' }, { status: 400 });
+          }
+          const rec = parsed as Record<string, unknown>;
+          if (typeof rec['method'] !== 'string' || rec['method'].length === 0) {
+            return Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'method must be a non-empty string' }, { status: 400 });
+          }
+          if (rec['idempotencyKey'] !== undefined && typeof rec['idempotencyKey'] !== 'string') {
+            return Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'idempotencyKey must be a string' }, { status: 400 });
+          }
+          const res = await registry.invoke(rec['method'], rec['params'], rec['idempotencyKey'] as string | undefined);
+          return Response.json(res, { status: res.ok ? 200 : res.status });
+        });
       }
       // Serve built WebUI static assets if configured (strict realpath containment)
       if (options.webDistDir && existsSync(options.webDistDir)) {

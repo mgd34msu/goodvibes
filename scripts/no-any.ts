@@ -1,29 +1,39 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-const ANY_RE = /(?::\s*any\b|\bas\s+any\b|<any>|Array<any>|Record<[^,>]+,\s*any>)/;
+const ANY_RE = /(?::\s*any\b|\bas\s+any\b|\bsatisfies\s+any\b|\bextends\s+any\b|=\s*any\b|[|&]\s*any\b|\breadonly\s+any\b|<[^>\n]*\bany\b[^>\n]*>)/;
+const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-types', 'target', '.git']);
 
 function collectTsFiles(root: string): string[] {
   const out: string[] = [];
   const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir)) {
-      if (entry === 'node_modules' || entry === 'dist' || entry === 'target' || entry === '.git') continue;
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (IGNORE_DIRS.has(entry)) continue;
       const full = join(dir, entry);
-      const st = statSync(full);
+      let st: ReturnType<typeof lstatSync>;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) walk(full);
-      else if (entry.endsWith('.ts') || entry.endsWith('.tsx')) out.push(full);
+      else if (st.isFile() && (entry.endsWith('.ts') || entry.endsWith('.tsx'))) out.push(full);
     }
   };
-  try {
-    walk(root);
-  } catch {
-    // directory may not exist yet
-  }
+  walk(root);
   return out.sort();
 }
 
 const files = [
   ...collectTsFiles(resolve('packages')),
+  ...collectTsFiles(resolve('modules')),
   ...collectTsFiles(resolve('apps')),
   ...collectTsFiles(resolve('scripts')).filter((f) => !f.endsWith('no-any.ts')),
 ];

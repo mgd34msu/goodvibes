@@ -1,0 +1,177 @@
+import { Database } from 'bun:sqlite';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import { redactLocalText } from '@goodvibes/redaction';
+
+export interface MemoryRecord {
+  readonly id: string;
+  readonly scope: 'global' | 'project' | 'session';
+  readonly scopeId?: string | undefined;
+  readonly title: string;
+  readonly content: string;
+  readonly tags: readonly string[];
+  readonly updatedAt: number;
+}
+
+export class MemoryStore {
+  constructor(private readonly db: Database) {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mod_memories (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        scope_id TEXT,
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        tags_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  save(input: {
+    readonly id?: string | undefined;
+    readonly scope?: 'global' | 'project' | 'session' | undefined;
+    readonly scopeId?: string | undefined;
+    readonly title: string;
+    readonly content: string;
+    readonly tags?: readonly string[] | undefined;
+  }): MemoryRecord {
+    const id = input.id?.trim() || `mem_${randomUUID().slice(0, 10)}`;
+    const scope = input.scope ?? 'global';
+    const safeScopeId = input.scopeId !== undefined ? redactLocalText(input.scopeId.trim()) : undefined;
+    const safeTitle = redactLocalText(input.title.trim());
+    const safeContent = redactLocalText(input.content.trim());
+    if (!safeTitle || !safeContent) {
+      throw new Error('Memory title and content cannot be empty');
+    }
+    const tags = [...new Set((input.tags ?? []).map((t) => redactLocalText(t.trim()).toLowerCase()).filter(Boolean))];
+    const updatedAt = Date.now();
+    this.db.query(`
+      INSERT INTO mod_memories (id, scope, scope_id, title, content, tags_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        scope = excluded.scope,
+        scope_id = excluded.scope_id,
+        title = excluded.title,
+        content = excluded.content,
+        tags_json = excluded.tags_json,
+        updated_at = excluded.updated_at
+    `).run(id, scope, safeScopeId ?? null, safeTitle, safeContent, JSON.stringify(tags), updatedAt);
+    return {
+      id,
+      scope,
+      ...(safeScopeId !== undefined ? { scopeId: safeScopeId } : {}),
+      title: safeTitle,
+      content: safeContent,
+      tags,
+      updatedAt,
+    };
+  }
+
+  list(scope?: 'global' | 'project' | 'session', scopeId?: string, limit = 500): MemoryRecord[] {
+    const rows = this.db.query<
+      { id: string; scope: string; scope_id: string | null; title: string; content: string; tags_json: string; updated_at: number },
+      [string | null, string | null, string | null, string | null, number]
+    >(
+      'SELECT * FROM mod_memories WHERE (? IS NULL OR scope = ?) AND (? IS NULL OR scope_id = ?) ORDER BY updated_at DESC LIMIT ?',
+    ).all(scope ?? null, scope ?? null, scopeId ?? null, scopeId ?? null, limit);
+    return rows.map((r) => ({
+      id: r.id,
+      scope: r.scope as MemoryRecord['scope'],
+      ...(r.scope_id ? { scopeId: r.scope_id } : {}),
+      title: r.title,
+      content: r.content,
+      tags: JSON.parse(r.tags_json) as string[],
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  search(
+    query: string,
+    limit = 20,
+    filter?: { readonly scope?: 'global' | 'project' | 'session' | undefined; readonly scopeId?: string | undefined },
+  ): MemoryRecord[] {
+    const candidates = this.list(filter?.scope, filter?.scopeId, 1000);
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return candidates.slice(0, limit);
+    return candidates
+      .map((m) => {
+        const hay = `${m.title} ${m.content} ${m.tags.join(' ')}`.toLowerCase();
+        const score = terms.reduce((acc, t) => acc + (hay.includes(t) ? 1 : 0), 0);
+        return { m, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || b.m.updatedAt - a.m.updatedAt)
+      .slice(0, limit)
+      .map((x) => x.m);
+  }
+
+  delete(id: string): boolean {
+    const res = this.db.query('DELETE FROM mod_memories WHERE id = ?').run(id);
+    return res.changes > 0;
+  }
+}
+
+export function createMemoryModule(db: Database): GoodVibesModule {
+  let store: MemoryStore | null = null;
+  const getStore = (): MemoryStore => {
+    if (!store) store = new MemoryStore(db);
+    return store;
+  };
+  return defineModule({
+    manifest: {
+      id: 'mod-memory',
+      name: 'Persistent Memory',
+      version: '4.0.0-alpha.1',
+      kind: 'tool-pack',
+      description: 'Cross-session operator & project memory store with redacted persistence',
+      capabilities: ['memory.save', 'memory.search', 'memory.list', 'memory.delete'],
+    },
+    setup(ctx) {
+      getStore();
+      ctx.registerRpc({
+        method: 'memory.save',
+        riskClass: 'write',
+        description: 'Save or update a memory entry',
+        inputSchema: z.object({
+          id: z.string().trim().min(1).optional(),
+          scope: z.enum(['global', 'project', 'session']).optional(),
+          scopeId: z.string().trim().min(1).optional(),
+          title: z.string().trim().min(1),
+          content: z.string().trim().min(1),
+          tags: z.array(z.string()).optional(),
+        }),
+        handler: async (p) => getStore().save(p),
+      });
+      ctx.registerRpc({
+        method: 'memory.search',
+        riskClass: 'read',
+        description: 'Search stored memories',
+        inputSchema: z.object({
+          query: z.string(),
+          limit: z.number().int().positive().max(100).optional(),
+          scope: z.enum(['global', 'project', 'session']).optional(),
+          scopeId: z.string().optional(),
+        }),
+        handler: async (p) => ({
+          memories: getStore().search(p.query, p.limit ?? 20, { scope: p.scope, scopeId: p.scopeId }),
+        }),
+      });
+      ctx.registerRpc({
+        method: 'memory.list',
+        riskClass: 'read',
+        description: 'List memories',
+        inputSchema: z.object({ scope: z.enum(['global', 'project', 'session']).optional(), scopeId: z.string().optional() }).optional(),
+        handler: async (p) => ({ memories: getStore().list(p?.scope, p?.scopeId) }),
+      });
+      ctx.registerRpc({
+        method: 'memory.delete',
+        riskClass: 'write',
+        description: 'Delete a memory entry',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => ({ deleted: getStore().delete(p.id) }),
+      });
+    },
+  });
+}

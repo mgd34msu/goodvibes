@@ -25,6 +25,17 @@
     { "path": "../../packages/pty" },
     { "path": "../../packages/preview" },
     { "path": "../../packages/fleet" },
-    { "path": "../../packages/import-v3" }
+    { "path": "../../packages/import-v3" },
+    { "path": "../../modules/mod-memory" },
+    { "path": "../../modules/mod-knowledge" },
+    { "path": "../../modules/mod-schedules" },
+    { "path": "../../modules/mod-watchers" },
+    { "path": "../../modules/mod-triggers" },
+    { "path": "../../modules/mod-ci-watch" },
+    { "path": "../../modules/mod-workflows" },
+    { "path": "../../modules/mod-browser" },
+    { "path": "../../modules/mod-skills" },
+    { "path": "../../modules/mod-templates" },
+    { "path": "../../modules/mod-hooks" }
   ]
 }

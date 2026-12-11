@@ -151,8 +151,13 @@ export class GitHubForgeService {
   }
 
   async getChecks(owner: string, repo: string, ref: string): Promise<GitHubCheckRun[]> {
-    const resp = await this.fetchImpl(`${this.apiBaseUrl}/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(ref)}/check-runs`, {
+    const trimmedRef = ref.trim();
+    if (!trimmedRef || trimmedRef === '.' || trimmedRef === '..' || trimmedRef.split('/').some((seg) => seg === '.' || seg === '..')) {
+      throw new Error(`Invalid git ref: "${ref}"`);
+    }
+    const resp = await this.fetchImpl(`${this.apiBaseUrl}/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/commits/${encodeURIComponent(trimmedRef)}/check-runs`, {
       headers: this.headers(),
+      signal: AbortSignal.timeout(15_000),
     });
     if (!resp.ok) throw new Error(`GitHub check-runs failed: HTTP ${resp.status}`);
     const body = (await resp.json()) as {

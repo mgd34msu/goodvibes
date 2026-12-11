@@ -84,6 +84,16 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
 
 export function applySessionDetail(state: ClientRuntimeState, detail: SessionDetailSnapshot): ClientRuntimeState {
   const sid = detail.session.id;
+  let thinkingByMessage: Record<string, string> | undefined;
+  for (const m of detail.messages) {
+    if (m.thinking) {
+      if (!thinkingByMessage) thinkingByMessage = { ...state.thinkingByMessage };
+      thinkingByMessage[m.id] = m.thinking;
+    }
+  }
+  const lastUsageBySession = detail.session.lastUsage
+    ? { ...state.lastUsageBySession, [sid]: detail.session.lastUsage }
+    : state.lastUsageBySession;
   return {
     ...state,
     cursor: Math.max(state.cursor, detail.cursor),
@@ -91,6 +101,8 @@ export function applySessionDetail(state: ClientRuntimeState, detail: SessionDet
     messagesBySession: { ...state.messagesBySession, [sid]: detail.messages },
     queuedBySession: { ...state.queuedBySession, [sid]: detail.queued },
     checkpointsBySession: { ...state.checkpointsBySession, [sid]: detail.checkpoints },
+    thinkingByMessage: thinkingByMessage ?? state.thinkingByMessage,
+    lastUsageBySession,
   };
 }
 

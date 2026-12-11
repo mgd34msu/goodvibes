@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type WsServerFrame } from '@goodvibes/contracts';
 import { EventSink, KernelWsHub, ModuleRegistry, SessionEngine } from './index.ts';
@@ -123,5 +126,39 @@ describe('@goodvibes/kernel event-sourced engine', () => {
     conn.onClose();
     hub.dispose();
     sink.close();
+  });
+
+  test('persists thinking blocks and lastUsage across EventSink reload and masks stored secrets via secretValuesProvider', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-persist-'));
+    const dbPath = join(dir, 'goodvibes.db');
+    try {
+      const sink1 = new EventSink(dbPath);
+      const engine1 = new SessionEngine(sink1);
+      engine1.setSecretValuesProvider(() => ['my-custom-nonprefixed-smtp-pass-999']);
+      const proj = engine1.upsertProject({ name: 'p', path: dir });
+      const sess = engine1.createSession({ projectId: proj.id, title: 'Persist Test' });
+      const started = engine1.sendMessage(sess.id, 'Hello');
+      const turnId = started.turnId!;
+      const assistantMsg = sink1.listMessages(sess.id).find((m) => m.role === 'assistant')!;
+
+      engine1.emitThinkingDelta(sess.id, turnId, assistantMsg.id, 'Let me check my-custom-nonprefixed-smtp-pass-999 first');
+      engine1.emitDelta(sess.id, turnId, assistantMsg.id, 'Secret is my-custom-nonprefixed-smtp-pass-999');
+      engine1.emitUsage(sess.id, turnId, { inputTokens: 120, outputTokens: 45, costUsd: 0.0042, model: 'openai/gpt-4.1' });
+      engine1.settleTurnCompleted(sess.id, turnId, assistantMsg.id, 'Final reply with my-custom-nonprefixed-smtp-pass-999');
+      sink1.close();
+
+      // Reopen fresh EventSink from disk and confirm thinking + usage survived AND secret is masked
+      const sink2 = new EventSink(dbPath);
+      const detail = sink2.getSessionDetail(sess.id)!;
+      const persistedAssistant = detail.messages.find((m) => m.role === 'assistant')!;
+      expect(persistedAssistant.thinking).toContain('[REDACTED]');
+      expect(persistedAssistant.thinking).not.toContain('my-custom-nonprefixed-smtp-pass-999');
+      expect(persistedAssistant.content).not.toContain('my-custom-nonprefixed-smtp-pass-999');
+      expect(detail.session.lastUsage?.inputTokens).toBe(120);
+      expect(detail.session.lastUsage?.costUsd).toBe(0.0042);
+      sink2.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

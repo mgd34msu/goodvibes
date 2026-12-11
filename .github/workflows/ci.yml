@@ -32,14 +32,39 @@ jobs:
         with:
           components: clippy
 
-      - name: Install Linux Tauri system libraries
+      - name: Install Linux Tauri & sandbox system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+          sudo apt-get install -y bubblewrap libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
 
       - name: Install workspace dependencies
         run: bun install --frozen-lockfile
 
       - name: Run full validation suite (12 gates)
         run: bun run validate
+
+  live-sandbox:
+    name: Live Linux Bubblewrap Sandbox Proof
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Verify live bwrap containment tests
+        env:
+          GOODVIBES_REQUIRE_LIVE_BWRAP: '1'
+        run: bun run test:one packages/sandbox/src/index.test.ts

@@ -157,4 +157,33 @@ describe('@goodvibes/policy-jev', () => {
     });
     expect(deniedRead.action).toBe('deny');
   });
+
+  test('never-run rail blocks subshells, command substitution, backticks, brace groups, and opaque dynamic eval even in yolo mode', async () => {
+    const gate = new PolicyGate({
+      neverRunPatterns: [{ id: 'nr1', pattern: 'drop\\s+database', label: 'owner never-run drop database' }],
+    });
+    for (const cmd of [
+      'rm -rf ${HOME}',
+      'rm -rf ${HOME}/',
+      'rm -rf ${HOME}/*',
+      '(rm -rf /)',
+      '$(rm -rf /)',
+      '`rm -rf /`',
+      '{ rm -rf /; }',
+      'find / -exec rm -rf / +',
+      'eval "$USER_CMD"',
+      'echo hi | sh',
+    ]) {
+      const dec = await gate.evaluate({
+        sessionId: 's-nr',
+        workspaceRoot: '/tmp',
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: cmd,
+        command: cmd,
+        mode: 'yolo',
+      });
+      expect(dec.action).toBe('deny');
+    }
+  });
 });

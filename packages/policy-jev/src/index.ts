@@ -1,6 +1,7 @@
-import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { ApprovalScope, PermissionMode, RiskClass } from '@goodvibes/contracts';
+import { assertWithinWorkspace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { ExposureTracker } from './exposure.ts';
 
 export { createJudgmentPolicyEvaluator, createSystemOnePolicyEvaluator } from './jev-evaluator.ts';
@@ -76,8 +77,13 @@ const CATASTROPHIC_RM_TARGETS = new Set([
 ]);
 
 function hasCatastrophicRm(command: string): boolean {
-  // Split on shell command separators (;, &&, ||, |, newline) and check each segment
-  for (const seg of command.split(/(?:&&|\|\||[;|\r\n])/)) {
+  // Preserve `${VAR}` parameter expansions before splitting shell subshells/brace groups/backticks
+  const normalized = command
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, '__GV_VAR_$1__')
+    .replace(/\$\(/g, ' ; ')
+    .replace(/[()`{}]/g, ' ; ')
+    .replace(/__GV_VAR_([A-Za-z_][A-Za-z0-9_]*)__/g, '${$1}');
+  for (const seg of normalized.split(/(?:&&|\|\||[;|\r\n])/)) {
     const tokens = seg.trim().split(/\s+/).filter(Boolean);
     const rmIdx = tokens.findIndex((t) => t === 'rm' || t === '/bin/rm' || t === '/usr/bin/rm');
     if (rmIdx < 0) continue;
@@ -110,6 +116,11 @@ function hasCatastrophicRm(command: string): boolean {
   return false;
 }
 
+const FIND_EXEC_RE = /\bfind\b[^\n]*?\s-exec(?:dir)?\s+([\s\S]+?)(?:\s+(?:\\;|;|\+)(?=$|\s))/g;
+const SUBSHELL_RE = /\$\(([^()]+)\)|`([^`]+)`|\(([^()]+)\)|\{\s*([^{}]+?)\s*;?\s*\}/g;
+const LOCAL_SCRIPT_INVOCATION_RE = /(?:^|[;&|\r\n]\s*)(?:(?:(?:\/[\w./-]+\/)?(?:sh|bash|zsh|dash|ksh|source|\.)(?:\s+-[a-zA-Z]+)*)\s+|\.\/)(["']?)([^\s;&|'"`<>()]+)\1/g;
+const OPAQUE_DYNAMIC_EXEC_RE = /\b(?:eval\s+["']?\$|(?:sh|bash|zsh|dash|ksh)\s+-[a-zA-Z]*c[a-zA-Z]*\s+["']?\$)|\|\s*(?:sh|bash|zsh|dash|ksh)\b/;
+
 const BUILTIN_NEVER_RUN_PATTERNS: ReadonlyArray<{ readonly re: RegExp; readonly label: string }> = [
   { re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, label: 'shell fork bomb' },
   { re: /\bmkfs(?:\.[a-z0-9]+)?\b/, label: 'formatting a filesystem with mkfs' },
@@ -123,11 +134,12 @@ const SHELL_C_WRAPPER_RE = /\b(?:sh|bash|zsh|dash|ksh)\s+(?:-[a-zA-Z]*c[a-zA-Z]*
 const EVAL_QUOTED_WRAPPER_RE = /\beval\s+(['"])([\s\S]+?)\1/g;
 const EVAL_UNQUOTED_WRAPPER_RE = /\beval\s+([^;&|\r\n]+)/g;
 
-/** Extract inner commands from shell wrappers & backslash/quote escapes so never-run and destructive checks cannot be bypassed. */
-export function expandShellCommandCandidates(command: string): string[] {
+/** Extract inner commands from shell wrappers, subshells, command substitutions, find -exec, and local scripts on disk. */
+export function expandShellCommandCandidates(command: string, workspaceRoot?: string): string[] {
   const candidates = new Set<string>();
+  const inspectedScripts = new Set<string>();
   const queue: string[] = [command.trim()];
-  while (queue.length > 0 && candidates.size < 24) {
+  while (queue.length > 0 && candidates.size < 512) {
     const cur = queue.shift()!.trim();
     if (!cur || candidates.has(cur)) continue;
     candidates.add(cur);
@@ -136,7 +148,7 @@ export function expandShellCommandCandidates(command: string): string[] {
     const unescaped = cur.replace(/\\([^\r\n])/g, '$1');
     if (unescaped && !candidates.has(unescaped)) queue.push(unescaped);
     const unquoted = unescaped.replace(/["']/g, '');
-    if (unquoted && !candidates.has(unquoted)) candidates.add(unquoted);
+    if (unquoted && !candidates.has(unquoted)) queue.push(unquoted);
 
     const stripped = cur.replace(SHELL_WRAPPER_PREFIX_RE, '').trim();
     if (stripped && stripped !== cur && !candidates.has(stripped)) {
@@ -152,6 +164,39 @@ export function expandShellCommandCandidates(command: string): string[] {
       const inner = m[1]?.trim();
       if (inner && !inner.startsWith('"') && !inner.startsWith("'") && !candidates.has(inner)) {
         queue.push(inner);
+      }
+    }
+    for (const m of cur.matchAll(SUBSHELL_RE)) {
+      const inner = (m[1] ?? m[2] ?? m[3] ?? m[4])?.trim();
+      if (inner && !candidates.has(inner)) queue.push(inner);
+    }
+    for (const m of cur.matchAll(FIND_EXEC_RE)) {
+      const inner = m[1]?.trim();
+      if (inner && !candidates.has(inner)) queue.push(inner);
+    }
+    if (workspaceRoot) {
+      for (const m of cur.matchAll(LOCAL_SCRIPT_INVOCATION_RE)) {
+        const scriptRel = m[2]?.trim();
+        if (!scriptRel || scriptRel.startsWith('-')) continue;
+        try {
+          const safeAbs = assertWithinWorkspace(workspaceRoot, scriptRel);
+          if (inspectedScripts.has(safeAbs)) continue;
+          inspectedScripts.add(safeAbs);
+          if (existsSync(safeAbs) && statSync(safeAbs).isFile() && statSync(safeAbs).size <= 32 * 1024) {
+            const scriptBody = readFileSync(safeAbs, 'utf8');
+            // Add full script body directly as a candidate so large scripts with >50 harmless lines cannot truncate later lines
+            const cleanedLines = scriptBody
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter((l) => l.length > 0 && !l.startsWith('#'));
+            if (cleanedLines.length > 0) {
+              const joined = cleanedLines.join('\n');
+              if (!candidates.has(joined)) queue.push(joined);
+            }
+          }
+        } catch {
+          // Ignore unreadable or out-of-workspace script paths
+        }
       }
     }
   }
@@ -188,32 +233,6 @@ const SHELL_METACHAR_RE = /[;&|><`$\\\r\n*?[\]{}]/;
 const UNSAFE_FIND_FLAG_RE = /\bfind\b[^\n]*\s(?:-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)\b)/;
 const UNSAFE_RG_FLAG_RE = /\brg\b[^\n]*\s--pre(?:-glob)?(?:=|\s|$)/;
 const UNSAFE_GIT_FLAG_RE = /\bgit\b[^\n]*\s(?:--output(?:=|\s|$)|--ext-diff\b)/;
-
-/** Resolve existing paths, parent-directory symlinks for new files, AND dangling symlinks (up to 32 hops). */
-function resolvePathThroughSymlinks(target: string, depth = 0): string {
-  if (depth > 32) return target;
-  const abs = resolve(target);
-  try {
-    return realpathSync(abs);
-  } catch {
-    // Check if leaf itself is a dangling symlink
-    try {
-      const st = lstatSync(abs);
-      if (st.isSymbolicLink()) {
-        const linkTarget = readlinkSync(abs);
-        const parentReal = resolvePathThroughSymlinks(dirname(abs), depth);
-        return resolvePathThroughSymlinks(resolve(parentReal, linkTarget), depth + 1);
-      }
-    } catch {
-      // Non-existent leaf — resolve parent recursively and re-join leaf name
-    }
-    const parent = dirname(abs);
-    if (parent === abs) return abs;
-    const leaf = abs.slice(parent.length).replace(/^\/+/, '');
-    const resolvedParent = resolvePathThroughSymlinks(parent, depth);
-    return leaf ? join(resolvedParent, leaf) : resolvedParent;
-  }
-}
 
 function expandTargetPathsWithRealpath(workspaceRoot: string, paths?: readonly string[]): string[] {
   if (!paths || paths.length === 0) return [];
@@ -410,7 +429,7 @@ export class PolicyGate {
 
   async evaluate(req: PolicyRequest): Promise<PolicyDecision> {
     // 0. Owner & built-in NEVER-RUN hard-deny rail: enforced unconditionally EVEN IN YOLO MODE.
-    const cmdCandidates = req.command ? expandShellCommandCandidates(req.command) : [];
+    const cmdCandidates = req.command ? expandShellCommandCandidates(req.command, req.workspaceRoot) : [];
     if (cmdCandidates.length > 0) {
       if (cmdCandidates.some((c) => hasCatastrophicRm(c))) {
         return {
@@ -424,9 +443,19 @@ export class PolicyGate {
           return { action: 'deny', reason: `Blocked by never-run hard safety rail: ${label}.`, decidedBy: 'rule' };
         }
       }
-      for (const { re, label } of this.customNeverRun) {
-        if (cmdCandidates.some((c) => re.test(c))) {
-          return { action: 'deny', reason: `Blocked by ${label}.`, decidedBy: 'rule' };
+      if (this.customNeverRun.length > 0) {
+        for (const { re, label } of this.customNeverRun) {
+          if (cmdCandidates.some((c) => re.test(c))) {
+            return { action: 'deny', reason: `Blocked by ${label}.`, decidedBy: 'rule' };
+          }
+        }
+        // Fail closed on opaque dynamic shell execution when custom owner never-run rules are configured
+        if (cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
+          return {
+            action: 'deny',
+            reason: 'Blocked by never-run safety rail: opaque dynamic shell evaluation/pipe cannot be verified against owner never-run rules.',
+            decidedBy: 'rule',
+          };
         }
       }
     }

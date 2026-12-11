@@ -582,6 +582,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/judgment": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/preview": {

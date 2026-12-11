@@ -447,7 +447,13 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     `);
   };
 
-  for (const sqliteRel of [join('shared', 'memory.sqlite'), join('shared', 'knowledge.sqlite')]) {
+  for (const sqliteRel of [
+    join('shared', 'memory.sqlite'),
+    join('shared', 'knowledge.sqlite'),
+    join('daemon', 'knowledge-wiki.sqlite'),
+    join('daemon', 'knowledge-home-graph.sqlite'),
+    join('daemon', 'knowledge-agent.sqlite'),
+  ]) {
     const dbFile = join(sourceDir, sqliteRel);
     if (!existsSync(dbFile)) continue;
     let srcDb: Database | null = null;
@@ -580,9 +586,10 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     }
   }
 
-  // 5. Calendar events (`daemon/calendar/events.json` — supports BOTH `{ version: 1, events: [...] }` and raw arrays)
-  const v3CalPath = join(sourceDir, 'daemon', 'calendar', 'events.json');
-  if (existsSync(v3CalPath)) {
+  // 5. Calendar events (`daemon/calendar/events.json`, `agent/calendar/events.json` — supports `{ version, events }` and arrays)
+  for (const calRel of [join('daemon', 'calendar', 'events.json'), join('agent', 'calendar', 'events.json')]) {
+    const v3CalPath = join(sourceDir, calRel);
+    if (!existsSync(v3CalPath)) continue;
     try {
       const parsed = JSON.parse(readFileSync(v3CalPath, 'utf8')) as unknown;
       const list = extractArrayFromJson(parsed, ['events', 'items']);
@@ -616,7 +623,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
           const endMs = Number.isFinite(parsedEnd) && parsedEnd >= startMs ? parsedEnd : startMs + 3_600_000;
           const id = typeof r['id'] === 'string' && r['id'].trim()
             ? `v3_${r['id'].trim()}`
-            : deterministicId('cal', `${idx}:${title}:${startMs}:${endMs}`);
+            : deterministicId('cal', `${calRel}:${idx}:${title}:${startMs}:${endMs}`);
           const calendarId = typeof r['calendarId'] === 'string' && r['calendarId'].trim() ? r['calendarId'].trim() : 'primary';
           const location = typeof r['location'] === 'string' && r['location'].trim() ? redactLocalText(r['location'].trim()) : null;
           const notes = typeof r['notes'] === 'string' && r['notes'].trim()
@@ -629,12 +636,17 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
         }
       }
     } catch (err) {
-      warnings.push(`Could not import v3 calendar events: ${err instanceof Error ? err.message : String(err)}`);
+      warnings.push(`Could not import v3 calendar events (${calRel}): ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  // 6. Durable Permission Rules (`shared/permission-rules.json`)
-  for (const rel of [join('shared', 'permission-rules.json'), 'permission-rules.json']) {
+  // 6. Durable Permission Rules (`shared/permission-rules.json`, `tui/permission-rules.json`, `agent/permission-rules.json`)
+  for (const rel of [
+    join('shared', 'permission-rules.json'),
+    join('tui', 'permission-rules.json'),
+    join('agent', 'permission-rules.json'),
+    'permission-rules.json',
+  ]) {
     const full = join(sourceDir, rel);
     if (!existsSync(full)) continue;
     try {
@@ -907,8 +919,13 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     }
   }
 
-  // 11. Schedules (`daemon/schedules/jobs.json`, `schedules/jobs.json`, `jobs.json`)
-  for (const rel of [join('daemon', 'schedules', 'jobs.json'), join('schedules', 'jobs.json'), 'jobs.json']) {
+  // 11. Schedules (`daemon/automation-jobs.json`, `daemon/schedules/jobs.json`, `schedules/jobs.json`, `jobs.json`)
+  for (const rel of [
+    join('daemon', 'automation-jobs.json'),
+    join('daemon', 'schedules', 'jobs.json'),
+    join('schedules', 'jobs.json'),
+    'jobs.json',
+  ]) {
     const full = join(sourceDir, rel);
     if (!existsSync(full)) continue;
     try {
@@ -933,8 +950,21 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
           if (!item || typeof item !== 'object') continue;
           const r = item as Record<string, unknown>;
           const name = typeof r['name'] === 'string' ? r['name'].trim() : '';
-          const cron = typeof r['cron'] === 'string' ? r['cron'].trim() : typeof r['schedule'] === 'string' ? r['schedule'].trim() : '';
-          const prompt = typeof r['prompt'] === 'string' ? r['prompt'].trim() : typeof r['command'] === 'string' ? r['command'].trim() : '';
+          const schedObj = r['schedule'] && typeof r['schedule'] === 'object' ? (r['schedule'] as Record<string, unknown>) : null;
+          const cron = typeof r['cron'] === 'string'
+            ? r['cron'].trim()
+            : typeof r['schedule'] === 'string'
+              ? r['schedule'].trim()
+              : schedObj && typeof schedObj['expr'] === 'string'
+                ? schedObj['expr'].trim()
+                : '';
+          const prompt = typeof r['prompt'] === 'string'
+            ? r['prompt'].trim()
+            : typeof r['command'] === 'string'
+              ? r['command'].trim()
+              : typeof r['task'] === 'string'
+                ? r['task'].trim()
+                : '';
           if (!name || !cron || !prompt || cron.split(/\s+/).length !== 5) continue;
           const id = typeof r['id'] === 'string' && r['id'].trim()
             ? `v3_${r['id'].trim()}`
@@ -1139,12 +1169,17 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
     }
   }
 
-  // 16. Channel profiles (`daemon/channels.json`, `shared/channels.json`) — validates `kind` and sanitizes webhook URLs
-  for (const rel of [join('daemon', 'channels.json'), join('shared', 'channels.json'), 'channels.json']) {
+  // 16. Channel profiles (`daemon/channel-profiles.json`, `daemon/channels.json`, `shared/channels.json`)
+  for (const rel of [
+    join('daemon', 'channel-profiles.json'),
+    join('daemon', 'channels.json'),
+    join('shared', 'channels.json'),
+    'channels.json',
+  ]) {
     const full = join(sourceDir, rel);
     if (!existsSync(full)) continue;
     try {
-      const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['channels', 'profiles', 'items']);
+      const list = extractArrayFromJson(JSON.parse(readFileSync(full, 'utf8')), ['bindings', 'channels', 'profiles', 'items']);
       if (list.length > 0) {
         options.sink.db.exec(`
           CREATE TABLE IF NOT EXISTS mod_channel_profiles (
@@ -1163,9 +1198,31 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
           const item = list[idx];
           if (!item || typeof item !== 'object') continue;
           const r = item as Record<string, unknown>;
-          const rawKind = (typeof r['kind'] === 'string' ? r['kind'] : typeof r['type'] === 'string' ? r['type'] : '').trim().toLowerCase();
-          const label = typeof r['label'] === 'string' ? r['label'].trim() : typeof r['name'] === 'string' ? r['name'].trim() : '';
-          const rawTarget = typeof r['target'] === 'string' ? r['target'].trim() : typeof r['channel'] === 'string' ? r['channel'].trim() : '';
+          const rawKind = (
+            typeof r['kind'] === 'string'
+              ? r['kind']
+              : typeof r['surfaceKind'] === 'string'
+                ? r['surfaceKind']
+                : typeof r['type'] === 'string'
+                  ? r['type']
+                  : ''
+          ).trim().toLowerCase();
+          const label = typeof r['label'] === 'string'
+            ? r['label'].trim()
+            : typeof r['name'] === 'string'
+              ? r['name'].trim()
+              : typeof r['id'] === 'string'
+                ? r['id'].trim()
+                : '';
+          const rawTarget = typeof r['target'] === 'string'
+            ? r['target'].trim()
+            : typeof r['channel'] === 'string'
+              ? r['channel'].trim()
+              : typeof r['chatId'] === 'string'
+                ? r['chatId'].trim()
+                : typeof r['webhookUrl'] === 'string'
+                  ? r['webhookUrl'].trim()
+                  : '';
           if (!VALID_CHANNEL_KINDS.has(rawKind) || !label || !rawTarget) continue;
           let safeTarget = redactLocalText(rawTarget);
           if (rawKind === 'webhook' || /^[a-z][a-z0-9+.-]*:\/\//i.test(rawTarget)) {

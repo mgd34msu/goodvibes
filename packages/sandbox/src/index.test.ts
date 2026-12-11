@@ -3,9 +3,12 @@ import {
   assertSafePublicHttpUrl,
   assertSafePublicHttpUrlResolved,
   assertSafeServiceBaseUrl,
+  assertSafeServiceBaseUrlResolved,
+  assertSafeWorkspaceDir,
   assertWithinWorkspace,
   buildSanitizedEnv,
   buildSeatbeltProfile,
+  detectBubblewrapPath,
   isCloudMetadataHost,
   isRestrictedHost,
   readBoundedBytesStrict,
@@ -108,5 +111,39 @@ describe('@goodvibes/sandbox', () => {
 
     expect(await readBoundedJsonStrict(new Response('{"ok":true}'), 64, 'Test')).toEqual({ ok: true });
     await expect(readBoundedBytesStrict(new Response('0123456789'), 4, 'Test')).rejects.toThrow(/exceeded 4 byte limit/);
+
+    // Canonical workspace root validator (including usr-merged /bin -> /usr/bin), DNS metadata check, and (deny default) Seatbelt profile
+    expect(() => assertSafeWorkspaceDir('/')).toThrow(/Refused to use system root/);
+    expect(() => assertSafeWorkspaceDir('/etc')).toThrow(/Refused to use system root/);
+    expect(() => assertSafeWorkspaceDir('/var')).toThrow(/Refused to use system root/);
+    expect(() => assertSafeWorkspaceDir('/bin')).toThrow(/Refused to use system root/);
+    expect(() => assertSafeWorkspaceDir('/usr/bin')).toThrow(/Refused to use system root/);
+    await expect(
+      assertSafeServiceBaseUrlResolved('http://meta.internal', 'SearXNG', {
+        dnsLookupFn: async () => [{ address: '169.254.169.254' }],
+      }),
+    ).rejects.toThrow(/cloud metadata IP/);
+    const sbpl = buildSeatbeltProfile('/tmp/work', true, '/Users/tester', '/tmp/gv-sb-123');
+    expect(sbpl).toContain('(deny default)');
+    expect(sbpl).toContain('(deny network*)');
+    expect(sbpl).toContain('/tmp/gv-sb-123');
+    expect(sbpl).toContain('/private/tmp/gv-sb-123');
+
+    // Exercise real bwrap execution whenever available on Linux (and require it when CI sets GOODVIBES_REQUIRE_LIVE_BWRAP=1)
+    const bwrap = detectBubblewrapPath();
+    if (process.env['GOODVIBES_REQUIRE_LIVE_BWRAP'] === '1') {
+      expect(bwrap).not.toBeNull();
+    }
+    if (bwrap) {
+      const bwrapRes = await runContained(['echo', 'bwrap-ok'], {
+        cwd: process.cwd(),
+        useBubblewrap: true,
+        boundary: 'required',
+        isolateNetwork: true,
+      });
+      expect(bwrapRes.exitCode).toBe(0);
+      expect(bwrapRes.stdout.trim()).toBe('bwrap-ok');
+      expect(bwrapRes.sandboxBackend).toBe('bwrap');
+    }
   });
 });

@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { availableParallelism, tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
+import ts from 'typescript';
 
 const FORBIDDEN_CLI_FLAGS = new Set([
   '--timeout',
@@ -18,10 +19,11 @@ const FORBIDDEN_CLI_FLAGS = new Set([
 
 const FORBIDDEN_LINE_PATTERNS: ReadonlyArray<{ readonly name: string; readonly re: RegExp }> = [
   { name: 'Bun.sleep / Bun.sleepSync', re: /\bBun\.sleep(?:Sync)?\s*\(/ },
+  { name: 'Atomics.wait', re: /\bAtomics\.wait\s*\(/ },
   { name: 'timers/promises sleep', re: /from\s+['"](?:node:)?timers\/promises['"]/ },
   { name: 'snapshot matcher', re: /\.(?:toMatchSnapshot|toMatchInlineSnapshot)\s*\(/ },
   { name: 'mock.module / jest.mock / vi.mock', re: /\b(?:mock\.module|jest\.mock|vi\.mock)\s*\(/ },
-  { name: 'skipped or todo test', re: /\b(?:test|it|describe)\.(?:skip|todo|only|skipIf|todoIf)\s*\(|\b(?:xit|xtest|xdescribe)\s*\(/ },
+  { name: 'skipped, focused, or todo test', re: /\b(?:test|it|describe)\.(?:skip|todo|only|fixme|skipIf|todoIf)\s*\(|\b(?:xit|xtest|xdescribe|fit|fdescribe)\s*\(/ },
 ];
 
 const SET_TIMEOUT_PROMISE_RE = /new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*(?:(?:async\s*)?(?:\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>|function\b[^{]*)\s*(?:\{[\s\S]{0,200}?\bsetTimeout\s*\(|\bsetTimeout\s*\()/g;
@@ -114,7 +116,7 @@ if (files.length === 0) {
   process.exit(1);
 }
 
-// Admission scan across all selected test files before launching anything
+// Admission scan (regex + TypeScript AST) across all selected test files before launching anything
 let refused = 0;
 for (const file of files) {
   const content = readFileSync(file, 'utf8');
@@ -135,6 +137,36 @@ for (const file of files) {
     console.error(`REFUSED ${file}:${lineNo} (setTimeout promise wait)`);
     refused += 1;
   }
+  const sf = ts.createSourceFile(file, content, ts.ScriptTarget.ESNext, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const visitAst = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const expr = node.expression;
+      // Catch bracket-computed `Bun['sleep'](...)` / `Atomics['wait'](...)`
+      if (ts.isElementAccessExpression(expr) && ts.isStringLiteral(expr.argumentExpression)) {
+        const obj = expr.expression.getText(sf);
+        const key = expr.argumentExpression.text;
+        if ((obj === 'Bun' && (key === 'sleep' || key === 'sleepSync')) || (obj === 'Atomics' && key === 'wait')) {
+          const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+          console.error(`REFUSED ${file}:${pos.line + 1} (computed ${obj}['${key}'])`);
+          refused += 1;
+        }
+      }
+      // Catch `Promise.withResolvers()` paired with `setTimeout` inside the enclosing block/file
+      if (expr.getText(sf) === 'Promise.withResolvers') {
+        let ancestor: ts.Node | undefined = node.parent;
+        while (ancestor && !ts.isBlock(ancestor) && !ts.isSourceFile(ancestor) && !ts.isModuleBlock(ancestor)) {
+          ancestor = ancestor.parent;
+        }
+        if (ancestor && /\bsetTimeout\s*\(/.test(ancestor.getText(sf))) {
+          const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+          console.error(`REFUSED ${file}:${pos.line + 1} (Promise.withResolvers + setTimeout sleep)`);
+          refused += 1;
+        }
+      }
+    }
+    ts.forEachChild(node, visitAst);
+  };
+  visitAst(sf);
 }
 if (refused > 0) {
   process.exit(1);

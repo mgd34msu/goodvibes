@@ -1,5 +1,4 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { lookup as dnsLookup } from 'node:dns/promises';
 import { dirname, join, relative } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
@@ -7,10 +6,12 @@ import type { ModuleToolRegistration, RiskClass } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy-jev';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
+  assertSafeServiceBaseUrlResolved,
   assertWithinWorkspace,
   buildSanitizedEnv,
+  detectBubblewrapPath,
+  detectSeatbeltPath,
   fetchSafePublicText,
-  isCloudMetadataHost,
   readBoundedTextStream,
   runContained,
   wrapContainedCommand,
@@ -33,6 +34,7 @@ export interface ToolExecutionContext {
   readonly workspaceRoot: string;
   readonly signal: AbortSignal;
   readonly exposure?: ExposureTracker | undefined;
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 }
 
 export interface ToolRunOutput {
@@ -336,17 +338,21 @@ export function createBuiltinCoreTools(options?: {
     },
     async execute(input, ctx) {
       const cwd = input.cwd ? assertWithinWorkspace(ctx.workspaceRoot, input.cwd) : ctx.workspaceRoot;
+      const requireBoundary =
+        Boolean(input.requireSandbox)
+        || (Boolean(ctx.exposure?.isExposed(ctx.sessionId)) && Boolean(detectBubblewrapPath() || detectSeatbeltPath()));
       const res = await runContained(['sh', '-c', input.command], {
         cwd,
         workspaceRoot: ctx.workspaceRoot,
         useBubblewrap: true,
-        ...(input.requireSandbox ? { boundary: 'required' as const } : {}),
+        ...(requireBoundary ? { boundary: 'required' as const } : {}),
         timeoutMs: input.timeoutMs ?? 60_000,
         signal: ctx.signal,
       });
+      const extraSecrets = ctx.secretValuesProvider?.();
       const combined = [
-        res.stdout ? redactLocalText(res.stdout) : '',
-        res.stderr ? `[stderr]\n${redactLocalText(res.stderr)}` : '',
+        res.stdout ? redactLocalText(res.stdout, extraSecrets) : '',
+        res.stderr ? `[stderr]\n${redactLocalText(res.stderr, extraSecrets)}` : '',
       ].filter(Boolean).join('\n');
       if (res.exitCode !== 0 || res.timedOut) {
         return {
@@ -535,34 +541,17 @@ export function createBuiltinCoreTools(options?: {
       }
 
       if (searxngUrl) {
-        let parsedBase: URL;
+        let safeBase: string;
         try {
-          parsedBase = new URL(searxngUrl);
-        } catch {
-          return { ok: false, output: '', error: 'Invalid SEARXNG_URL format' };
+          safeBase = await assertSafeServiceBaseUrlResolved(searxngUrl, 'SEARXNG_URL', {
+            allowQuery: true,
+            preserveTrailingSlash: true,
+            ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+          });
+        } catch (err) {
+          return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
         }
-        if (parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') {
-          return { ok: false, output: '', error: 'SEARXNG_URL must use http:// or https://' };
-        }
-        if (parsedBase.username || parsedBase.password) {
-          return { ok: false, output: '', error: 'Embedded credentials are not allowed in SEARXNG_URL' };
-        }
-        const host = parsedBase.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-        if (isCloudMetadataHost(host)) {
-          return { ok: false, output: '', error: `Blocked cloud metadata SearXNG host: ${host}` };
-        }
-        if (fetchImpl === fetch && !/^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f]*:[0-9a-f:]+)$/i.test(host)) {
-          try {
-            const recs = await dnsLookup(host, { all: true });
-            for (const rec of recs) {
-              if (isCloudMetadataHost(rec.address)) {
-                return { ok: false, output: '', error: `Blocked SearXNG host "${host}" resolving to cloud metadata IP` };
-              }
-            }
-          } catch {
-            // Let fetch handle DNS resolution failure
-          }
-        }
+        const parsedBase = new URL(safeBase);
         const endpointUrl = new URL('search', parsedBase.href.endsWith('/') ? parsedBase.href : `${parsedBase.href}/`);
         endpointUrl.searchParams.set('q', input.query);
         endpointUrl.searchParams.set('format', 'json');
@@ -580,7 +569,7 @@ export function createBuiltinCoreTools(options?: {
         const parsed = JSON.parse(body.text || '{}') as { results?: Array<{ title?: string; url?: string; content?: string }> };
         const rows = (parsed.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
         const extraRedactions = parsedBase.search ? [searxngUrl, parsedBase.search] : [searxngUrl];
-        return { ok: true, output: redactLocalText(rows.join('\n\n') || '(no results)', extraRedactions), summary: `${rows.length} results` };
+        return { ok: true, output: redactLocalText(rows.join('\n\n') || '(no results)', [...extraRedactions, ...(ctx.secretValuesProvider?.() ?? [])]), summary: `${rows.length} results` };
       }
 
       // Default zero-key DuckDuckGo HTML fallback
@@ -877,11 +866,12 @@ export class ToolRegistry {
           workspaceRoot: ctx.workspaceRoot,
           sessionId: ctx.sessionId,
         });
+        const extraSecrets = ctx.secretValuesProvider?.();
         return {
           ok: !res.isError,
-          output: redactLocalText(res.output),
-          ...(res.detail ? { summary: redactLocalText(res.detail) } : {}),
-          ...(res.isError ? { error: redactLocalText(res.output) || `${reg.name} failed` } : {}),
+          output: redactLocalText(res.output, extraSecrets),
+          ...(res.detail ? { summary: redactLocalText(res.detail, extraSecrets) } : {}),
+          ...(res.isError ? { error: redactLocalText(res.output, extraSecrets) || `${reg.name} failed` } : {}),
         };
       },
     });

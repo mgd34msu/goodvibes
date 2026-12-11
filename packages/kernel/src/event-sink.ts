@@ -20,6 +20,7 @@ import type {
   SessionRecord,
   ShellSnapshot,
   ToolActivitySummary,
+  TurnUsage,
 } from '@goodvibes/contracts';
 
 export interface OutboxEffectInput {
@@ -114,6 +115,7 @@ export class EventSink {
         branch_name TEXT,
         status TEXT NOT NULL,
         active_turn_id TEXT,
+        last_usage_json TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -124,6 +126,7 @@ export class EventSink {
         turn_id TEXT,
         role TEXT NOT NULL,
         content TEXT NOT NULL,
+        thinking TEXT,
         driver_id TEXT,
         delivery_state TEXT NOT NULL,
         tools_json TEXT,
@@ -216,11 +219,17 @@ export class EventSink {
     if (!sessCols.has('parent_session_id')) {
       this.db.exec('ALTER TABLE sessions ADD COLUMN parent_session_id TEXT');
     }
+    if (!sessCols.has('last_usage_json')) {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN last_usage_json TEXT');
+    }
     const msgCols = new Set(
       this.db.query<{ name: string }, []>('PRAGMA table_info(messages)').all().map((c) => c.name),
     );
     if (!msgCols.has('attachments_json')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN attachments_json TEXT');
+    }
+    if (!msgCols.has('thinking')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN thinking TEXT');
     }
   }
 
@@ -541,8 +550,12 @@ export class EventSink {
           .run(event.delta, now, event.assistantMessageId);
         break;
       case 'turn.thinking_delta':
+        this.db.query('UPDATE messages SET thinking = COALESCE(thinking, \'\') || ?, updated_at = ? WHERE id = ?')
+          .run(event.delta, now, event.assistantMessageId);
+        break;
       case 'turn.usage':
-        // Streamed directly from the durable `events` log to connected clients
+        this.db.query('UPDATE sessions SET last_usage_json = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(event.usage), now, event.sessionId);
         break;
       case 'turn.tool_call': {
         const msgRow = this.db.query<{ id: string; tools_json: string | null }, [string, string]>(
@@ -917,7 +930,7 @@ export class EventSink {
       {
         id: string; project_id: string; parent_session_id: string | null; title: string; driver_id: string; model: string | null;
         worktree_path: string | null; branch_name: string | null; status: string;
-        active_turn_id: string | null; created_at: number; updated_at: number;
+        active_turn_id: string | null; last_usage_json: string | null; created_at: number; updated_at: number;
       },
       []
     >('SELECT * FROM sessions ORDER BY updated_at DESC').all().map(rowToSession);
@@ -928,7 +941,7 @@ export class EventSink {
       {
         id: string; project_id: string; parent_session_id: string | null; title: string; driver_id: string; model: string | null;
         worktree_path: string | null; branch_name: string | null; status: string;
-        active_turn_id: string | null; created_at: number; updated_at: number;
+        active_turn_id: string | null; last_usage_json: string | null; created_at: number; updated_at: number;
       },
       [string]
     >('SELECT * FROM sessions WHERE id = ?').get(id);
@@ -938,7 +951,7 @@ export class EventSink {
   listMessages(sessionId: string): MessageRecord[] {
     return this.db.query<
       {
-        id: string; session_id: string; turn_id: string | null; role: string; content: string;
+        id: string; session_id: string; turn_id: string | null; role: string; content: string; thinking: string | null;
         driver_id: string | null; delivery_state: string; tools_json: string | null; attachments_json: string | null;
         created_at: number; updated_at: number;
       },
@@ -949,6 +962,7 @@ export class EventSink {
       ...(r.turn_id ? { turnId: r.turn_id } : {}),
       role: r.role as MessageRecord['role'],
       content: r.content,
+      ...(r.thinking ? { thinking: r.thinking } : {}),
       ...(r.driver_id ? { driverId: r.driver_id as DriverId } : {}),
       deliveryState: r.delivery_state as MessageRecord['deliveryState'],
       ...(r.tools_json ? { tools: JSON.parse(r.tools_json) as ToolActivitySummary[] } : {}),
@@ -1066,8 +1080,12 @@ export class EventSink {
 function rowToSession(r: {
   id: string; project_id: string; parent_session_id?: string | null; title: string; driver_id: string; model: string | null;
   worktree_path: string | null; branch_name: string | null; status: string;
-  active_turn_id: string | null; created_at: number; updated_at: number;
+  active_turn_id: string | null; last_usage_json?: string | null; created_at: number; updated_at: number;
 }): SessionRecord {
+  let lastUsage: TurnUsage | undefined;
+  if (r.last_usage_json) {
+    try { lastUsage = JSON.parse(r.last_usage_json) as TurnUsage; } catch { /* ignore */ }
+  }
   return {
     id: r.id,
     projectId: r.project_id,
@@ -1079,6 +1097,7 @@ function rowToSession(r: {
     ...(r.branch_name ? { branchName: r.branch_name } : {}),
     status: r.status as SessionRecord['status'],
     activeTurnId: r.active_turn_id,
+    ...(lastUsage ? { lastUsage } : {}),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };

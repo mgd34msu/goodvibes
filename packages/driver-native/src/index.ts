@@ -12,6 +12,8 @@ import {
 import type { ExposureTracker } from '@goodvibes/policy-jev';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
+  assertSafePublicHttpUrl,
+  assertSafePublicHttpUrlResolved,
   getToolJsonSchema,
   jsonSchemaToGeminiSchema,
   type CoreToolDefinition,
@@ -58,6 +60,7 @@ export interface NativeDriverOptions {
   readonly exposure?: ExposureTracker | undefined;
   readonly resolveEndpoint?: ((model: string) => NativeProviderEndpoint | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
   readonly fetchImpl?: FetchLike | undefined;
   readonly maxToolRounds?: number | undefined;
   readonly maxContextChars?: number | undefined;
@@ -820,7 +823,9 @@ export async function startDeviceCodeOAuth(
   input: { readonly deviceAuthUrl: string; readonly clientId: string; readonly scope?: string | undefined },
   fetchImpl: FetchLike = fetch,
 ): Promise<{ readonly deviceCode: string; readonly userCode: string; readonly verificationUri: string; readonly intervalSec: number; readonly expiresInSec: number }> {
-  const parsedAuthUrl = new URL(input.deviceAuthUrl.trim());
+  const parsedAuthUrl = fetchImpl === fetch
+    ? await assertSafePublicHttpUrlResolved(input.deviceAuthUrl.trim())
+    : assertSafePublicHttpUrl(input.deviceAuthUrl.trim());
   if (parsedAuthUrl.protocol !== 'https:') {
     throw new Error('OAuth deviceAuthUrl must use https://');
   }
@@ -842,7 +847,9 @@ export async function startDeviceCodeOAuth(
   if (!data.device_code || !data.user_code || !data.verification_uri) {
     throw new Error('OAuth device code response missing required fields');
   }
-  const parsedVerify = new URL(data.verification_uri);
+  const parsedVerify = fetchImpl === fetch
+    ? await assertSafePublicHttpUrlResolved(data.verification_uri)
+    : assertSafePublicHttpUrl(data.verification_uri);
   if (parsedVerify.protocol !== 'https:') {
     throw new Error('OAuth verification_uri must use https://');
   }
@@ -1200,23 +1207,31 @@ export class NativeAgentDriver implements AgentDriver {
                   workspaceRoot: sessionOpts.cwd,
                   signal: localAbort.signal,
                   exposure: this.options.exposure,
+                  secretValuesProvider: this.options.secretValuesProvider,
                 });
+                const extraSecrets = this.options.secretValuesProvider?.();
+                const safeDetail = (toolOut.summary ?? desc.detail) ? redactLocalText((toolOut.summary ?? desc.detail)!, extraSecrets) : undefined;
+                const safeError = toolOut.error ? redactLocalText(toolOut.error, extraSecrets) : undefined;
                 callbacks.onToolResult(
                   call.id,
                   toolOut.ok ? 'done' : 'error',
-                  toolOut.summary ?? desc.detail,
-                  toolOut.error,
+                  safeDetail,
+                  safeError,
                 );
+                const rawToolContent = toolOut.ok ? toolOut.output : `Error: ${toolOut.error ?? 'failed'}\n${toolOut.output}`;
                 history.push({
                   role: 'tool',
                   toolCallId: call.id,
                   toolName: tool.name,
-                  content: toolOut.ok ? toolOut.output : `Error: ${toolOut.error ?? 'failed'}\n${toolOut.output}`,
+                  content: redactLocalText(rawToolContent, extraSecrets),
                 });
               } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                callbacks.onToolResult(call.id, 'error', desc.detail, msg);
-                history.push({ role: 'tool', toolCallId: call.id, toolName: tool.name, content: `Error: ${msg}` });
+                const rawMsg = err instanceof Error ? err.message : String(err);
+                const extraSecrets = this.options.secretValuesProvider?.();
+                const safeMsg = redactLocalText(rawMsg, extraSecrets);
+                const safeDetail = desc.detail ? redactLocalText(desc.detail, extraSecrets) : undefined;
+                callbacks.onToolResult(call.id, 'error', safeDetail, safeMsg);
+                history.push({ role: 'tool', toolCallId: call.id, toolName: tool.name, content: `Error: ${safeMsg}` });
               }
             }
           }

@@ -120,6 +120,7 @@ export const SessionRecordSchema = z.object({
   branchName: z.string().optional(),
   status: z.enum(['idle', 'running', 'waiting_approval', 'closed']),
   activeTurnId: z.string().nullable(),
+  lastUsage: TurnUsageSchema.optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -143,6 +144,7 @@ export const MessageRecordSchema = z.object({
   turnId: z.string().optional(),
   role: z.enum(['user', 'assistant', 'system']),
   content: z.string(),
+  thinking: z.string().optional(),
   driverId: DriverIdSchema.optional(),
   deliveryState: MessageDeliveryStateSchema,
   tools: z.array(ToolActivitySummarySchema).optional(),

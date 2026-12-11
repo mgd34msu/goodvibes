@@ -6,10 +6,11 @@ set -eu
 # with mandatory SHA-256 checksum verification and staged atomic binary swap.
 # Isolates v4 runtime state under ~/.goodvibes/next/ and never mutates v3 ~/.goodvibes/.
 
-REPO="${GOODVIBES_RELEASE_REPO:-goodvibes-ai/goodvibes}"
+REPO="${GOODVIBES_RELEASE_REPO:-mgd34msu/goodvibes}"
 VERSION="${GOODVIBES_VERSION:-latest}"
 BIN_DIR="${GOODVIBES_BIN_DIR:-$HOME/.local/bin}"
 INSTALL_DIR="${GOODVIBES_INSTALL_DIR:-$HOME/.goodvibes/next/runtime}"
+FROM_DIR=""
 YES=0
 
 while [ "$#" -gt 0 ]; do
@@ -22,6 +23,10 @@ while [ "$#" -gt 0 ]; do
       BIN_DIR="${2:?--bin-dir requires a value}"
       shift 2
       ;;
+    --from-dir)
+      FROM_DIR="${2:?--from-dir requires a value}"
+      shift 2
+      ;;
     --yes|-y)
       YES=1
       shift
@@ -29,7 +34,7 @@ while [ "$#" -gt 0 ]; do
     --help|-h)
       cat <<EOF
 GoodVibes v4 Installer
-Usage: install.sh [--version <tag|latest>] [--bin-dir <path>] [--yes]
+Usage: install.sh [--version <tag|latest>] [--bin-dir <path>] [--from-dir <local-release-dir>] [--yes]
 EOF
       exit 0
       ;;
@@ -65,8 +70,17 @@ cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
 
 echo "Installing GoodVibes v4 (${OS}/${ARCH}, version=${VERSION})..."
-curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+if [ -n "$FROM_DIR" ]; then
+  if [ ! -f "${FROM_DIR}/${ASSET}" ] || [ ! -f "${FROM_DIR}/SHA256SUMS.txt" ]; then
+    echo "Expected ${ASSET} and SHA256SUMS.txt in ${FROM_DIR}" >&2
+    exit 1
+  fi
+  cp "${FROM_DIR}/${ASSET}" "${TMP_DIR}/${ASSET}"
+  cp "${FROM_DIR}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"
+else
+  curl --proto '=https' --proto-redir '=https' -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
+  curl --proto '=https' --proto-redir '=https' -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+fi
 
 EXPECTED_SHA="$(awk -v file="$ASSET" '$2 == file || $2 == "*"file { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
 if [ -z "$EXPECTED_SHA" ]; then

@@ -202,6 +202,40 @@ export function assertSafeServiceBaseUrl(
   return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`;
 }
 
+/**
+ * Validate an operator-configured service base URL AND resolve DNS (when not an IP literal)
+ * so hostnames resolving to cloud metadata IPs (`169.254.169.254`, `fd00:ec2::254`,
+ * `100.100.100.200`) are blocked while legitimate LAN/loopback service endpoints remain allowed.
+ */
+export async function assertSafeServiceBaseUrlResolved(
+  raw: string,
+  label: string,
+  options?: {
+    readonly allowQuery?: boolean | undefined;
+    readonly preserveTrailingSlash?: boolean | undefined;
+    readonly dnsLookupFn?: DnsLookupFn | undefined;
+  },
+): Promise<string> {
+  const normalized = assertSafeServiceBaseUrl(raw, label, options);
+  const parsed = new URL(normalized);
+  const host = parsed.hostname.replace(/^\[|\]$/g, '');
+  if (!IP_LITERAL_RE.test(host)) {
+    const lookupFn = options?.dnsLookupFn ?? ((h: string) => dnsLookup(h, { all: true }));
+    try {
+      const records = await lookupFn(host);
+      for (const rec of records) {
+        if (isCloudMetadataHost(rec.address)) {
+          throw new Error(`Blocked ${label} host "${host}" resolving to cloud metadata IP ${rec.address}`);
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith(`Blocked ${label}`)) throw err;
+      // Non-fatal if DNS is unavailable in offline test/local environments; the subsequent fetch will fail normally
+    }
+  }
+  return normalized;
+}
+
 export async function readBoundedTextStream(resp: Response, maxBytes: number): Promise<{ readonly text: string; readonly truncated: boolean }> {
   if (!resp.body) return { text: '', truncated: false };
   const reader = resp.body.getReader();

@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { basename, resolve } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, type SessionEvent } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { buildSanitizedEnv } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, buildSanitizedEnv, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 
 export interface PtySessionInfo {
   readonly ptyId: string;
@@ -35,35 +35,14 @@ interface ActivePty {
 }
 
 const ALLOWED_SHELL_BASENAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'nu', 'pwsh']);
-const FORBIDDEN_PTY_ROOTS = new Set(['/', '/etc', '/usr', '/bin', '/sbin', '/proc', '/sys', '/dev', '/boot', '/root']);
-const FORBIDDEN_PTY_PREFIXES = ['/etc/', '/usr/', '/bin/', '/sbin/', '/proc/', '/sys/', '/dev/', '/boot/', '/root/'];
-
-function resolveSymlinks(target: string, hops = 0): string {
-  if (hops > 32) return target;
-  const abs = resolve(target);
-  try {
-    return realpathSync(abs);
-  } catch {
-    try {
-      const st = lstatSync(abs);
-      if (st.isSymbolicLink()) {
-        const linkTarget = readlinkSync(abs);
-        return resolveSymlinks(resolve(resolveSymlinks(dirname(abs), hops), linkTarget), hops + 1);
-      }
-    } catch { /* non-existent */ }
-    const parent = dirname(abs);
-    if (parent === abs) return abs;
-    const leaf = abs.slice(parent.length).replace(/^\/+/, '');
-    const rp = resolveSymlinks(parent, hops);
-    return leaf ? join(rp, leaf) : rp;
-  }
-}
+const FORBIDDEN_PTY_PREFIXES = ['/etc/', '/usr/', '/bin/', '/sbin/', '/proc/', '/sys/', '/dev/', '/boot/', '/root/', '/private/etc/'];
 
 function validatePtyCwd(rawCwd: string): string {
   const resolved = resolve(rawCwd.trim());
-  const real = resolveSymlinks(resolved);
+  assertSafeWorkspaceDir(resolved, 'PTY working directory');
+  const real = resolvePathThroughSymlinks(resolved);
   for (const c of [resolved, real]) {
-    if (!c || FORBIDDEN_PTY_ROOTS.has(c) || FORBIDDEN_PTY_PREFIXES.some((p) => c.startsWith(p))) {
+    if (!c || FORBIDDEN_PTY_PREFIXES.some((p) => c.startsWith(p))) {
       throw new Error(`Refused restricted PTY working directory: "${resolved}"`);
     }
   }
@@ -130,7 +109,10 @@ export class PtyManager {
   private readonly sessions = new Map<string, ActivePty>();
   private readonly maxBufferChars = 128 * 1024;
 
-  constructor(private readonly emitEvent?: (event: SessionEvent) => void) {}
+  constructor(
+    private readonly emitEvent?: (event: SessionEvent) => void,
+    private readonly secretValuesProvider?: () => readonly string[],
+  ) {}
 
   create(input: { readonly cwd: string; readonly shell?: string | undefined; readonly cols?: number | undefined; readonly rows?: number | undefined }): PtySessionInfo {
     if (this.sessions.size >= 16) {
@@ -145,11 +127,12 @@ export class PtyManager {
     const appendChunk = (entry: ActivePty, rawBytes: Uint8Array, decoder: TextDecoder): void => {
       const decoded = decoder.decode(rawBytes, { stream: true });
       if (!decoded) return;
+      const extraSecrets = this.secretValuesProvider?.();
       const rawBefore = entry.rawTail;
-      const redactedBefore = redactLocalText(rawBefore);
+      const redactedBefore = redactLocalText(rawBefore, extraSecrets);
       const combinedRaw = rawBefore + decoded;
-      const redactedCombined = redactLocalText(combinedRaw);
-      const singleChunk = redactLocalText(decoded);
+      const redactedCombined = redactLocalText(combinedRaw, extraSecrets);
+      const singleChunk = redactLocalText(decoded, extraSecrets);
       entry.rawTail = combinedRaw.slice(-512);
 
       let emittedChunk: string;
@@ -276,7 +259,7 @@ export class PtyManager {
   }
 
   readBuffer(ptyId: string): string {
-    return redactLocalText(this.sessions.get(ptyId)?.buffer ?? '');
+    return redactLocalText(this.sessions.get(ptyId)?.buffer ?? '', this.secretValuesProvider?.());
   }
 
   list(): PtySessionInfo[] {

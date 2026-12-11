@@ -167,6 +167,7 @@ export async function createHiddenCheckpoint(input: {
   readonly cwd: string;
   readonly sessionId: string;
   readonly turnNumber: number;
+  readonly turnId?: string | undefined;
   readonly label?: string | undefined;
 }): Promise<CheckpointRecord> {
   const id = `cp_${randomUUID().slice(0, 12)}`;
@@ -203,6 +204,7 @@ export async function createHiddenCheckpoint(input: {
     return {
       id,
       sessionId: input.sessionId,
+      ...(input.turnId ? { turnId: input.turnId } : {}),
       refName,
       commitSha,
       label: input.label ?? `Turn ${input.turnNumber} (${filesChanged} files changed)`,

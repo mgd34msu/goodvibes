@@ -52,6 +52,12 @@ export class SessionEngine {
   >();
   private turnExecutor?: TurnExecutor | undefined;
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
+  private secretValuesProvider?: (() => readonly string[]) | undefined;
+  private readonly sessionOverrides = new Map<string, {
+    readonly permissionMode?: PermissionMode | undefined;
+    readonly reasoningEffort?: string | undefined;
+    readonly systemPrompt?: string | undefined;
+  }>();
   private drainingOutbox = false;
 
   constructor(sink: EventSink, policy?: PolicyGate) {
@@ -65,6 +71,47 @@ export class SessionEngine {
 
   setLifecycleHooks(hooks: SessionLifecycleHooks | undefined): void {
     this.lifecycleHooks = hooks;
+  }
+
+  setSecretValuesProvider(provider: (() => readonly string[]) | undefined): void {
+    this.secretValuesProvider = provider;
+  }
+
+  setSessionOverrides(
+    sessionId: string,
+    overrides: {
+      readonly permissionMode?: PermissionMode | undefined;
+      readonly reasoningEffort?: string | undefined;
+      readonly systemPrompt?: string | undefined;
+    } | undefined,
+  ): void {
+    const key = `session.overrides.${sessionId}`;
+    if (!overrides) {
+      this.sessionOverrides.delete(sessionId);
+      this.sink.deleteSetting(key);
+    } else {
+      this.sessionOverrides.set(sessionId, overrides);
+      this.sink.setSetting(key, overrides);
+    }
+  }
+
+  getSessionOverrides(sessionId: string): {
+    readonly permissionMode?: PermissionMode | undefined;
+    readonly reasoningEffort?: string | undefined;
+    readonly systemPrompt?: string | undefined;
+  } | undefined {
+    const cached = this.sessionOverrides.get(sessionId);
+    if (cached) return cached;
+    const stored = this.sink.getSetting<{
+      readonly permissionMode?: PermissionMode | undefined;
+      readonly reasoningEffort?: string | undefined;
+      readonly systemPrompt?: string | undefined;
+    } | null>(`session.overrides.${sessionId}`, null);
+    if (stored) {
+      this.sessionOverrides.set(sessionId, stored);
+      return stored;
+    }
+    return undefined;
   }
 
   // -------------------------------------------------------------------------
@@ -187,6 +234,8 @@ export class SessionEngine {
   deleteSession(sessionId: string): void {
     this.activeAbortControllers.get(sessionId)?.abort();
     this.activeAbortControllers.delete(sessionId);
+    this.sessionOverrides.delete(sessionId);
+    this.sink.deleteSetting(`session.overrides.${sessionId}`);
     for (const q of this.sink.listQueued(sessionId)) {
       this.queuedAttachments.delete(q.id);
     }
@@ -384,15 +433,17 @@ export class SessionEngine {
 
   emitDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
     if (!delta) return;
+    const safeDelta = redactLocalText(delta, this.secretValuesProvider?.());
     this.sink.commit([
-      { event: { type: 'turn.delta', sessionId, turnId, assistantMessageId, delta }, sessionId },
+      { event: { type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: safeDelta }, sessionId },
     ]);
   }
 
   emitThinkingDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
     if (!delta) return;
+    const safeDelta = redactLocalText(delta, this.secretValuesProvider?.());
     this.sink.commit([
-      { event: { type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta }, sessionId },
+      { event: { type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: safeDelta }, sessionId },
     ]);
   }
 
@@ -404,11 +455,12 @@ export class SessionEngine {
 
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
     this.activeToolNames.set(tool.callId, tool.toolName);
+    const extraSecrets = this.secretValuesProvider?.();
     const safeTool: ToolActivitySummary = {
       ...tool,
-      label: redactLocalText(tool.label),
-      ...(tool.detail !== undefined ? { detail: redactLocalText(tool.detail) } : {}),
-      ...(tool.error !== undefined ? { error: redactLocalText(tool.error) } : {}),
+      label: redactLocalText(tool.label, extraSecrets),
+      ...(tool.detail !== undefined ? { detail: redactLocalText(tool.detail, extraSecrets) } : {}),
+      ...(tool.error !== undefined ? { error: redactLocalText(tool.error, extraSecrets) } : {}),
     };
     this.sink.commit([{ event: { type: 'turn.tool_call', sessionId, turnId, tool: safeTool }, sessionId }]);
   }
@@ -423,7 +475,8 @@ export class SessionEngine {
   ): void {
     const toolName = this.activeToolNames.get(callId) ?? 'unknown';
     this.activeToolNames.delete(callId);
-    const safeDetail = detail !== undefined ? redactLocalText(detail) : undefined;
+    const extraSecrets = this.secretValuesProvider?.();
+    const safeDetail = detail !== undefined ? redactLocalText(detail, extraSecrets) : undefined;
     this.sink.commit([
       {
         event: {
@@ -433,7 +486,7 @@ export class SessionEngine {
           callId,
           status,
           ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
-          ...(error !== undefined ? { error: redactLocalText(error) } : {}),
+          ...(error !== undefined ? { error: redactLocalText(error, extraSecrets) } : {}),
           finishedAt: Date.now(),
         },
         sessionId,
@@ -449,10 +502,22 @@ export class SessionEngine {
     })).catch(() => {});
   }
 
+  private scrubPersistedThinking(assistantMessageId: string): void {
+    const extraSecrets = this.secretValuesProvider?.();
+    const row = this.sink.db.query<{ thinking: string | null }, [string]>('SELECT thinking FROM messages WHERE id = ?').get(assistantMessageId);
+    if (!row?.thinking) return;
+    const scrubbed = redactLocalText(row.thinking, extraSecrets);
+    if (scrubbed !== row.thinking) {
+      this.sink.db.query('UPDATE messages SET thinking = ? WHERE id = ?').run(scrubbed, assistantMessageId);
+    }
+  }
+
   settleTurnCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
     this.activeAbortControllers.delete(sessionId);
+    this.scrubPersistedThinking(assistantMessageId);
+    const safeContent = redactLocalText(content, this.secretValuesProvider?.());
     this.sink.commit([
-      { event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content }, sessionId },
+      { event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content: safeContent }, sessionId },
       {
         event: {
           type: 'fleet.upserted',
@@ -469,14 +534,16 @@ export class SessionEngine {
         sessionId,
       },
     ]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'completed', content })).catch(() => {});
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'completed', content: safeContent })).catch(() => {});
     this.drainNextQueuedTurn(sessionId);
   }
 
   settleTurnCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
     this.activeAbortControllers.delete(sessionId);
+    this.scrubPersistedThinking(assistantMessageId);
+    const safePartial = redactLocalText(partialContent, this.secretValuesProvider?.());
     this.sink.commit([
-      { event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent }, sessionId },
+      { event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent: safePartial }, sessionId },
       {
         event: {
           type: 'fleet.upserted',
@@ -493,14 +560,16 @@ export class SessionEngine {
         sessionId,
       },
     ]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: partialContent })).catch(() => {});
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: safePartial })).catch(() => {});
     this.drainNextQueuedTurn(sessionId);
   }
 
   settleTurnFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string): void {
     this.activeAbortControllers.delete(sessionId);
+    this.scrubPersistedThinking(assistantMessageId);
+    const safeError = redactLocalText(error, this.secretValuesProvider?.());
     this.sink.commit([
-      { event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error }, sessionId },
+      { event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error: safeError }, sessionId },
       {
         event: {
           type: 'fleet.upserted',
@@ -517,7 +586,7 @@ export class SessionEngine {
         sessionId,
       },
     ]);
-    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'failed', content: error })).catch(() => {});
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'failed', content: safeError })).catch(() => {});
     this.drainNextQueuedTurn(sessionId);
   }
 
@@ -561,7 +630,8 @@ export class SessionEngine {
         return { allowed: false, reason: `Pre-tool hook failed: ${err instanceof Error ? err.message : String(err)}` };
       }
     }
-    const mode = this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+    const mode = this.getSessionOverrides(input.sessionId)?.permissionMode
+      ?? this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
     const decision = await this.policy.evaluate({
       sessionId: input.sessionId,
       workspaceRoot: input.workspaceRoot,
@@ -575,6 +645,7 @@ export class SessionEngine {
     if (decision.action === 'allow') return { allowed: true, reason: decision.reason };
     if (decision.action === 'deny') return { allowed: false, reason: decision.reason };
 
+    const extraSecrets = this.secretValuesProvider?.();
     const approval: ApprovalRecord = {
       id: randomUUID(),
       sessionId: input.sessionId,
@@ -582,8 +653,8 @@ export class SessionEngine {
       callId: input.callId,
       toolName: input.toolName,
       riskClass: input.riskClass,
-      summary: redactLocalText(input.summary),
-      ...(input.command ? { detail: redactLocalText(input.command) } : {}),
+      summary: redactLocalText(input.summary, extraSecrets),
+      ...(input.command ? { detail: redactLocalText(input.command, extraSecrets) } : {}),
       status: 'pending',
       createdAt: Date.now(),
     };

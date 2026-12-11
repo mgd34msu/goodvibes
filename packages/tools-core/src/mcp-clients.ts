@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
-import { lookup as dnsLookup } from 'node:dns/promises';
 import { z } from 'zod';
 import { redactLocalText } from '@goodvibes/redaction';
-import { buildSanitizedEnv, isCloudMetadataHost, readBoundedTextStream, wrapContainedCommand } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrlResolved, buildSanitizedEnv, readBoundedTextStream, wrapContainedCommand } from '@goodvibes/sandbox';
 import type { CoreToolDefinition } from './index.ts';
 
 export interface McpServerConfig {
@@ -202,7 +201,7 @@ export class McpStdioPluginClient {
           isError?: boolean;
         };
         const text = (callRes.content ?? []).map((c) => c.text ?? '').filter(Boolean).join('\n');
-        const safeText = redactLocalText(text);
+        const safeText = redactLocalText(text, ctx.secretValuesProvider?.());
         return {
           ok: !callRes.isError,
           output: safeText,
@@ -249,30 +248,11 @@ export class McpHttpClient {
   private async getUrl(): Promise<string> {
     const raw = this.config.url?.trim();
     if (!raw) throw new Error(`MCP HTTP server "${this.config.id}" url is empty`);
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      throw new Error(`MCP HTTP server URL must use http:// or https://`);
-    }
-    if (parsed.username || parsed.password) {
-      throw new Error('Embedded credentials are not allowed in MCP HTTP server URL');
-    }
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-    if (isCloudMetadataHost(host)) {
-      throw new Error(`Blocked cloud metadata MCP endpoint: ${host}`);
-    }
-    if (this.fetchImpl === fetch && !/^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f]*:[0-9a-f:]+)$/i.test(host)) {
-      try {
-        const records = await dnsLookup(host, { all: true });
-        for (const rec of records) {
-          if (isCloudMetadataHost(rec.address)) {
-            throw new Error(`Blocked MCP endpoint "${host}" resolving to cloud metadata IP ${rec.address}`);
-          }
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith('Blocked MCP')) throw err;
-      }
-    }
-    return parsed.toString();
+    return assertSafeServiceBaseUrlResolved(raw, `MCP HTTP server "${this.config.id}" URL`, {
+      allowQuery: true,
+      preserveTrailingSlash: true,
+      ...(this.fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+    });
   }
 
   async request(method: string, params: unknown): Promise<unknown> {
@@ -394,7 +374,7 @@ export class McpHttpClient {
           isError?: boolean;
         };
         const text = (callRes.content ?? []).map((c) => c.text ?? '').filter(Boolean).join('\n');
-        const safeText = redactLocalText(text);
+        const safeText = redactLocalText(text, ctx.secretValuesProvider?.());
         return {
           ok: !callRes.isError,
           output: safeText,

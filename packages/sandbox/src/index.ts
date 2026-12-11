@@ -1,11 +1,12 @@
-import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { existsSync, lstatSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export {
   assertSafePublicHttpUrl,
   assertSafePublicHttpUrlResolved,
   assertSafeServiceBaseUrl,
+  assertSafeServiceBaseUrlResolved,
   fetchSafePublicText,
   isCloudMetadataHost,
   isRestrictedHost,
@@ -101,6 +102,73 @@ function resolveRealOrParent(p: string, hops = 0): string {
 
 function escapesRelative(rel: string): boolean {
   return rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel);
+}
+
+/** Resolve a path through live and dangling symlinks up to 32 hops. */
+export function resolvePathThroughSymlinks(p: string): string {
+  return resolveRealOrParent(p);
+}
+
+/** Canonical set of system root directories forbidden as workspace or PTY roots. */
+export const FORBIDDEN_SYSTEM_ROOTS: ReadonlySet<string> = new Set([
+  '/',
+  '/etc',
+  '/var',
+  '/usr',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/proc',
+  '/sys',
+  '/dev',
+  '/boot',
+  '/root',
+  '/System',
+  '/Library',
+  '/Applications',
+  '/private',
+  '/private/etc',
+  '/private/var',
+]);
+
+export const FORBIDDEN_SYSTEM_PREFIXES: readonly string[] = [
+  '/etc/',
+  '/usr/',
+  '/bin/',
+  '/sbin/',
+  '/lib/',
+  '/lib64/',
+  '/proc/',
+  '/sys/',
+  '/dev/',
+  '/boot/',
+  '/root/',
+  '/System/',
+  '/Library/',
+  '/Applications/',
+  '/private/etc/',
+];
+
+/**
+ * Resolve `rawPath` through symlinks and reject system root directories or system subtrees
+ * (handling usr-merged Linux distros where `/bin -> /usr/bin`, `/lib -> /usr/lib`, etc.).
+ * Single canonical home used by daemon, PTY, and policy layers.
+ */
+export function assertSafeWorkspaceDir(rawPath: string, label = 'workspace path'): string {
+  const abs = resolve(rawPath);
+  const absNorm = abs.length > 1 ? abs.replace(/\/+$/, '') : abs;
+  const real = resolveRealOrParent(abs);
+  const realNorm = real.length > 1 ? real.replace(/\/+$/, '') : real;
+  for (const candidate of [absNorm, realNorm]) {
+    if (
+      FORBIDDEN_SYSTEM_ROOTS.has(candidate)
+      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => candidate.startsWith(prefix))
+    ) {
+      throw new Error(`Refused to use system root "${candidate}" as ${label}`);
+    }
+  }
+  return realNorm;
 }
 
 /** Ensure `targetPath` resolves cleanly inside `workspaceRoot` (prevents `..`, live symlink, and dangling symlink escapes). */
@@ -205,25 +273,84 @@ const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
   'Library/Application Support/BraveSoftware',
 ];
 
+const SEATBELT_ALLOWED_HOME_TOOLCHAINS: readonly string[] = [
+  '.bun',
+  '.cargo',
+  '.rustup',
+  '.nvm',
+  '.fnm',
+  '.volta',
+  '.asdf',
+  '.local/share/mise',
+  '.local/bin',
+  '.pyenv',
+  '.rbenv',
+];
+
 function escapeSbplString(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+function macPathVariants(pathStr: string): string[] {
+  const variants = new Set<string>([pathStr]);
+  if (pathStr.startsWith('/private/')) {
+    variants.add(pathStr.slice('/private'.length));
+  } else if (pathStr === '/tmp' || pathStr.startsWith('/tmp/') || pathStr === '/var' || pathStr.startsWith('/var/') || pathStr === '/etc' || pathStr.startsWith('/etc/')) {
+    variants.add(`/private${pathStr}`);
+  }
+  return [...variants];
+}
+
 /**
- * Build a macOS Seatbelt SBPL profile that restricts file writes to `cwd` + temp dirs,
- * denies reading sensitive credential/keychain/browser/GoodVibes state paths under `$HOME`,
- * and optionally denies all network access.
+ * Build a strict `(deny default)` macOS Seatbelt SBPL allowlist profile that:
+ * - denies reading `$HOME` broadly (only allowing explicit toolchain subpaths + `cwd`)
+ * - restricts writes strictly to `cwd` (lexical + canonical `/private/*`), a per-command
+ *   `privateTmpDir` (when provided, otherwise `/tmp`), and `/dev/null`
+ * - explicitly denies reading or writing sensitive credential/keychain/browser/GoodVibes paths
+ * - optionally denies all network access.
  */
 export function buildSeatbeltProfile(
   cwd: string,
   isolateNetwork: boolean,
   homeDir: string = homedir(),
+  privateTmpDir?: string | undefined,
 ): string {
+  const lexicalCwd = resolve(cwd);
   const realCwd = resolveRealOrParent(cwd);
+  const cwdVariants = [...new Set([...macPathVariants(lexicalCwd), ...macPathVariants(realCwd)])];
   const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
-  const escapedCwd = escapeSbplString(realCwd);
+  const tmpVariants = privateTmpDir
+    ? [...new Set([...macPathVariants(resolve(privateTmpDir)), ...macPathVariants(resolveRealOrParent(privateTmpDir))])]
+    : ['/tmp', '/private/tmp'];
+
+  const readAllowSubpaths = [
+    '/usr',
+    '/bin',
+    '/sbin',
+    '/lib',
+    '/System',
+    '/Library',
+    '/opt',
+    '/nix',
+    '/etc',
+    '/private/etc',
+    '/dev',
+    '/var/run',
+    '/private/var/run',
+    '/var/db',
+    '/private/var/db',
+    '/Applications/Xcode.app',
+    ...cwdVariants,
+    ...tmpVariants,
+  ];
+  if (realHome) {
+    for (const rel of SEATBELT_ALLOWED_HOME_TOOLCHAINS) {
+      readAllowSubpaths.push(join(realHome, rel));
+    }
+  }
+
   const denyReadRules: string[] = [
-    '(deny file-read* (literal "/etc/shadow") (literal "/etc/master.passwd"))',
+    '(deny file-read* (literal "/etc/shadow") (literal "/etc/master.passwd") (literal "/private/etc/master.passwd"))',
   ];
   const denyWriteRules: string[] = [];
   if (realHome) {
@@ -231,21 +358,35 @@ export function buildSeatbeltProfile(
       const target = join(realHome, rel);
       const escaped = escapeSbplString(target);
       denyReadRules.push(`(deny file-read* (subpath "${escaped}") (literal "${escaped}"))`);
-      // Emit post-allow file-write* denial so even if cwd === $HOME, sensitive dotfiles & .goodvibes cannot be overwritten
       const cwdRelToTarget = relative(target, realCwd);
       if (escapesRelative(cwdRelToTarget)) {
         denyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
       }
     }
   }
+
+  const readAllowExpr = readAllowSubpaths.map((p) => `(subpath "${escapeSbplString(p)}")`).join(' ');
+  const writeAllowExpr = [
+    ...cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
+    ...tmpVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
+    '(literal "/dev/null")',
+    '(literal "/dev/tty")',
+  ].join(' ');
+
   return [
     '(version 1)',
-    '(allow default)',
+    '(deny default)',
+    '(allow process*)',
+    '(allow sysctl-read)',
+    '(allow mach-lookup)',
+    '(allow ipc-posix-shm-read-data)',
+    '(allow signal (target self))',
+    '(allow file-read-metadata)',
+    `(allow file-read* ${readAllowExpr})`,
     ...denyReadRules,
-    '(deny file-write*)',
-    `(allow file-write* (subpath "${escapedCwd}") (subpath "/tmp") (subpath "/private/tmp") (literal "/dev/null"))`,
+    `(allow file-write* ${writeAllowExpr})`,
     ...denyWriteRules,
-    ...(isolateNetwork ? ['(deny network*)'] : []),
+    isolateNetwork ? '(deny network*)' : '(allow network*)',
   ].join('\n');
 }
 
@@ -260,6 +401,7 @@ export function wrapContainedCommand(
     readonly useBubblewrap?: boolean | undefined;
     readonly boundary?: 'host-allowed' | 'required' | undefined;
     readonly isolateNetwork?: boolean | undefined;
+    readonly privateTmpDir?: string | undefined;
   },
 ): { readonly cmd: string[]; readonly sandboxedWithBwrap: boolean; readonly sandboxBackend: 'bwrap' | 'seatbelt' | 'none' } {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
@@ -364,6 +506,23 @@ export function wrapContainedCommand(
       }
     }
 
+    // If /etc/resolv.conf is a symlink into /run (e.g. systemd-resolved), bind ONLY that resolved file
+    // when network is not isolated so DNS lookups succeed inside bwrap without exposing /run.
+    if (!options.isolateNetwork && existsSync('/etc/resolv.conf')) {
+      try {
+        const resolvSt = lstatSync('/etc/resolv.conf');
+        if (resolvSt.isSymbolicLink()) {
+          const realResolv = resolveRealOrParent('/etc/resolv.conf');
+          if (realResolv.startsWith('/run/') && existsSync(realResolv) && !seenRoBinds.has(realResolv)) {
+            seenRoBinds.add(realResolv);
+            extraRoBinds.push('--ro-bind', realResolv, realResolv);
+          }
+        }
+      } catch {
+        // Best-effort resolv.conf target bind
+      }
+    }
+
     return {
       cmd: [
         bwrap,
@@ -397,7 +556,7 @@ export function wrapContainedCommand(
   if (seatbelt) {
     const realCwd = resolveRealOrParent(options.cwd);
     return {
-      cmd: [seatbelt, '-p', buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork)), '--', ...argv],
+      cmd: [seatbelt, '-p', buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), homedir(), options.privateTmpDir), '--', ...argv],
       sandboxedWithBwrap: false,
       sandboxBackend: 'seatbelt',
     };
@@ -466,58 +625,71 @@ export async function runContained(
   const cwd = options.workspaceRoot
     ? assertWithinWorkspace(options.workspaceRoot, options.cwd)
     : resolveRealOrParent(options.cwd);
-  const env = buildSanitizedEnv(process.env, options.env, options.allowSecretEnvKeys);
   const maxBytes = options.maxOutputBytes ?? 256 * 1024;
   const startedAt = Date.now();
 
-  const { cmd, sandboxedWithBwrap, sandboxBackend } = wrapContainedCommand(argv, {
-    cwd,
-    useBubblewrap: options.useBubblewrap,
-    boundary: options.boundary,
-    isolateNetwork: options.isolateNetwork,
-  });
-
-  let timedOut = false;
-  let aborted = false;
-
-  const proc = Bun.spawn(cmd, {
-    cwd,
-    env,
-    stdout: 'pipe',
-    stderr: 'pipe',
-  });
-
-  const readerKillController = new AbortController();
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
-  const terminateProcess = (): void => {
-    try { proc.kill('SIGTERM'); } catch { /* already exited */ }
-    if (!killTimer) {
-      killTimer = setTimeout(() => {
-        try { proc.kill('SIGKILL'); } catch { /* already exited */ }
-        readerKillController.abort();
-      }, 1_500);
-      (killTimer as unknown as { unref?: () => void }).unref?.();
-    }
-  };
-
-  const onAbort = (): void => {
-    aborted = true;
-    terminateProcess();
-  };
-  if (options.signal) {
-    if (options.signal.aborted) onAbort();
-    else options.signal.addEventListener('abort', onAbort, { once: true });
-  }
-
+  const needsSeatbeltTmp =
+    process.platform === 'darwin'
+    && Boolean(options.useBubblewrap || options.boundary === 'required' || options.isolateNetwork)
+    && detectSeatbeltPath() !== null;
+  const privateTmpDir = needsSeatbeltTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-')) : undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  if (options.timeoutMs && options.timeoutMs > 0) {
-    timer = setTimeout(() => {
-      timedOut = true;
-      terminateProcess();
-    }, options.timeoutMs);
-  }
+  let killTimer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
 
   try {
+    const env = buildSanitizedEnv(
+      process.env,
+      privateTmpDir ? { ...options.env, TMPDIR: privateTmpDir } : options.env,
+      options.allowSecretEnvKeys,
+    );
+
+    const { cmd, sandboxedWithBwrap, sandboxBackend } = wrapContainedCommand(argv, {
+      cwd,
+      useBubblewrap: options.useBubblewrap,
+      boundary: options.boundary,
+      isolateNetwork: options.isolateNetwork,
+      privateTmpDir,
+    });
+
+    let timedOut = false;
+    let aborted = false;
+
+    const proc = Bun.spawn(cmd, {
+      cwd,
+      env,
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+
+    const readerKillController = new AbortController();
+    const terminateProcess = (): void => {
+      try { proc.kill('SIGTERM'); } catch { /* already exited */ }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try { proc.kill('SIGKILL'); } catch { /* already exited */ }
+          readerKillController.abort();
+        }, 1_500);
+        (killTimer as unknown as { unref?: () => void }).unref?.();
+      }
+    };
+
+    onAbort = (): void => {
+      aborted = true;
+      terminateProcess();
+    };
+    if (options.signal) {
+      if (options.signal.aborted) onAbort();
+      else options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (options.timeoutMs && options.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        terminateProcess();
+      }, options.timeoutMs);
+    }
+
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
       readStreamBounded(proc.stdout, maxBytes, readerKillController.signal),
       readStreamBounded(proc.stderr, maxBytes, readerKillController.signal),
@@ -537,6 +709,9 @@ export async function runContained(
   } finally {
     if (timer) clearTimeout(timer);
     if (killTimer) clearTimeout(killTimer);
-    options.signal?.removeEventListener('abort', onAbort);
+    if (onAbort) options.signal?.removeEventListener('abort', onAbort);
+    if (privateTmpDir) {
+      try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }
+    }
   }
 }

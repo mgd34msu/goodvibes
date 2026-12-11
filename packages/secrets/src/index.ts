@@ -198,7 +198,10 @@ export class EncryptedSecretsStore {
   }
 }
 
-export function createSecretsModule(store: EncryptedSecretsStore): GoodVibesModule {
+export function createSecretsModule(
+  store: EncryptedSecretsStore,
+  options?: { readonly onChange?: ((key: string) => void) | undefined },
+): GoodVibesModule {
   return defineModule({
     manifest: {
       id: 'core-secrets',
@@ -218,7 +221,11 @@ export function createSecretsModule(store: EncryptedSecretsStore): GoodVibesModu
           value: z.string().min(1),
           scope: z.enum(['daemon-needed', 'surface-local']).optional(),
         }),
-        handler: async (p) => store.set(p.key, p.value, p.scope),
+        handler: async (p) => {
+          const res = store.set(p.key, p.value, p.scope);
+          options?.onChange?.(p.key);
+          return res;
+        },
       });
       ctx.registerRpc({
         method: 'secrets.list',
@@ -239,7 +246,11 @@ export function createSecretsModule(store: EncryptedSecretsStore): GoodVibesModu
         riskClass: 'admin',
         description: 'Delete a stored secret',
         inputSchema: z.object({ key: z.string().trim().min(1).max(128) }),
-        handler: async (p) => ({ deleted: store.delete(p.key) }),
+        handler: async (p) => {
+          const deleted = store.delete(p.key);
+          options?.onChange?.(p.key);
+          return { deleted };
+        },
       });
     },
   });

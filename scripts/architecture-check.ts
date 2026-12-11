@@ -107,28 +107,35 @@ const ALL_NON_TEST_SOURCES = [
   ...collectTs(resolve('apps')).filter((f) => !f.endsWith('.test.ts') && !f.endsWith('.test.tsx')),
 ];
 const CANONICAL_SSRF_FILE = 'packages/sandbox/src/ssrf.ts';
+const CANONICAL_SANDBOX_FILE = 'packages/sandbox/src/index.ts';
 const FORBIDDEN_SSRF_FN_NAMES = new Set(['isCloudMetadataHost', 'isRestrictedHost', 'isPrivateOrMetadataHost', 'parseIpv6Hextets']);
+const FORBIDDEN_PATH_FN_NAMES = new Set(['resolvePathThroughSymlinks', 'resolveSymlinks']);
 
 for (const file of ALL_NON_TEST_SOURCES) {
   const rel = relative(repoRoot, file).replace(/\\/g, '/');
-  if (rel === CANONICAL_SSRF_FILE) continue;
   const text = readFileSync(file, 'utf8');
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
-  const visitSsrf = (node: ts.Node): void => {
-    if (ts.isFunctionDeclaration(node) && node.name && FORBIDDEN_SSRF_FN_NAMES.has(node.name.text)) {
-      console.error(`ARCHITECTURE VIOLATION ${rel}: defines local SSRF helper "${node.name.text}"; import from @goodvibes/sandbox instead`);
+  const visitCanonical = (node: ts.Node): void => {
+    if (rel !== CANONICAL_SSRF_FILE) {
+      if (ts.isFunctionDeclaration(node) && node.name && FORBIDDEN_SSRF_FN_NAMES.has(node.name.text)) {
+        console.error(`ARCHITECTURE VIOLATION ${rel}: defines local SSRF helper "${node.name.text}"; import from @goodvibes/sandbox instead`);
+        violations += 1;
+      }
+      if (ts.isStringLiteral(node) && (node.text === '169.254.169.254' || node.text === 'metadata.google.internal')) {
+        console.error(`ARCHITECTURE VIOLATION ${rel}: embeds cloud metadata literal "${node.text}"; use isCloudMetadataHost / isRestrictedHost / assertSafeServiceBaseUrl from @goodvibes/sandbox`);
+        violations += 1;
+      }
+    }
+    if (rel !== CANONICAL_SANDBOX_FILE && ts.isFunctionDeclaration(node) && node.name && FORBIDDEN_PATH_FN_NAMES.has(node.name.text)) {
+      console.error(`ARCHITECTURE VIOLATION ${rel}: defines local symlink-resolution helper "${node.name.text}"; import resolvePathThroughSymlinks / assertSafeWorkspaceDir from @goodvibes/sandbox instead`);
       violations += 1;
     }
-    if (ts.isStringLiteral(node) && (node.text === '169.254.169.254' || node.text === 'metadata.google.internal')) {
-      console.error(`ARCHITECTURE VIOLATION ${rel}: embeds cloud metadata literal "${node.text}"; use isCloudMetadataHost / isRestrictedHost / assertSafeServiceBaseUrl from @goodvibes/sandbox`);
-      violations += 1;
-    }
-    ts.forEachChild(node, visitSsrf);
+    ts.forEachChild(node, visitCanonical);
   };
-  visitSsrf(sf);
+  visitCanonical(sf);
 }
 
-for (const file of runtimeSourceFiles) {
+for (const file of ALL_NON_TEST_SOURCES) {
   const rel = relative(repoRoot, file).replace(/\\/g, '/');
   const text = readFileSync(file, 'utf8');
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);

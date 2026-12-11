@@ -1,0 +1,230 @@
+# GoodVibes Next (v4) — Complete Reference Index
+
+Generated from repository docs and live registries (`bun run llms:generate`).
+
+<!-- source: README.md -->
+# GoodVibes Next (v4)
+
+A clean-slate, modular, event-sourced AI agent and coding cockpit built from the ground up.
+
+## Architecture
+
+GoodVibes Next flips the legacy monolith into **one narrow unified kernel** plus **small, independently typechecked, pluggable modules**:
+
+- **Unified Event-Sourced Kernel (`packages/kernel`)**: Atomic WAL `bun:sqlite` `EventSink` committing domain events, materialized projections, command receipts, and outbox effects in one transaction, paired with an async `EffectWorker` and server-owned turn settlement.
+- **One Wire Protocol (`packages/contracts`, `packages/client-runtime`)**: A single WebSocket RPC + cursor-resumable delta-projection stream shared by WebUI, Tauri Desktop, and CLI/TUI — eliminating dual event systems and brute-force polling.
+- **Unified `AgentDriver` Contract (`packages/driver-core`)**: **GoodVibes Native** (`driver-native`, always the default for unmapped providers) implements the exact same interface as every external CLI harness (`driver-claude-code`, `driver-codex`, `driver-opencode`, `driver-muse`, `driver-acp`, and `driver-antigravity`), supporting concurrent per-provider subscription routing side by side.
+- **Security, Jev Governance & 3-Tier Redaction (`packages/policy-jev`, `packages/sandbox`, `packages/redaction`)**: Modular Jev semantic permission gate (`ask`, `jev-decides`, `plan`, `just-vibes`, `yolo`), OS-contained subprocess execution, and an explicit 3-tier redactor:
+  1. `local` — masks verified credentials and payment cards only; never hides `/home/<user>` or collapses normal truncated output to `[REDACTED]`.
+  2. `export` — `local` plus owner-profile and home-path/username anonymization.
+  3. `telemetry` — metadata and counters only (withholds free-text content).
+- **Coding IDE & Fleet Capabilities (`packages/vcs-git`, `packages/forge-github`, `packages/pty`, `packages/preview`, `packages/fleet`)**: Per-thread Git worktrees, hidden-ref checkpoints synced with driver conversation rollback, GitHub PR workflows, managed PTY terminal, dev-server port scanning & embedded live preview, and clean active-only Fleet orchestration.
+- **Shared UI & Unified CLI (`apps/web`, `apps/desktop`, `apps/cli`, `apps/daemon`)**: One React WebUI wrapped in a thin Tauri (Rust) desktop shell for 100% Web/Desktop parity, plus one unified CLI/TUI binary (`goodvibes` interactive TUI + `goodvibes run` headless).
+- **Isolated State & v3 Import (`packages/import-v3`)**: Stores v4 state under `~/.goodvibes/next/` (leaving existing v3 `~/.goodvibes/` untouched) with an explicit one-way `goodvibes import-v3` migrator.
+
+## Antigravity (`agy`) Driver Status
+
+We are building the Antigravity (`agy`) driver functionality (`packages/driver-antigravity`) behind the unified `AgentDriver` interface so the architecture and unit-tested integration stay ready. **However, we will not be performing live or end-to-end (E2E) testing against Antigravity until Google further clarifies their Terms of Service and Acceptable Use Policy.** All tests for `driver-antigravity` run strictly against local stub fixtures.
+
+## Development
+
+```sh
+bun install
+bun run validate     # no-any check, tsc -b, isolated test suite, web build
+bun run dev:daemon   # start the local v4 daemon
+bun run dev:web      # start the React WebUI dev server
+bun run dev:cli      # launch the unified TUI / headless CLI
+```
+
+<!-- source: docs/architecture.md -->
+# GoodVibes Next (v4) Architecture
+
+GoodVibes v4 consolidates the v3 platform into one clean modular architecture:
+
+1. **Unified Event-Sourced Kernel (`packages/kernel`)**:
+   - Single WAL `bun:sqlite` `EventSink` committing events, materialized projections, idempotency receipts, and outbox effects atomically.
+   - Server-owned turn settlement (`SessionEngine`) with durable crash recovery, visible queued follow-ups, mid-turn steering, session fork/rewind, and search.
+2. **One Wire Protocol (`packages/contracts`, `packages/client-runtime`)**:
+   - Single WebSocket RPC + cursor-resumable delta-projection stream shared by WebUI, Tauri Desktop, and CLI/TUI.
+3. **Unified `AgentDriver` Contract (`packages/driver-core`)**:
+   - `driver-native` (50 built-in providers, default for unmapped providers) shares one interface with all 6 external CLI harnesses (`driver-claude-code`, `driver-codex`, `driver-opencode`, `driver-muse`, `driver-acp`, `driver-antigravity`).
+   - Concurrent per-provider routing lets users run OpenAI, Claude, Meta, and Gemini subscriptions side by side while blocking cross-vendor account-ban routing.
+4. **Thin Tauri Desktop Shell (`apps/desktop`) + Shared React WebUI (`apps/web`)**:
+   - 100% Web/Desktop feature parity across Chat, Work, Library, Personal, Places, Developer Cockpit (Fleet, Diff Multibuffer, Multi-tab PTY, Live Preview), Settings, and `Ctrl+K` Command Palette.
+5. **Opt-In Modular Ecosystem (`modules/`)**:
+   - 35+ built-in opt-in modules registered lazily via `defineModule(...)` with live enable/disable toggles (`modules.setEnabled`), plus out-of-process MCP servers over stdio & HTTP with SHA-256 tool digest pinning.
+
+<!-- source: docs/cli-flags.md -->
+# GoodVibes v4 CLI & Headless Flags
+
+## Entry Points
+
+- `goodvibes` — Unified interactive ANSI TUI (connects to local daemon over WebSocket by default; starts an embedded daemon if none is running)
+- `goodvibes-agent` — Alias for `goodvibes --agent` opening the integrated Agent/Autonomy & Fleet cockpit pane immediately
+- `goodvibes run|exec "<prompt>"` — Scriptable headless runner
+- `goodvibes daemon|serve [--port 4878]` — Standalone local daemon server
+- `goodvibes web [--port 4878]` — Daemon serving the built React WebUI
+- `goodvibes acp` — ACP JSON-RPC 2.0 stdio host for Zed / IDE clients
+- `goodvibes import-v3 [--source ~/.goodvibes]` — One-way read-only migration from GoodVibes v3
+
+## Flags
+
+| Flag | Description |
+| --- | --- |
+| `--output`, `-o <text\|json\|stream-json>` | Output format (`json` and `stream-json` include `schemaVersion: 1` and `stopReason`) |
+| `--timeout <duration>` | Turn deadline with optional suffix (`500ms`, `30s`, `2m`, `1h`; bare number = seconds) |
+| `--max-turns <1..500>` | Maximum turns per headless invocation |
+| `--prompt-file <path\|->` | Read prompt text from a file or `-` (stdin) |
+| `--driver <id>` | Driver override (`native`, `claude-code`, `codex`, `opencode`, `muse`, `acp`, `antigravity`) |
+| `--model`, `-m <provider/model>` | Model override |
+| `--effort <none\|low\|medium\|high\|max>` | Reasoning effort |
+| `--mode <ask\|jev-decides\|plan\|just-vibes\|yolo>` | Active permission mode |
+| `--just-vibes` / `--yolo` | Shorthand permission mode flags |
+| `--answer-permissions <allow\|deny>` | Headless policy approval behavior (default: `deny`) |
+| `--cwd`, `-C <dir>` | Target workspace directory |
+| `--continue` / `--resume <id>` / `--session <id>` / `--fork` | Continue, resume, or fork an existing daemon session |
+| `--standalone` | Run against an isolated ephemeral in-process daemon (ideal for CI) |
+| `--agent` | Open the integrated Agent/Autonomy cockpit pane on startup |
+| `--theme <id>` | Terminal ANSI theme (12 bundled themes + `system`) |
+| `--port`, `-p <0..65535>` | Port for `goodvibes daemon` or `goodvibes web` |
+
+Unknown flags fail immediately with exit code `2`.
+
+<!-- source: docs/exit-codes.md -->
+# GoodVibes v4 Exit Codes
+
+Every GoodVibes binary (`goodvibes`, `goodvibes-agent`, `goodvibes-daemon`) uses one consistent exit code table:
+
+| Exit Code | Meaning |
+| --- | --- |
+| `0` | Success (command or turn completed cleanly) |
+| `1` | Runtime, daemon, provider, or turn failure |
+| `2` | Invalid CLI usage, unknown flag, bad duration/number, missing prompt, or unknown session |
+| `3` | Unsettled turn (daemon disconnected before final settlement) |
+| `124` | Turn exceeded `--timeout <duration>` deadline |
+| `130` | Turn or process cancelled by `SIGINT` / `SIGTERM` or explicit cancellation |
+
+<!-- source: docs/security.md -->
+# GoodVibes v4 Security Model
+
+- **Model-Agnostic Decisions System (`packages/judgment` + `packages/policy-jev`)**: Supports hosted Jev or any self-hosted System One-compatible decision model with ordered failover and 8 specialized decision batteries (tool exec, file write, sensitive path, external exposure, credential access, delegate spawn, network fetch, payment spend).
+- **Taint & Exposure Boundaries**: Reading untrusted external content (web fetch, browser, email, external channels) marks the session externally exposed and propagates via `exposure.inherit` to spawned child subagents; explicit owner turns and Jev escalation guard privileged actions.
+- **3-Tier Redaction (`packages/redaction`)**:
+  - `local`: masks verified credentials, inline secrets, and Luhn-valid payment cards ONLY — never hiding `/home/<user>` or collapsing normal terminal/tool output to `[REDACTED]`.
+  - `export`: `local` + owner-profile and home-path/username anonymization (used for session export and `support.bundle`).
+  - `telemetry`: metadata and counters only.
+- **OS Sandboxing (`packages/sandbox`)**: `bwrap` (Linux) and Seatbelt `sandbox-exec` (macOS) contained process execution with sanitized environments and workspace containment.
+- **Encrypted Secrets (`packages/secrets`)**: AES-256-GCM at-rest secret storage (`0600` keyfile) enforcing `CredentialScopeRegistry` (`daemon-needed` vs `surface-local`).
+- **SSRF & DNS Rebinding Protection**: Blocks loopback, RFC1918, CGNAT, multicast, Teredo/ISATAP/ULA/link-local IPv6, and cloud metadata IPs (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`) across literal hosts, DNS resolution, and every redirect hop.
+- **Antigravity (`agy`) Safety Rule**: `packages/driver-antigravity` is built behind `AgentDriver` and unit-tested strictly against local stubs. No live or E2E testing is performed against Antigravity until Google clarifies its Terms of Service and Acceptable Use Policy.
+
+<!-- source: docs/migration-v3.md -->
+# Migrating from GoodVibes v3 to v4
+
+GoodVibes v4 stores all state in an isolated directory (`~/.goodvibes/next` or `$GOODVIBES_HOME`), leaving existing GoodVibes v3 data (`~/.goodvibes`) completely untouched.
+
+## One-Way Read-Only Import
+
+Run from the CLI:
+
+```sh
+goodvibes import-v3 --source ~/.goodvibes
+```
+
+Or click **Run v3 Import** under **Settings → v3 Import & System** in the WebUI / Desktop app.
+
+The importer reads (never modifies) v3:
+- Settings across `daemon/`, `shared/`, `tui/`, and `agent/`
+- Registered projects
+- Companion chat transcripts (`companion-chat/sessions/*.meta.json` and `.jsonl`)
+- Persistent memory SQLite records (`shared/memory.sqlite` → `mod_memories`)
+- Calendar events (`daemon/calendar/events.json` → `mod_calendar_events`)
+
+## Built-In TUI Slash Commands
+
+- `/help [command]` — List all available slash commands (system)
+- `/new [title]` — Start a fresh chat session in the current workspace (session)
+- `/sessions` — List recent sessions in the daemon (session)
+- `/switch <sessionId>` — Switch active TUI session by ID (session)
+- `/fork [title]` — Fork the active session into a new branch session (session)
+- `/rewind <messageId>` — Rewind conversation messages back to a message ID (session)
+- `/export [markdown|json]` — Export the active session as redacted Markdown or JSON (session)
+- `/search <query>` — Search across sessions and message history (session)
+- `/clear` — Clear the terminal viewport (session)
+- `/agent` — Toggle the integrated Agent/Autonomy & Fleet cockpit pane (fleet)
+- `/fleet [--all]` — Show active agent fleet (--all includes background services) (fleet)
+- `/delegate <title> :: <prompt>` — Spawn a parallel subagent task in Fleet (fleet)
+- `/driver <native|claude-code|codex|opencode|muse|acp|antigravity>` — Switch active session AgentDriver (model)
+- `/drivers` — Probe installation status and routing of all AgentDrivers (model)
+- `/model <provider/model|default>` — Set or clear active session model (model)
+- `/effort <none|low|medium|high|max>` — Set default reasoning effort level (model)
+- `/providers [filter]` — List all 50 built-in native model providers and configuration status (model)
+- `/mode <ask|jev-decides|plan|just-vibes|yolo>` — Switch permission mode (permissions)
+- `/rules [revoke <id>]` — List or revoke remembered permission rules (permissions)
+- `/approve <id> [once|session|workspace]` — Approve a pending policy request (permissions)
+- `/deny <id>` — Deny a pending policy request (permissions)
+- `/diff` — Show Git branch status and working tree diff summary (workspace)
+- `/checkpoint` — Create a hidden-ref git checkpoint for the current workspace (workspace)
+- `/worktrees` — List Git worktrees for the current repository (workspace)
+- `/modules [enable|disable <id>]` — List or toggle opt-in modules live (system)
+- `/mcp` — List connected out-of-process MCP servers (system)
+- `/secret [set <key> <value>|list]` — Store or list encrypted secrets (value redacted in history) (system)
+- `/memory <query>` — Search persistent memory (enables mod-memory if requested) (system)
+- `/theme [list|goodvibes-dark|goodvibes-neon|dracula|nord|...]` — List or switch terminal ANSI color theme (12 bundled + system) (system)
+- `/status` — Show daemon connection, cursor, mode, and active session status (system)
+- `/quit` — Exit GoodVibes TUI (system)
+
+## Built-In Native Model Providers (52)
+
+- `openai` (OpenAI) — default: `openai/gpt-5.4` (env: `OPENAI_API_KEY`)
+- `openai-codex` (OpenAI ChatGPT / Codex Subscription) — default: `openai-codex/gpt-5.4` (env: `OPENAI_CODEX_ACCESS_TOKEN`)
+- `anthropic` (Anthropic) — default: `anthropic/claude-opus-4-6` (env: `ANTHROPIC_API_KEY`)
+- `google` (Google Gemini) — default: `google/gemini-2.5-pro` (env: `GEMINI_API_KEY`)
+- `openrouter` (OpenRouter) — default: `openrouter/auto` (env: `OPENROUTER_API_KEY`)
+- `ollama` (Ollama (Local)) — default: `ollama/qwen3-coder` (env: `OLLAMA_API_KEY`)
+- `ollama-cloud` (Ollama Cloud) — default: `ollama-cloud/qwen3-coder` (env: `OLLAMA_CLOUD_API_KEY`)
+- `lm-studio` (LM Studio (Local)) — default: `lm-studio/local-model` (env: `LM_STUDIO_API_KEY`)
+- `llama-cpp` (llama.cpp Server (Local)) — default: `llama-cpp/local-model` (env: `LLAMA_CPP_API_KEY`)
+- `github-copilot` (GitHub Copilot) — default: `github-copilot/gpt-4.1` (env: `GITHUB_COPILOT_TOKEN`)
+- `amazon-bedrock` (Amazon Bedrock (OpenAI Compat)) — default: `amazon-bedrock/anthropic.claude-sonnet-4` (env: `AWS_BEARER_TOKEN_BEDROCK`)
+- `amazon-bedrock-mantle` (Amazon Bedrock Mantle) — default: `amazon-bedrock-mantle/claude-sonnet-4` (env: `BEDROCK_MANTLE_API_KEY`)
+- `anthropic-vertex` (Anthropic on Google Vertex) — default: `anthropic-vertex/claude-sonnet-4` (env: `GOOGLE_VERTEX_ACCESS_TOKEN`)
+- `deepseek` (DeepSeek) — default: `deepseek/deepseek-reasoner` (env: `DEEPSEEK_API_KEY`)
+- `groq` (Groq) — default: `groq/llama-3.3-70b-versatile` (env: `GROQ_API_KEY`)
+- `cerebras` (Cerebras) — default: `cerebras/qwen-3-coder-480b` (env: `CEREBRAS_API_KEY`)
+- `mistral` (Mistral AI) — default: `mistral/devstral-latest` (env: `MISTRAL_API_KEY`)
+- `xai` (xAI (Grok)) — default: `xai/grok-4` (env: `XAI_API_KEY`)
+- `together` (Together AI) — default: `together/Qwen/Qwen3-Coder-480B` (env: `TOGETHER_API_KEY`)
+- `fireworks` (Fireworks AI) — default: `fireworks/accounts/fireworks/models/deepseek-v3` (env: `FIREWORKS_API_KEY`)
+- `perplexity` (Perplexity) — default: `perplexity/sonar-pro` (env: `PERPLEXITY_API_KEY`)
+- `deepinfra` (DeepInfra) — default: `deepinfra/meta-llama/Llama-3.3-70B-Instruct` (env: `DEEPINFRA_API_KEY`)
+- `cohere` (Cohere) — default: `cohere/command-a-03-2025` (env: `COHERE_API_KEY`)
+- `sambanova` (SambaNova) — default: `sambanova/DeepSeek-R1` (env: `SAMBANOVA_API_KEY`)
+- `moonshot` (Moonshot AI (Kimi)) — default: `moonshot/kimi-k2` (env: `MOONSHOT_API_KEY`)
+- `kimi-code` (Kimi Code) — default: `kimi-code/kimi-for-coding` (env: `KIMI_CODE_API_KEY`)
+- `qwen` (Qwen (DashScope)) — default: `qwen/qwen3-coder-plus` (env: `DASHSCOPE_API_KEY`)
+- `qwen-token-plan` (Qwen Token Plan) — default: `qwen-token-plan/qwen3-coder-plus` (env: `QWEN_TOKEN_PLAN_API_KEY`)
+- `minimax` (MiniMax) — default: `minimax/MiniMax-M1` (env: `MINIMAX_API_KEY`)
+- `zai` (Z.ai (GLM)) — default: `zai/glm-4.5` (env: `ZAI_API_KEY`)
+- `zai-coding` (Z.ai Coding) — default: `zai-coding/glm-4.5` (env: `ZAI_CODING_API_KEY`)
+- `venice` (Venice AI) — default: `venice/llama-3.3-70b` (env: `VENICE_API_KEY`)
+- `huggingface` (Hugging Face Router) — default: `huggingface/Qwen/Qwen2.5-Coder-32B-Instruct` (env: `HF_TOKEN`)
+- `nvidia` (NVIDIA NIM) — default: `nvidia/deepseek-ai/deepseek-r1` (env: `NVIDIA_API_KEY`)
+- `microsoft-foundry` (Microsoft AI Foundry) — default: `microsoft-foundry/gpt-4.1` (env: `AZURE_FOUNDRY_API_KEY`)
+- `litellm` (LiteLLM Proxy) — default: `litellm/default` (env: `LITELLM_API_KEY`)
+- `cloudflare-ai-gateway` (Cloudflare AI Gateway) — default: `cloudflare-ai-gateway/gpt-4.1` (env: `CLOUDFLARE_AI_GATEWAY_TOKEN`)
+- `vercel-ai-gateway` (Vercel AI Gateway) — default: `vercel-ai-gateway/anthropic/claude-sonnet-4` (env: `AI_GATEWAY_API_KEY`)
+- `copilot-proxy` (Copilot Proxy) — default: `copilot-proxy/gpt-4.1` (env: `COPILOT_PROXY_API_KEY`)
+- `opencode-zen` (OpenCode Zen) — default: `opencode-zen/big-pickle` (env: `OPENCODE_API_KEY`)
+- `opencode-go` (OpenCode Go) — default: `opencode-go/default` (env: `OPENCODE_API_KEY`)
+- `sglang` (SGLang (Local)) — default: `sglang/default` (env: `SGLANG_API_KEY`)
+- `stepfun` (StepFun) — default: `stepfun/step-2-16k` (env: `STEPFUN_API_KEY`)
+- `volcengine` (Volcengine Ark) — default: `volcengine/doubao-pro` (env: `VOLCENGINE_API_KEY`)
+- `qianfan` (Baidu Qianfan) — default: `qianfan/ernie-4.5` (env: `QIANFAN_API_KEY`)
+- `inceptionlabs` (Inception Labs (Mercury)) — default: `inceptionlabs/mercury-coder` (env: `INCEPTION_API_KEY`)
+- `aihubmix` (AIHubMix) — default: `aihubmix/gpt-4.1` (env: `AIHUBMIX_API_KEY`)
+- `llm7` (LLM7) — default: `llm7/default` (env: `LLM7_API_KEY`)
+- `synthetic` (Synthetic) — default: `synthetic/hf:deepseek-ai/DeepSeek-V3` (env: `SYNTHETIC_API_KEY`)
+- `xiaomi` (Xiaomi MiMo) — default: `xiaomi/mimo-v2` (env: `XIAOMI_API_KEY`)
+- `zenmux` (ZenMux) — default: `zenmux/auto` (env: `ZENMUX_API_KEY`)
+- `zenmux-anthropic` (ZenMux Anthropic) — default: `zenmux-anthropic/claude-sonnet-4` (env: `ZENMUX_API_KEY`)

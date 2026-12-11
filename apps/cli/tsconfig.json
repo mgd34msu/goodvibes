@@ -8,9 +8,12 @@
   "references": [
     { "path": "../../packages/contracts" },
     { "path": "../../packages/client-runtime" },
+    { "path": "../../packages/driver-acp" },
     { "path": "../../packages/driver-core" },
+    { "path": "../../packages/driver-native" },
     { "path": "../../packages/kernel" },
     { "path": "../../packages/import-v3" },
+    { "path": "../../packages/redaction" },
     { "path": "../daemon" }
   ]
 }

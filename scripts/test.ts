@@ -1,6 +1,20 @@
-import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
+import { join, relative, resolve } from 'node:path';
+
+const FORBIDDEN_CLI_FLAGS = new Set([
+  '--timeout',
+  '--retry',
+  '--rerun-each',
+  '--bail',
+  '--preload',
+  '-r',
+  '--only',
+  '--todo',
+  '--pass-with-no-tests',
+  '-u',
+  '--update-snapshots',
+]);
 
 const FORBIDDEN_LINE_PATTERNS: ReadonlyArray<{ readonly name: string; readonly re: RegExp }> = [
   { name: 'Bun.sleep / Bun.sleepSync', re: /\bBun\.sleep(?:Sync)?\s*\(/ },
@@ -11,39 +25,30 @@ const FORBIDDEN_LINE_PATTERNS: ReadonlyArray<{ readonly name: string; readonly r
 ];
 
 const SET_TIMEOUT_PROMISE_RE = /new\s+Promise\s*(?:<[^>\n]+>)?\s*\(\s*(?:(?:async\s*)?(?:\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>|function\b[^{]*)\s*(?:\{[\s\S]{0,200}?\bsetTimeout\s*\(|\bsetTimeout\s*\()/g;
-
 const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-types', 'target', '.git']);
 
-function collectTestFiles(root: string): string[] {
+function isTestFileName(name: string): boolean {
+  return name.endsWith('.test.ts') || name.endsWith('.test.tsx');
+}
+
+function collectFiles(root: string, predicate: (entry: string) => boolean): string[] {
   const out: string[] = [];
   const walk = (dir: string): void => {
     let entries: string[];
-    try {
-      entries = readdirSync(dir);
-    } catch {
-      return;
-    }
+    try { entries = readdirSync(dir); } catch { return; }
     for (const entry of entries) {
       if (IGNORE_DIRS.has(entry)) continue;
       const full = join(dir, entry);
       let st: ReturnType<typeof lstatSync>;
-      try {
-        st = lstatSync(full);
-      } catch {
-        continue;
-      }
+      try { st = lstatSync(full); } catch { continue; }
       if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) walk(full);
-      else if (st.isFile() && (entry.endsWith('.test.ts') || entry.endsWith('.test.tsx'))) out.push(full);
+      else if (st.isFile() && predicate(entry)) out.push(full);
     }
   };
   let rootSt: ReturnType<typeof lstatSync>;
-  try {
-    rootSt = lstatSync(root);
-  } catch {
-    return [];
-  }
-  if (rootSt.isFile()) return [root];
+  try { rootSt = lstatSync(root); } catch { return []; }
+  if (rootSt.isFile()) return predicate(root) ? [root] : [];
   if (rootSt.isDirectory()) walk(root);
   return out.sort();
 }
@@ -51,10 +56,20 @@ function collectTestFiles(root: string): string[] {
 const rawArgs = process.argv.slice(2);
 const pathArgs: string[] = [];
 const passthroughFlags: string[] = [];
+let hasNameFilter = false;
 for (let i = 0; i < rawArgs.length; i += 1) {
   const a = rawArgs[i]!;
-  if (a === '-t' && rawArgs[i + 1]) {
+  const flagName = a.includes('=') ? a.slice(0, a.indexOf('=')) : a;
+  if (FORBIDDEN_CLI_FLAGS.has(flagName)) {
+    console.error(`REFUSED CLI flag: ${flagName} is forbidden by GoodVibes test policy.`);
+    process.exit(1);
+  }
+  if ((a === '-t' || a === '--test-name-pattern') && rawArgs[i + 1]) {
+    hasNameFilter = true;
     passthroughFlags.push(a, rawArgs[++i]!);
+  } else if (flagName === '-t' || flagName === '--test-name-pattern') {
+    hasNameFilter = true;
+    passthroughFlags.push(a);
   } else if (a.startsWith('-')) {
     passthroughFlags.push(a);
   } else {
@@ -62,16 +77,44 @@ for (let i = 0; i < rawArgs.length; i += 1) {
   }
 }
 
-const roots = pathArgs.length > 0
-  ? pathArgs.map((a) => resolve(a))
-  : [resolve('packages'), resolve('modules'), resolve('apps')];
-const files = roots.flatMap((r) => collectTestFiles(r));
+// Refuse any bunfig.toml retry/rerun-each configuration
+const bunfigFiles = [
+  ...(existsSync(resolve('bunfig.toml')) ? [resolve('bunfig.toml')] : []),
+  ...collectFiles(resolve('packages'), (e) => e === 'bunfig.toml'),
+  ...collectFiles(resolve('modules'), (e) => e === 'bunfig.toml'),
+  ...collectFiles(resolve('apps'), (e) => e === 'bunfig.toml'),
+];
+for (const bf of bunfigFiles) {
+  const txt = readFileSync(bf, 'utf8');
+  if (/^\s*(?:retry|rerunEach|rerun-each)\s*=/m.test(txt)) {
+    console.error(`REFUSED ${bf}: retry/rerunEach is forbidden in bunfig.toml`);
+    process.exit(1);
+  }
+}
+
+const files: string[] = [];
+if (pathArgs.length > 0) {
+  for (const rawPath of pathArgs) {
+    const abs = resolve(rawPath);
+    const matched = collectFiles(abs, isTestFileName);
+    if (matched.length === 0) {
+      console.error(`REFUSED test path "${rawPath}": not found or contains no .test.ts/.test.tsx files.`);
+      process.exit(1);
+    }
+    files.push(...matched);
+  }
+} else {
+  for (const r of [resolve('packages'), resolve('modules'), resolve('apps')]) {
+    files.push(...collectFiles(r, isTestFileName));
+  }
+}
 
 if (files.length === 0) {
   console.error('No test files found.');
   process.exit(1);
 }
 
+// Admission scan across all selected test files before launching anything
 let refused = 0;
 for (const file of files) {
   const content = readFileSync(file, 'utf8');
@@ -97,21 +140,97 @@ if (refused > 0) {
   process.exit(1);
 }
 
-const sandboxHome = mkdtempSync(join(tmpdir(), 'gv-next-test-home-'));
-let exitCode = 1;
-try {
-  const proc = Bun.spawn(['bun', 'test', '--timeout=0', ...passthroughFlags, ...files], {
-    stdout: 'inherit',
-    stderr: 'inherit',
-    env: {
-      ...process.env,
-      HOME: sandboxHome,
-      GOODVIBES_HOME: join(sandboxHome, '.goodvibes', 'next'),
-      GOODVIBES_TEST_ISOLATED: '1',
-    },
-  });
-  exitCode = await proc.exited;
-} finally {
-  rmSync(sandboxHome, { recursive: true, force: true });
+// Per-file isolated worker pool with temp HOME + network-block preload
+const preloadPath = resolve('scripts/test-network-guard.ts');
+const workers = Math.max(1, Math.min(files.length, Math.max(1, availableParallelism() - 1)));
+
+interface FileResult {
+  readonly file: string;
+  readonly exitCode: number;
+  readonly durationMs: number;
+  readonly output: string;
+  readonly ranCount: number;
+  readonly skipCount: number;
 }
-process.exit(exitCode);
+
+const results: FileResult[] = [];
+let cursor = 0;
+const startedAll = Date.now();
+
+const runWorker = async (): Promise<void> => {
+  while (true) {
+    const idx = cursor++;
+    if (idx >= files.length) return;
+    const file = files[idx]!;
+    const sandboxHome = mkdtempSync(join(tmpdir(), 'gv-next-test-'));
+    const t0 = Date.now();
+    try {
+      const proc = Bun.spawn(
+        ['bun', 'test', '--timeout=0', '--preload', preloadPath, ...passthroughFlags, file],
+        {
+          stdout: 'pipe',
+          stderr: 'pipe',
+          env: {
+            ...process.env,
+            HOME: sandboxHome,
+            GOODVIBES_HOME: join(sandboxHome, '.goodvibes', 'next'),
+            GOODVIBES_TEST_ISOLATED: '1',
+          },
+        },
+      );
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      const combined = `${stdout}${stderr}`;
+      const ranMatch = /Ran (\d+) tests? across/.exec(combined);
+      const skipMatch = /\b(\d+)\s+skip\b/.exec(combined);
+      const ranCount = ranMatch ? Number.parseInt(ranMatch[1]!, 10) : 0;
+      const skipCount = skipMatch ? Number.parseInt(skipMatch[1]!, 10) : 0;
+      results.push({
+        file: relative(process.cwd(), file),
+        exitCode,
+        durationMs: Date.now() - t0,
+        output: combined,
+        ranCount,
+        skipCount,
+      });
+    } finally {
+      rmSync(sandboxHome, { recursive: true, force: true });
+    }
+  }
+};
+
+await Promise.all(Array.from({ length: workers }, () => runWorker()));
+
+let passed = 0;
+let failed = 0;
+let totalRan = 0;
+for (const r of results) {
+  totalRan += r.ranCount;
+  const zeroTestsViolation = !hasNameFilter && r.ranCount === 0;
+  const skipViolation = r.skipCount > 0;
+  if (r.exitCode === 0 && !zeroTestsViolation && !skipViolation) {
+    passed += 1;
+  } else {
+    failed += 1;
+    const reason = zeroTestsViolation
+      ? 'ran 0 tests'
+      : skipViolation
+        ? `skipped ${r.skipCount} test(s)`
+        : `exit ${r.exitCode}`;
+    console.error(`\n--- FAIL ${r.file} (${reason}, ${r.durationMs}ms) ---\n${r.output}`);
+  }
+}
+
+if (hasNameFilter && totalRan === 0) {
+  console.error('FAIL: test name filter matched 0 tests.');
+  process.exit(1);
+}
+
+const totalMs = Date.now() - startedAll;
+const slowest = [...results].sort((a, b) => b.durationMs - a.durationMs).slice(0, 5);
+console.log(`Slowest files: ${slowest.map((s) => `${s.file} (${s.durationMs}ms)`).join(', ')}`);
+console.log(`Files run: ${results.length}, tests: ${totalRan}, passed: ${passed}, failed: ${failed}, refused: 0 [${totalMs}ms across ${workers} workers]`);
+process.exit(failed > 0 ? 1 : 0);

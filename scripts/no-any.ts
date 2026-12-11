@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import ts from 'typescript';
 
-const ANY_RE = /(?::\s*any\b|\bas\s+any\b|\bsatisfies\s+any\b|\bextends\s+any\b|=\s*any\b|[|&]\s*any\b|\breadonly\s+any\b|<[^>\n]*\bany\b[^>\n]*>)/;
 const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-types', 'target', '.git']);
 
 function collectTsFiles(root: string): string[] {
@@ -37,21 +37,26 @@ const files = [
   ...collectTsFiles(resolve('apps')),
   ...collectTsFiles(resolve('scripts')).filter((f) => !f.endsWith('no-any.ts')),
 ];
+
 let violations = 0;
 for (const file of files) {
-  const lines = readFileSync(file, 'utf8').split('\n');
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    if (line.trimStart().startsWith('//') || line.trimStart().startsWith('*')) continue;
-    if (ANY_RE.test(line)) {
-      console.error(`${file}:${i + 1}: forbidden \`any\` type`);
+  const sourceText = readFileSync(file, 'utf8');
+  const scriptKind = file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(file, sourceText, ts.ScriptTarget.ESNext, true, scriptKind);
+
+  const visit = (node: ts.Node): void => {
+    if (node.kind === ts.SyntaxKind.AnyKeyword) {
+      const pos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+      console.error(`${file}:${pos.line + 1}:${pos.character + 1}: forbidden \`any\` type`);
       violations += 1;
     }
-  }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
 }
 
 if (violations > 0) {
   console.error(`any:check FAILED (${violations} violation(s)).`);
   process.exit(1);
 }
-console.log(`any:check OK (${files.length} files, 0 \`any\` types).`);
+console.log(`any:check OK (${files.length} files, 0 \`any\` types via TypeScript AST).`);

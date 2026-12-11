@@ -14,8 +14,11 @@
     "@goodvibes/client-runtime": "workspace:*",
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/daemon": "workspace:*",
+    "@goodvibes/driver-acp": "workspace:*",
     "@goodvibes/driver-core": "workspace:*",
+    "@goodvibes/driver-native": "workspace:*",
     "@goodvibes/import-v3": "workspace:*",
-    "@goodvibes/kernel": "workspace:*"
+    "@goodvibes/kernel": "workspace:*",
+    "@goodvibes/redaction": "workspace:*"
   }
 }

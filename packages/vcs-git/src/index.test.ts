@@ -11,6 +11,7 @@ import {
   listWorktrees,
   removeWorktree,
   restoreHiddenCheckpoint,
+  revertHunkChanges,
 } from './index.ts';
 
 describe('vcs-git', () => {
@@ -62,6 +63,17 @@ describe('vcs-git', () => {
       expect(all.length).toBe(2);
       await removeWorktree(dir, wtPath, true);
       expect((await listWorktrees(dir)).length).toBe(1);
+
+      // Per-hunk revert reverses a single working-tree hunk (including `-- ` lines) and rejects malicious patches
+      writeFileSync(join(dir, 'file.txt'), 'v1\n-- sql-comment\nextra-line\n', 'utf8');
+      const diffText = await getGitDiff(dir);
+      expect(diffText).toContain('+-- sql-comment');
+      await revertHunkChanges(dir, diffText);
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v1\n');
+      await expect(revertHunkChanges(dir, '--- a/../etc/passwd\n+++ b/../etc/passwd\n@@ -1 +1 @@\n-a\n+b\n')).rejects.toThrow(/Unsafe hunk patch/i);
+      await expect(revertHunkChanges(dir, '--- "a/\\056\\056/outside"\n+++ "b/\\056\\056/outside"\n@@ -1 +1 @@\n-a\n+b\n')).rejects.toThrow(/Hunk patch/i);
+      await expect(revertHunkChanges(dir, '--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n')).rejects.toThrow(/Unsafe hunk patch/i);
+      await expect(revertHunkChanges(dir, 'diff --git a/file.txt b/file.txt\nold mode 120000\nnew mode 100644\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-a\n+b\n')).rejects.toThrow(/Hunk patch/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

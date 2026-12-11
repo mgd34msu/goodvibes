@@ -3,6 +3,7 @@ import {
   Archive,
   BookOpen,
   Briefcase,
+  FileCode2,
   GitBranch,
   Globe,
   MessageSquare,
@@ -28,6 +29,7 @@ import {
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { ArtifactsPanel } from './components/ArtifactsPanel.tsx';
 import { ChatView } from './components/ChatView.tsx';
 import { InspectorPanels, type InspectorTab } from './components/InspectorPanels.tsx';
 import { LibraryView } from './components/LibraryView.tsx';
@@ -43,13 +45,15 @@ import {
 } from './components/Overlays.tsx';
 import { PersonalView } from './components/PersonalView.tsx';
 import { PlacesView } from './components/PlacesView.tsx';
-import { SettingsModal, type UiDensity, type UiTheme } from './components/SettingsModal.tsx';
+import { SettingsModal, type SettingsSection, type UiDensity, type UiTheme } from './components/SettingsModal.tsx';
 import { WorkView } from './components/WorkView.tsx';
 import {
+  consumePairingFragment,
   isTauriDesktop,
   openNewDesktopWindow,
   resolveDaemonConnection,
   sendDesktopNotification,
+  takePendingDeepLink,
 } from './lib/desktop-bridge.ts';
 import { errMsg } from './lib/rpc-helpers.ts';
 
@@ -73,8 +77,11 @@ export function App() {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('fleet');
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('harnesses');
+  const [artifactsOpen, setArtifactsOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [pendingPair, setPendingPair] = useState<{ readonly code: string; readonly daemonUrl?: string; readonly crossOriginWarning?: boolean } | null>(() => consumePairingFragment());
   const [newProjectPath, setNewProjectPath] = useState('');
   const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
   const [filterText, setFilterText] = useState('');
@@ -143,11 +150,42 @@ export function App() {
     }
   }, []);
 
+  const openSettingsTab = useCallback((tab: SettingsSection) => {
+    setSettingsSection(tab);
+    setSettingsOpen(true);
+  }, []);
+
+  // Apply cold-start / runtime `goodvibes://` deep links in Tauri desktop
   useEffect(() => {
-    const onHash = (): void => setDestination(readHashDestination());
+    const applyDeepLinkHash = (rawHash: string): void => {
+      const clean = rawHash.replace(/^#\/?/, '').trim();
+      if (!clean) return;
+      if (clean === 'settings') {
+        openSettingsTab('harnesses');
+        return;
+      }
+      if (clean.startsWith('session/')) {
+        const sid = clean.slice('session/'.length);
+        if (sid) {
+          setActiveSessionId(sid);
+          navigate('chat');
+        }
+        return;
+      }
+      if (clean === 'work' || clean === 'library' || clean === 'personal' || clean === 'places' || clean === 'chat') {
+        navigate(clean);
+      }
+    };
+    if (window.location.hash) {
+      applyDeepLinkHash(window.location.hash);
+    }
+    void takePendingDeepLink().then((route) => {
+      if (route) applyDeepLinkHash(route);
+    });
+    const onHash = (): void => applyDeepLinkHash(window.location.hash);
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
-  }, []);
+  }, [navigate, openSettingsTab]);
 
   const connectClient = useCallback((wsUrl: string, token?: string) => {
     clientUnsubRef.current?.();
@@ -309,9 +347,14 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent): void => {
       const target = e.target as HTMLElement | null;
       const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')) {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
+        e.preventDefault();
+        setArtifactsOpen((v) => !v);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
@@ -330,7 +373,9 @@ export function App() {
         return;
       }
       if (e.key === 'Escape') {
+        if (confirmDeleteId !== null) { setConfirmDeleteId(null); return; }
         if (paletteOpen) { setPaletteOpen(false); return; }
+        if (artifactsOpen) { setArtifactsOpen(false); return; }
         if (settingsOpen) { setSettingsOpen(false); return; }
         if (shortcutsOpen) { setShortcutsOpen(false); return; }
         if (renamingSessionId !== null || inInput) return;
@@ -341,22 +386,30 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeSession?.status, activeSessionId, notify, paletteOpen, renamingSessionId, settingsOpen, shortcutsOpen]);
+  }, [activeSession?.status, activeSessionId, artifactsOpen, confirmDeleteId, notify, paletteOpen, renamingSessionId, settingsOpen, shortcutsOpen]);
 
   const paletteActions: PaletteAction[] = useMemo(() => [
     { id: 'new-chat', label: 'New Chat', group: 'Chat', run: () => void handleNewChat() },
+    { id: 'open-artifacts', label: 'Open Session Artifacts Panel', group: 'Chat', shortcut: 'Ctrl+Shift+A', run: () => setArtifactsOpen(true) },
     { id: 'go-chat', label: 'Go to Chat', group: 'Navigate', run: () => navigate('chat') },
     { id: 'go-work', label: 'Go to Work & Contracts', group: 'Navigate', run: () => navigate('work') },
     { id: 'go-library', label: 'Go to Library (Memory, Knowledge, Skills)', group: 'Navigate', run: () => navigate('library') },
-    { id: 'go-personal', label: 'Go to Personal Ops', group: 'Navigate', run: () => navigate('personal') },
-    { id: 'go-places', label: 'Go to Places & MCP/Secrets', group: 'Navigate', run: () => navigate('places') },
+    { id: 'go-personal', label: 'Go to Personal Ops (Email, Calendar, Payments)', group: 'Navigate', run: () => navigate('personal') },
+    { id: 'go-places', label: 'Go to Places & Infrastructure (MCP, Channels, Secrets)', group: 'Navigate', run: () => navigate('places') },
     { id: 'open-diff', label: 'Open Diff & Git Multibuffer', group: 'Cockpit', run: () => { setInspectorTab('git'); setInspectorOpen(true); } },
     { id: 'open-term', label: 'Open Integrated Terminal (PTY)', group: 'Cockpit', run: () => { setInspectorTab('terminal'); setInspectorOpen(true); } },
     { id: 'open-preview', label: 'Open Live Preview', group: 'Cockpit', run: () => { setInspectorTab('preview'); setInspectorOpen(true); } },
     { id: 'open-fleet', label: 'Open Agent Fleet', group: 'Cockpit', run: () => { setInspectorTab('fleet'); setInspectorOpen(true); } },
-    { id: 'open-settings', label: 'Open Settings', group: 'App', shortcut: 'Ctrl+,', run: () => setSettingsOpen(true) },
+    { id: 'set-harnesses', label: 'Settings: Harnesses & Routing', group: 'Modals', shortcut: 'Ctrl+,', run: () => openSettingsTab('harnesses') },
+    { id: 'set-providers', label: 'Settings: Providers & API Keys', group: 'Modals', run: () => openSettingsTab('providers') },
+    { id: 'set-permissions', label: 'Settings: Permissions, Jev & Fallbacks', group: 'Modals', run: () => openSettingsTab('permissions') },
+    { id: 'set-voice', label: 'Settings: Voice (TTS / STT)', group: 'Modals', run: () => openSettingsTab('voice') },
+    { id: 'set-remote', label: 'Settings: Remote Pairing & QR Code', group: 'Modals', run: () => openSettingsTab('remote') },
+    { id: 'set-modules', label: 'Settings: Enable / Disable Modules', group: 'Modals', run: () => openSettingsTab('modules') },
+    { id: 'set-appearance', label: 'Settings: Theme & Density', group: 'Modals', run: () => openSettingsTab('appearance') },
+    { id: 'set-migration', label: 'Settings: Import from GoodVibes v3', group: 'Modals', run: () => openSettingsTab('migration') },
     { id: 'open-shortcuts', label: 'Show Keyboard Shortcuts', group: 'App', shortcut: '?', run: () => setShortcutsOpen(true) },
-  ], [handleNewChat, navigate]);
+  ], [handleNewChat, navigate, openSettingsTab]);
 
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
@@ -602,6 +655,14 @@ export function App() {
               <button
                 type="button"
                 className="gv-btn"
+                title="Session Artifacts (Ctrl+Shift+A)"
+                onClick={() => setArtifactsOpen(true)}
+              >
+                <FileCode2 size={13} /> Artifacts
+              </button>
+              <button
+                type="button"
+                className="gv-btn"
                 onClick={() => {
                   setInspectorTab('fleet');
                   setInspectorOpen(true);
@@ -623,7 +684,11 @@ export function App() {
           <ConnectionGate
             connection={state.connection}
             lastError={state.lastError}
+            initialPairCode={pendingPair?.code}
+            initialDaemonUrl={pendingPair?.daemonUrl}
+            crossOriginWarning={pendingPair?.crossOriginWarning}
             onReconnect={(wsUrl, token) => {
+              setPendingPair(null);
               window.sessionStorage.setItem('gv_ws_url', wsUrl);
               if (token) window.sessionStorage.setItem('gv_ws_token', token);
               else window.sessionStorage.removeItem('gv_ws_token');
@@ -710,6 +775,7 @@ export function App() {
 
       <SettingsModal
         open={settingsOpen}
+        initialSection={settingsSection}
         onClose={() => setSettingsOpen(false)}
         client={clientRef.current}
         state={state}
@@ -735,6 +801,13 @@ export function App() {
         client={clientRef.current}
         actions={paletteActions}
         onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+      />
+
+      <ArtifactsPanel
+        open={artifactsOpen}
+        messages={activeSessionId ? (state.messagesBySession[activeSessionId] ?? []) : []}
+        onClose={() => setArtifactsOpen(false)}
+        onNotify={notify}
       />
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />

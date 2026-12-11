@@ -1,11 +1,16 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+
+struct PendingDeepLink(Mutex<Option<String>>);
 
 static NEXT_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -104,6 +109,9 @@ pub fn read_daemon_discovery_from(data_dir: &Path) -> Result<DaemonDiscovery, St
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     let parsed = serde_json::from_str::<DaemonDiscovery>(&raw)
         .map_err(|e| format!("Invalid daemon.json: {e}"))?;
+    if parsed.port == 0 {
+        return Err("Refusing port 0 in daemon.json".to_string());
+    }
     if !is_loopback_host(&parsed.host) {
         return Err(format!(
             "Refusing non-loopback daemon discovery host: {}",
@@ -117,6 +125,26 @@ pub fn read_daemon_discovery_from(data_dir: &Path) -> Result<DaemonDiscovery, St
         return Err("Refusing non-loopback daemon HTTP URL in daemon.json".to_string());
     }
     Ok(parsed)
+}
+
+/// Check whether a discovered local daemon is actively accepting loopback TCP connections.
+/// Prevents stale `daemon.json` files (left behind after a crash or reboot) from skipping daemon startup.
+pub fn is_daemon_reachable(discovery: &DaemonDiscovery) -> bool {
+    if discovery.port == 0 {
+        // Explicit remote GOODVIBES_DAEMON_URL override does not use local autostart
+        return true;
+    }
+    let normalized = discovery
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let addr = if normalized == "::1" {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), discovery.port)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), discovery.port)
+    };
+    TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
 /// Resolve daemon discovery checking `GOODVIBES_DAEMON_URL` override before `daemon.json`.
@@ -215,7 +243,11 @@ fn sanitize_notification_text(raw: &str, max_len: usize) -> String {
 
 #[tauri::command]
 fn discover_daemon() -> Result<DaemonDiscovery, String> {
-    resolve_daemon_discovery(&resolve_v4_home())
+    let disc = resolve_daemon_discovery(&resolve_v4_home())?;
+    if !is_daemon_reachable(&disc) {
+        return Err(format!("Local daemon on {}:{} is not reachable yet", disc.host, disc.port));
+    }
+    Ok(disc)
 }
 
 #[tauri::command]
@@ -333,38 +365,83 @@ fn save_window_state(state: WindowState) -> Result<(), String> {
 }
 
 /// Validate an allowlisted internal destination route for opening a secondary GoodVibes window.
-pub fn validate_window_route(route: Option<&str>) -> Result<&'static str, String> {
-    match route.map(str::trim).unwrap_or("") {
-        "" | "#/chat" | "/chat" | "index.html" => Ok("index.html#/chat"),
-        "#/work" | "/work" => Ok("index.html#/work"),
-        "#/library" | "/library" => Ok("index.html#/library"),
-        "#/personal" | "/personal" => Ok("index.html#/personal"),
-        "#/places" | "/places" => Ok("index.html#/places"),
-        _ => Err("Unsupported desktop window route".to_string()),
+pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
+    let raw = route.map(str::trim).unwrap_or("");
+    match raw {
+        "" | "#/chat" | "/chat" | "index.html" => Ok("index.html#/chat".to_string()),
+        "#/work" | "/work" => Ok("index.html#/work".to_string()),
+        "#/library" | "/library" => Ok("index.html#/library".to_string()),
+        "#/personal" | "/personal" => Ok("index.html#/personal".to_string()),
+        "#/places" | "/places" => Ok("index.html#/places".to_string()),
+        "#/settings" | "/settings" => Ok("index.html#/settings".to_string()),
+        _ => {
+            if let Some(id) = raw
+                .strip_prefix("#/session/")
+                .or_else(|| raw.strip_prefix("/session/"))
+            {
+                if !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    return Ok(format!("index.html#/session/{id}"));
+                }
+            }
+            Err("Unsupported desktop window route".to_string())
+        }
     }
 }
 
 /// Strictly map a `goodvibes://` deep-link URL to an allowlisted internal hash route.
-pub fn parse_deep_link_route(raw: &str) -> Result<&'static str, String> {
+pub fn parse_deep_link_route(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let rest = trimmed
         .strip_prefix("goodvibes://")
         .ok_or_else(|| "Deep link must use goodvibes:// scheme".to_string())?;
     let host_or_path = rest.trim_matches('/');
     match host_or_path {
-        "" | "chat" => Ok("index.html#/chat"),
-        "work" => Ok("index.html#/work"),
-        "library" => Ok("index.html#/library"),
-        "personal" => Ok("index.html#/personal"),
-        "places" => Ok("index.html#/places"),
-        _ => Err(format!("Unsupported goodvibes:// deep-link target: {host_or_path}")),
+        "" | "chat" => Ok("index.html#/chat".to_string()),
+        "work" => Ok("index.html#/work".to_string()),
+        "library" => Ok("index.html#/library".to_string()),
+        "personal" => Ok("index.html#/personal".to_string()),
+        "places" => Ok("index.html#/places".to_string()),
+        "settings" => Ok("index.html#/settings".to_string()),
+        _ => {
+            if let Some(id) = host_or_path.strip_prefix("session/") {
+                if !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                {
+                    return Ok(format!("index.html#/session/{id}"));
+                }
+            }
+            Err(format!("Unsupported goodvibes:// deep-link target: {host_or_path}"))
+        }
     }
+}
+
+#[tauri::command]
+fn take_pending_deep_link(state: tauri::State<'_, PendingDeepLink>) -> Option<String> {
+    state.0.lock().ok().and_then(|mut g| g.take())
 }
 
 #[tauri::command]
 fn open_deep_link(app: tauri::AppHandle, url: String) -> Result<String, String> {
     let route = parse_deep_link_route(&url)?;
-    open_new_window(app, Some(route.trim_start_matches("index.html").to_string()))
+    let hash_route = route.trim_start_matches("index.html").to_string();
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        if let Ok(js_hash) = serde_json::to_string(&hash_route) {
+            let _ = win.eval(format!("window.location.hash = {js_hash};"));
+        }
+        let _ = app.emit("goodvibes:deep-link", &hash_route);
+        return Ok(hash_route);
+    }
+    open_new_window(app, Some(hash_route))
 }
 
 #[tauri::command]
@@ -407,13 +484,23 @@ fn start_local_daemon() -> Result<String, String> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let cold_deep_link = std::env::args()
+        .skip(1)
+        .find_map(|arg| parse_deep_link_route(&arg).ok())
+        .map(|route| route.trim_start_matches("index.html").to_string());
+
+    let app = tauri::Builder::default()
+        .manage(PendingDeepLink(Mutex::new(cold_deep_link)))
         .setup(|app| {
-            // Auto-start local daemon if no running daemon discovery is available (unless disabled)
+            // Auto-start local daemon if discovery is missing OR stale/unreachable on loopback
             let no_autostart = std::env::var("GOODVIBES_NO_AUTOSTART_DAEMON")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            if !no_autostart && resolve_daemon_discovery(&resolve_v4_home()).is_err() {
+            let live_daemon = resolve_daemon_discovery(&resolve_v4_home())
+                .ok()
+                .filter(is_daemon_reachable)
+                .is_some();
+            if !no_autostart && !live_daemon {
                 let _ = start_local_daemon();
             }
 
@@ -526,10 +613,32 @@ pub fn run() {
             save_window_state,
             open_new_window,
             open_deep_link,
+            take_pending_deep_link,
             start_local_daemon,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running GoodVibes desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building GoodVibes desktop");
+
+    app.run(|_app_handle, _event| {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if let tauri::RunEvent::Opened { urls } = _event {
+            for u in urls {
+                if let Ok(route) = parse_deep_link_route(u.as_str()) {
+                    let hash_route = route.trim_start_matches("index.html").to_string();
+                    if let Some(win) = _app_handle.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                        if let Ok(js_hash) = serde_json::to_string(&hash_route) {
+                            let _ = win.eval(format!("window.location.hash = {js_hash};"));
+                        }
+                        let _ = _app_handle.emit("goodvibes:deep-link", &hash_route);
+                    } else if let Ok(mut pending) = _app_handle.state::<PendingDeepLink>().0.lock() {
+                        *pending = Some(hash_route);
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -607,8 +716,26 @@ mod tests {
         assert_eq!(parse_deep_link_route("goodvibes://chat").expect("chat"), "index.html#/chat");
         assert_eq!(parse_deep_link_route("goodvibes://work").expect("work"), "index.html#/work");
         assert_eq!(parse_deep_link_route("goodvibes://places").expect("places"), "index.html#/places");
+        assert_eq!(parse_deep_link_route("goodvibes://settings").expect("settings"), "index.html#/settings");
+        assert_eq!(parse_deep_link_route("goodvibes://session/sess_abc-123").expect("session"), "index.html#/session/sess_abc-123");
+        assert!(parse_deep_link_route("goodvibes://session/../etc").is_err());
         assert!(parse_deep_link_route("https://goodvibes.dev/chat").is_err());
         assert!(parse_deep_link_route("goodvibes://chat?ws=ws://evil").is_err());
+
+        // Verify live vs stale daemon TCP liveness check
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let bound_port = listener.local_addr().expect("addr").port();
+        let live_disc = DaemonDiscovery {
+            pid: 99,
+            host: "127.0.0.1".to_string(),
+            port: bound_port,
+            url: format!("http://127.0.0.1:{bound_port}"),
+            ws_url: format!("ws://127.0.0.1:{bound_port}/ws"),
+            token: "tok".to_string(),
+        };
+        assert!(is_daemon_reachable(&live_disc));
+        drop(listener);
+        assert!(!is_daemon_reachable(&live_disc));
 
         let _ = fs::remove_dir_all(&dir);
     }

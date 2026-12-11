@@ -1,0 +1,10 @@
+{
+  "name": "GoodVibes",
+  "short_name": "GoodVibes",
+  "description": "Unified AI coding, agent fleet, and personal operations platform",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0d0f14",
+  "theme_color": "#0d0f14",
+  "icons": []
+}

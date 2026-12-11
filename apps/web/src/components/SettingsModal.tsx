@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Cpu, KeyRound, Palette, Plus, Puzzle, RefreshCw, Search, Shield, Trash2, Upload, X } from 'lucide-react';
+import { Cpu, KeyRound, Palette, Plus, Puzzle, QrCode, RefreshCw, Search, Shield, Trash2, Upload, Volume2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
@@ -55,10 +55,27 @@ interface DriverUsageEntry {
   readonly windows: ReadonlyArray<{ readonly label: string; readonly usedPct?: number | undefined; readonly resetsAt?: string | undefined }>;
 }
 
-type SettingsSection = 'appearance' | 'providers' | 'harnesses' | 'permissions' | 'modules' | 'migration';
+export type SettingsSection = 'appearance' | 'providers' | 'harnesses' | 'permissions' | 'voice' | 'remote' | 'modules' | 'migration';
+
+interface DecisionFallbackEntry {
+  readonly baseUrl: string;
+  readonly model?: string | undefined;
+}
+
+const SETTINGS_SEARCH_INDEX: ReadonlyArray<{ readonly section: SettingsSection; readonly title: string; readonly keywords: string }> = [
+  { section: 'harnesses', title: 'Default Harness & Per-Provider CLI Routing', keywords: 'harness driver claude codex opencode muse acp antigravity subscription routing quota usage' },
+  { section: 'providers', title: 'Native Providers & Reasoning Effort', keywords: 'provider api key openai anthropic gemini ollama groq deepseek reasoning effort' },
+  { section: 'permissions', title: 'Permission Mode, Decisions System (Jev) & Fallbacks', keywords: 'permission mode jev system one decision model fallback endpoint keyless local never-run rules' },
+  { section: 'voice', title: 'Voice TTS & STT Settings', keywords: 'voice speech audio tts stt microphone whisper elevenlabs synthesize transcribe' },
+  { section: 'remote', title: 'Remote Pairing & QR Code', keywords: 'remote pair qr code mobile phone device token handoff' },
+  { section: 'modules', title: 'Opt-In Platform Modules', keywords: 'module enable disable email calendar browser schedules triggers watchers contracts' },
+  { section: 'appearance', title: 'Theme, Density & Motion', keywords: 'theme dark light neon auto density compact comfortable reduced motion appearance' },
+  { section: 'migration', title: 'GoodVibes v3 Import & Desktop Diagnostics', keywords: 'import v3 migration desktop tauri state dir diagnostics' },
+];
 
 export function SettingsModal(props: {
   readonly open: boolean;
+  readonly initialSection?: SettingsSection | undefined;
   readonly onClose: () => void;
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
@@ -92,7 +109,7 @@ export function SettingsModal(props: {
     onNotify,
   } = props;
 
-  const [section, setSection] = useState<SettingsSection>('harnesses');
+  const [section, setSection] = useState<SettingsSection>(props.initialSection ?? 'harnesses');
   const [search, setSearch] = useState('');
   const [modules, setModules] = useState<ModuleEntry[]>([]);
   const [providers, setProviders] = useState<ProviderEntry[]>([]);
@@ -106,7 +123,7 @@ export function SettingsModal(props: {
   const [editingKeyEnv, setEditingKeyEnv] = useState<string | null>(null);
   const [editingKeyValue, setEditingKeyValue] = useState('');
 
-  // Permissions rule + never-run + Jev System One forms
+  // Permissions rule + never-run + Jev System One + ordered fallbacks forms
   const [ruleTool, setRuleTool] = useState('exec');
   const [ruleAction, setRuleAction] = useState<'allow' | 'deny'>('allow');
   const [ruleScope, setRuleScope] = useState<'always' | 'workspace' | 'session'>('workspace');
@@ -117,6 +134,21 @@ export function SettingsModal(props: {
   const [jevEndpoint, setJevEndpoint] = useState('');
   const [jevModel, setJevModel] = useState('');
   const [jevApiKey, setJevApiKey] = useState('');
+  const [jevFallbacks, setJevFallbacks] = useState<DecisionFallbackEntry[]>([]);
+  const [fbBaseUrl, setFbBaseUrl] = useState('');
+  const [fbModel, setFbModel] = useState('');
+
+  // Voice & Remote Pairing state
+  const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
+  const [voicePrefProvider, setVoicePrefProvider] = useState('');
+  const [voicePrefName, setVoicePrefName] = useState('alloy');
+  const [pairCode, setPairCode] = useState('');
+  const [pairQrSvg, setPairQrSvg] = useState('');
+  const [pairUrl, setPairUrl] = useState('');
+
+  useEffect(() => {
+    if (open && props.initialSection) setSection(props.initialSection);
+  }, [open, props.initialSection]);
 
   const refreshUsage = async (): Promise<void> => {
     if (!client) return;
@@ -136,6 +168,18 @@ export function SettingsModal(props: {
     void client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).then((r) => setNeverRunPatterns(r.patterns ?? [])).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'decision.baseUrl' }).then((r) => setJevEndpoint(typeof r.value === 'string' ? r.value : '')).catch(() => {});
     void client.call<{ value: unknown }>('settings.get', { key: 'decision.model' }).then((r) => setJevModel(typeof r.value === 'string' ? r.value : '')).catch(() => {});
+    void client.call<{ value: unknown }>('settings.get', { key: 'decision.fallbacks' }).then((r) => {
+      if (Array.isArray(r.value)) {
+        setJevFallbacks(
+          r.value
+            .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object' && typeof (x as Record<string, unknown>)['baseUrl'] === 'string'))
+            .map((x) => ({ baseUrl: String(x['baseUrl']), ...(typeof x['model'] === 'string' ? { model: x['model'] } : {}) })),
+        );
+      }
+    }).catch(() => {});
+    void client.call<{ providers: Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }> }>('voice.providers', {})
+      .then((r) => setVoiceProviders(r.providers ?? []))
+      .catch(() => setVoiceProviders([]));
     void refreshUsage();
   }, [open, client, state.connection]);
 
@@ -170,22 +214,53 @@ export function SettingsModal(props: {
               ['harnesses', 'Harnesses & Routing', Cpu],
               ['providers', `Providers (${providers.length || 50})`, Cpu],
               ['permissions', 'Permissions & Jev', Shield],
+              ['voice', 'Voice (TTS / STT)', Volume2],
+              ['remote', 'Remote & QR Pairing', QrCode],
               ['modules', `Modules (${modules.length})`, Puzzle],
               ['appearance', 'Appearance & Theme', Palette],
               ['migration', 'v3 Import & System', Upload],
-            ] as const).map(([id, label, Icon]) => (
-              <button
-                key={id}
-                type="button"
-                className={`gv-nav-item ${section === id ? 'active' : ''}`}
-                onClick={() => setSection(id)}
-              >
-                <span className="gv-row"><Icon size={14} /> {label}</span>
-              </button>
-            ))}
+            ] as const).map(([id, label, Icon]) => {
+              const hasSearchHit = Boolean(q) && (
+                label.toLowerCase().includes(q)
+                || SETTINGS_SEARCH_INDEX.some((entry) => entry.section === id && (entry.title.toLowerCase().includes(q) || entry.keywords.includes(q)))
+                || (id === 'modules' && filteredModules.length > 0)
+                || (id === 'providers' && filteredProviders.length > 0)
+              );
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  className={`gv-nav-item ${section === id ? 'active' : ''}`}
+                  style={q && !hasSearchHit ? { opacity: 0.45 } : undefined}
+                  onClick={() => setSection(id)}
+                >
+                  <span className="gv-row"><Icon size={14} /> {label}</span>
+                  {hasSearchHit && <span className="gv-pill gv-pill-ok">hit</span>}
+                </button>
+              );
+            })}
           </nav>
 
           <div className="gv-settings-pane">
+            {q && (
+              <div className="gv-card" style={{ marginBottom: 12 }}>
+                <strong>Matching Settings Sections</strong>
+                <div className="gv-row-wrap">
+                  {SETTINGS_SEARCH_INDEX.filter(
+                    (e) => e.title.toLowerCase().includes(q) || e.keywords.includes(q),
+                  ).map((e) => (
+                    <button
+                      key={e.section}
+                      type="button"
+                      className={`gv-btn ${section === e.section ? 'gv-btn-accent' : ''}`}
+                      onClick={() => setSection(e.section)}
+                    >
+                      {e.title}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             {section === 'appearance' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
@@ -372,11 +447,72 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <strong>Decisions System (Jev / Local System One Model)</strong>
                   <div className="gv-muted" style={{ fontSize: 12 }}>
-                    Configure hosted Jev or any self-hosted System One-compatible decision endpoint for <code>jev-decides</code> mode.
+                    Configure hosted Jev or any self-hosted System One-compatible endpoint for <code>jev-decides</code> mode.
+                    Local endpoints (e.g. <code>http://127.0.0.1:11434/v1</code>) work without an API key.
                   </div>
-                  <input className="gv-input" placeholder="Endpoint URL (e.g. http://127.0.0.1:8080/v1)" value={jevEndpoint} onChange={(e) => setJevEndpoint(e.target.value)} />
+                  <input className="gv-input" placeholder="Primary Endpoint URL (e.g. http://127.0.0.1:11434/v1)" value={jevEndpoint} onChange={(e) => setJevEndpoint(e.target.value)} />
                   <input className="gv-input" placeholder="Decision model ID (e.g. jev-s1-7b)" value={jevModel} onChange={(e) => setJevModel(e.target.value)} />
-                  <input className="gv-input" type="password" placeholder="Optional GOODVIBES_DECISION_API_KEY (AES-256-GCM encrypted)" value={jevApiKey} onChange={(e) => setJevApiKey(e.target.value)} />
+                  <input className="gv-input" type="password" placeholder="Optional GOODVIBES_DECISION_API_KEY (not required for local endpoints)" value={jevApiKey} onChange={(e) => setJevApiKey(e.target.value)} />
+
+                  <div className="gv-section-label">Ordered Fallback Endpoints ({jevFallbacks.length})</div>
+                  {jevFallbacks.map((fb, idx) => (
+                    <div key={`${fb.baseUrl}-${idx}`} className="gv-row-between" style={{ fontSize: 12 }}>
+                      <span className="gv-mono">#{idx + 1} {fb.baseUrl}{fb.model ? ` (${fb.model})` : ''}</span>
+                      <div className="gv-row">
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          disabled={idx === 0}
+                          onClick={() => setJevFallbacks((prev) => {
+                            const next = [...prev];
+                            const tmp = next[idx - 1]!;
+                            next[idx - 1] = next[idx]!;
+                            next[idx] = tmp;
+                            return next;
+                          })}
+                        >
+                          ↑
+                        </button>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          disabled={idx === jevFallbacks.length - 1}
+                          onClick={() => setJevFallbacks((prev) => {
+                            const next = [...prev];
+                            const tmp = next[idx + 1]!;
+                            next[idx + 1] = next[idx]!;
+                            next[idx] = tmp;
+                            return next;
+                          })}
+                        >
+                          ↓
+                        </button>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          onClick={() => setJevFallbacks((prev) => prev.filter((_, i) => i !== idx))}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  <div className="gv-row">
+                    <input className="gv-input" style={{ flex: 1 }} placeholder="Fallback baseUrl (e.g. http://127.0.0.1:8080/v1)" value={fbBaseUrl} onChange={(e) => setFbBaseUrl(e.target.value)} />
+                    <input className="gv-input" style={{ width: 140 }} placeholder="Model (optional)" value={fbModel} onChange={(e) => setFbModel(e.target.value)} />
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      disabled={!fbBaseUrl.trim()}
+                      onClick={() => {
+                        setJevFallbacks((prev) => [...prev, { baseUrl: fbBaseUrl.trim(), ...(fbModel.trim() ? { model: fbModel.trim() } : {}) }]);
+                        setFbBaseUrl('');
+                        setFbModel('');
+                      }}
+                    >
+                      <Plus size={12} /> Add Fallback
+                    </button>
+                  </div>
                   <button
                     type="button"
                     className="gv-btn gv-btn-accent"
@@ -389,7 +525,8 @@ export function SettingsModal(props: {
                         }
                         await client.call('settings.set', { key: 'decision.baseUrl', value: jevEndpoint.trim() });
                         await client.call('settings.set', { key: 'decision.model', value: jevModel.trim() });
-                        onNotify('Saved & reloaded Decisions System configuration', 'success');
+                        await client.call('settings.set', { key: 'decision.fallbacks', value: jevFallbacks });
+                        onNotify('Saved & reloaded Decisions System + fallbacks', 'success');
                       } catch (err) { onNotify(errMsg(err), 'error'); }
                     }}
                   >
@@ -526,6 +663,99 @@ export function SettingsModal(props: {
                       )}
                     </div>
                   ))}
+                </div>
+              </div>
+            )}
+
+            {section === 'voice' && (
+              <div className="gv-dest-stack">
+                <div className="gv-card">
+                  <strong>Voice Providers (TTS / STT)</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    Used for chat microphone dictation (MediaRecorder fallback on Linux/Firefox) and read-aloud TTS.
+                  </div>
+                  {voiceProviders.length === 0 ? (
+                    <div className="gv-muted" style={{ fontSize: 12 }}>
+                      Enable <code>mod-voice</code> in the Modules tab to activate OpenAI/ElevenLabs/local Whisper/Piper voice runtimes.
+                    </div>
+                  ) : (
+                    voiceProviders.map((vp) => (
+                      <div key={vp.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                        <span><strong>{vp.id}</strong> ({vp.supportsStt ? 'STT' : ''}{vp.supportsStt && vp.supportsTts ? '/' : ''}{vp.supportsTts ? 'TTS' : ''})</span>
+                        <span className={`gv-pill ${vp.available ? 'gv-pill-ok' : ''}`}>{vp.available ? 'ready' : 'unconfigured'}</span>
+                      </div>
+                    ))
+                  )}
+                  <div className="gv-row">
+                    <select className="gv-select" value={voicePrefProvider} onChange={(e) => setVoicePrefProvider(e.target.value)}>
+                      <option value="">Auto TTS provider</option>
+                      {voiceProviders.filter((v) => v.supportsTts).map((v) => <option key={v.id} value={v.id}>{v.id}</option>)}
+                    </select>
+                    <input className="gv-input" style={{ flex: 1 }} placeholder="Voice name (e.g. alloy)" value={voicePrefName} onChange={(e) => setVoicePrefName(e.target.value)} />
+                    <button
+                      type="button"
+                      className="gv-btn gv-btn-accent"
+                      onClick={async () => {
+                        if (!client) return;
+                        try {
+                          const res = await client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
+                            text: 'GoodVibes voice is ready.',
+                            ...(voicePrefProvider ? { provider: voicePrefProvider } : {}),
+                            ...(voicePrefName.trim() ? { voice: voicePrefName.trim() } : {}),
+                          });
+                          const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
+                          await audio.play();
+                          onNotify('Voice test succeeded', 'success');
+                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                      }}
+                    >
+                      Test TTS
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {section === 'remote' && (
+              <div className="gv-dest-stack">
+                <div className="gv-card">
+                  <strong>Remote Device Pairing &amp; QR Code</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    Generate a single-use 5-minute pairing code &amp; scannable ISO 18004 QR handoff link for mobile or remote browsers.
+                  </div>
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    onClick={async () => {
+                      if (!client) return;
+                      try {
+                        const baseOrigin = window.location.origin.startsWith('http') ? window.location.origin : 'http://127.0.0.1:4878';
+                        const qr = await client.call<{ code: string; url: string; svg: string }>('remote.pairingQr', {
+                          baseUrl: baseOrigin,
+                          ttlMs: 300_000,
+                        });
+                        setPairCode(qr.code);
+                        setPairUrl(qr.url);
+                        setPairQrSvg(qr.svg);
+                        onNotify('Generated pairing QR code', 'success');
+                      } catch (err) { onNotify(errMsg(err), 'error'); }
+                    }}
+                  >
+                    <QrCode size={13} /> Generate Pairing QR
+                  </button>
+                  {pairCode && (
+                    <div className="gv-dest-stack" style={{ alignItems: 'center' }}>
+                      <pre className="gv-code" style={{ fontSize: 18, letterSpacing: '0.15em', textAlign: 'center', width: '100%' }}>{pairCode}</pre>
+                      {pairQrSvg && (
+                        <img
+                          src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(pairQrSvg)}`}
+                          alt="Remote Pairing QR Code"
+                          style={{ width: 196, height: 196, borderRadius: 8, background: '#fff', padding: 6 }}
+                        />
+                      )}
+                      {pairUrl && <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>{pairUrl}</div>}
+                    </div>
+                  )}
                 </div>
               </div>
             )}

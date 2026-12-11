@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -81,7 +81,7 @@ export async function getGitStatus(cwd: string): Promise<GitStatusSummary> {
 }
 
 export async function getGitDiff(cwd: string, filePath?: string): Promise<string> {
-  const args = ['diff', 'HEAD'];
+  const args = ['diff', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', 'HEAD'];
   if (filePath) args.push('--', filePath);
   const res = await git(cwd, args);
   return res.stdout;
@@ -292,6 +292,84 @@ export async function revertFileChanges(cwd: string, filePath: string): Promise<
   if (!res.ok) throw new Error(`Revert failed: ${res.stderr}`);
 }
 
+function assertSafeRelativePatchPath(rawPath: string): string {
+  const clean = rawPath.trim();
+  if (
+    !clean
+    || clean.startsWith('/')
+    || clean.includes('"')
+    || clean.includes('\\')
+    || clean.includes('\0')
+    || clean.includes('\r')
+    || clean.includes('\n')
+  ) {
+    throw new Error(`Unsafe hunk patch target path: "${clean}"`);
+  }
+  const segments = clean.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..' || seg === '.git') {
+      throw new Error(`Unsafe hunk patch target path: "${clean}"`);
+    }
+  }
+  return clean;
+}
+
+export async function revertHunkChanges(cwd: string, patch: string): Promise<void> {
+  const normalized = patch.replace(/\r\n/g, '\n');
+  if (!normalized.trim() || normalized.length > 512 * 1024) {
+    throw new Error('Invalid hunk patch size');
+  }
+  const rawLines = normalized.split('\n');
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') rawLines.pop();
+  // Strip optional leading `diff --git ...` / `index ...` metadata ONLY if produced by plain `git diff`, never extended mode/rename/binary headers
+  let idx = 0;
+  if (rawLines[idx]?.startsWith('diff --git ')) idx += 1;
+  if (rawLines[idx]?.startsWith('index ')) idx += 1;
+
+  const oldLine = rawLines[idx] ?? '';
+  const newLine = rawLines[idx + 1] ?? '';
+  const hunkLine = rawLines[idx + 2] ?? '';
+  const oldMatch = /^--- (?:a\/(.+)|(\/dev\/null))$/.exec(oldLine);
+  const newMatch = /^\+\+\+ (?:b\/(.+)|(\/dev\/null))$/.exec(newLine);
+  if (!oldMatch || !newMatch) {
+    throw new Error('Hunk patch must begin with valid --- / +++ single-file headers');
+  }
+  const oldPath = oldMatch[1] ? assertSafeRelativePatchPath(oldMatch[1]) : null;
+  const newPath = newMatch[1] ? assertSafeRelativePatchPath(newMatch[1]) : null;
+  if (!oldPath && !newPath) {
+    throw new Error('Hunk patch cannot have /dev/null for both old and new paths');
+  }
+  if (oldPath && newPath && oldPath !== newPath) {
+    throw new Error('Hunk patch old and new paths must match');
+  }
+  if (!/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(hunkLine)) {
+    throw new Error('Hunk patch must contain a valid @@ unified hunk header');
+  }
+  const bodyLines = rawLines.slice(idx + 3);
+  if (bodyLines.length === 0) {
+    throw new Error('Hunk patch body cannot be empty');
+  }
+  for (const line of bodyLines) {
+    const ch = line[0];
+    if (ch !== ' ' && ch !== '+' && ch !== '-' && line !== '\\ No newline at end of file') {
+      throw new Error('Hunk patch contains invalid or multi-hunk/header line');
+    }
+  }
+
+  const canonicalPatch = `${[oldLine, newLine, hunkLine, ...bodyLines].join('\n')}\n`;
+  const gitDirRes = await git(cwd, ['rev-parse', '--git-dir']);
+  if (!gitDirRes.ok) throw new Error(`Not a git repository: ${gitDirRes.stderr}`);
+  const gitDir = resolve(cwd, gitDirRes.stdout.trim());
+  const patchPath = join(gitDir, `gv-hunk-${randomUUID()}.patch`);
+  writeFileSync(patchPath, canonicalPatch, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  try {
+    const res = await git(cwd, ['apply', '--reverse', '--whitespace=nowarn', '--', patchPath]);
+    if (!res.ok) throw new Error(`Hunk revert failed: ${res.stderr || res.stdout}`);
+  } finally {
+    try { rmSync(patchPath, { force: true }); } catch { /* ignore */ }
+  }
+}
+
 export function createVcsGitModule(options?: {
   readonly rollbackDriverForSession?: ((sessionId: string, turns: number) => Promise<boolean>) | undefined;
 }): GoodVibesModule {
@@ -309,6 +387,7 @@ export function createVcsGitModule(options?: {
         'git.unstage',
         'git.commit',
         'git.revertFile',
+        'git.revertHunk',
         'git.worktree.list',
         'git.worktree.create',
         'git.worktree.remove',
@@ -426,6 +505,13 @@ export function createVcsGitModule(options?: {
         description: 'Revert unstaged changes to a tracked file back to HEAD',
         inputSchema: z.object({ cwd: z.string().min(1), filePath: z.string().min(1) }),
         handler: async (input) => { await revertFileChanges(input.cwd, input.filePath); return { ok: true }; },
+      });
+      ctx.registerRpc({
+        method: 'git.revertHunk',
+        riskClass: 'write',
+        description: 'Revert a single unified diff hunk in the working tree via git apply --reverse',
+        inputSchema: z.object({ cwd: z.string().min(1), patch: z.string().min(1) }),
+        handler: async (input) => { await revertHunkChanges(input.cwd, input.patch); return { ok: true }; },
       });
     },
   });

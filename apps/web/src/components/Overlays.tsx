@@ -1,7 +1,7 @@
 import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
 import { Keyboard, Play, Search, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
-import { discoverLocalDaemon, isTauriDesktop, startLocalDaemon } from '../lib/desktop-bridge.ts';
+import { discoverLocalDaemon, isTauriDesktop, parseSafeDaemonUrl, startLocalDaemon } from '../lib/desktop-bridge.ts';
 
 export interface ToastItem {
   readonly id: string;
@@ -44,11 +44,13 @@ export function CommandPalette(props: {
   readonly onSelectSession: (sessionId: string) => void;
 }) {
   const [query, setQuery] = useState('');
+  const [activeIndex, setActiveIndex] = useState(0);
   const [searchResults, setSearchResults] = useState<Array<{ sessionId: string; title: string; snippet: string }>>([]);
 
   useEffect(() => {
     if (!props.open) {
       setQuery('');
+      setActiveIndex(0);
       setSearchResults([]);
       return;
     }
@@ -87,12 +89,33 @@ export function CommandPalette(props: {
     return () => clearTimeout(timer);
   }, [query, props.open, props.client]);
 
-  if (!props.open) return null;
-
   const q = query.trim().toLowerCase();
   const filteredActions = props.actions.filter(
     (a) => !q || a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q),
   );
+  const totalItems = searchResults.length + filteredActions.length;
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [query, searchResults.length, props.open]);
+
+  if (!props.open) return null;
+
+  const executeIndex = (idx: number): void => {
+    if (idx < searchResults.length) {
+      const hit = searchResults[idx];
+      if (hit) {
+        props.onSelectSession(hit.sessionId);
+        props.onClose();
+      }
+      return;
+    }
+    const action = filteredActions[idx - searchResults.length];
+    if (action) {
+      action.run();
+      props.onClose();
+    }
+  };
 
   return (
     <div className="gv-modal-backdrop" onClick={props.onClose}>
@@ -102,14 +125,22 @@ export function CommandPalette(props: {
           <input
             autoFocus
             className="gv-palette-input"
-            placeholder="Search chats, jump to destination, or run action..."
+            placeholder="Search chats, jump to destination, or open any modal..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Escape') props.onClose();
-              if (e.key === 'Enter' && filteredActions[0]) {
-                filteredActions[0].run();
+              if (e.key === 'Escape') {
+                e.preventDefault();
                 props.onClose();
+              } else if (e.key === 'ArrowDown' && totalItems > 0) {
+                e.preventDefault();
+                setActiveIndex((i) => (i + 1) % totalItems);
+              } else if (e.key === 'ArrowUp' && totalItems > 0) {
+                e.preventDefault();
+                setActiveIndex((i) => (i - 1 + totalItems) % totalItems);
+              } else if (e.key === 'Enter' && totalItems > 0) {
+                e.preventDefault();
+                executeIndex(activeIndex);
               }
             }}
           />
@@ -120,15 +151,14 @@ export function CommandPalette(props: {
           {searchResults.length > 0 && (
             <>
               <div className="gv-section-label">Matching Chats</div>
-              {searchResults.map((r) => (
+              {searchResults.map((r, idx) => (
                 <button
                   key={r.sessionId}
                   type="button"
-                  className="gv-palette-item"
-                  onClick={() => {
-                    props.onSelectSession(r.sessionId);
-                    props.onClose();
-                  }}
+                  className={`gv-palette-item ${activeIndex === idx ? 'active' : ''}`}
+                  style={activeIndex === idx ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={() => executeIndex(idx)}
                 >
                   <span><strong>{r.title}</strong> — <span className="gv-muted">{r.snippet}</span></span>
                   <span className="gv-pill">Chat</span>
@@ -138,20 +168,26 @@ export function CommandPalette(props: {
           )}
 
           <div className="gv-section-label">Actions ({filteredActions.length})</div>
-          {filteredActions.map((a) => (
-            <button
-              key={a.id}
-              type="button"
-              className="gv-palette-item"
-              onClick={() => {
-                a.run();
-                props.onClose();
-              }}
-            >
-              <span>{a.label} <span className="gv-muted">· {a.group}</span></span>
-              {a.shortcut && <kbd className="gv-kbd">{a.shortcut}</kbd>}
-            </button>
-          ))}
+          {filteredActions.map((a, idx) => {
+            const globalIdx = searchResults.length + idx;
+            return (
+              <button
+                key={a.id}
+                type="button"
+                className={`gv-palette-item ${activeIndex === globalIdx ? 'active' : ''}`}
+                style={activeIndex === globalIdx ? { background: 'var(--bg-hover, rgba(255,255,255,0.08))' } : undefined}
+                onMouseEnter={() => setActiveIndex(globalIdx)}
+                onClick={() => executeIndex(globalIdx)}
+              >
+                <span>{a.label} <span className="gv-muted">· {a.group}</span></span>
+                {a.shortcut && <kbd className="gv-kbd">{a.shortcut}</kbd>}
+              </button>
+            );
+          })}
+        </div>
+        <div className="gv-row-between gv-muted" style={{ padding: '6px 12px', fontSize: 11, borderTop: '1px solid var(--border)' }}>
+          <span>↑↓ Navigate · Enter Open · Esc Close</span>
+          <span>Ctrl+K / Ctrl+P</span>
         </div>
       </div>
     </div>
@@ -161,7 +197,8 @@ export function CommandPalette(props: {
 export function ShortcutsModal(props: { readonly open: boolean; readonly onClose: () => void }) {
   if (!props.open) return null;
   const rows = [
-    ['Ctrl/Cmd + K', 'Open Command Palette & Cross-Session Search'],
+    ['Ctrl/Cmd + K / P', 'Open Command Palette & Cross-Session Search'],
+    ['Ctrl/Cmd + Shift + A', 'Open Session Artifacts Panel'],
     ['Ctrl/Cmd + F', 'In-Chat Message Search'],
     ['Ctrl/Cmd + B', 'Toggle Left Sidebar'],
     ['Ctrl/Cmd + ,', 'Open Settings Modal'],
@@ -190,19 +227,90 @@ export function ShortcutsModal(props: { readonly open: boolean; readonly onClose
   );
 }
 
+function defaultBrowserWsUrl(initialDaemonUrl?: string): string {
+  if (initialDaemonUrl) {
+    const parsed = parseSafeDaemonUrl(initialDaemonUrl);
+    if (parsed) {
+      const wsProto = parsed.protocol === 'https:' || parsed.protocol === 'wss:' ? 'wss:' : 'ws:';
+      return `${wsProto}//${parsed.host}/ws`;
+    }
+  }
+  if (typeof window !== 'undefined' && !isTauriDesktop() && window.location.protocol.startsWith('http')) {
+    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${wsProto}//${window.location.host}/ws`;
+  }
+  return 'ws://127.0.0.1:4878/ws';
+}
+
 export function ConnectionGate(props: {
   readonly connection: string;
   readonly lastError?: string | undefined;
+  readonly initialPairCode?: string | undefined;
+  readonly initialDaemonUrl?: string | undefined;
+  readonly crossOriginWarning?: boolean | undefined;
   readonly onReconnect: (wsUrl: string, token: string) => void;
 }) {
-  const [wsUrl, setWsUrl] = useState('ws://127.0.0.1:4878/ws');
+  const [mode, setMode] = useState<'direct' | 'pair'>(props.initialPairCode ? 'pair' : 'direct');
+  const [wsUrl, setWsUrl] = useState(() => defaultBrowserWsUrl(props.initialDaemonUrl));
   const [token, setToken] = useState('');
+  const [pairCode, setPairCode] = useState(props.initialPairCode ?? '');
+  const [deviceName, setDeviceName] = useState('Web Client');
   const [bootStatus, setBootStatus] = useState('');
+
+  useEffect(() => {
+    if (props.initialPairCode) {
+      setMode('pair');
+      setPairCode(props.initialPairCode);
+    }
+    if (props.initialDaemonUrl) {
+      setWsUrl(defaultBrowserWsUrl(props.initialDaemonUrl));
+    }
+  }, [props.initialPairCode, props.initialDaemonUrl]);
 
   if (props.connection === 'connected') return null;
 
+  const redeemPairCode = async (): Promise<void> => {
+    const cleanCode = pairCode.trim();
+    if (!cleanCode) return;
+    const parsedWs = parseSafeDaemonUrl(wsUrl);
+    if (!parsedWs) {
+      setBootStatus('Invalid daemon URL (must be ws://, wss://, http://, or https:// without embedded credentials)');
+      return;
+    }
+    const httpProto = parsedWs.protocol === 'wss:' || parsedWs.protocol === 'https:' ? 'https:' : 'http:';
+    const wsProto = httpProto === 'https:' ? 'wss:' : 'ws:';
+    const redeemOrigin = `${httpProto}//${parsedWs.host}`;
+    const normalizedWsUrl = `${wsProto}//${parsedWs.host}/ws`;
+    try {
+      const resp = await fetch(`${redeemOrigin}/api/pair/redeem`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          code: cleanCode,
+          deviceName: deviceName.trim() || 'GoodVibes Client',
+          principalId: `client-${Date.now().toString(36)}`,
+        }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; bearerToken?: string; deviceToken?: string; message?: string };
+      const issuedToken = data.bearerToken ?? data.deviceToken;
+      if (!resp.ok || !data.ok || !issuedToken) {
+        setBootStatus(data.message ?? `Pairing failed (HTTP ${resp.status})`);
+        return;
+      }
+      setBootStatus('Paired! Connecting...');
+      props.onReconnect(normalizedWsUrl, issuedToken);
+    } catch (err) {
+      setBootStatus(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   return (
     <div className="gv-conn-banner">
+      {props.crossOriginWarning && (
+        <div className="gv-banner-warn" style={{ marginBottom: 8 }}>
+          External daemon target detected from pairing link (<code>{wsUrl}</code>). Verify you trust this host before redeeming.
+        </div>
+      )}
       <div className="gv-row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
         <span>
           <strong>Daemon: {props.connection}</strong>
@@ -210,6 +318,12 @@ export function ConnectionGate(props: {
           {bootStatus ? ` · ${bootStatus}` : ''}
         </span>
         <div className="gv-row-wrap">
+          <button type="button" className={`gv-btn ${mode === 'direct' ? 'gv-btn-accent' : ''}`} onClick={() => setMode('direct')}>
+            Direct
+          </button>
+          <button type="button" className={`gv-btn ${mode === 'pair' ? 'gv-btn-accent' : ''}`} onClick={() => setMode('pair')}>
+            Pair Code
+          </button>
           {isTauriDesktop() && (
             <button
               type="button"
@@ -218,7 +332,6 @@ export function ConnectionGate(props: {
                 try {
                   const msg = await startLocalDaemon();
                   setBootStatus(msg);
-                  // Poll daemon.json directly (bypassing stale sessionStorage) so the WebView connects with the newly minted token
                   for (let i = 0; i < 6; i += 1) {
                     await new Promise<void>((r) => setTimeout(r, 350));
                     const discovered = await discoverLocalDaemon();
@@ -242,21 +355,50 @@ export function ConnectionGate(props: {
             value={wsUrl}
             onChange={(e) => setWsUrl(e.target.value)}
           />
-          <input
-            className="gv-input"
-            style={{ width: 150 }}
-            type="password"
-            placeholder="Bearer token..."
-            value={token}
-            onChange={(e) => setToken(e.target.value)}
-          />
-          <button
-            type="button"
-            className="gv-btn"
-            onClick={() => props.onReconnect(wsUrl.trim(), token.trim())}
-          >
-            Connect
-          </button>
+          {mode === 'direct' ? (
+            <>
+              <input
+                className="gv-input"
+                style={{ width: 150 }}
+                type="password"
+                placeholder="Bearer token..."
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+              />
+              <button
+                type="button"
+                className="gv-btn"
+                onClick={() => props.onReconnect(wsUrl.trim(), token.trim())}
+              >
+                Connect
+              </button>
+            </>
+          ) : (
+            <>
+              <input
+                className="gv-input gv-mono"
+                style={{ width: 130 }}
+                placeholder="Pairing code"
+                value={pairCode}
+                onChange={(e) => setPairCode(e.target.value)}
+              />
+              <input
+                className="gv-input"
+                style={{ width: 120 }}
+                placeholder="Device name"
+                value={deviceName}
+                onChange={(e) => setDeviceName(e.target.value)}
+              />
+              <button
+                type="button"
+                className="gv-btn gv-btn-accent"
+                disabled={!pairCode.trim()}
+                onClick={() => void redeemPairCode()}
+              >
+                Redeem &amp; Connect
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>
@@ -272,6 +414,19 @@ export function ConfirmDialog(props: {
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
 }) {
+  useEffect(() => {
+    if (!props.open) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        props.onCancel();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [props.open, props.onCancel]);
+
   if (!props.open) return null;
   return (
     <div className="gv-modal-backdrop" onClick={props.onCancel}>

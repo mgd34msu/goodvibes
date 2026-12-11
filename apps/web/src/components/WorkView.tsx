@@ -17,6 +17,7 @@ interface ContractTaskRow {
   readonly id: string;
   readonly contractId: string;
   readonly title: string;
+  readonly dependsOn?: readonly string[];
   readonly status: string;
 }
 
@@ -58,6 +59,9 @@ export function WorkView(props: {
   const [newTitle, setNewTitle] = useState('');
   const [newGoal, setNewGoal] = useState('');
   const [newTaskTitle, setNewTaskTitle] = useState('');
+  const [newTaskDep, setNewTaskDep] = useState('');
+  const [compareLeftId, setCompareLeftId] = useState('');
+  const [compareRightId, setCompareRightId] = useState('');
   const [usage, setUsage] = useState<UsageSummaryView | null>(null);
 
   const loadContracts = async (): Promise<void> => {
@@ -106,6 +110,8 @@ export function WorkView(props: {
   }, [subTab, state.connection]);
 
   useEffect(() => {
+    setCompareLeftId('');
+    setCompareRightId('');
     if (selectedContractId && contractsEnabled) void loadContractDetail(selectedContractId);
   }, [selectedContractId, contractsEnabled]);
 
@@ -207,7 +213,33 @@ export function WorkView(props: {
             </div>
 
             <div className="gv-card">
-              <strong>DAG Tasks &amp; Best-of-N Attempts</strong>
+              <div className="gv-row-between">
+                <strong>DAG Tasks &amp; Best-of-N Attempts</strong>
+                {selectedContractId && (
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    onClick={async () => {
+                      if (!client) return;
+                      try {
+                        await client.call('contracts.run', {
+                          contractId: selectedContractId,
+                          candidates: [
+                            { label: 'Attempt 1', driverId: state.defaultDriver },
+                            { label: 'Attempt 2', driverId: state.defaultDriver },
+                          ],
+                        });
+                        await loadContractDetail(selectedContractId);
+                        onNotify('Launched parallel Best-of-N contract run', 'success');
+                      } catch (err) {
+                        onNotify(errMsg(err), 'error');
+                      }
+                    }}
+                  >
+                    Run Best-of-N
+                  </button>
+                )}
+              </div>
               {selectedContractId ? (
                 <>
                   <div className="gv-row">
@@ -218,6 +250,17 @@ export function WorkView(props: {
                       value={newTaskTitle}
                       onChange={(e) => setNewTaskTitle(e.target.value)}
                     />
+                    {tasks.length > 0 && (
+                      <select
+                        aria-label="Depends on task"
+                        className="gv-select"
+                        value={newTaskDep}
+                        onChange={(e) => setNewTaskDep(e.target.value)}
+                      >
+                        <option value="">No dependency</option>
+                        {tasks.map((t) => <option key={t.id} value={t.id}>After: {t.title}</option>)}
+                      </select>
+                    )}
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"
@@ -228,8 +271,10 @@ export function WorkView(props: {
                           await client.call('contracts.tasks.add', {
                             contractId: selectedContractId,
                             title: newTaskTitle.trim(),
+                            ...(newTaskDep ? { dependsOn: [newTaskDep] } : {}),
                           });
                           setNewTaskTitle('');
+                          setNewTaskDep('');
                           await loadContractDetail(selectedContractId);
                         } catch (err) {
                           onNotify(errMsg(err), 'error');
@@ -240,15 +285,106 @@ export function WorkView(props: {
                     </button>
                   </div>
 
-                  <div className="gv-section-label">Tasks ({tasks.length})</div>
+                  <div className="gv-section-label">Task Dependency DAG ({tasks.length})</div>
+                  {tasks.length > 0 && (
+                    <div style={{ overflowX: 'auto', borderRadius: 8, border: '1px solid var(--border)', background: 'rgba(255,255,255,0.02)' }}>
+                      <svg
+                        width={Math.max(360, tasks.length * 165 + 16)}
+                        height={112}
+                        viewBox={`0 0 ${Math.max(360, tasks.length * 165 + 16)} 112`}
+                        style={{ display: 'block' }}
+                        role="img"
+                        aria-label="Contract task dependency graph"
+                      >
+                        {tasks.map((task, idx) => {
+                          const x2 = 16 + idx * 160;
+                          return (task.dependsOn ?? []).map((depId) => {
+                            const depIdx = tasks.findIndex((t) => t.id === depId);
+                            if (depIdx < 0 || depIdx === idx) return null;
+                            const x1 = 16 + depIdx * 160 + 132;
+                            if (idx - depIdx === 1) {
+                              return (
+                                <line
+                                  key={`${depId}->${task.id}`}
+                                  x1={x1}
+                                  y1={56}
+                                  x2={x2}
+                                  y2={56}
+                                  stroke="var(--accent, #5ea0ff)"
+                                  strokeWidth={2}
+                                />
+                              );
+                            }
+                            const midX = (x1 + x2) / 2;
+                            return (
+                              <path
+                                key={`${depId}->${task.id}`}
+                                d={`M ${x1} 40 Q ${midX} 4 ${x2} 40`}
+                                fill="none"
+                                stroke="var(--accent, #5ea0ff)"
+                                strokeWidth={1.75}
+                              />
+                            );
+                          });
+                        })}
+                        {tasks.map((task, idx) => {
+                          const x = 16 + idx * 160;
+                          const fill = task.status === 'completed' ? '#1f4d36' : task.status === 'failed' ? '#522026' : '#1b2333';
+                          return (
+                            <g key={task.id} transform={`translate(${x}, 30)`}>
+                              <rect width={132} height={52} rx={8} fill={fill} stroke="var(--border, #334)" />
+                              <text x={10} y={22} fill="#e6edf3" fontSize={11} fontWeight={600}>{task.title.slice(0, 16)}</text>
+                              <text x={10} y={40} fill="#9aa7b8" fontSize={10}>{task.status}</text>
+                            </g>
+                          );
+                        })}
+                      </svg>
+                    </div>
+                  )}
                   {tasks.map((task) => (
                     <div key={task.id} className="gv-row-between">
-                      <strong>{task.title}</strong>
+                      <span>
+                        <strong>{task.title}</strong>
+                        {(task.dependsOn?.length ?? 0) > 0 && (
+                          <span className="gv-muted" style={{ fontSize: 11 }}> · depends on {task.dependsOn!.join(', ')}</span>
+                        )}
+                      </span>
                       <span className="gv-pill">{task.status}</span>
                     </div>
                   ))}
 
                   <div className="gv-section-label">Best-of-N Attempts ({attempts.length})</div>
+                  {attempts.length >= 2 && (() => {
+                    const leftAttempt = attempts.find((a) => a.id === compareLeftId) ?? attempts[0]!;
+                    const rightAttempt = attempts.find((a) => a.id === compareRightId) ?? attempts[1]!;
+                    return (
+                      <div className="gv-card" style={{ gap: 8 }}>
+                        <div className="gv-row-between">
+                          <strong>Side-by-Side Attempt Comparison</strong>
+                          <div className="gv-row">
+                            <select className="gv-select" value={leftAttempt.id} onChange={(e) => setCompareLeftId(e.target.value)}>
+                              {attempts.map((a) => <option key={a.id} value={a.id}>{a.label} ({a.driverId})</option>)}
+                            </select>
+                            <span className="gv-muted">vs</span>
+                            <select className="gv-select" value={rightAttempt.id} onChange={(e) => setCompareRightId(e.target.value)}>
+                              {attempts.map((a) => <option key={a.id} value={a.id}>{a.label} ({a.driverId})</option>)}
+                            </select>
+                          </div>
+                        </div>
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                          {[leftAttempt, rightAttempt].map((att, idx) => (
+                            <div key={`${att.id}-${idx}`} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, fontSize: 12 }}>
+                              <div className="gv-row-between">
+                                <strong>{att.label}</strong>
+                                <span className="gv-pill">{att.driverId}{att.score !== undefined ? ` · ${att.score}` : ''}</span>
+                              </div>
+                              <pre className="gv-code" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>{att.summary}</pre>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
                   {attempts.length === 0 ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No candidate attempts recorded yet.</div>
                   ) : (

@@ -51,6 +51,8 @@ export function InfraView(props: {
   // Voice
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [ttsText, setTtsText] = useState('');
+  const [ttsProvider, setTtsProvider] = useState('');
+  const [ttsVoice, setTtsVoice] = useState('alloy');
 
   // Tailscale
   const [tsStatus, setTsStatus] = useState<{
@@ -230,7 +232,16 @@ export function InfraView(props: {
                 ))}
               </div>
               <div className="gv-card">
-                <strong>Test Speech Synthesis</strong>
+                <strong>Test Speech Synthesis (TTS)</strong>
+                <div className="gv-row">
+                  <select className="gv-select" value={ttsProvider} onChange={(e) => setTtsProvider(e.target.value)}>
+                    <option value="">Auto provider</option>
+                    {voiceProviders.filter((v) => v.supportsTts).map((v) => (
+                      <option key={v.id} value={v.id}>{v.id}</option>
+                    ))}
+                  </select>
+                  <input className="gv-input" style={{ width: 130 }} placeholder="Voice (alloy)" value={ttsVoice} onChange={(e) => setTtsVoice(e.target.value)} />
+                </div>
                 <input className="gv-input" placeholder="Text to synthesize..." value={ttsText} onChange={(e) => setTtsText(e.target.value)} />
                 <button
                   type="button"
@@ -239,7 +250,11 @@ export function InfraView(props: {
                   onClick={async () => {
                     if (!client) return;
                     try {
-                      const res = await client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', { text: ttsText.trim() });
+                      const res = await client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
+                        text: ttsText.trim(),
+                        ...(ttsProvider ? { provider: ttsProvider } : {}),
+                        ...(ttsVoice.trim() ? { voice: ttsVoice.trim() } : {}),
+                      });
                       const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
                       await audio.play();
                       onNotify('Played synthesized speech', 'success');

@@ -124,3 +124,75 @@ export async function getDesktopInfo(): Promise<DesktopInfo | null> {
     return null;
   }
 }
+
+export async function takePendingDeepLink(): Promise<string | null> {
+  if (!isTauriDesktop()) return null;
+  try {
+    return await invokeTauri<string | null>('take_pending_deep_link');
+  } catch {
+    return null;
+  }
+}
+
+export async function openDeepLink(url: string): Promise<string | null> {
+  if (!isTauriDesktop()) {
+    const clean = url.replace(/^goodvibes:\/\//i, '').replace(/^\/+/, '');
+    if (clean) window.location.hash = `#/${clean}`;
+    return window.location.hash;
+  }
+  try {
+    return await invokeTauri<string>('open_deep_link', { url });
+  } catch {
+    return null;
+  }
+}
+
+/** Validate a daemon HTTP(S) or WS(S) origin strictly (no embedded credentials, no non-HTTP(S)/WS(S) schemes). */
+export function parseSafeDaemonUrl(raw: string): URL | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (!['http:', 'https:', 'ws:', 'wss:'].includes(parsed.protocol)) return null;
+    if (parsed.username || parsed.password || !parsed.hostname) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackHostName(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+/** Parse a `#pair=` handoff URL fragment (`#pair=<code>` or `#pair=<code>&url=<daemonUrl>`), strictly validating any `url`. */
+export function consumePairingFragment(): { readonly code: string; readonly daemonUrl?: string; readonly crossOriginWarning?: boolean } | null {
+  if (typeof window === 'undefined') return null;
+  const hash = window.location.hash || '';
+  if (!hash.startsWith('#pair=')) return null;
+  const raw = hash.slice('#pair='.length);
+  const params = new URLSearchParams(raw.startsWith('code=') ? raw : `code=${raw}`);
+  const code = (params.get('code') ?? '').trim();
+  const rawUrl = params.get('url')?.trim();
+  if (!code) return null;
+  let daemonUrl: string | undefined;
+  let crossOriginWarning = false;
+  if (rawUrl) {
+    const parsed = parseSafeDaemonUrl(rawUrl);
+    if (parsed && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+      const sameOrigin = window.location.protocol.startsWith('http') && parsed.origin === window.location.origin;
+      const loopback = isLoopbackHostName(parsed.hostname);
+      // Only accept same-origin, loopback, or explicit HTTPS remote URLs (never plaintext remote HTTP)
+      if (sameOrigin || loopback || parsed.protocol === 'https:') {
+        daemonUrl = parsed.origin;
+        crossOriginWarning = !sameOrigin && !loopback;
+      }
+    }
+  }
+  // Scrub pairing code from browser URL bar immediately
+  window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/chat`);
+  return {
+    code,
+    ...(daemonUrl ? { daemonUrl } : {}),
+    ...(crossOriginWarning ? { crossOriginWarning } : {}),
+  };
+}

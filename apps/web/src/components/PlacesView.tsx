@@ -36,6 +36,8 @@ export function PlacesView(props: {
   const [chTarget, setChTarget] = useState('');
 
   const [pairingCode, setPairingCode] = useState<string | null>(null);
+  const [pairingQrSvg, setPairingQrSvg] = useState('');
+  const [pairingUrl, setPairingUrl] = useState('');
   const [pairedDevices, setPairedDevices] = useState<Array<{ id: string; name: string; principalId: string; scopes: readonly string[]; revokedAt?: number }>>([]);
   const [pushDeviceId, setPushDeviceId] = useState('');
   const [pushEndpoint, setPushEndpoint] = useState('');
@@ -368,17 +370,42 @@ export function PlacesView(props: {
                   onClick={async () => {
                     if (!client) return;
                     try {
-                      const res = await client.call<{ code: string }>('remote.createPairingCode', { ttlMs: 300_000 });
-                      setPairingCode(res.code);
+                      const baseOrigin = window.location.origin.startsWith('http') ? window.location.origin : 'http://127.0.0.1:4878';
+                      try {
+                        const qr = await client.call<{ code: string; url: string; svg: string }>('remote.pairingQr', {
+                          baseUrl: baseOrigin,
+                          ttlMs: 300_000,
+                        });
+                        setPairingCode(qr.code);
+                        setPairingUrl(qr.url);
+                        setPairingQrSvg(qr.svg);
+                      } catch {
+                        const res = await client.call<{ code: string }>('remote.createPairingCode', { ttlMs: 300_000 });
+                        setPairingCode(res.code);
+                        setPairingQrSvg('');
+                        setPairingUrl('');
+                      }
                       onNotify('Issued 5-minute single-use pairing code', 'success');
                     } catch (err) {
                       onNotify(errMsg(err), 'error');
                     }
                   }}
                 >
-                  Generate Pairing Code
+                  Generate Pairing Code &amp; QR
                 </button>
-                {pairingCode && <pre className="gv-code" style={{ fontSize: 18, letterSpacing: '0.15em', textAlign: 'center' }}>{pairingCode}</pre>}
+                {pairingCode && (
+                  <div className="gv-dest-stack" style={{ alignItems: 'center' }}>
+                    <pre className="gv-code" style={{ fontSize: 18, letterSpacing: '0.15em', textAlign: 'center', width: '100%' }}>{pairingCode}</pre>
+                    {pairingQrSvg && (
+                      <img
+                        src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(pairingQrSvg)}`}
+                        alt="Pairing QR Code"
+                        style={{ width: 180, height: 180, borderRadius: 8, background: '#fff', padding: 6 }}
+                      />
+                    )}
+                    {pairingUrl && <div className="gv-muted gv-mono" style={{ fontSize: 11, wordBreak: 'break-all' }}>{pairingUrl}</div>}
+                  </div>
+                )}
 
                 <div className="gv-section-label">Register HTTPS Push Relay</div>
                 <input className="gv-input" placeholder="Device ID" value={pushDeviceId} onChange={(e) => setPushDeviceId(e.target.value)} />

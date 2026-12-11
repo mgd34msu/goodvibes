@@ -6,6 +6,7 @@ import {
   GitCommitHorizontal,
   GitPullRequest,
   History,
+  MessageSquarePlus,
   Monitor,
   Plus,
   RefreshCw,
@@ -20,8 +21,9 @@ import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runt
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { AnsiText } from '../lib/ansi-renderer.tsx';
-import { parseUnifiedDiff } from '../lib/diff-parser.ts';
+import { parseUnifiedDiff, type ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { ConfirmDialog } from './Overlays.tsx';
 
 export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview';
 
@@ -90,6 +92,10 @@ export function InspectorPanels(props: {
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
   const [pullRequests, setPullRequests] = useState<PullRequestView[]>([]);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
+  const [confirmRevertFilePath, setConfirmRevertFilePath] = useState<string | null>(null);
+  const [confirmRevertHunk, setConfirmRevertHunk] = useState<{ readonly filePath: string; readonly hunk: ParsedDiffHunk } | null>(null);
+  const [commentingHunkId, setCommentingHunkId] = useState<string | null>(null);
+  const [hunkCommentText, setHunkCommentText] = useState('');
   const [newBranch, setNewBranch] = useState('');
   const [commitMessage, setCommitMessage] = useState('');
   const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
@@ -425,6 +431,7 @@ export function InspectorPanels(props: {
                             onClick={async () => {
                               try {
                                 await client.call('git.stage', { cwd: activeCwd, paths: [file.path] });
+                                await refreshGit();
                                 onNotify(`Staged ${file.path}`, 'info');
                               } catch (err) {
                                 onNotify(errMsg(err), 'error');
@@ -440,6 +447,7 @@ export function InspectorPanels(props: {
                             onClick={async () => {
                               try {
                                 await client.call('git.unstage', { cwd: activeCwd, paths: [file.path] });
+                                await refreshGit();
                                 onNotify(`Unstaged ${file.path}`, 'info');
                               } catch (err) {
                                 onNotify(errMsg(err), 'error');
@@ -452,15 +460,7 @@ export function InspectorPanels(props: {
                             type="button"
                             className="gv-icon-btn"
                             title="Revert file"
-                            onClick={async () => {
-                              try {
-                                await client.call('git.revertFile', { cwd: activeCwd, filePath: file.path });
-                                await refreshGit();
-                                onNotify(`Reverted ${file.path}`, 'info');
-                              } catch (err) {
-                                onNotify(errMsg(err), 'error');
-                              }
-                            }}
+                            onClick={() => setConfirmRevertFilePath(file.path)}
                           >
                             <RotateCcw size={11} />
                           </button>
@@ -468,9 +468,82 @@ export function InspectorPanels(props: {
                       </div>
                       {!collapsed && (
                         <div className="gv-diff-body">
-                          {file.lines.map((line, i) => (
-                            <div key={i} className={`gv-diff-line ${line.kind}`}>{line.text || ' '}</div>
-                          ))}
+                          {file.hunks.length > 0 ? (
+                            file.hunks.map((hunk) => (
+                              <div key={hunk.id}>
+                                <div className="gv-diff-line hunk gv-row-between" style={{ paddingRight: 6 }}>
+                                  <span>{hunk.header}</span>
+                                  <span className="gv-row" style={{ gap: 4 }}>
+                                    {onSendToChat && (
+                                      <button
+                                        type="button"
+                                        className="gv-icon-btn"
+                                        title="Add inline review comment to chat"
+                                        onClick={() => {
+                                          setCommentingHunkId(commentingHunkId === hunk.id ? null : hunk.id);
+                                          setHunkCommentText('');
+                                        }}
+                                      >
+                                        <MessageSquarePlus size={11} />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="gv-icon-btn"
+                                      title="Revert this hunk"
+                                      onClick={() => setConfirmRevertHunk({ filePath: file.path, hunk })}
+                                    >
+                                      <RotateCcw size={11} />
+                                    </button>
+                                  </span>
+                                </div>
+                                {commentingHunkId === hunk.id && (
+                                  <div className="gv-row" style={{ padding: '6px 8px', background: 'var(--bg-elevated, rgba(255,255,255,0.03))' }}>
+                                    <input
+                                      autoFocus
+                                      className="gv-input"
+                                      style={{ flex: 1, fontSize: 12 }}
+                                      placeholder={`Review comment for ${file.path}:${hunk.newStart}...`}
+                                      value={hunkCommentText}
+                                      onChange={(e) => setHunkCommentText(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Escape') {
+                                          setCommentingHunkId(null);
+                                        } else if (e.key === 'Enter' && hunkCommentText.trim()) {
+                                          const excerpt = hunk.lines.slice(0, 8).map((l) => l.text).join('\n');
+                                          onSendToChat?.(`Review comment on \`${file.path}:${hunk.newStart}\` (${hunk.header}):\n\`\`\`diff\n${excerpt}\n\`\`\`\n${hunkCommentText.trim()}`);
+                                          setCommentingHunkId(null);
+                                          setHunkCommentText('');
+                                          onNotify(`Sent review comment for ${file.path}:${hunk.newStart}`, 'success');
+                                        }
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="gv-btn gv-btn-accent"
+                                      disabled={!hunkCommentText.trim()}
+                                      onClick={() => {
+                                        const excerpt = hunk.lines.slice(0, 8).map((l) => l.text).join('\n');
+                                        onSendToChat?.(`Review comment on \`${file.path}:${hunk.newStart}\` (${hunk.header}):\n\`\`\`diff\n${excerpt}\n\`\`\`\n${hunkCommentText.trim()}`);
+                                        setCommentingHunkId(null);
+                                        setHunkCommentText('');
+                                        onNotify(`Sent review comment for ${file.path}:${hunk.newStart}`, 'success');
+                                      }}
+                                    >
+                                      Send
+                                    </button>
+                                  </div>
+                                )}
+                                {hunk.lines.map((line, i) => (
+                                  <div key={i} className={`gv-diff-line ${line.kind}`}>{line.text || ' '}</div>
+                                ))}
+                              </div>
+                            ))
+                          ) : (
+                            file.lines.map((line, i) => (
+                              <div key={i} className={`gv-diff-line ${line.kind}`}>{line.text || ' '}</div>
+                            ))
+                          )}
                         </div>
                       )}
                     </div>
@@ -872,6 +945,48 @@ export function InspectorPanels(props: {
           </>
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmRevertFilePath !== null}
+        title="Revert File Changes"
+        message={`Discard all unstaged working-tree edits in "${confirmRevertFilePath ?? ''}" and restore from HEAD?`}
+        confirmLabel="Revert File"
+        danger
+        onCancel={() => setConfirmRevertFilePath(null)}
+        onConfirm={async () => {
+          const filePath = confirmRevertFilePath;
+          setConfirmRevertFilePath(null);
+          if (!filePath) return;
+          try {
+            await client.call('git.revertFile', { cwd: activeCwd, filePath });
+            await refreshGit();
+            onNotify(`Reverted ${filePath}`, 'info');
+          } catch (err) {
+            onNotify(errMsg(err), 'error');
+          }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmRevertHunk !== null}
+        title="Revert Diff Hunk"
+        message={confirmRevertHunk ? `Reverse-apply hunk ${confirmRevertHunk.hunk.header} in "${confirmRevertHunk.filePath}"?\n\n${confirmRevertHunk.hunk.lines.slice(0, 6).map((l) => l.text).join('\n')}` : ''}
+        confirmLabel="Revert Hunk"
+        danger
+        onCancel={() => setConfirmRevertHunk(null)}
+        onConfirm={async () => {
+          const pending = confirmRevertHunk;
+          setConfirmRevertHunk(null);
+          if (!pending) return;
+          try {
+            await client.call('git.revertHunk', { cwd: activeCwd, patch: pending.hunk.patch });
+            await refreshGit();
+            onNotify(`Reverted hunk in ${pending.filePath}`, 'info');
+          } catch (err) {
+            onNotify(errMsg(err), 'error');
+          }
+        }}
+      />
     </aside>
   );
 }

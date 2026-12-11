@@ -53,19 +53,13 @@ interface SlashCommandSuggestion {
 
 const SLASH_SUGGESTIONS: readonly SlashCommandSuggestion[] = [
   { command: '/new', description: 'Start a new chat session' },
+  { command: '/model ', description: 'Set active model (e.g. anthropic/claude-sonnet-4)' },
+  { command: '/mode ', description: 'Switch permission mode (ask, jev-decides, plan, just-vibes, yolo)' },
+  { command: '/diff', description: 'Open Diff & Git inspector' },
+  { command: '/fleet', description: 'Open Agent Fleet cockpit' },
   { command: '/fork', description: 'Fork current session into a new branch' },
   { command: '/export', description: 'Export session as redacted Markdown' },
-  { command: '/mode ', description: 'Switch permission mode (ask, jev-decides, plan, just-vibes, yolo)' },
-  { command: '/model ', description: 'Set active model (e.g. anthropic/claude-sonnet-4)' },
-  { command: '/work', description: 'Open Work & Contracts view' },
-  { command: '/library', description: 'Open Library (Memory, Knowledge, Skills, Templates)' },
-  { command: '/personal', description: 'Open Personal Ops (Mail, Calendar, Payments, Home)' },
-  { command: '/places', description: 'Open Places & Infrastructure (MCP, Channels, Remote, Secrets)' },
-  { command: '/settings', description: 'Open Settings dialog' },
-  { command: '/diff', description: 'Open Diff & Git inspector' },
-  { command: '/terminal', description: 'Open Integrated PTY terminal' },
-  { command: '/preview', description: 'Open Live Preview panel' },
-  { command: '/fleet', description: 'Open Agent Fleet cockpit' },
+  { command: '/settings', description: 'Open Settings modal (or use Ctrl+K for all actions)' },
 ];
 
 /** Privacy guard for Markdown images: blocks ALL remote/cross-origin/protocol-relative images until explicitly clicked. */
@@ -170,6 +164,9 @@ export function ChatView(props: {
   const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [recording, setRecording] = useState(false);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareTargetId, setCompareTargetId] = useState<string>('');
+  const [compareMessages, setCompareMessages] = useState<MessageRecord[]>([]);
 
   // Slash & @file popup keyboard navigation state
   const [slashIndex, setSlashIndex] = useState(0);
@@ -182,16 +179,45 @@ export function ChatView(props: {
   const [searchCursor, setSearchCursor] = useState(0);
 
   const recognitionRef = useRef<{ stop(): void } | null>(null);
+  const mediaRecorderRef = useRef<{ recorder: MediaRecorder; stream: MediaStream } | null>(null);
+  const recordingPendingRef = useRef(false);
+  const unmountedRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const msgRefs = useRef<Record<string, HTMLElement | null>>({});
 
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
+      unmountedRef.current = true;
+      recordingPendingRef.current = false;
       try { recognitionRef.current?.stop(); } catch { /* ignore */ }
       recognitionRef.current = null;
+      if (mediaRecorderRef.current) {
+        const { recorder, stream } = mediaRecorderRef.current;
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        recorder.onerror = null;
+        try { if (recorder.state !== 'inactive') recorder.stop(); } catch { /* ignore */ }
+        for (const t of stream.getTracks()) t.stop();
+        mediaRecorderRef.current = null;
+      }
     };
   }, []);
+
+  // Escape closes Branch Compare modal cleanly without cancelling active turns
+  useEffect(() => {
+    if (!compareOpen) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setCompareOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [compareOpen]);
 
   // Ctrl+F opens in-chat search
   useEffect(() => {
@@ -397,6 +423,32 @@ export function ChatView(props: {
   };
 
   const toggleVoiceInput = (): void => {
+    // Stop active recording (either Web SpeechRecognition or MediaRecorder STT)
+    if (recording || recordingPendingRef.current) {
+      recordingPendingRef.current = false;
+      if (recognitionRef.current) {
+        try { recognitionRef.current.stop(); } catch { /* ignore */ }
+        recognitionRef.current = null;
+      }
+      const activeRec = mediaRecorderRef.current;
+      if (activeRec) {
+        // Let recorder.onstop flush final audio chunk and release stream tracks cleanly
+        try {
+          if (activeRec.recorder.state !== 'inactive') {
+            activeRec.recorder.stop();
+          } else {
+            for (const t of activeRec.stream.getTracks()) t.stop();
+            mediaRecorderRef.current = null;
+          }
+        } catch {
+          for (const t of activeRec.stream.getTracks()) t.stop();
+          mediaRecorderRef.current = null;
+        }
+      }
+      setRecording(false);
+      return;
+    }
+
     type SpeechRecCtor = new () => {
       lang: string;
       interimResults: boolean;
@@ -409,13 +461,74 @@ export function ChatView(props: {
     const w = window as unknown as { SpeechRecognition?: SpeechRecCtor; webkitSpeechRecognition?: SpeechRecCtor };
     const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
     if (!Ctor) {
-      onNotify('Browser speech recognition unavailable; configure mod-voice STT in Places → Infra & Mesh', 'info');
-      return;
-    }
-    if (recording) {
-      try { recognitionRef.current?.stop(); } catch { /* ignore */ }
-      recognitionRef.current = null;
-      setRecording(false);
+      // Real MediaRecorder -> mod-voice `voice.transcribe` STT fallback (works in Linux WebKitGTK & Firefox)
+      if (typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia || !client) {
+        onNotify('Microphone STT unavailable in this browser; configure mod-voice in Settings → Voice', 'info');
+        return;
+      }
+      recordingPendingRef.current = true;
+      void navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+        if (unmountedRef.current || !recordingPendingRef.current) {
+          for (const t of stream.getTracks()) t.stop();
+          return;
+        }
+        recordingPendingRef.current = false;
+        try {
+          const mimeType = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+          const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+          const chunks: Blob[] = [];
+          recorder.ondataavailable = (ev) => {
+            if (ev.data.size > 0) chunks.push(ev.data);
+          };
+          recorder.onerror = () => {
+            for (const t of stream.getTracks()) t.stop();
+            mediaRecorderRef.current = null;
+            if (!unmountedRef.current) {
+              setRecording(false);
+              onNotify('Microphone recording failed', 'error');
+            }
+          };
+          recorder.onstop = () => {
+            for (const t of stream.getTracks()) t.stop();
+            mediaRecorderRef.current = null;
+            if (unmountedRef.current) return;
+            setRecording(false);
+            const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+            if (blob.size === 0) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+              if (unmountedRef.current) return;
+              const raw = typeof reader.result === 'string' ? reader.result : '';
+              const base64 = raw.includes(',') ? raw.slice(raw.indexOf(',') + 1) : raw;
+              if (!base64) return;
+              void client.call<{ text: string }>('voice.transcribe', {
+                audioBase64: base64,
+                mimeType: blob.type || 'audio/webm',
+              }).then((res) => {
+                if (!unmountedRef.current && res.text?.trim()) {
+                  setComposer((prev) => (prev ? `${prev} ${res.text.trim()}` : res.text.trim()));
+                  onNotify('Transcribed microphone audio via mod-voice', 'success');
+                }
+              }).catch((err) => {
+                if (!unmountedRef.current) onNotify(errMsg(err), 'error');
+              });
+            };
+            reader.readAsDataURL(blob);
+          };
+          recorder.start();
+          mediaRecorderRef.current = { recorder, stream };
+          setRecording(true);
+          onNotify('Recording microphone (click Mic again to transcribe via mod-voice)...', 'info');
+        } catch (err) {
+          for (const t of stream.getTracks()) t.stop();
+          mediaRecorderRef.current = null;
+          if (!unmountedRef.current) setRecording(false);
+          throw err;
+        }
+      }).catch((err) => {
+        recordingPendingRef.current = false;
+        if (!unmountedRef.current) onNotify(`Microphone access denied: ${errMsg(err)}`, 'error');
+      });
       return;
     }
     const rec = new Ctor();
@@ -499,29 +612,43 @@ export function ChatView(props: {
     if (!client || !activeSessionId || !newText.trim()) return;
     try {
       const prevMsg = msgIndex > 0 ? messages[msgIndex - 1] : undefined;
+      const rootParentId = activeSession?.parentSessionId ?? activeSessionId;
+      let targetBranch: SessionRecord;
       if (prevMsg) {
-        await client.call('session.rewind', { sessionId: activeSessionId, upToMessageId: prevMsg.id });
-        await client.loadSessionDetail(activeSessionId);
+        // Non-destructive branch fork up to the message BEFORE the edited turn, preserving original branch history
+        targetBranch = await client.call<SessionRecord>('session.fork', {
+          sessionId: activeSessionId,
+          upToMessageId: prevMsg.id,
+          title: `${activeSession?.title ?? 'Chat'} (branch)`,
+        });
       } else {
-        // First message: fork a clean sibling in the same project so history stays consistent
-        const created = await client.call<SessionRecord>('session.create', {
+        // First message (index 0): create a sibling branch linked via parentSessionId so Branch Switcher & Compare see it
+        targetBranch = await client.call<SessionRecord>('session.create', {
           projectId: activeSession?.projectId ?? state.projects[0]?.id ?? 'default',
-          title: activeSession?.title ?? 'New chat',
+          parentSessionId: rootParentId,
+          title: `${activeSession?.title ?? 'Chat'} (branch)`,
           driverId: activeSession?.driverId ?? state.defaultDriver,
           ...(activeSession?.model ? { model: activeSession.model } : {}),
         });
-        onSelectSession(created.id);
-        await client.call('turn.send', { sessionId: created.id, content: newText.trim() });
-        setEditingMsgId(null);
-        return;
       }
       setEditingMsgId(null);
-      await client.call('turn.send', { sessionId: activeSessionId, content: newText.trim() });
-      onNotify('Re-sent edited message', 'info');
+      onSelectSession(targetBranch.id);
+      await client.call('turn.send', { sessionId: targetBranch.id, content: newText.trim() });
+      onNotify('Branched & re-sent non-destructively (original thread preserved)', 'success');
     } catch (err) {
       onNotify(errMsg(err), 'error');
     }
   };
+
+  useEffect(() => {
+    if (!compareOpen || !client || !compareTargetId) {
+      setCompareMessages([]);
+      return;
+    }
+    void client.call<{ messages: MessageRecord[] }>('session.detail', { sessionId: compareTargetId })
+      .then((res) => setCompareMessages(res.messages ?? []))
+      .catch(() => setCompareMessages([]));
+  }, [compareOpen, compareTargetId, client]);
 
   const handleRegenerate = async (assistantIndex: number): Promise<void> => {
     if (!client || !activeSessionId) return;
@@ -587,6 +714,17 @@ export function ChatView(props: {
                   <option key={b.id} value={b.id}>Branch: {b.title}</option>
                 ))}
               </select>
+              <button
+                type="button"
+                className="gv-btn"
+                onClick={() => {
+                  const other = branchSiblings.find((b) => b.id !== activeSessionId) ?? branchSiblings[0];
+                  if (other) setCompareTargetId(other.id);
+                  setCompareOpen(true);
+                }}
+              >
+                Compare Branches
+              </button>
             </div>
           )}
           {searchOpen && (
@@ -1194,6 +1332,96 @@ export function ChatView(props: {
         }}
         onChangeReasoningEffort={onChangeReasoningEffort}
       />
+
+      {compareOpen && (
+        <div className="gv-modal-backdrop" onClick={() => setCompareOpen(false)}>
+          <div
+            className="gv-modal"
+            role="dialog"
+            aria-label="Compare Conversation Branches"
+            style={{ maxWidth: 960, width: '92vw', maxHeight: '84vh', display: 'flex', flexDirection: 'column', gap: 12, padding: 18 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="gv-row-between">
+              <div className="gv-row">
+                <GitBranch size={16} />
+                <strong>Branch Compare</strong>
+                <select
+                  aria-label="Compare against branch"
+                  className="gv-select"
+                  value={compareTargetId}
+                  onChange={(e) => setCompareTargetId(e.target.value)}
+                >
+                  {branchSiblings.map((b) => (
+                    <option key={b.id} value={b.id}>{b.title} ({b.id.slice(0, 8)})</option>
+                  ))}
+                </select>
+              </div>
+              <div className="gv-row">
+                {compareTargetId && compareTargetId !== activeSessionId && (
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    onClick={() => {
+                      onSelectSession(compareTargetId);
+                      setCompareOpen(false);
+                    }}
+                  >
+                    Switch to Compared Branch
+                  </button>
+                )}
+                <button type="button" className="gv-icon-btn" onClick={() => setCompareOpen(false)}><X size={16} /></button>
+              </div>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, overflowY: 'auto', flex: 1 }}>
+              <div className="gv-card" style={{ gap: 8 }}>
+                <strong>Current: {activeSession?.title ?? 'Active'} ({messages.length} msgs)</strong>
+                {messages.map((m, i) => {
+                  const other = compareMessages[i];
+                  const diverges = !other || other.role !== m.role || other.content !== m.content;
+                  return (
+                    <div
+                      key={m.id}
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        border: `1px solid ${diverges ? 'var(--accent, #5ea0ff)' : 'var(--border)'}`,
+                        fontSize: 12,
+                      }}
+                    >
+                      <div className="gv-muted" style={{ fontSize: 11 }}>{m.role.toUpperCase()} #{i + 1}{diverges ? ' · differs' : ''}</div>
+                      <div style={{ whiteSpace: 'pre-wrap' }}>{m.content.slice(0, 500)}</div>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="gv-card" style={{ gap: 8 }}>
+                <strong>
+                  Compared: {branchSiblings.find((b) => b.id === compareTargetId)?.title ?? 'Target'} ({compareMessages.length} msgs)
+                </strong>
+                {compareMessages.map((m, i) => {
+                  const cur = messages[i];
+                  const diverges = !cur || cur.role !== m.role || cur.content !== m.content;
+                  return (
+                    <div
+                      key={m.id}
+                      style={{
+                        padding: 8,
+                        borderRadius: 6,
+                        border: `1px solid ${diverges ? 'var(--accent, #5ea0ff)' : 'var(--border)'}`,
+                        fontSize: 12,
+                      }}
+                    >
+                      <div className="gv-muted" style={{ fontSize: 11 }}>{m.role.toUpperCase()} #{i + 1}{diverges ? ' · differs' : ''}</div>
+                      <div style={{ whiteSpace: 'pre-wrap' }}>{m.content.slice(0, 500)}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

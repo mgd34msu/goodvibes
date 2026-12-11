@@ -210,6 +210,28 @@ export function createSkillsModule(registryOrDb?: SkillRegistry | Database): Goo
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => reg.read(p.id),
       });
+      ctx.registerTool?.({
+        name: 'skills_list',
+        description: 'List available SKILL.md instruction packages.',
+        riskClass: 'read',
+        inputSchema: z.object({}),
+        activityLabel: () => 'Listing available skills',
+        execute: async () => {
+          const skills = reg.list();
+          return { output: skills.map((s) => `- ${s.id}: ${s.description}`).join('\n') || '(no skills)', detail: `${skills.length} skills` };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'skills_read',
+        description: 'Read the full instruction body of a skill by ID.',
+        riskClass: 'read',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        activityLabel: (i) => `Reading skill ${(i as { id?: string }).id ?? ''}`,
+        execute: async (i) => {
+          const { skill, content } = reg.read((i as { id: string }).id);
+          return { output: content, detail: skill.name };
+        },
+      });
     },
     dispose() {
       registry?.clear();

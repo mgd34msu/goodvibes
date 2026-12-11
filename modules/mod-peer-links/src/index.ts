@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { z } from 'zod';
 import { defineModule, PermissionModeSchema, type GoodVibesModule, type PermissionMode } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
 
 export interface PeerLinkRecord {
   readonly id: string;
@@ -36,32 +37,7 @@ function sha256Hex(value: string): string {
 }
 
 function validatePeerUrl(raw: string): string {
-  const parsed = new URL(raw.trim());
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Peer URL must use http:// or https:// (got ${parsed.protocol})`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('Embedded credentials are not allowed in peer link URL');
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Error('Query parameters and fragments are not allowed in peer link URL');
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (
-    host === '169.254.169.254'
-    || host.startsWith('169.254.')
-    || host.includes('169.254.')
-    || host.includes('a9fe:')
-    || host === '100.100.100.200'
-    || host.includes('6464:64c8')
-    || host === 'metadata.google.internal'
-    || host === 'metadata.goog'
-    || host === 'metadata'
-    || host === 'fd00:ec2::254'
-  ) {
-    throw new Error(`Blocked cloud metadata host in peer URL: ${host}`);
-  }
-  return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`;
+  return assertSafeServiceBaseUrl(raw, 'peer link URL');
 }
 
 export class PeerLinkStore {

@@ -26,7 +26,26 @@ export class MemoryStore {
         tags_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+      CREATE VIRTUAL TABLE IF NOT EXISTS mod_memories_fts USING fts5(
+        title,
+        content,
+        tags_json,
+        content='mod_memories',
+        content_rowid='rowid'
+      );
+      CREATE TRIGGER IF NOT EXISTS mod_memories_ai AFTER INSERT ON mod_memories BEGIN
+        INSERT INTO mod_memories_fts(rowid, title, content, tags_json) VALUES (new.rowid, new.title, new.content, new.tags_json);
+      END;
+      CREATE TRIGGER IF NOT EXISTS mod_memories_ad AFTER DELETE ON mod_memories BEGIN
+        INSERT INTO mod_memories_fts(mod_memories_fts, rowid, title, content, tags_json) VALUES ('delete', old.rowid, old.title, old.content, old.tags_json);
+      END;
+      CREATE TRIGGER IF NOT EXISTS mod_memories_au AFTER UPDATE ON mod_memories BEGIN
+        INSERT INTO mod_memories_fts(mod_memories_fts, rowid, title, content, tags_json) VALUES ('delete', old.rowid, old.title, old.content, old.tags_json);
+        INSERT INTO mod_memories_fts(rowid, title, content, tags_json) VALUES (new.rowid, new.title, new.content, new.tags_json);
+      END;
     `);
+    // Keep FTS5 index synchronized with any rows inserted prior to module activation (e.g. via import-v3)
+    this.db.exec("INSERT INTO mod_memories_fts(mod_memories_fts) VALUES ('rebuild');");
   }
 
   save(input: {
@@ -92,13 +111,48 @@ export class MemoryStore {
     limit = 20,
     filter?: { readonly scope?: 'global' | 'project' | 'session' | undefined; readonly scopeId?: string | undefined },
   ): MemoryRecord[] {
+    const terms = query.trim().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return this.list(filter?.scope, filter?.scopeId, limit);
+
+    // Primary ranked FTS5 BM25 query (safely quoting tokens so punctuation never causes FTS syntax errors)
+    const ftsExpr = terms
+      .map((t) => `"${t.replace(/"/g, '""')}"*`)
+      .join(' OR ');
+    try {
+      const ftsRows = this.db.query<
+        { id: string; scope: string; scope_id: string | null; title: string; content: string; tags_json: string; updated_at: number },
+        [string, string | null, string | null, string | null, string | null, number]
+      >(`
+        SELECT m.*
+        FROM mod_memories_fts f
+        JOIN mod_memories m ON m.rowid = f.rowid
+        WHERE mod_memories_fts MATCH ?
+          AND (? IS NULL OR m.scope = ?)
+          AND (? IS NULL OR m.scope_id = ?)
+        ORDER BY bm25(mod_memories_fts), m.updated_at DESC
+        LIMIT ?
+      `).all(ftsExpr, filter?.scope ?? null, filter?.scope ?? null, filter?.scopeId ?? null, filter?.scopeId ?? null, limit);
+      if (ftsRows.length > 0) {
+        return ftsRows.map((r) => ({
+          id: r.id,
+          scope: r.scope as MemoryRecord['scope'],
+          ...(r.scope_id ? { scopeId: r.scope_id } : {}),
+          title: r.title,
+          content: r.content,
+          tags: JSON.parse(r.tags_json) as string[],
+          updatedAt: r.updated_at,
+        }));
+      }
+    } catch {
+      // Fall back to substring match if FTS expression cannot be parsed
+    }
+
     const candidates = this.list(filter?.scope, filter?.scopeId, 1000);
-    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-    if (terms.length === 0) return candidates.slice(0, limit);
+    const lowerTerms = terms.map((t) => t.toLowerCase());
     return candidates
       .map((m) => {
         const hay = `${m.title} ${m.content} ${m.tags.join(' ')}`.toLowerCase();
-        const score = terms.reduce((acc, t) => acc + (hay.includes(t) ? 1 : 0), 0);
+        const score = lowerTerms.reduce((acc, t) => acc + (hay.includes(t) ? 1 : 0), 0);
         return { m, score };
       })
       .filter((x) => x.score > 0)

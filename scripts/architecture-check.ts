@@ -94,11 +94,39 @@ for (const spinePkg of ['contracts', 'redaction', 'judgment', 'policy-jev', 'san
   }
 }
 
-// 2. Contained-spawn boundary: non-test files under packages/ and modules/ may only call Bun.spawn or import child_process if allowlisted
+// 2. Contained-spawn & canonical SSRF boundary: non-test files under packages/, modules/, and apps/
+//    - may only call Bun.spawn or import child_process if allowlisted
+//    - may NEVER duplicate cloud-metadata / SSRF host validators outside packages/sandbox/src/ssrf.ts
 const runtimeSourceFiles = [
   ...collectTs(resolve('packages')),
   ...collectTs(resolve('modules')),
 ].filter((f) => !f.endsWith('.test.ts') && !f.endsWith('.test.tsx'));
+
+const ALL_NON_TEST_SOURCES = [
+  ...runtimeSourceFiles,
+  ...collectTs(resolve('apps')).filter((f) => !f.endsWith('.test.ts') && !f.endsWith('.test.tsx')),
+];
+const CANONICAL_SSRF_FILE = 'packages/sandbox/src/ssrf.ts';
+const FORBIDDEN_SSRF_FN_NAMES = new Set(['isCloudMetadataHost', 'isRestrictedHost', 'isPrivateOrMetadataHost', 'parseIpv6Hextets']);
+
+for (const file of ALL_NON_TEST_SOURCES) {
+  const rel = relative(repoRoot, file).replace(/\\/g, '/');
+  if (rel === CANONICAL_SSRF_FILE) continue;
+  const text = readFileSync(file, 'utf8');
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const visitSsrf = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node) && node.name && FORBIDDEN_SSRF_FN_NAMES.has(node.name.text)) {
+      console.error(`ARCHITECTURE VIOLATION ${rel}: defines local SSRF helper "${node.name.text}"; import from @goodvibes/sandbox instead`);
+      violations += 1;
+    }
+    if (ts.isStringLiteral(node) && (node.text === '169.254.169.254' || node.text === 'metadata.google.internal')) {
+      console.error(`ARCHITECTURE VIOLATION ${rel}: embeds cloud metadata literal "${node.text}"; use isCloudMetadataHost / isRestrictedHost / assertSafeServiceBaseUrl from @goodvibes/sandbox`);
+      violations += 1;
+    }
+    ts.forEachChild(node, visitSsrf);
+  };
+  visitSsrf(sf);
+}
 
 for (const file of runtimeSourceFiles) {
   const rel = relative(repoRoot, file).replace(/\\/g, '/');
@@ -170,4 +198,4 @@ if (violations > 0) {
   console.error(`architecture:check FAILED (${violations} violation(s)).`);
   process.exit(1);
 }
-console.log('architecture:check OK (AST spine layering, contained-spawn allowlist, and Antigravity safety boundary verified).');
+console.log('architecture:check OK (AST spine layering, contained-spawn allowlist, canonical SSRF boundary, and Antigravity safety boundary verified).');

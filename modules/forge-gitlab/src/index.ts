@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { assertSafeServiceBaseUrl, readBoundedJsonStrict } from '@goodvibes/sandbox';
 
 export interface GitLabMergeRequest {
   readonly iid: number;
@@ -39,60 +40,7 @@ function validateProjectPath(raw: string): string {
 }
 
 function validateGitLabBaseUrl(raw: string): string {
-  const parsed = new URL(raw.trim());
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`GitLab API base must use http:// or https:// (got ${parsed.protocol})`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('Embedded credentials are not allowed in GitLab API base URL');
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Error('Query parameters and fragments are not allowed in GitLab API base URL');
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (
-    host === '169.254.169.254'
-    || host.startsWith('169.254.')
-    || host.includes('169.254.')
-    || host.includes('a9fe:')
-    || host === '100.100.100.200'
-    || host.includes('6464:64c8')
-    || host === 'metadata.google.internal'
-    || host === 'metadata.goog'
-    || host === 'metadata'
-    || host === 'fd00:ec2::254'
-  ) {
-    throw new Error(`Blocked cloud metadata host in GitLab API base: ${host}`);
-  }
-  return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`;
-}
-
-async function readBoundedJson(resp: Response, maxBytes: number): Promise<unknown> {
-  if (!resp.body) return {};
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (total + value.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`GitLab response exceeded ${maxBytes} byte limit`);
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  if (total === 0) return {};
-  const combined = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { combined.set(c, off); off += c.byteLength; }
-  const text = new TextDecoder().decode(combined).trim();
-  return text ? (JSON.parse(text) ?? {}) : {};
+  return assertSafeServiceBaseUrl(raw, 'GitLab API base');
 }
 
 export class GitLabForgeService {
@@ -117,7 +65,7 @@ export class GitLabForgeService {
         ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
       });
       if (!resp.ok) throw new Error(`GitLab API failed: HTTP ${resp.status}`);
-      const json = await readBoundedJson(resp, MAX_GL_RESPONSE_BYTES);
+      const json = await readBoundedJsonStrict(resp, MAX_GL_RESPONSE_BYTES, 'GitLab response');
       return redactValue(json, 'local', { secretValues: [token] }) as T;
     } catch (err) {
       throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [token]));
@@ -232,6 +180,18 @@ export function createGitLabForgeModule(service = new GitLabForgeService()): Goo
         description: 'List GitLab project issues',
         inputSchema: z.object({ projectPath: z.string().min(3), state: z.enum(['opened', 'closed', 'all']).optional() }),
         handler: async (p) => ({ issues: await service.listIssues(p.projectPath, p.state ?? 'opened') }),
+      });
+      ctx.registerTool?.({
+        name: 'gitlab_mrs',
+        description: 'List GitLab merge requests for a project path (group/repo).',
+        riskClass: 'read',
+        inputSchema: z.object({ projectPath: z.string().min(3), state: z.enum(['opened', 'closed', 'merged', 'all']).optional() }),
+        activityLabel: (i) => `Listing GitLab MRs (${(i as { projectPath?: string }).projectPath ?? ''})`,
+        execute: async (i) => {
+          const p = i as { projectPath: string; state?: 'opened' | 'closed' | 'merged' | 'all' };
+          const mrs = await service.listMergeRequests(p.projectPath, p.state ?? 'opened');
+          return { output: mrs.map((m) => `- !${m.iid} [${m.state}] ${m.title}`).join('\n') || '(no MRs)', detail: `${mrs.length} MRs` };
+        },
       });
     },
   });

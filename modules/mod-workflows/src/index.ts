@@ -233,6 +233,17 @@ export function createWorkflowsModule(
         inputSchema: z.object({}).optional(),
         handler: async () => ({ runs: eng.listRuns() }),
       });
+      ctx.registerTool?.({
+        name: 'workflows_run',
+        description: 'Run a registered multi-step DAG workflow by ID.',
+        riskClass: 'exec',
+        inputSchema: z.object({ workflowId: z.string().min(1) }),
+        activityLabel: (i) => `Running workflow ${(i as { workflowId?: string }).workflowId ?? ''}`,
+        execute: async (i) => {
+          const run = await eng.run((i as { workflowId: string }).workflowId, defaultRunner);
+          return { output: `Workflow ${run.workflowId} ${run.status} (${run.results.length} steps)`, detail: run.runId, isError: run.status === 'failed' };
+        },
+      });
     },
     dispose() {
       engine?.clear();

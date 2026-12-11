@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   ApprovalRecord,
   ApprovalScope,
+  AttachmentRecord,
   CheckpointRecord,
   DriverId,
   FleetNodeRecord,
@@ -12,6 +13,7 @@ import type {
   RiskClass,
   SessionRecord,
   ToolActivitySummary,
+  TurnUsage,
 } from '@goodvibes/contracts';
 import { PolicyGate } from '@goodvibes/policy-jev';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -23,9 +25,17 @@ export interface TurnExecutionContext {
   readonly userMessageId: string;
   readonly assistantMessageId: string;
   readonly prompt: string;
+  readonly attachments?: readonly AttachmentRecord[] | undefined;
   /** True ONLY when initiated directly by a fresh owner prompt on an idle session (not pre-queued or delegated). */
   readonly explicitOwnerTurn: boolean;
   readonly signal: AbortSignal;
+}
+
+export interface SessionLifecycleHooks {
+  readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string }) => Promise<{ readonly allow: boolean; readonly reason?: string }> | { readonly allow: boolean; readonly reason?: string }) | undefined;
+  readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string }) => Promise<void> | void) | undefined;
+  readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly summary: string; readonly workspaceRoot: string }) => Promise<{ readonly allow: boolean; readonly reason?: string }> | { readonly allow: boolean; readonly reason?: string }) | undefined;
+  readonly onPostTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly callId: string; readonly toolName: string; readonly status: 'done' | 'error' | 'cancelled'; readonly detail?: string }) => Promise<void> | void) | undefined;
 }
 
 export type TurnExecutor = (ctx: TurnExecutionContext) => Promise<void>;
@@ -34,11 +44,14 @@ export class SessionEngine {
   readonly sink: EventSink;
   readonly policy: PolicyGate;
   private readonly activeAbortControllers = new Map<string, AbortController>();
+  private readonly queuedAttachments = new Map<string, readonly AttachmentRecord[]>();
+  private readonly activeToolNames = new Map<string, string>();
   private readonly pendingApprovals = new Map<
     string,
     { resolve: (approved: boolean) => void; sessionId: string; toolName: string; workspaceRoot: string }
   >();
   private turnExecutor?: TurnExecutor | undefined;
+  private lifecycleHooks?: SessionLifecycleHooks | undefined;
   private drainingOutbox = false;
 
   constructor(sink: EventSink, policy?: PolicyGate) {
@@ -48,6 +61,10 @@ export class SessionEngine {
 
   setTurnExecutor(executor: TurnExecutor): void {
     this.turnExecutor = executor;
+  }
+
+  setLifecycleHooks(hooks: SessionLifecycleHooks | undefined): void {
+    this.lifecycleHooks = hooks;
   }
 
   // -------------------------------------------------------------------------
@@ -168,6 +185,9 @@ export class SessionEngine {
   deleteSession(sessionId: string): void {
     this.activeAbortControllers.get(sessionId)?.abort();
     this.activeAbortControllers.delete(sessionId);
+    for (const q of this.sink.listQueued(sessionId)) {
+      this.queuedAttachments.delete(q.id);
+    }
     this.policy.exposure.clear(sessionId);
     this.sink.commit([{ event: { type: 'session.deleted', sessionId }, sessionId }]);
   }
@@ -179,7 +199,10 @@ export class SessionEngine {
   sendMessage(
     sessionId: string,
     content: string,
-    options?: { readonly explicitOwnerTurn?: boolean | undefined },
+    options?: {
+      readonly explicitOwnerTurn?: boolean | undefined;
+      readonly attachments?: readonly AttachmentRecord[] | undefined;
+    },
   ): {
     readonly queued: boolean;
     readonly messageId: string;
@@ -200,11 +223,20 @@ export class SessionEngine {
         position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
         createdAt: Date.now(),
       };
+      if (options?.attachments && options.attachments.length > 0) {
+        this.queuedAttachments.set(item.id, options.attachments);
+      }
       this.sink.commit([{ event: { type: 'queue.enqueued', item }, sessionId }]);
       return { queued: true, messageId: item.id };
     }
 
-    const { userMessageId, turnId } = this.startTurnInternal(session, trimmed, undefined, options?.explicitOwnerTurn ?? true);
+    const { userMessageId, turnId } = this.startTurnInternal(
+      session,
+      trimmed,
+      undefined,
+      options?.explicitOwnerTurn ?? true,
+      options?.attachments,
+    );
     return { queued: false, messageId: userMessageId, turnId };
   }
 
@@ -242,6 +274,7 @@ export class SessionEngine {
   deleteQueuedMessage(sessionId: string, itemId: string): boolean {
     const exists = this.sink.listQueued(sessionId).some((q) => q.id === itemId);
     if (!exists) return false;
+    this.queuedAttachments.delete(itemId);
     this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId }, sessionId }]);
     return true;
   }
@@ -266,6 +299,7 @@ export class SessionEngine {
     content: string,
     dequeuedItemId?: string,
     explicitOwnerTurn = dequeuedItemId === undefined,
+    attachments?: readonly AttachmentRecord[],
   ): {
     readonly userMessageId: string;
     readonly assistantMessageId: string;
@@ -275,6 +309,8 @@ export class SessionEngine {
     const turnId = randomUUID();
     const userMessageId = dequeuedItemId ?? randomUUID();
     const assistantMessageId = randomUUID();
+    const resolvedAttachments = attachments ?? (dequeuedItemId ? this.queuedAttachments.get(dequeuedItemId) : undefined);
+    if (dequeuedItemId) this.queuedAttachments.delete(dequeuedItemId);
     const userMessage: MessageRecord = {
       id: userMessageId,
       sessionId: session.id,
@@ -324,7 +360,15 @@ export class SessionEngine {
     this.sink.commit(events, [
       {
         kind: 'run_turn',
-        payload: { sessionId: session.id, turnId, userMessageId, assistantMessageId, prompt: content, explicitOwnerTurn },
+        payload: {
+          sessionId: session.id,
+          turnId,
+          userMessageId,
+          assistantMessageId,
+          prompt: content,
+          explicitOwnerTurn,
+          ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
+        },
       },
     ]);
     void this.drainOutbox();
@@ -342,7 +386,21 @@ export class SessionEngine {
     ]);
   }
 
+  emitThinkingDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
+    if (!delta) return;
+    this.sink.commit([
+      { event: { type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta }, sessionId },
+    ]);
+  }
+
+  emitUsage(sessionId: string, turnId: string, usage: TurnUsage): void {
+    this.sink.commit([
+      { event: { type: 'turn.usage', sessionId, turnId, usage }, sessionId },
+    ]);
+  }
+
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
+    this.activeToolNames.set(tool.callId, tool.toolName);
     const safeTool: ToolActivitySummary = {
       ...tool,
       label: redactLocalText(tool.label),
@@ -360,6 +418,9 @@ export class SessionEngine {
     detail?: string,
     error?: string,
   ): void {
+    const toolName = this.activeToolNames.get(callId) ?? 'unknown';
+    this.activeToolNames.delete(callId);
+    const safeDetail = detail !== undefined ? redactLocalText(detail) : undefined;
     this.sink.commit([
       {
         event: {
@@ -368,13 +429,21 @@ export class SessionEngine {
           turnId,
           callId,
           status,
-          ...(detail !== undefined ? { detail: redactLocalText(detail) } : {}),
+          ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
           ...(error !== undefined ? { error: redactLocalText(error) } : {}),
           finishedAt: Date.now(),
         },
         sessionId,
       },
     ]);
+    void Promise.resolve(this.lifecycleHooks?.onPostTool?.({
+      sessionId,
+      turnId,
+      callId,
+      toolName,
+      status,
+      ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
+    })).catch(() => {});
   }
 
   settleTurnCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
@@ -397,6 +466,7 @@ export class SessionEngine {
         sessionId,
       },
     ]);
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'completed', content })).catch(() => {});
     this.drainNextQueuedTurn(sessionId);
   }
 
@@ -420,6 +490,7 @@ export class SessionEngine {
         sessionId,
       },
     ]);
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'cancelled', content: partialContent })).catch(() => {});
     this.drainNextQueuedTurn(sessionId);
   }
 
@@ -443,6 +514,7 @@ export class SessionEngine {
         sessionId,
       },
     ]);
+    void Promise.resolve(this.lifecycleHooks?.onPostTurn?.({ sessionId, turnId, status: 'failed', content: error })).catch(() => {});
     this.drainNextQueuedTurn(sessionId);
   }
 
@@ -470,6 +542,22 @@ export class SessionEngine {
     readonly targetPaths?: readonly string[] | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<{ readonly allowed: boolean; readonly reason: string }> {
+    if (this.lifecycleHooks?.onPreTool) {
+      try {
+        const hookRes = await this.lifecycleHooks.onPreTool({
+          sessionId: input.sessionId,
+          turnId: input.turnId,
+          toolName: input.toolName,
+          summary: input.summary,
+          workspaceRoot: input.workspaceRoot,
+        });
+        if (!hookRes.allow) {
+          return { allowed: false, reason: hookRes.reason ?? 'Blocked by pre-tool hook' };
+        }
+      } catch (err) {
+        return { allowed: false, reason: `Pre-tool hook failed: ${err instanceof Error ? err.message : String(err)}` };
+      }
+    }
     const mode = this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
     const decision = await this.policy.evaluate({
       sessionId: input.sessionId,
@@ -637,20 +725,55 @@ export class SessionEngine {
     const assistantMessageId = String(row.payload['assistantMessageId'] ?? '');
     const prompt = String(row.payload['prompt'] ?? '');
     const explicitOwnerTurn = row.payload['explicitOwnerTurn'] === true;
+    const rawAtts = row.payload['attachments'];
+    const attachments = Array.isArray(rawAtts) ? (rawAtts as AttachmentRecord[]) : undefined;
     const session = this.sink.getSession(sessionId);
-    if (!session) {
+    if (!session || session.activeTurnId !== turnId) {
       this.sink.markOutboxDone(row.id);
       return;
     }
+    // Register AbortController BEFORE awaiting async onPreTurn so cancelTurn/deleteSession always signals cleanly
     const controller = new AbortController();
     this.activeAbortControllers.set(sessionId, controller);
     try {
+      if (this.lifecycleHooks?.onPreTurn) {
+        try {
+          const project = this.sink.listProjects().find((p) => p.id === session.projectId);
+          const hookRes = await this.lifecycleHooks.onPreTurn({
+            sessionId,
+            turnId,
+            prompt,
+            cwd: session.worktreePath ?? project?.path ?? process.cwd(),
+          });
+          const liveAfterHook = this.sink.getSession(sessionId);
+          if (controller.signal.aborted || !liveAfterHook || liveAfterHook.activeTurnId !== turnId) {
+            if (liveAfterHook?.activeTurnId === turnId) {
+              this.settleTurnCancelled(sessionId, turnId, assistantMessageId, '');
+            }
+            this.sink.markOutboxDone(row.id);
+            return;
+          }
+          if (!hookRes.allow) {
+            this.settleTurnFailed(sessionId, turnId, assistantMessageId, hookRes.reason ?? 'Blocked by pre-turn hook');
+            this.sink.markOutboxDone(row.id);
+            return;
+          }
+        } catch (err) {
+          const liveAfterErr = this.sink.getSession(sessionId);
+          if (liveAfterErr?.activeTurnId === turnId) {
+            this.settleTurnFailed(sessionId, turnId, assistantMessageId, `Pre-turn hook error: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          this.sink.markOutboxDone(row.id);
+          return;
+        }
+      }
       await this.turnExecutor({
         session,
         turnId,
         userMessageId,
         assistantMessageId,
         prompt,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
         explicitOwnerTurn,
         signal: controller.signal,
       });
@@ -665,6 +788,10 @@ export class SessionEngine {
           assistantMessageId,
           error instanceof Error ? error.message : String(error),
         );
+      }
+    } finally {
+      if (this.activeAbortControllers.get(sessionId) === controller) {
+        this.activeAbortControllers.delete(sessionId);
       }
     }
   }

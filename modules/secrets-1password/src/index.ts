@@ -53,18 +53,28 @@ function validateVaultName(raw: string): string {
 }
 
 export class OnePasswordService {
+  private readonly runner: OpCliRunner;
+
   constructor(
-    private readonly runner: OpCliRunner = async (args) => {
+    runner?: OpCliRunner,
+    private readonly env: Readonly<Record<string, string | undefined>> = process.env,
+  ) {
+    this.runner = runner ?? (async (args) => {
+      const opEnv: Record<string, string | undefined> = {};
+      for (const key of ['OP_SERVICE_ACCOUNT_TOKEN', 'OP_CONNECT_TOKEN', 'OP_CONNECT_HOST'] as const) {
+        const val = this.env[key];
+        if (val !== undefined) opEnv[key] = val;
+      }
       const res = await runContained(['op', ...args], {
         cwd: process.cwd(),
+        env: opEnv,
         timeoutMs: 15_000,
         maxOutputBytes: 512 * 1024,
         allowSecretEnvKeys: ['OP_SERVICE_ACCOUNT_TOKEN', 'OP_CONNECT_TOKEN', 'OP_CONNECT_HOST'],
       });
       return { exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr };
-    },
-    private readonly env: Readonly<Record<string, string | undefined>> = process.env,
-  ) {}
+    });
+  }
 
   private getRedactionSecrets(): string[] {
     return [this.env['OP_SERVICE_ACCOUNT_TOKEN'], this.env['OP_CONNECT_TOKEN']]

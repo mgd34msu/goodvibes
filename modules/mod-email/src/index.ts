@@ -207,6 +207,29 @@ export function createEmailModule(db: Database, exposure?: ExposureTracker, send
         inputSchema: z.object({ to: z.string().trim().min(3), subject: z.string().trim().min(1), body: z.string(), fromAddr: z.string().optional() }),
         handler: async (p) => getService().send(p),
       });
+      ctx.registerTool?.({
+        name: 'email_list',
+        description: 'List emails in inbox, sent, or drafts (taints session on inbound mail).',
+        riskClass: 'read',
+        inputSchema: z.object({ folder: z.enum(['inbox', 'sent', 'drafts']).optional(), limit: z.number().int().min(1).max(50).optional() }),
+        activityLabel: (i) => `Listing ${(i as { folder?: string }).folder ?? 'all'} emails`,
+        execute: async (i, tctx) => {
+          const p = i as { folder?: 'inbox' | 'sent' | 'drafts'; limit?: number };
+          const msgs = getService().list(p.folder, p.limit ?? 20, tctx.sessionId);
+          return { output: msgs.map((m) => `- [${m.id}] ${m.fromAddr}: ${m.subject}`).join('\n') || '(no emails)', detail: `${msgs.length} emails` };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'email_send',
+        description: 'Send an outbound email message.',
+        riskClass: 'network',
+        inputSchema: z.object({ to: z.string().min(3), subject: z.string().min(1), body: z.string() }),
+        activityLabel: (i) => `Sending email to ${(i as { to?: string }).to ?? ''}`,
+        execute: async (i) => {
+          const sent = await getService().send(i as { to: string; subject: string; body: string });
+          return { output: `Sent email ${sent.id} to ${sent.toAddr}`, detail: sent.id };
+        },
+      });
     },
   });
 }

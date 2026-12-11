@@ -1,16 +1,31 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { dirname, join, relative } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ModuleToolRegistration, RiskClass } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy-jev';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertWithinWorkspace, buildSanitizedEnv, runContained, wrapContainedCommand } from '@goodvibes/sandbox';
-import { fetchSafePublicText, readBoundedTextStream } from './ssrf.ts';
+import {
+  assertWithinWorkspace,
+  buildSanitizedEnv,
+  fetchSafePublicText,
+  isCloudMetadataHost,
+  readBoundedTextStream,
+  runContained,
+  wrapContainedCommand,
+} from '@goodvibes/sandbox';
 import { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
-export { assertSafePublicHttpUrl, fetchSafePublicText, isRestrictedHost, readBoundedTextStream } from './ssrf.ts';
+export {
+  assertSafePublicHttpUrl,
+  assertSafePublicHttpUrlResolved,
+  fetchSafePublicText,
+  isCloudMetadataHost,
+  isRestrictedHost,
+  readBoundedTextStream,
+} from '@goodvibes/sandbox';
 export { McpHttpClient, McpStdioPluginClient, type McpServerConfig } from './mcp-clients.ts';
 
 export interface ToolExecutionContext {
@@ -89,12 +104,30 @@ function stripHtmlTagsLinear(html: string): string {
   return out.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
 }
 
+export interface DelegateToolRequest {
+  readonly parentSessionId: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly driverId?: string | undefined;
+  readonly model?: string | undefined;
+}
+
+export interface DelegateToolResponse {
+  readonly sessionId: string;
+  readonly status: string;
+  readonly summary?: string | undefined;
+}
+
 export function createBuiltinCoreTools(options?: {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
 }): CoreToolDefinition[] {
   const env = options?.env ?? process.env;
+  const secretResolver = options?.secretResolver;
   const fetchImpl = options?.fetchImpl ?? fetch;
+  const lookupSecret = (key: string): string | undefined => secretResolver?.(key)?.trim() || env[key]?.trim() || undefined;
 
   const undoStacks = new Map<string, UndoEntry[]>();
   const todoLists = new Map<string, TodoItem[]>();
@@ -108,10 +141,19 @@ export function createBuiltinCoreTools(options?: {
     undoStacks.set(sessionId, stack);
   };
 
+  const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+  };
+  const MAX_IMAGE_READ_BYTES = 10 * 1024 * 1024;
+
   const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined }> = {
     name: 'read',
     riskClass: 'read',
-    description: 'Read a text file inside the workspace with optional 1-based line range.',
+    description: 'Read a text file (with optional 1-based line range) or image file (png/jpg/webp/gif as base64 data URI) inside the workspace.',
     inputSchema: z.object({
       path: z.string().min(1).describe('Workspace-relative or workspace-contained file path'),
       startLine: z.number().int().positive().optional().describe('1-based starting line number'),
@@ -123,6 +165,20 @@ export function createBuiltinCoreTools(options?: {
     },
     async execute(input, ctx) {
       const full = assertWithinWorkspace(ctx.workspaceRoot, input.path);
+      const extMatch = /\.[a-z0-9]+$/i.exec(full);
+      const mime = extMatch ? IMAGE_MIME_BY_EXT[extMatch[0].toLowerCase()] : undefined;
+      if (mime) {
+        const st = lstatSync(full);
+        if (st.size > MAX_IMAGE_READ_BYTES) {
+          return { ok: false, output: '', error: `Image exceeds ${MAX_IMAGE_READ_BYTES} byte limit` };
+        }
+        const b64 = readFileSync(full).toString('base64');
+        return {
+          ok: true,
+          output: `data:${mime};base64,${b64}`,
+          summary: `${input.path} (${mime}, ${st.size} bytes)`,
+        };
+      }
       const raw = readFileSync(full, 'utf8');
       const lines = raw.split('\n');
       const start = Math.max(1, input.startLine ?? 1);
@@ -444,8 +500,9 @@ export function createBuiltinCoreTools(options?: {
     },
     async execute(input, ctx) {
       const limit = input.maxResults ?? 6;
-      const braveKey = env['BRAVE_SEARCH_API_KEY']?.trim();
-      const tavilyKey = env['TAVILY_API_KEY']?.trim();
+      const braveKey = lookupSecret('BRAVE_API_KEY') ?? lookupSecret('BRAVE_SEARCH_API_KEY');
+      const tavilyKey = lookupSecret('TAVILY_API_KEY');
+      const searxngUrl = lookupSecret('SEARXNG_URL');
 
       if (braveKey) {
         ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.search.brave.com');
@@ -475,6 +532,55 @@ export function createBuiltinCoreTools(options?: {
         const parsed = JSON.parse(body.text || '{}') as { results?: Array<{ title?: string; url?: string; content?: string }> };
         const rows = (parsed.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
         return { ok: true, output: redactLocalText(rows.join('\n\n') || '(no results)', [tavilyKey]), summary: `${rows.length} results` };
+      }
+
+      if (searxngUrl) {
+        let parsedBase: URL;
+        try {
+          parsedBase = new URL(searxngUrl);
+        } catch {
+          return { ok: false, output: '', error: 'Invalid SEARXNG_URL format' };
+        }
+        if (parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') {
+          return { ok: false, output: '', error: 'SEARXNG_URL must use http:// or https://' };
+        }
+        if (parsedBase.username || parsedBase.password) {
+          return { ok: false, output: '', error: 'Embedded credentials are not allowed in SEARXNG_URL' };
+        }
+        const host = parsedBase.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+        if (isCloudMetadataHost(host)) {
+          return { ok: false, output: '', error: `Blocked cloud metadata SearXNG host: ${host}` };
+        }
+        if (fetchImpl === fetch && !/^(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-f]*:[0-9a-f:]+)$/i.test(host)) {
+          try {
+            const recs = await dnsLookup(host, { all: true });
+            for (const rec of recs) {
+              if (isCloudMetadataHost(rec.address)) {
+                return { ok: false, output: '', error: `Blocked SearXNG host "${host}" resolving to cloud metadata IP` };
+              }
+            }
+          } catch {
+            // Let fetch handle DNS resolution failure
+          }
+        }
+        const endpointUrl = new URL('search', parsedBase.href.endsWith('/') ? parsedBase.href : `${parsedBase.href}/`);
+        endpointUrl.searchParams.set('q', input.query);
+        endpointUrl.searchParams.set('format', 'json');
+        ctx.exposure?.record(ctx.sessionId, 'web-search', parsedBase.origin);
+        const resp = await fetchImpl(endpointUrl.toString(), {
+          redirect: 'error',
+          headers: { accept: 'application/json' },
+          signal: ctx.signal,
+        });
+        if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
+          return { ok: false, output: '', error: `SearXNG search failed: HTTP ${resp.status}` };
+        }
+        const body = await readBoundedTextStream(resp, 256 * 1024);
+        const parsed = JSON.parse(body.text || '{}') as { results?: Array<{ title?: string; url?: string; content?: string }> };
+        const rows = (parsed.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
+        const extraRedactions = parsedBase.search ? [searxngUrl, parsedBase.search] : [searxngUrl];
+        return { ok: true, output: redactLocalText(rows.join('\n\n') || '(no results)', extraRedactions), summary: `${rows.length} results` };
       }
 
       // Default zero-key DuckDuckGo HTML fallback
@@ -689,6 +795,38 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
+  const delegateTool: CoreToolDefinition<{ title: string; prompt: string; driverId?: string | undefined; model?: string | undefined }> = {
+    name: 'delegate',
+    riskClass: 'exec',
+    description: 'Spawn an isolated child subagent session in the Fleet tree to run a parallel or specialized task.',
+    inputSchema: z.object({
+      title: z.string().trim().min(1).max(120).describe('Short descriptive role or task title for the subagent'),
+      prompt: z.string().trim().min(1).describe('Full instructions for the child subagent'),
+      driverId: z.string().optional().describe('Optional driver override (native, claude-code, codex, opencode, muse, acp)'),
+      model: z.string().optional().describe('Optional model override for the child subagent'),
+    }),
+    describeActivity(input) {
+      return { label: `Delegating subagent: ${redactLocalText(input.title).slice(0, 64)}`, detail: input.driverId ?? 'native' };
+    },
+    async execute(input, ctx) {
+      if (!options?.onDelegate) {
+        return { ok: false, output: '', error: 'Subagent delegation is not wired in this runtime.' };
+      }
+      const res = await options.onDelegate({
+        parentSessionId: ctx.sessionId,
+        title: input.title,
+        prompt: input.prompt,
+        ...(input.driverId ? { driverId: input.driverId } : {}),
+        ...(input.model ? { model: input.model } : {}),
+      });
+      return {
+        ok: true,
+        output: `Spawned child session ${res.sessionId} (${res.status})${res.summary ? `: ${redactLocalText(res.summary)}` : ''}`,
+        summary: res.sessionId,
+      };
+    },
+  };
+
   return [
     readTool as CoreToolDefinition,
     writeTool as CoreToolDefinition,
@@ -704,6 +842,7 @@ export function createBuiltinCoreTools(options?: {
     todoTool as CoreToolDefinition,
     artifactsTool as CoreToolDefinition,
     bgExecTool as CoreToolDefinition,
+    delegateTool as CoreToolDefinition,
   ];
 }
 

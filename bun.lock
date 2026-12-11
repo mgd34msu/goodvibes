@@ -85,6 +85,7 @@
         "@goodvibes/preview": "workspace:*",
         "@goodvibes/pty": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "@goodvibes/secrets": "workspace:*",
         "@goodvibes/secrets-1password": "workspace:*",
         "@goodvibes/tools-core": "workspace:*",
@@ -123,6 +124,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -132,6 +134,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -151,6 +154,7 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/policy-jev": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -170,6 +174,7 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/policy-jev": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -197,6 +202,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -206,6 +212,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -234,6 +241,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -305,6 +313,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -323,6 +332,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -386,6 +396,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -422,6 +433,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -431,6 +443,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -542,6 +555,7 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/judgment": {

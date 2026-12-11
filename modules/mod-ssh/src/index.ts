@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { runContained } from '@goodvibes/sandbox';
+import { isCloudMetadataHost, runContained } from '@goodvibes/sandbox';
 
 export interface SshHostProfile {
   readonly id: string;
@@ -39,18 +39,7 @@ function validateSshHost(raw: string): string {
   } catch {
     throw new Error(`Invalid SSH hostname: "${redactLocalText(host)}"`);
   }
-  if (
-    canonical === '169.254.169.254'
-    || canonical.startsWith('169.254.')
-    || canonical.includes('169.254.')
-    || canonical.includes('a9fe:')
-    || canonical === '100.100.100.200'
-    || canonical.includes('6464:64c8')
-    || canonical === 'metadata.google.internal'
-    || canonical === 'metadata.goog'
-    || canonical === 'metadata'
-    || canonical === 'fd00:ec2::254'
-  ) {
+  if (isCloudMetadataHost(canonical)) {
     throw new Error(`Blocked cloud metadata SSH host: ${canonical}`);
   }
   return host;
@@ -249,6 +238,17 @@ export function createSshModule(db: Database, runner?: SshRunner): GoodVibesModu
           timeoutMs: z.number().int().min(1000).max(120000).optional(),
         }),
         handler: async (p) => getService().exec(p),
+      });
+      ctx.registerTool?.({
+        name: 'ssh_hosts',
+        description: 'List registered SSH hosts.',
+        riskClass: 'read',
+        inputSchema: z.object({}),
+        activityLabel: () => 'Listing SSH hosts',
+        execute: async () => {
+          const hosts = getService().listHosts();
+          return { output: hosts.map((h) => `- ${h.id}: ${h.username}@${h.host}:${h.port} (${h.label})`).join('\n') || '(no SSH hosts)', detail: `${hosts.length} hosts` };
+        },
       });
     },
   });

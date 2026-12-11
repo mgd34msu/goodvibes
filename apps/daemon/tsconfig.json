@@ -11,6 +11,7 @@
     { "path": "../../packages/redaction" },
     { "path": "../../packages/judgment" },
     { "path": "../../packages/policy-jev" },
+    { "path": "../../packages/sandbox" },
     { "path": "../../packages/secrets" },
     { "path": "../../packages/kernel" },
     { "path": "../../packages/driver-core" },

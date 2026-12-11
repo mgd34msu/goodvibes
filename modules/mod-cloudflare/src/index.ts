@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { assertSafeServiceBaseUrl, readBoundedTextStrict } from '@goodvibes/sandbox';
 
 export interface CloudflareTunnelRecord {
   readonly id: string;
@@ -43,59 +44,7 @@ function assertDnsName(value: string): string {
 }
 
 function validateCloudflareBaseUrl(raw: string): string {
-  const parsed = new URL(raw.trim());
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Cloudflare API base must use http:// or https:// (got ${parsed.protocol})`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('Embedded credentials are not allowed in Cloudflare API base URL');
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Error('Query parameters and fragments are not allowed in Cloudflare API base URL');
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (
-    host === '169.254.169.254'
-    || host.startsWith('169.254.')
-    || host.includes('169.254.')
-    || host.includes('a9fe:')
-    || host === '100.100.100.200'
-    || host.includes('6464:64c8')
-    || host === 'metadata.google.internal'
-    || host === 'metadata.goog'
-    || host === 'metadata'
-    || host === 'fd00:ec2::254'
-  ) {
-    throw new Error(`Blocked cloud metadata host in Cloudflare API base: ${host}`);
-  }
-  return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`;
-}
-
-async function readBoundedText(resp: Response, maxBytes: number): Promise<string> {
-  if (!resp.body) return '';
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (total + value.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`Cloudflare response exceeded ${maxBytes} byte limit`);
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  if (total === 0) return '';
-  const combined = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { combined.set(c, off); off += c.byteLength; }
-  return new TextDecoder().decode(combined);
+  return assertSafeServiceBaseUrl(raw, 'Cloudflare API base');
 }
 
 export class CloudflareService {
@@ -124,7 +73,7 @@ export class CloudflareService {
         signal: AbortSignal.timeout(15_000),
         ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
       });
-      const rawText = await readBoundedText(resp, MAX_CF_RESPONSE_BYTES);
+      const rawText = await readBoundedTextStrict(resp, MAX_CF_RESPONSE_BYTES, 'Cloudflare response');
       let parsed: unknown = {};
       if (rawText.trim()) {
         try {
@@ -290,6 +239,18 @@ export function createCloudflareModule(service = new CloudflareService()): GoodV
         description: 'List Workers scripts in an account',
         inputSchema: z.object({ accountId: z.string().min(1) }),
         handler: async (p) => ({ workers: await service.listWorkers(p.accountId) }),
+      });
+      ctx.registerTool?.({
+        name: 'cloudflare_tunnels',
+        description: 'List Cloudflare Tunnels in an account.',
+        riskClass: 'read',
+        inputSchema: z.object({ accountId: z.string().min(1) }),
+        activityLabel: () => 'Listing Cloudflare tunnels',
+        execute: async (i) => {
+          const p = i as { accountId: string };
+          const tunnels = await service.listTunnels(p.accountId);
+          return { output: tunnels.map((t) => `- ${t.name} (${t.id}, ${t.status})`).join('\n') || '(no tunnels)', detail: `${tunnels.length} tunnels` };
+        },
       });
     },
   });

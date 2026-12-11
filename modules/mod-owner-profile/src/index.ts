@@ -96,7 +96,10 @@ export class OwnerProfileStore {
   }
 }
 
-export function createOwnerProfileModule(db: Database): GoodVibesModule {
+export function createOwnerProfileModule(
+  db: Database,
+  onStoreReady?: (store: OwnerProfileStore | null) => void,
+): GoodVibesModule {
   let store: OwnerProfileStore | null = null;
   const getStore = (): OwnerProfileStore => {
     if (!store) store = new OwnerProfileStore(db);
@@ -112,7 +115,7 @@ export function createOwnerProfileModule(db: Database): GoodVibesModule {
       capabilities: ['owner.get', 'owner.update', 'owner.anonymize'],
     },
     setup(ctx) {
-      getStore();
+      onStoreReady?.(getStore());
       ctx.registerRpc({
         method: 'owner.get',
         riskClass: 'read',
@@ -140,6 +143,9 @@ export function createOwnerProfileModule(db: Database): GoodVibesModule {
         inputSchema: z.object({ text: z.string() }),
         handler: async (p) => ({ anonymized: getStore().anonymizeForExport(p.text) }),
       });
+    },
+    dispose() {
+      onStoreReady?.(null);
     },
   });
 }

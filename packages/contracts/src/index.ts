@@ -261,6 +261,19 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     delta: z.string(),
   }),
   z.object({
+    type: z.literal('turn.thinking_delta'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    assistantMessageId: z.string(),
+    delta: z.string(),
+  }),
+  z.object({
+    type: z.literal('turn.usage'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    usage: TurnUsageSchema,
+  }),
+  z.object({
     type: z.literal('turn.tool_call'),
     sessionId: z.string(),
     turnId: z.string(),

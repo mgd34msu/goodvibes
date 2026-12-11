@@ -146,6 +146,28 @@ export function createBookmarksModule(db: Database): GoodVibesModule {
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getStore().delete(p.id) }),
       });
+      ctx.registerTool?.({
+        name: 'bookmarks_save',
+        description: 'Save a research or reference bookmark URL.',
+        riskClass: 'write',
+        inputSchema: z.object({ url: z.string().min(1), title: z.string().min(1), notes: z.string().optional(), tags: z.array(z.string()).optional() }),
+        activityLabel: (i) => `Saving bookmark: ${(i as { title?: string }).title ?? ''}`,
+        execute: async (i) => {
+          const saved = getStore().save(i as { url: string; title: string; notes?: string; tags?: string[] });
+          return { output: `Saved bookmark ${saved.id}: ${saved.title} (${saved.url})`, detail: saved.id };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'bookmarks_search',
+        description: 'Search saved bookmarks by keyword or tag.',
+        riskClass: 'read',
+        inputSchema: z.object({ query: z.string() }),
+        activityLabel: (i) => `Searching bookmarks: ${(i as { query?: string }).query ?? ''}`,
+        execute: async (i) => {
+          const found = getStore().search((i as { query: string }).query, 20);
+          return { output: found.map((b) => `- ${b.title}: ${b.url}`).join('\n') || '(no bookmarks)', detail: `${found.length} bookmarks` };
+        },
+      });
     },
   });
 }

@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
 import type { EventSink } from '@goodvibes/kernel';
 import { redactLocalText } from '@goodvibes/redaction';
+import { isRestrictedHost } from '@goodvibes/sandbox';
 
 export interface ImportV3Options {
   /** Source v3 directory (defaults to `~/.goodvibes`). Read-only — NEVER mutated. */
@@ -84,67 +85,13 @@ function sanitizeSettingValue(val: unknown): unknown {
   return val;
 }
 
-function isPrivateOrMetadataHost(rawHost: string): boolean {
-  const h = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (
-    !h
-    || h === 'localhost'
-    || h.endsWith('.localhost')
-    || h.endsWith('.local')
-    || h.endsWith('.internal')
-    || h === 'metadata'
-    || h === 'metadata.google.internal'
-    || h === 'metadata.goog'
-  ) {
-    return true;
-  }
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (v4) {
-    const a = Number(v4[1]);
-    const b = Number(v4[2]);
-    const c = Number(v4[3]);
-    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 192 && b === 0 && c === 0) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
-  }
-  if (h.includes(':')) {
-    const norm = h.replace(/%.+$/, '');
-    if (
-      norm === '::'
-      || norm === '::1'
-      || norm.startsWith('::ffff:')
-      || norm.startsWith('64:ff9b:')
-      || norm.startsWith('2002:')
-      || norm.startsWith('100::')
-      || /^2001:0?(?::|$)/i.test(norm)
-      || norm.startsWith('fc')
-      || norm.startsWith('fd')
-      || /^fe[89a-f][0-9a-f]:/i.test(norm)
-      || norm.startsWith('ff')
-      || norm.includes(':5efe:')
-      || norm.includes('a9fe:')
-      || norm.includes('6464:64c8')
-      || norm.includes('169.254.')
-      || /^::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})?$/i.test(norm)
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 function sanitizeHttpUrl(rawUrl: string, blockPrivateHosts = false): string | null {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     parsed.username = '';
     parsed.password = '';
-    if (blockPrivateHosts && isPrivateOrMetadataHost(parsed.hostname)) {
+    if (blockPrivateHosts && isRestrictedHost(parsed.hostname)) {
       return null;
     }
     for (const [k] of [...parsed.searchParams.entries()]) {

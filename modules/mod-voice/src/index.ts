@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import { assertSafeServiceBaseUrl, readBoundedBytesStrict } from '@goodvibes/sandbox';
 
 export interface VoiceProviderStatus {
   readonly id: 'openai' | 'local-whisper' | 'local-piper';
@@ -17,55 +18,7 @@ const MAX_AUDIO_INPUT_B64_CHARS = 1_500_000;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function validateProviderUrl(raw: string, label: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) throw new Error(`${label} is empty`);
-  const parsed = new URL(trimmed);
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`${label} must use http:// or https://`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error(`Embedded URL credentials are not allowed in ${label}`);
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (
-    host === '169.254.169.254'
-    || host.startsWith('169.254.')
-    || host.includes('169.254.')
-    || host.includes('a9fe:')
-    || host === 'metadata.google.internal'
-    || host === 'metadata.goog'
-    || host === 'metadata'
-    || host === 'fd00:ec2::254'
-  ) {
-    throw new Error(`Blocked cloud metadata host in ${label}`);
-  }
-  return parsed.toString();
-}
-
-async function readBoundedBytes(resp: Response, maxBytes: number): Promise<Uint8Array> {
-  if (!resp.body) return new Uint8Array(0);
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (total + value.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`Voice provider response exceeded ${maxBytes} byte limit`);
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const combined = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { combined.set(c, off); off += c.byteLength; }
-  return combined;
+  return assertSafeServiceBaseUrl(raw, label, { allowQuery: true, preserveTrailingSlash: true });
 }
 
 export class VoiceService {
@@ -97,7 +50,7 @@ export class VoiceService {
           body: JSON.stringify({ text: input.text, voice: input.voice ?? 'default' }),
         });
         if (!resp.ok) throw new Error(`Local Piper TTS failed: HTTP ${resp.status}`);
-        const bytes = await readBoundedBytes(resp, MAX_AUDIO_RESPONSE_BYTES);
+        const bytes = await readBoundedBytesStrict(resp, MAX_AUDIO_RESPONSE_BYTES, 'Voice provider response');
         return { mimeType: resp.headers.get('content-type') ?? 'audio/wav', audioBase64: Buffer.from(bytes).toString('base64') };
       } catch (err) {
         throw new Error(redactLocalText(err instanceof Error ? err.message : String(err)));
@@ -115,7 +68,7 @@ export class VoiceService {
         body: JSON.stringify({ model: 'gpt-4o-mini-tts', voice: input.voice ?? 'alloy', input: input.text }),
       });
       if (!resp.ok) throw new Error(`OpenAI TTS failed: HTTP ${resp.status}`);
-      const bytes = await readBoundedBytes(resp, MAX_AUDIO_RESPONSE_BYTES);
+      const bytes = await readBoundedBytesStrict(resp, MAX_AUDIO_RESPONSE_BYTES, 'Voice provider response');
       return { mimeType: 'audio/mpeg', audioBase64: Buffer.from(bytes).toString('base64') };
     } catch (err) {
       throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [apiKey]));
@@ -139,7 +92,7 @@ export class VoiceService {
           body: JSON.stringify({ audioBase64: cleanB64, mimeType: input.mimeType ?? 'audio/wav' }),
         });
         if (!resp.ok) throw new Error(`Local Whisper STT failed: HTTP ${resp.status}`);
-        const bytes = await readBoundedBytes(resp, MAX_JSON_RESPONSE_BYTES);
+        const bytes = await readBoundedBytesStrict(resp, MAX_JSON_RESPONSE_BYTES, 'Voice provider response');
         const json = JSON.parse(new TextDecoder().decode(bytes)) as { text?: unknown };
         return { text: redactLocalText(typeof json.text === 'string' ? json.text : '') };
       } catch (err) {
@@ -161,7 +114,7 @@ export class VoiceService {
           body: form,
         });
         if (!resp.ok) throw new Error(`OpenAI STT failed: HTTP ${resp.status}`);
-        const bytes = await readBoundedBytes(resp, MAX_JSON_RESPONSE_BYTES);
+        const bytes = await readBoundedBytesStrict(resp, MAX_JSON_RESPONSE_BYTES, 'Voice provider response');
         const json = JSON.parse(new TextDecoder().decode(bytes)) as { text?: unknown };
         return { text: redactLocalText(typeof json.text === 'string' ? json.text : '', [apiKey]) };
       } catch (err) {

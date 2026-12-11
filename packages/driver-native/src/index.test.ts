@@ -84,4 +84,90 @@ describe('driver-native', () => {
     expect(compacted.length).toBeLessThan(msgs.length);
     expect(compacted[1]?.content).toContain('Earlier conversation summary');
   });
+
+  test('preserves Anthropic extended thinking + signature blocks across tool-call turns and streams OpenAI Responses API', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-native-m10-'));
+    try {
+      writeFileSync(join(root, 'note.txt'), 'secret-free-note', 'utf8');
+      const tools = new ToolRegistry();
+      tools.registerAll(createBuiltinCoreTools());
+
+      const capturedAnthropicBodies: Array<Record<string, unknown>> = [];
+      let anthCall = 0;
+      const anthDriver = new NativeAgentDriver({
+        tools,
+        resolveEndpoint: () => ({ kind: 'anthropic', baseUrl: 'http://fake-anthropic.local', apiKey: 'test-key' }),
+        fetchImpl: async (_url, init) => {
+          anthCall += 1;
+          capturedAnthropicBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          if (anthCall === 1) {
+            return new Response(
+              JSON.stringify({
+                content: [
+                  { type: 'thinking', thinking: 'Let me inspect note.txt', signature: 'sig_abc_123' },
+                  { type: 'tool_use', id: 'tu_1', name: 'read', input: { path: 'note.txt' } },
+                ],
+                usage: { input_tokens: 10, output_tokens: 20 },
+              }),
+              { headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              content: [{ type: 'text', text: 'Found note!' }],
+              usage: { input_tokens: 30, output_tokens: 15 },
+            }),
+            { headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+
+      const thinkingDeltas: string[] = [];
+      const anthSess = await anthDriver.startSession({ sessionId: 's-anth', cwd: root, model: 'anthropic/claude-sonnet-4', reasoningEffort: 'low' });
+      const anthRes = await anthSess.sendTurn(
+        'Read note.txt',
+        {
+          onDelta: () => {},
+          onThinkingDelta: (d) => thinkingDeltas.push(d),
+          onToolCall: () => {},
+          onToolResult: () => {},
+          onApproval: async () => true,
+        },
+        new AbortController().signal,
+      );
+      expect(anthRes.content).toBe('Found note!');
+      expect(thinkingDeltas).toEqual(['Let me inspect note.txt']);
+      // Second Anthropic call MUST preserve the signed thinking block on the prior assistant turn!
+      const secondMsgs = capturedAnthropicBodies[1]?.['messages'] as Array<{ role: string; content: Array<Record<string, unknown>> }>;
+      const assistantTurn = secondMsgs.find((m) => m.role === 'assistant');
+      expect(assistantTurn?.content[0]).toEqual({ type: 'thinking', thinking: 'Let me inspect note.txt', signature: 'sig_abc_123' });
+
+      // OpenAI Codex Responses API (/responses) SSE streaming
+      let seenUrl = '';
+      const codexDriver = new NativeAgentDriver({
+        tools,
+        resolveEndpoint: () => ({ kind: 'openai-responses', baseUrl: 'http://fake-codex.local/v1', apiKey: 'test-key' }),
+        fetchImpl: async (url) => {
+          seenUrl = String(url);
+          const sse = [
+            `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'Codex ' })}\n\n`,
+            `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'works!' })}\n\n`,
+            `data: ${JSON.stringify({ type: 'response.completed', response: { usage: { input_tokens: 5, output_tokens: 7 } } })}\n\n`,
+          ].join('');
+          return new Response(sse, { headers: { 'content-type': 'text/event-stream' } });
+        },
+      });
+      const codexSess = await codexDriver.startSession({ sessionId: 's-codex', cwd: root, model: 'openai-codex/gpt-5-codex' });
+      const codexRes = await codexSess.sendTurn(
+        'hi',
+        { onDelta: () => {}, onToolCall: () => {}, onToolResult: () => {}, onApproval: async () => true },
+        new AbortController().signal,
+      );
+      expect(seenUrl).toBe('http://fake-codex.local/v1/responses');
+      expect(codexRes.content).toBe('Codex works!');
+      expect(codexRes.usage?.outputTokens).toBe(7);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

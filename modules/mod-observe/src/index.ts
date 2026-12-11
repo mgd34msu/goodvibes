@@ -133,7 +133,11 @@ export class ObserveService {
   }
 }
 
-export function createObserveModule(db: Database, getExtraSecrets?: () => readonly string[]): GoodVibesModule {
+export function createObserveModule(
+  db: Database,
+  getExtraSecrets?: () => readonly string[],
+  onServiceReady?: (svc: ObserveService | null) => void,
+): GoodVibesModule {
   let svc: ObserveService | null = null;
   const getSvc = (): ObserveService => {
     if (!svc) svc = new ObserveService(db, getExtraSecrets);
@@ -149,7 +153,7 @@ export function createObserveModule(db: Database, getExtraSecrets?: () => readon
       capabilities: ['observe.recordUsage', 'observe.summary', 'support.bundle'],
     },
     setup(ctx) {
-      getSvc();
+      onServiceReady?.(getSvc());
       ctx.registerRpc({
         method: 'observe.recordUsage',
         riskClass: 'write',
@@ -179,6 +183,9 @@ export function createObserveModule(db: Database, getExtraSecrets?: () => readon
         inputSchema: z.object({ note: z.string().max(1000).optional() }).optional(),
         handler: async (p) => ({ bundle: getSvc().exportSupportBundle(p?.note) }),
       });
+    },
+    dispose() {
+      onServiceReady?.(null);
     },
   });
 }

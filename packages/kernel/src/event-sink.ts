@@ -522,6 +522,10 @@ export class EventSink {
         this.db.query('UPDATE messages SET content = content || ?, updated_at = ? WHERE id = ?')
           .run(event.delta, now, event.assistantMessageId);
         break;
+      case 'turn.thinking_delta':
+      case 'turn.usage':
+        // Streamed directly from the durable `events` log to connected clients
+        break;
       case 'turn.tool_call': {
         const msgRow = this.db.query<{ id: string; tools_json: string | null }, [string, string]>(
           'SELECT id, tools_json FROM messages WHERE session_id = ? AND turn_id = ? AND role = \'assistant\' LIMIT 1',

@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
@@ -73,11 +76,16 @@ export class CodexAgentDriver implements AgentDriver {
   async probeStatus(): Promise<DriverStatusRecord> {
     const bin = this.options.binaryPath ?? 'codex';
     const found = this.options.spawnImpl ? bin : Bun.which(bin);
+    const home = homedir();
+    const hasAuthPresence = Boolean(
+      this.options.spawnImpl
+      || (home && (existsSync(join(home, '.codex', 'auth.json')) || existsSync(join(home, '.codex', 'config.toml')))),
+    );
     return {
       id: 'codex',
       displayName: this.displayName,
       installed: Boolean(found),
-      authenticated: Boolean(found),
+      authenticated: Boolean(found) && hasAuthPresence,
       ...(found ? { binaryPath: found } : {}),
       models: ['openai/gpt-5-codex', 'openai/gpt-4.1'],
       capabilities: this.capabilities,

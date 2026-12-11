@@ -37,13 +37,18 @@ export {
   type ProviderProtocol,
 } from './provider-catalog.ts';
 
-export type NativeProviderKind = 'openai' | 'anthropic' | 'google' | 'openrouter' | 'ollama' | 'custom';
+export type NativeProviderKind = 'openai' | 'openai-responses' | 'anthropic' | 'google' | 'openrouter' | 'ollama' | 'custom';
 
 export interface NativeProviderEndpoint {
   readonly kind: NativeProviderKind;
   readonly baseUrl: string;
   readonly apiKey?: string | undefined;
   readonly headers?: Readonly<Record<string, string>> | undefined;
+}
+
+export interface ThinkingBlockRecord {
+  readonly thinking: string;
+  readonly signature?: string | undefined;
 }
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -64,6 +69,7 @@ export interface NativeDriverOptions {
 interface ConversationMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  thinkingBlocks?: readonly ThinkingBlockRecord[] | undefined;
   toolCallId?: string | undefined;
   toolName?: string | undefined;
   toolCalls?: Array<{ id: string; name: string; arguments: string }> | undefined;
@@ -72,6 +78,7 @@ interface ConversationMessage {
 
 interface ParsedLlmResponse {
   readonly text: string;
+  readonly thinkingBlocks?: readonly ThinkingBlockRecord[] | undefined;
   readonly toolCalls: ReadonlyArray<{ readonly id: string; readonly name: string; readonly args: Record<string, unknown> }>;
   readonly usage?: DriverTurnUsage | undefined;
 }
@@ -105,17 +112,19 @@ export function defaultResolveEndpoint(
         ?? lookupCredential(spec.altApiKeyEnv, env, secretResolver)
         ?? (spec.localOnly ? 'local' : undefined);
       const kind: NativeProviderKind =
-        spec.protocol === 'anthropic'
-          ? 'anthropic'
-          : spec.protocol === 'gemini'
-            ? 'google'
-            : spec.id === 'openrouter'
-              ? 'openrouter'
-              : spec.id === 'ollama'
-                ? 'ollama'
-                : spec.id === 'openai'
-                  ? 'openai'
-                  : 'custom';
+        spec.id === 'openai-codex'
+          ? 'openai-responses'
+          : spec.protocol === 'anthropic'
+            ? 'anthropic'
+            : spec.protocol === 'gemini'
+              ? 'google'
+              : spec.id === 'openrouter'
+                ? 'openrouter'
+                : spec.id === 'ollama'
+                  ? 'ollama'
+                  : spec.id === 'openai'
+                    ? 'openai'
+                    : 'custom';
       return { kind, baseUrl, apiKey };
     }
   }
@@ -430,15 +439,30 @@ async function callAnthropic(
       } else {
         wireMessages.push({ role: 'user', content: [block] });
       }
-    } else if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-      const blocks: Array<Record<string, unknown>> = [];
-      if (m.content) blocks.push({ type: 'text', text: m.content });
-      for (const tc of m.toolCalls) {
-        let input: Record<string, unknown> = {};
-        try { input = JSON.parse(tc.arguments || '{}') as Record<string, unknown>; } catch { /* ignore */ }
-        blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input });
+    } else if (m.role === 'assistant') {
+      const signedThinking = (m.thinkingBlocks ?? []).filter((tb) => Boolean(tb.signature));
+      if ((m.toolCalls && m.toolCalls.length > 0) || signedThinking.length > 0) {
+        const blocks: Array<Record<string, unknown>> = [];
+        // Preserve ONLY signed thinking blocks on assistant turns (Anthropic API rejects unsigned thinking blocks with HTTP 400)
+        for (const tb of signedThinking) {
+          blocks.push({
+            type: 'thinking',
+            thinking: tb.thinking,
+            signature: tb.signature,
+          });
+        }
+        if (m.content) blocks.push({ type: 'text', text: m.content });
+        for (const tc of m.toolCalls ?? []) {
+          let input: Record<string, unknown> = {};
+          try { input = JSON.parse(tc.arguments || '{}') as Record<string, unknown>; } catch { /* ignore */ }
+          blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input });
+        }
+        if (blocks.length > 0) {
+          wireMessages.push({ role: 'assistant', content: blocks });
+        }
+      } else if (m.content) {
+        wireMessages.push({ role: 'assistant', content: m.content });
       }
-      wireMessages.push({ role: 'assistant', content: blocks });
     } else if (m.role === 'user') {
       const userBlocks: Array<Record<string, unknown>> = [{ type: 'text', text: m.content }];
       for (const att of m.attachments ?? []) {
@@ -490,9 +514,29 @@ async function callAnthropic(
     ...(thinkingBudget > 0 ? { thinking: { type: 'enabled', budget_tokens: thinkingBudget } } : {}),
   };
 
+  const base = endpoint.baseUrl.replace(/\/$/, '');
+  let isVertexAnthropic = false;
+  try {
+    const h = new URL(base).hostname.toLowerCase();
+    isVertexAnthropic = h === 'aiplatform.googleapis.com' || h.endsWith('.aiplatform.googleapis.com');
+  } catch {
+    isVertexAnthropic = false;
+  }
+  const modelName = stripProviderPrefix(model);
+  const anthropicUrl = isVertexAnthropic
+    ? `${base}/publishers/anthropic/models/${encodeURIComponent(modelName)}:streamRawPredict`
+    : `${base}/v1/messages`;
+  if (isVertexAnthropic) {
+    if (endpoint.apiKey) headers['authorization'] = `Bearer ${endpoint.apiKey}`;
+    delete headers['x-api-key'];
+    delete headers['anthropic-version'];
+    bodyObj['anthropic_version'] = 'vertex-2023-10-16';
+    delete bodyObj['model'];
+  }
+
   const resp = await fetchWithRetry(
     fetchImpl,
-    `${endpoint.baseUrl.replace(/\/$/, '')}/v1/messages`,
+    anthropicUrl,
     { method: 'POST', headers, signal, body: JSON.stringify(bodyObj) },
     { ...retryOpts, signal },
   );
@@ -501,6 +545,8 @@ async function callAnthropic(
   }
 
   let text = '';
+  const thinkingBlocks: ThinkingBlockRecord[] = [];
+  let activeThinking: { thinking: string; signature: string } | null = null;
   const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
   let activeTool: { id: string; name: string; json: string } | null = null;
   let inputTokens = 0;
@@ -514,14 +560,19 @@ async function callAnthropic(
           type?: string;
           message?: { usage?: { input_tokens?: number; cache_read_input_tokens?: number } };
           usage?: { output_tokens?: number };
-          content_block?: { type?: string; id?: string; name?: string };
-          delta?: { type?: string; text?: string; thinking?: string; partial_json?: string };
+          content_block?: { type?: string; id?: string; name?: string; thinking?: string; signature?: string };
+          delta?: { type?: string; text?: string; thinking?: string; signature?: string; partial_json?: string };
         };
         if (ev.type === 'message_start' && ev.message?.usage) {
           inputTokens = ev.message.usage.input_tokens ?? inputTokens;
           cacheReadTokens = ev.message.usage.cache_read_input_tokens ?? cacheReadTokens;
         } else if (ev.type === 'message_delta' && ev.usage?.output_tokens) {
           outputTokens = ev.usage.output_tokens;
+        } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'thinking') {
+          activeThinking = {
+            thinking: ev.content_block.thinking ?? '',
+            signature: ev.content_block.signature ?? '',
+          };
         } else if (ev.type === 'content_block_start' && ev.content_block?.type === 'tool_use') {
           activeTool = {
             id: ev.content_block.id ?? randomUUID(),
@@ -530,18 +581,31 @@ async function callAnthropic(
           };
         } else if (ev.type === 'content_block_delta') {
           if (ev.delta?.type === 'thinking_delta' && ev.delta.thinking) {
+            if (!activeThinking) activeThinking = { thinking: '', signature: '' };
+            activeThinking.thinking += ev.delta.thinking;
             callbacks.onThinkingDelta?.(ev.delta.thinking);
+          } else if (ev.delta?.type === 'signature_delta' && ev.delta.signature) {
+            if (!activeThinking) activeThinking = { thinking: '', signature: '' };
+            activeThinking.signature += ev.delta.signature;
           } else if (ev.delta?.type === 'text_delta' && ev.delta.text) {
             text += ev.delta.text;
             callbacks.onDelta(ev.delta.text);
           } else if (ev.delta?.type === 'input_json_delta' && ev.delta.partial_json && activeTool) {
             activeTool.json += ev.delta.partial_json;
           }
-        } else if (ev.type === 'content_block_stop' && activeTool) {
-          let args: Record<string, unknown> = {};
-          try { args = JSON.parse(activeTool.json || '{}') as Record<string, unknown>; } catch { /* ignore */ }
-          toolCalls.push({ id: activeTool.id, name: activeTool.name, args });
-          activeTool = null;
+        } else if (ev.type === 'content_block_stop') {
+          if (activeThinking) {
+            thinkingBlocks.push({
+              thinking: activeThinking.thinking,
+              ...(activeThinking.signature ? { signature: activeThinking.signature } : {}),
+            });
+            activeThinking = null;
+          } else if (activeTool) {
+            let args: Record<string, unknown> = {};
+            try { args = JSON.parse(activeTool.json || '{}') as Record<string, unknown>; } catch { /* ignore */ }
+            toolCalls.push({ id: activeTool.id, name: activeTool.name, args });
+            activeTool = null;
+          }
         }
       } catch {
         // ignore malformed chunk
@@ -549,11 +613,15 @@ async function callAnthropic(
     });
   } else {
     const json = (await resp.json()) as {
-      content?: Array<{ type: string; text?: string; thinking?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
+      content?: Array<{ type: string; text?: string; thinking?: string; signature?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
       usage?: { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number };
     };
     for (const block of json.content ?? []) {
       if (block.type === 'thinking' && block.thinking) {
+        thinkingBlocks.push({
+          thinking: block.thinking,
+          ...(block.signature ? { signature: block.signature } : {}),
+        });
         callbacks.onThinkingDelta?.(block.thinking);
       } else if (block.type === 'text' && block.text) {
         text += block.text;
@@ -571,6 +639,7 @@ async function callAnthropic(
   const totalInputTokens = inputTokens + cacheReadTokens;
   return {
     text,
+    ...(thinkingBlocks.length > 0 ? { thinkingBlocks } : {}),
     toolCalls,
     usage: {
       inputTokens: totalInputTokens,
@@ -578,6 +647,211 @@ async function callAnthropic(
       cacheReadTokens,
       costUsd: estimateCostUsd(model, totalInputTokens, outputTokens, cacheReadTokens),
     },
+  };
+}
+
+/** OpenAI Codex / Responses API (`/responses`) streaming adapter. */
+async function callOpenAiResponses(
+  endpoint: NativeProviderEndpoint,
+  model: string,
+  messages: readonly ConversationMessage[],
+  tools: readonly CoreToolDefinition[],
+  callbacks: { readonly onDelta: (delta: string) => void; readonly onThinkingDelta?: ((d: string) => void) | undefined },
+  signal: AbortSignal,
+  fetchImpl: FetchLike,
+  reasoningEffort?: ReasoningEffort,
+  retryOpts: { readonly maxRetries: number; readonly baseDelayMs: number } = { maxRetries: 2, baseDelayMs: 250 },
+): Promise<ParsedLlmResponse> {
+  const headers: Record<string, string> = {
+    'content-type': 'application/json',
+    ...(endpoint.headers ?? {}),
+  };
+  if (endpoint.apiKey) headers['authorization'] = `Bearer ${endpoint.apiKey}`;
+  const instructions = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+  const inputItems: Array<Record<string, unknown>> = [];
+  for (const m of messages) {
+    if (m.role === 'system') continue;
+    if (m.role === 'tool') {
+      inputItems.push({ type: 'function_call_output', call_id: m.toolCallId ?? 'call', output: m.content });
+    } else if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      if (m.content) inputItems.push({ role: 'assistant', content: m.content });
+      for (const tc of m.toolCalls) {
+        inputItems.push({ type: 'function_call', call_id: tc.id, name: tc.name, arguments: tc.arguments });
+      }
+    } else if (m.role === 'user' && m.attachments && m.attachments.length > 0) {
+      const parts: Array<Record<string, unknown>> = [{ type: 'input_text', text: m.content }];
+      for (const att of m.attachments) {
+        if (att.mimeType.startsWith('image/') && att.dataBase64) {
+          parts.push({ type: 'input_image', image_url: `data:${att.mimeType};base64,${att.dataBase64}` });
+        }
+      }
+      inputItems.push({ role: 'user', content: parts });
+    } else {
+      inputItems.push({ role: m.role, content: m.content });
+    }
+  }
+  const bodyObj: Record<string, unknown> = {
+    model: stripProviderPrefix(model),
+    ...(instructions ? { instructions } : {}),
+    input: inputItems,
+    stream: true,
+    ...(tools.length > 0
+      ? {
+          tools: tools.map((t) => ({
+            type: 'function',
+            name: t.name,
+            description: t.description,
+            parameters: getToolJsonSchema(t),
+          })),
+        }
+      : {}),
+    ...(reasoningEffort && reasoningEffort !== 'none'
+      ? { reasoning: { effort: reasoningEffort === 'max' ? 'high' : reasoningEffort } }
+      : {}),
+  };
+
+  const resp = await fetchWithRetry(
+    fetchImpl,
+    `${endpoint.baseUrl.replace(/\/$/, '')}/responses`,
+    { method: 'POST', headers, signal, body: JSON.stringify(bodyObj) },
+    { ...retryOpts, signal },
+  );
+  if (!resp.ok) {
+    throw new Error(`OpenAI Responses HTTP ${resp.status}: ${redactLocalText(await resp.text(), endpoint.apiKey ? [endpoint.apiKey] : []).slice(0, 400)}`);
+  }
+
+  let text = '';
+  const toolCalls: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
+  const fnAccum = new Map<string, { id: string; name: string; args: string }>();
+  let inputTokens = 0;
+  let outputTokens = 0;
+
+  if (resp.body && (resp.headers.get('content-type') ?? '').includes('text/event-stream')) {
+    await readSseLines(resp.body, (data) => {
+      try {
+        const ev = JSON.parse(data) as {
+          type?: string;
+          delta?: string;
+          item_id?: string;
+          item?: { id?: string; call_id?: string; type?: string; name?: string; arguments?: string };
+          response?: { usage?: { input_tokens?: number; output_tokens?: number } };
+        };
+        if (ev.type === 'response.output_text.delta' && ev.delta) {
+          text += ev.delta;
+          callbacks.onDelta(ev.delta);
+        } else if (ev.type === 'response.reasoning_summary_text.delta' && ev.delta) {
+          callbacks.onThinkingDelta?.(ev.delta);
+        } else if (ev.type === 'response.output_item.added' && ev.item?.type === 'function_call') {
+          const key = ev.item.id ?? ev.item.call_id ?? randomUUID();
+          fnAccum.set(key, { id: ev.item.call_id ?? key, name: ev.item.name ?? '', args: ev.item.arguments ?? '' });
+        } else if (ev.type === 'response.function_call_arguments.delta' && ev.item_id && ev.delta) {
+          const acc = fnAccum.get(ev.item_id);
+          if (acc) acc.args += ev.delta;
+        } else if (ev.type === 'response.completed' && ev.response?.usage) {
+          inputTokens = ev.response.usage.input_tokens ?? inputTokens;
+          outputTokens = ev.response.usage.output_tokens ?? outputTokens;
+        }
+      } catch { /* ignore */ }
+    });
+    for (const acc of fnAccum.values()) {
+      let args: Record<string, unknown> = {};
+      try { args = JSON.parse(acc.args || '{}') as Record<string, unknown>; } catch { /* ignore */ }
+      if (acc.name) toolCalls.push({ id: acc.id, name: acc.name, args });
+    }
+  } else {
+    const json = (await resp.json()) as {
+      output_text?: string;
+      output?: Array<{ type?: string; call_id?: string; name?: string; arguments?: string; content?: Array<{ type?: string; text?: string }> }>;
+      usage?: { input_tokens?: number; output_tokens?: number };
+    };
+    if (json.output_text) {
+      text = json.output_text;
+      callbacks.onDelta(text);
+    }
+    for (const item of json.output ?? []) {
+      if (item.type === 'function_call' && item.name) {
+        let args: Record<string, unknown> = {};
+        try { args = JSON.parse(item.arguments || '{}') as Record<string, unknown>; } catch { /* ignore */ }
+        toolCalls.push({ id: item.call_id ?? randomUUID(), name: item.name, args });
+      } else if (!json.output_text && item.type === 'message') {
+        for (const c of item.content ?? []) {
+          if (c.text) { text += c.text; callbacks.onDelta(c.text); }
+        }
+      }
+    }
+    inputTokens = json.usage?.input_tokens ?? 0;
+    outputTokens = json.usage?.output_tokens ?? 0;
+  }
+
+  return {
+    text,
+    toolCalls,
+    usage: {
+      inputTokens,
+      outputTokens,
+      costUsd: estimateCostUsd(model, inputTokens, outputTokens),
+    },
+  };
+}
+
+/** Exchange a GitHub OAuth token for a short-lived GitHub Copilot API session token. */
+export async function exchangeCopilotToken(
+  githubToken: string,
+  fetchImpl: FetchLike = fetch,
+): Promise<{ readonly token: string; readonly expiresAt: number }> {
+  const resp = await fetchImpl('https://api.github.com/copilot_internal/v2/token', {
+    method: 'GET',
+    redirect: 'error',
+    headers: {
+      authorization: `token ${githubToken.trim()}`,
+      accept: 'application/json',
+      'user-agent': 'GoodVibes/4.0',
+    },
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!resp.ok) throw new Error(`GitHub Copilot token exchange failed: HTTP ${resp.status}`);
+  const data = (await resp.json()) as { token?: string; expires_at?: number };
+  if (!data.token) throw new Error('GitHub Copilot token exchange returned empty token');
+  return { token: data.token, expiresAt: (data.expires_at ?? Math.floor(Date.now() / 1000) + 1500) * 1000 };
+}
+
+/** Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub / OpenAI device auth). */
+export async function startDeviceCodeOAuth(
+  input: { readonly deviceAuthUrl: string; readonly clientId: string; readonly scope?: string | undefined },
+  fetchImpl: FetchLike = fetch,
+): Promise<{ readonly deviceCode: string; readonly userCode: string; readonly verificationUri: string; readonly intervalSec: number; readonly expiresInSec: number }> {
+  const parsedAuthUrl = new URL(input.deviceAuthUrl.trim());
+  if (parsedAuthUrl.protocol !== 'https:') {
+    throw new Error('OAuth deviceAuthUrl must use https://');
+  }
+  const resp = await fetchImpl(parsedAuthUrl.toString(), {
+    method: 'POST',
+    redirect: 'error',
+    headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ client_id: input.clientId, ...(input.scope ? { scope: input.scope } : {}) }).toString(),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!resp.ok) throw new Error(`OAuth device code request failed: HTTP ${resp.status}`);
+  const data = (await resp.json()) as {
+    device_code?: string;
+    user_code?: string;
+    verification_uri?: string;
+    interval?: number;
+    expires_in?: number;
+  };
+  if (!data.device_code || !data.user_code || !data.verification_uri) {
+    throw new Error('OAuth device code response missing required fields');
+  }
+  const parsedVerify = new URL(data.verification_uri);
+  if (parsedVerify.protocol !== 'https:') {
+    throw new Error('OAuth verification_uri must use https://');
+  }
+  return {
+    deviceCode: data.device_code,
+    userCode: data.user_code,
+    verificationUri: parsedVerify.toString(),
+    intervalSec: data.interval ?? 5,
+    expiresInSec: data.expires_in ?? 900,
   };
 }
 
@@ -843,7 +1117,9 @@ export class NativeAgentDriver implements AgentDriver {
                 ? await callAnthropic(endpoint, activeModel, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts)
                 : endpoint.kind === 'google'
                   ? await callGemini(endpoint, activeModel, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts)
-                  : await callOpenAiCompatible(endpoint, activeModel, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts);
+                  : endpoint.kind === 'openai-responses'
+                    ? await callOpenAiResponses(endpoint, activeModel, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts)
+                    : await callOpenAiCompatible(endpoint, activeModel, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts);
 
             if (res.text) fullText += res.text;
             if (res.usage) {
@@ -859,7 +1135,11 @@ export class NativeAgentDriver implements AgentDriver {
             }
 
             if (res.toolCalls.length === 0) {
-              history.push({ role: 'assistant', content: res.text });
+              history.push({
+                role: 'assistant',
+                content: res.text,
+                ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
+              });
               if (steerQueue.length > 0) continue;
               break;
             }
@@ -867,6 +1147,7 @@ export class NativeAgentDriver implements AgentDriver {
             history.push({
               role: 'assistant',
               content: res.text,
+              ...(res.thinkingBlocks && res.thinkingBlocks.length > 0 ? { thinkingBlocks: res.thinkingBlocks } : {}),
               toolCalls: res.toolCalls.map((tc) => ({
                 id: tc.id,
                 name: tc.name,

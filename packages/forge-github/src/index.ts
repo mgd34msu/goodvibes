@@ -24,6 +24,7 @@ export interface GitHubForgeOptions {
   readonly apiBaseUrl?: string | undefined;
   readonly token?: string | undefined;
   readonly fetchImpl?: GitHubFetchLike | undefined;
+  readonly secretResolver?: ((key: string) => string | undefined) | undefined;
 }
 
 function safeSlug(value: string, label: string): string {
@@ -45,15 +46,21 @@ export class GitHubForgeService {
   private readonly apiBaseUrl: string;
   private readonly fetchImpl: GitHubFetchLike;
   private readonly tokenOverride?: string | undefined;
+  private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
 
   constructor(options: GitHubForgeOptions = {}) {
     this.apiBaseUrl = (options.apiBaseUrl ?? 'https://api.github.com').replace(/\/$/, '');
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.tokenOverride = options.token;
+    this.secretResolver = options.secretResolver;
   }
 
   private getToken(): string | undefined {
-    return this.tokenOverride ?? process.env['GITHUB_TOKEN'] ?? process.env['GH_TOKEN'];
+    return this.tokenOverride
+      ?? this.secretResolver?.('GITHUB_TOKEN')
+      ?? this.secretResolver?.('GH_TOKEN')
+      ?? process.env['GITHUB_TOKEN']
+      ?? process.env['GH_TOKEN'];
   }
 
   private headers(): Record<string, string> {

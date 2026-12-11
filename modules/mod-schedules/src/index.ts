@@ -229,6 +229,28 @@ export function createSchedulesModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getStore().delete(p.id) }),
       });
+      ctx.registerTool?.({
+        name: 'schedules_list',
+        description: 'List recurring cron automation schedules.',
+        riskClass: 'read',
+        inputSchema: z.object({}),
+        activityLabel: () => 'Listing cron schedules',
+        execute: async () => {
+          const list = getStore().list();
+          return { output: list.map((s) => `- [${s.enabled ? 'on' : 'off'}] ${s.name} (${s.cron}): ${s.prompt}`).join('\n') || '(no schedules)', detail: `${list.length} schedules` };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'schedules_create',
+        description: 'Create a recurring 5-field cron schedule.',
+        riskClass: 'write',
+        inputSchema: z.object({ name: z.string().min(1), cron: z.string().min(1), prompt: z.string().min(1) }),
+        activityLabel: (i) => `Creating schedule: ${(i as { name?: string }).name ?? ''}`,
+        execute: async (i) => {
+          const created = getStore().create(i as { name: string; cron: string; prompt: string });
+          return { output: `Created schedule ${created.id}: ${created.name} (${created.cron})`, detail: created.id };
+        },
+      });
       ctx.registerRpc({
         method: 'schedules.due',
         riskClass: 'read',

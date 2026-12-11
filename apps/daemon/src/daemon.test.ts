@@ -126,6 +126,69 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       await client.call('modules.setEnabled', { moduleId: 'mod-demo', enabled: false });
       await expect(client.call('demo.ping', {})).rejects.toThrow(/Unknown RPC method/);
 
+      // Remote-access pairing HTTP redeem + paired device token auth
+      await client.call('modules.setEnabled', { moduleId: 'mod-remote-access', enabled: true });
+      const offer = await client.call<{ code: string }>('remote.createPairingCode', {});
+      const redeemResp = await fetch(`${daemon.url}/api/pair/redeem`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: offer.code, deviceName: 'Phone', principalId: 'owner' }),
+      });
+      expect(redeemResp.status).toBe(200);
+      const redeemed = (await redeemResp.json()) as { ok: boolean; bearerToken: string; device: { id: string } };
+      expect(redeemed.ok).toBe(true);
+      expect(redeemed.bearerToken.startsWith('gvdev_')).toBe(true);
+      const authedRpc = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${redeemed.bearerToken}` },
+        body: JSON.stringify({ method: 'shell.snapshot', params: {} }),
+      });
+      expect(authedRpc.status).toBe(200);
+      // Paired device without `admin` scope MUST be rejected with 403 on admin RPCs
+      const blockedAdmin = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${redeemed.bearerToken}` },
+        body: JSON.stringify({ method: 'permissions.setMode', params: { mode: 'yolo' } }),
+      });
+      expect(blockedAdmin.status).toBe(403);
+      // Paired device with default ['session:read', 'session:write'] MUST be rejected with 403 on exec and network RPCs
+      const blockedExec = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${redeemed.bearerToken}` },
+        body: JSON.stringify({ method: 'pty.create', params: { cwd: dataDir } }),
+      });
+      expect(blockedExec.status).toBe(403);
+      const blockedNet = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${redeemed.bearerToken}` },
+        body: JSON.stringify({ method: 'remote.dispatchPush', params: { deviceId: redeemed.device.id, title: 'hi', body: 'test' } }),
+      });
+      expect(blockedNet.status).toBe(403);
+
+      // Write-only paired device cannot read shell.snapshot via HTTP or WS subscribe
+      const writeOnlyOffer = await client.call<{ code: string }>('remote.createPairingCode', { scopes: ['session:write'] });
+      const writeOnlyRedeem = await fetch(`${daemon.url}/api/pair/redeem`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: writeOnlyOffer.code, deviceName: 'WriteOnly', principalId: 'owner' }),
+      });
+      const writeOnly = (await writeOnlyRedeem.json()) as { bearerToken: string; device: { id: string } };
+      const blockedRead = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${writeOnly.bearerToken}` },
+        body: JSON.stringify({ method: 'shell.snapshot', params: {} }),
+      });
+      expect(blockedRead.status).toBe(403);
+
+      // Revoking device immediately invalidates bearer token
+      await client.call('remote.revokeDevice', { deviceId: redeemed.device.id });
+      const afterRevoke = await fetch(`${daemon.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${redeemed.bearerToken}` },
+        body: JSON.stringify({ method: 'shell.snapshot', params: {} }),
+      });
+      expect(afterRevoke.status).toBe(401);
+
       client.disconnect();
     } finally {
       await daemon.stop();

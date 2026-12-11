@@ -53,7 +53,25 @@ export class KnowledgeGraphStore {
       );
       CREATE INDEX IF NOT EXISTS idx_knowledge_edges_from ON mod_knowledge_edges(from_id);
       CREATE INDEX IF NOT EXISTS idx_knowledge_edges_to ON mod_knowledge_edges(to_id);
+      CREATE VIRTUAL TABLE IF NOT EXISTS mod_knowledge_fts USING fts5(
+        title,
+        body,
+        slug,
+        content='mod_knowledge_nodes',
+        content_rowid='rowid'
+      );
+      CREATE TRIGGER IF NOT EXISTS mod_knowledge_ai AFTER INSERT ON mod_knowledge_nodes BEGIN
+        INSERT INTO mod_knowledge_fts(rowid, title, body, slug) VALUES (new.rowid, new.title, new.body, new.slug);
+      END;
+      CREATE TRIGGER IF NOT EXISTS mod_knowledge_ad AFTER DELETE ON mod_knowledge_nodes BEGIN
+        INSERT INTO mod_knowledge_fts(mod_knowledge_fts, rowid, title, body, slug) VALUES ('delete', old.rowid, old.title, old.body, old.slug);
+      END;
+      CREATE TRIGGER IF NOT EXISTS mod_knowledge_au AFTER UPDATE ON mod_knowledge_nodes BEGIN
+        INSERT INTO mod_knowledge_fts(mod_knowledge_fts, rowid, title, body, slug) VALUES ('delete', old.rowid, old.title, old.body, old.slug);
+        INSERT INTO mod_knowledge_fts(rowid, title, body, slug) VALUES (new.rowid, new.title, new.body, new.slug);
+      END;
     `);
+    this.db.exec("INSERT INTO mod_knowledge_fts(mod_knowledge_fts) VALUES ('rebuild');");
   }
 
   upsertNode(input: {
@@ -144,6 +162,39 @@ export class KnowledgeGraphStore {
   }
 
   search(query: string, space?: string, limit = 20): KnowledgeNode[] {
+    const terms = query.trim().split(/\s+/).filter(Boolean);
+    if (terms.length > 0) {
+      const ftsExpr = terms.map((t) => `"${t.replace(/"/g, '""')}"*`).join(' OR ');
+      try {
+        const ftsRows = this.db.query<
+          { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
+          [string, string | null, string | null, number]
+        >(`
+          SELECT k.*
+          FROM mod_knowledge_fts f
+          JOIN mod_knowledge_nodes k ON k.rowid = f.rowid
+          WHERE mod_knowledge_fts MATCH ?
+            AND (? IS NULL OR k.space = ?)
+          ORDER BY bm25(mod_knowledge_fts), k.updated_at DESC
+          LIMIT ?
+        `).all(ftsExpr, space ?? null, space ?? null, limit);
+        if (ftsRows.length > 0) {
+          return ftsRows.map((r) => ({
+            id: r.id,
+            space: r.space,
+            slug: r.slug,
+            title: r.title,
+            body: r.body,
+            ...(r.source_uri ? { sourceUri: r.source_uri } : {}),
+            revision: r.revision,
+            updatedAt: r.updated_at,
+          }));
+        }
+      } catch {
+        // Fallback to substring scan
+      }
+    }
+
     const rows = space
       ? this.db.query<
           { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
@@ -153,7 +204,7 @@ export class KnowledgeGraphStore {
           { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
           []
         >('SELECT * FROM mod_knowledge_nodes ORDER BY updated_at DESC LIMIT 1000').all();
-    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const lowerTerms = terms.map((t) => t.toLowerCase());
     const nodes: KnowledgeNode[] = rows.map((r) => ({
       id: r.id,
       space: r.space,
@@ -164,11 +215,11 @@ export class KnowledgeGraphStore {
       revision: r.revision,
       updatedAt: r.updated_at,
     }));
-    if (terms.length === 0) return nodes.slice(0, limit);
+    if (lowerTerms.length === 0) return nodes.slice(0, limit);
     return nodes
       .map((n) => ({
         n,
-        score: terms.reduce((s, t) => s + (`${n.title} ${n.body} ${n.slug}`.toLowerCase().includes(t) ? 1 : 0), 0),
+        score: lowerTerms.reduce((s, t) => s + (`${n.title} ${n.body} ${n.slug}`.toLowerCase().includes(t) ? 1 : 0), 0),
       }))
       .filter((x) => x.score > 0)
       .sort((a, b) => b.score - a.score || b.n.updatedAt - a.n.updatedAt)

@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
@@ -77,11 +80,16 @@ export class MuseAgentDriver implements AgentDriver {
   async probeStatus(): Promise<DriverStatusRecord> {
     const bin = this.options.binaryPath ?? 'muse';
     const found = this.options.spawnImpl ? bin : Bun.which(bin);
+    const home = homedir();
+    const hasAuthPresence = Boolean(
+      this.options.spawnImpl
+      || (home && (existsSync(join(home, '.muse', 'auth.json')) || existsSync(join(home, '.config', 'muse')))),
+    );
     return {
       id: 'muse',
       displayName: this.displayName,
       installed: Boolean(found),
-      authenticated: Boolean(found),
+      authenticated: Boolean(found) && hasAuthPresence,
       ...(found ? { binaryPath: found } : {}),
       models: ['meta/llama-4-maverick', 'meta/llama-4-scout'],
       capabilities: this.capabilities,

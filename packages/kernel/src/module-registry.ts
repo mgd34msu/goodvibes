@@ -2,6 +2,7 @@ import type {
   GoodVibesModule,
   ModuleManifest,
   ModuleToolRegistration,
+  RiskClass,
   RpcMethodRegistration,
   WsClientFrame,
   WsServerFrame,
@@ -123,14 +124,21 @@ export class ModuleRegistry {
     method: string,
     rawParams: unknown,
     idempotencyKey?: string,
+    authorize?: (method: string, riskClass: RiskClass) => string | null,
   ): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> {
-    if (idempotencyKey) {
-      const cached = this.sink.getIdempotentResponse(idempotencyKey, method);
-      if (cached !== undefined) return { ok: true, result: cached };
-    }
     const reg = this.rpcMethods.get(method);
     if (!reg) {
       return { ok: false, code: 'METHOD_NOT_FOUND', message: `Unknown RPC method: ${method}`, status: 404 };
+    }
+    if (authorize) {
+      const deniedMsg = authorize(reg.method, reg.riskClass);
+      if (deniedMsg) {
+        return { ok: false, code: 'FORBIDDEN', message: deniedMsg, status: 403 };
+      }
+    }
+    if (idempotencyKey) {
+      const cached = this.sink.getIdempotentResponse(idempotencyKey, method);
+      if (cached !== undefined) return { ok: true, result: cached };
     }
     const parsed = reg.inputSchema.safeParse(rawParams ?? {});
     if (!parsed.success) {
@@ -166,6 +174,9 @@ export class ModuleRegistry {
 
 export interface WsConnectionAdapter {
   send(frame: WsServerFrame): void;
+  close?: (() => void) | undefined;
+  readonly deviceId?: string | undefined;
+  readonly authorize?: ((method: string, riskClass: RiskClass) => string | null) | undefined;
 }
 
 interface ClientSubState {
@@ -197,6 +208,17 @@ export class KernelWsHub {
     });
   }
 
+  /** Immediately disconnect any active WS connections authenticated as `deviceId` (or all paired devices if omitted). */
+  disconnectDevice(deviceId?: string): void {
+    for (const client of [...this.clients]) {
+      if (!client.adapter.deviceId) continue;
+      if (deviceId === undefined || client.adapter.deviceId === deviceId) {
+        this.clients.delete(client);
+        try { client.adapter.close?.(); } catch { /* already closed */ }
+      }
+    }
+  }
+
   attach(adapter: WsConnectionAdapter): {
     readonly onMessage: (raw: string) => Promise<void>;
     readonly onClose: () => void;
@@ -205,6 +227,7 @@ export class KernelWsHub {
     this.clients.add(state);
 
     const onMessage = async (raw: string): Promise<void> => {
+      if (!this.clients.has(state)) return;
       let json: unknown;
       try {
         json = JSON.parse(raw);
@@ -229,6 +252,9 @@ export class KernelWsHub {
         client.adapter.send({ kind: 'pong', ts: frame.ts });
         break;
       case 'subscribe': {
+        if (client.adapter.authorize?.('shell.snapshot', 'read')) {
+          return;
+        }
         client.subscribed = true;
         client.sessionFilter = frame.sessionId;
         if (frame.sinceSeq === undefined || frame.sinceSeq === 0) {
@@ -257,7 +283,7 @@ export class KernelWsHub {
         }
         break;
       case 'rpc.request': {
-        const res = await this.registry.invoke(frame.method, frame.params, frame.idempotencyKey);
+        const res = await this.registry.invoke(frame.method, frame.params, frame.idempotencyKey, client.adapter.authorize);
         if (res.ok) {
           client.adapter.send({
             kind: 'rpc.response',

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { assertSafeServiceBaseUrl, readBoundedJsonStrict } from '@goodvibes/sandbox';
 
 export interface ForgejoPullRequest {
   readonly number: number;
@@ -54,60 +55,7 @@ function assertRef(raw: string): string {
 }
 
 function validateForgejoBaseUrl(raw: string): string {
-  const parsed = new URL(raw.trim());
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Forgejo API base must use http:// or https:// (got ${parsed.protocol})`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('Embedded credentials are not allowed in Forgejo API base URL');
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Error('Query parameters and fragments are not allowed in Forgejo API base URL');
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (
-    host === '169.254.169.254'
-    || host.startsWith('169.254.')
-    || host.includes('169.254.')
-    || host.includes('a9fe:')
-    || host === '100.100.100.200'
-    || host.includes('6464:64c8')
-    || host === 'metadata.google.internal'
-    || host === 'metadata.goog'
-    || host === 'metadata'
-    || host === 'fd00:ec2::254'
-  ) {
-    throw new Error(`Blocked cloud metadata host in Forgejo API base: ${host}`);
-  }
-  return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`;
-}
-
-async function readBoundedJson(resp: Response, maxBytes: number): Promise<unknown> {
-  if (!resp.body) return {};
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (total + value.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`Forgejo response exceeded ${maxBytes} byte limit`);
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  if (total === 0) return {};
-  const combined = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { combined.set(c, off); off += c.byteLength; }
-  const text = new TextDecoder().decode(combined).trim();
-  return text ? (JSON.parse(text) ?? {}) : {};
+  return assertSafeServiceBaseUrl(raw, 'Forgejo API base');
 }
 
 export class ForgejoService {
@@ -134,7 +82,7 @@ export class ForgejoService {
         ...(init?.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
       });
       if (!resp.ok) throw new Error(`Forgejo API failed: HTTP ${resp.status}`);
-      const json = await readBoundedJson(resp, MAX_FJ_RESPONSE_BYTES);
+      const json = await readBoundedJsonStrict(resp, MAX_FJ_RESPONSE_BYTES, 'Forgejo response');
       return redactValue(json, 'local', { secretValues: [token] }) as T;
     } catch (err) {
       throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [token]));
@@ -256,6 +204,18 @@ export function createForgejoModule(service = new ForgejoService()): GoodVibesMo
         description: 'List Forgejo repository issues',
         inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), state: z.enum(['open', 'closed', 'all']).optional() }),
         handler: async (p) => ({ issues: await service.listIssues(p.owner, p.repo, p.state ?? 'open') }),
+      });
+      ctx.registerTool?.({
+        name: 'forgejo_prs',
+        description: 'List Forgejo/Gitea pull requests for owner/repo.',
+        riskClass: 'read',
+        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), state: z.enum(['open', 'closed', 'all']).optional() }),
+        activityLabel: (i) => `Listing Forgejo PRs (${(i as { owner?: string; repo?: string }).owner ?? ''}/${(i as { repo?: string }).repo ?? ''})`,
+        execute: async (i) => {
+          const p = i as { owner: string; repo: string; state?: 'open' | 'closed' | 'all' };
+          const prs = await service.listPullRequests(p.owner, p.repo, p.state ?? 'open');
+          return { output: prs.map((x) => `- #${x.number} [${x.state}] ${x.title}`).join('\n') || '(no PRs)', detail: `${prs.length} PRs` };
+        },
       });
     },
   });

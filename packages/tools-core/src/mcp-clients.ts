@@ -2,8 +2,7 @@ import { createHash } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { z } from 'zod';
 import { redactLocalText } from '@goodvibes/redaction';
-import { buildSanitizedEnv, wrapContainedCommand } from '@goodvibes/sandbox';
-import { isCloudMetadataHost, readBoundedTextStream } from './ssrf.ts';
+import { buildSanitizedEnv, isCloudMetadataHost, readBoundedTextStream, wrapContainedCommand } from '@goodvibes/sandbox';
 import type { CoreToolDefinition } from './index.ts';
 
 export interface McpServerConfig {
@@ -234,6 +233,7 @@ export class McpStdioPluginClient {
 export class McpHttpClient {
   private nextId = 1;
   private pinnedDigest?: string | undefined;
+  private mcpSessionId?: string | undefined;
 
   constructor(
     readonly config: McpServerConfig,
@@ -283,13 +283,77 @@ export class McpHttpClient {
       redirect: 'error',
       headers: {
         'content-type': 'application/json',
-        accept: 'application/json',
+        accept: 'application/json, text/event-stream',
+        ...(this.mcpSessionId ? { 'mcp-session-id': this.mcpSessionId } : {}),
         ...(this.config.headers ?? {}),
       },
       signal: AbortSignal.timeout(30_000),
       body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
     });
     if (!resp.ok) throw new Error(`MCP HTTP "${this.config.id}" failed: HTTP ${resp.status}`);
+    const newSessionId = resp.headers.get('mcp-session-id')?.trim();
+    if (newSessionId) this.mcpSessionId = newSessionId;
+    const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
+    if (contentType.includes('text/event-stream') && resp.body) {
+      // Stream SSE lines incrementally so keep-alive Streamable HTTP streams return immediately on matching response ID
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = '';
+      let totalBytes = 0;
+      let matched: { id?: number; result?: unknown; error?: { message?: string } } | undefined;
+      try {
+        while (!matched) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_STDIO_LINE_BYTES) {
+            throw new Error(`MCP HTTP SSE "${this.config.id}" exceeded ${MAX_STDIO_LINE_BYTES} byte limit`);
+          }
+          buf += decoder.decode(value, { stream: true });
+          while (true) {
+            const idx = buf.indexOf('\n');
+            if (idx === -1) break;
+            const line = buf.slice(0, idx).replace(/\r$/, '').trim();
+            buf = buf.slice(idx + 1);
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+            try {
+              const msg = JSON.parse(payload) as { id?: number; result?: unknown; error?: { message?: string } };
+              if (msg.id === id) {
+                matched = msg;
+                break;
+              }
+              if (msg.id === undefined && matched === undefined && (msg.result !== undefined || msg.error !== undefined)) {
+                matched = msg;
+                break;
+              }
+            } catch {
+              // ignore non-JSON SSE diagnostic data
+            }
+          }
+        }
+        // Flush any final non-newline-terminated line on clean EOF
+        if (!matched && buf.trim().startsWith('data:')) {
+          const payload = buf.trim().slice(5).trim();
+          if (payload && payload !== '[DONE]') {
+            try {
+              const msg = JSON.parse(payload) as { id?: number; result?: unknown; error?: { message?: string } };
+              if (msg.id === id || (msg.id === undefined && (msg.result !== undefined || msg.error !== undefined))) {
+                matched = msg;
+              }
+            } catch { /* ignore */ }
+          }
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+        reader.releaseLock();
+      }
+      if (!matched) return {};
+      if (matched.error) throw new Error(redactLocalText(matched.error.message ?? 'MCP HTTP SSE error'));
+      return matched.result;
+    }
     const body = await readBoundedTextStream(resp, MAX_STDIO_LINE_BYTES);
     const parsed = JSON.parse(body.text || '{}') as { result?: unknown; error?: { message?: string } };
     if (parsed.error) throw new Error(redactLocalText(parsed.error.message ?? 'MCP HTTP error'));

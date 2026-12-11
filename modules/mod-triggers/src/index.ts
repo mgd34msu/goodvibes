@@ -95,7 +95,10 @@ export class TriggerEngine {
   }
 }
 
-export function createTriggersModule(db: Database): GoodVibesModule {
+export function createTriggersModule(
+  db: Database,
+  onEngineReady?: (engine: TriggerEngine | null) => void,
+): GoodVibesModule {
   let engine: TriggerEngine | null = null;
   const getEngine = (): TriggerEngine => {
     if (!engine) engine = new TriggerEngine(db);
@@ -111,7 +114,7 @@ export function createTriggersModule(db: Database): GoodVibesModule {
       capabilities: ['triggers.create', 'triggers.list', 'triggers.evaluate', 'triggers.delete'],
     },
     setup(ctx) {
-      getEngine();
+      onEngineReady?.(getEngine());
       ctx.registerRpc({
         method: 'triggers.create',
         riskClass: 'write',
@@ -146,6 +149,9 @@ export function createTriggersModule(db: Database): GoodVibesModule {
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getEngine().delete(p.id) }),
       });
+    },
+    dispose() {
+      onEngineReady?.(null);
     },
   });
 }

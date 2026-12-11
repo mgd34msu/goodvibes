@@ -2,6 +2,20 @@ import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'nod
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
+export {
+  assertSafePublicHttpUrl,
+  assertSafePublicHttpUrlResolved,
+  assertSafeServiceBaseUrl,
+  fetchSafePublicText,
+  isCloudMetadataHost,
+  isRestrictedHost,
+  readBoundedBytesStrict,
+  readBoundedJsonStrict,
+  readBoundedTextStream,
+  readBoundedTextStrict,
+  type DnsLookupFn,
+} from './ssrf.ts';
+
 export interface ContainedRunOptions {
   readonly cwd: string;
   readonly workspaceRoot?: string | undefined;

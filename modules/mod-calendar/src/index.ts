@@ -173,6 +173,29 @@ export function createCalendarModule(db: Database): GoodVibesModule {
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getStore().delete(p.id) }),
       });
+      ctx.registerTool?.({
+        name: 'calendar_range',
+        description: 'List calendar events in a date/time ISO range.',
+        riskClass: 'read',
+        inputSchema: z.object({ fromIso: z.string().min(1), toIso: z.string().min(1) }),
+        activityLabel: () => 'Querying calendar events',
+        execute: async (i) => {
+          const p = i as { fromIso: string; toIso: string };
+          const evs = getStore().range(p.fromIso, p.toIso);
+          return { output: evs.map((e) => `- [${e.startIso}] ${e.title}${e.location ? ` @ ${e.location}` : ''}`).join('\n') || '(no events)', detail: `${evs.length} events` };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'calendar_upsert',
+        description: 'Create or update a calendar event.',
+        riskClass: 'write',
+        inputSchema: z.object({ title: z.string().min(1), startIso: z.string().min(1), endIso: z.string().min(1), location: z.string().optional(), notes: z.string().optional() }),
+        activityLabel: (i) => `Scheduling calendar event: ${(i as { title?: string }).title ?? ''}`,
+        execute: async (i) => {
+          const ev = getStore().upsert(i as { title: string; startIso: string; endIso: string; location?: string; notes?: string });
+          return { output: `Saved event ${ev.id}: ${ev.title} (${ev.startIso})`, detail: ev.id };
+        },
+      });
     },
   });
 }

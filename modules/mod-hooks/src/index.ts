@@ -1,3 +1,4 @@
+import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
@@ -32,6 +33,45 @@ function matchesToolPattern(pattern: string, toolName: string): boolean {
 
 export class HookChainEngine {
   private readonly rules = new Map<string, HookRule>();
+  private readonly db?: Database | undefined;
+
+  constructor(db?: Database) {
+    this.db = db;
+    if (db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS mod_hooks (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          stage TEXT NOT NULL,
+          tool_pattern TEXT NOT NULL,
+          action TEXT NOT NULL,
+          message TEXT NOT NULL,
+          priority INTEGER NOT NULL DEFAULT 100
+        );
+      `);
+      this.loadFromDb();
+    }
+  }
+
+  private loadFromDb(): void {
+    if (!this.db) return;
+    const rows = this.db.query<
+      { id: string; name: string; stage: string; tool_pattern: string; action: string; message: string; priority: number },
+      []
+    >('SELECT id, name, stage, tool_pattern, action, message, priority FROM mod_hooks ORDER BY priority ASC').all();
+    for (const r of rows) {
+      if (this.rules.has(r.id)) continue;
+      this.rules.set(r.id, {
+        id: r.id,
+        name: r.name,
+        stage: r.stage as HookStage,
+        toolPattern: r.tool_pattern,
+        action: r.action as HookAction,
+        message: r.message,
+        priority: r.priority,
+      });
+    }
+  }
 
   register(input: {
     readonly name: string;
@@ -52,19 +92,26 @@ export class HookChainEngine {
       priority: input.priority ?? 100,
     };
     this.rules.set(id, rule);
+    this.db?.query(
+      'INSERT OR REPLACE INTO mod_hooks (id, name, stage, tool_pattern, action, message, priority) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(rule.id, rule.name, rule.stage, rule.toolPattern, rule.action, rule.message, rule.priority);
     return rule;
   }
 
   list(): HookRule[] {
+    this.loadFromDb();
     return [...this.rules.values()].sort((a, b) => a.priority - b.priority);
   }
 
   remove(id: string): boolean {
-    return this.rules.delete(id);
+    const removedMem = this.rules.delete(id);
+    const removedDb = this.db ? this.db.query('DELETE FROM mod_hooks WHERE id = ?').run(id).changes > 0 : false;
+    return removedMem || removedDb;
   }
 
   clear(): void {
     this.rules.clear();
+    this.db?.exec('DELETE FROM mod_hooks');
   }
 
   dispatch(stage: HookStage, toolName: string): HookDispatchResult {
@@ -86,7 +133,16 @@ export class HookChainEngine {
   }
 }
 
-export function createHooksModule(engine = new HookChainEngine()): GoodVibesModule {
+export function createHooksModule(
+  engineOrDb?: HookChainEngine | Database,
+  onEngineReady?: (engine: HookChainEngine | null) => void,
+): GoodVibesModule {
+  let engine: HookChainEngine | undefined = engineOrDb instanceof HookChainEngine ? engineOrDb : undefined;
+  const db = engineOrDb && !(engineOrDb instanceof HookChainEngine) ? engineOrDb : undefined;
+  const getEngine = (): HookChainEngine => {
+    engine ??= new HookChainEngine(db);
+    return engine;
+  };
   return defineModule({
     manifest: {
       id: 'mod-hooks',
@@ -97,6 +153,8 @@ export function createHooksModule(engine = new HookChainEngine()): GoodVibesModu
       capabilities: ['hooks.register', 'hooks.list', 'hooks.dispatch', 'hooks.remove'],
     },
     setup(ctx) {
+      const eng = getEngine();
+      onEngineReady?.(eng);
       ctx.registerRpc({
         method: 'hooks.register',
         riskClass: 'admin',
@@ -109,32 +167,34 @@ export function createHooksModule(engine = new HookChainEngine()): GoodVibesModu
           message: z.string().trim().min(1),
           priority: z.number().int().optional(),
         }),
-        handler: async (p) => engine.register(p),
+        handler: async (p) => eng.register(p),
       });
       ctx.registerRpc({
         method: 'hooks.list',
         riskClass: 'read',
         description: 'List registered lifecycle hooks',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ hooks: engine.list() }),
+        handler: async () => ({ hooks: eng.list() }),
       });
       ctx.registerRpc({
         method: 'hooks.dispatch',
         riskClass: 'read',
         description: 'Evaluate lifecycle hook chain for a stage and tool',
         inputSchema: z.object({ stage: z.enum(['pre-tool', 'post-tool', 'pre-turn', 'post-turn']), toolName: z.string().min(1) }),
-        handler: async (p) => engine.dispatch(p.stage, p.toolName),
+        handler: async (p) => eng.dispatch(p.stage, p.toolName),
       });
       ctx.registerRpc({
         method: 'hooks.remove',
         riskClass: 'admin',
         description: 'Remove a lifecycle hook',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ removed: engine.remove(p.id) }),
+        handler: async (p) => ({ removed: eng.remove(p.id) }),
       });
     },
     dispose() {
-      engine.clear();
+      onEngineReady?.(null);
+      if (db) engine = undefined;
+      else engine?.clear();
     },
   });
 }

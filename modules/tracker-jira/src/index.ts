@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { assertSafeServiceBaseUrl, readBoundedJsonStrict } from '@goodvibes/sandbox';
 
 export interface JiraIssueRecord {
   readonly id: string;
@@ -17,60 +18,7 @@ const TRANSITION_ID_RE = /^[0-9]{1,10}$/;
 const MAX_JIRA_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 function validateJiraBaseUrl(raw: string): string {
-  const parsed = new URL(raw.trim());
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Jira base URL must use http:// or https:// (got ${parsed.protocol})`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('Embedded credentials are not allowed in Jira base URL');
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Error('Query parameters and fragments are not allowed in Jira base URL');
-  }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (
-    host === '169.254.169.254'
-    || host.startsWith('169.254.')
-    || host.includes('169.254.')
-    || host.includes('a9fe:')
-    || host === '100.100.100.200'
-    || host.includes('6464:64c8')
-    || host === 'metadata.google.internal'
-    || host === 'metadata.goog'
-    || host === 'metadata'
-    || host === 'fd00:ec2::254'
-  ) {
-    throw new Error(`Blocked cloud metadata host in Jira base URL: ${host}`);
-  }
-  return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`;
-}
-
-async function readBoundedJson(resp: Response, maxBytes: number): Promise<unknown> {
-  if (!resp.body) return {};
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (total + value.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`Jira response exceeded ${maxBytes} byte limit`);
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  if (total === 0) return {};
-  const combined = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { combined.set(c, off); off += c.byteLength; }
-  const text = new TextDecoder().decode(combined).trim();
-  return text ? (JSON.parse(text) ?? {}) : {};
+  return assertSafeServiceBaseUrl(raw, 'Jira base URL');
 }
 
 export class JiraTrackerService {
@@ -104,7 +52,7 @@ export class JiraTrackerService {
       });
       if (!resp.ok) throw new Error(`Jira API failed: HTTP ${resp.status}`);
       if (resp.status === 204) return {} as T;
-      const json = await readBoundedJson(resp, MAX_JIRA_RESPONSE_BYTES);
+      const json = await readBoundedJsonStrict(resp, MAX_JIRA_RESPONSE_BYTES, 'Jira response');
       return redactValue(json, 'local', { secretValues: secrets }) as T;
     } catch (err) {
       throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), secrets));
@@ -212,6 +160,18 @@ export function createJiraTrackerModule(service = new JiraTrackerService()): Goo
         description: 'Transition a Jira issue to a new workflow state',
         inputSchema: z.object({ issueKey: z.string().trim().min(1), transitionId: z.string().trim().min(1) }),
         handler: async (p) => service.transitionIssue(p),
+      });
+      ctx.registerTool?.({
+        name: 'jira_issues',
+        description: 'Search Jira issues using a JQL query.',
+        riskClass: 'read',
+        inputSchema: z.object({ jql: z.string().min(1), maxResults: z.number().int().min(1).max(50).optional() }),
+        activityLabel: () => 'Searching Jira issues',
+        execute: async (i) => {
+          const p = i as { jql: string; maxResults?: number };
+          const issues = await service.searchIssues({ jql: p.jql, maxResults: p.maxResults ?? 20 });
+          return { output: issues.map((x) => `- ${x.key} [${x.status}]: ${x.summary}`).join('\n') || '(no issues)', detail: `${issues.length} issues` };
+        },
       });
     },
   });

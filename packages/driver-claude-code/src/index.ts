@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
@@ -124,11 +124,18 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
   async probeStatus(): Promise<DriverStatusRecord> {
     const bin = this.options.binaryPath ?? 'claude';
     const found = this.options.spawnImpl ? bin : Bun.which(bin);
+    const home = homedir();
+    const cfgDir = this.options.configDir ?? (home ? join(home, '.claude') : '');
+    const hasAuthPresence = Boolean(
+      this.options.spawnImpl
+      || (cfgDir && (existsSync(join(cfgDir, '.credentials.json')) || existsSync(join(cfgDir, 'settings.json'))))
+      || (home && existsSync(join(home, '.claude.json'))),
+    );
     return {
       id: 'claude-code',
       displayName: this.displayName,
       installed: Boolean(found),
-      authenticated: Boolean(found),
+      authenticated: Boolean(found) && hasAuthPresence,
       ...(found ? { binaryPath: found } : {}),
       models: ['anthropic/claude-opus-4-1', 'anthropic/claude-sonnet-4'],
       capabilities: this.capabilities,

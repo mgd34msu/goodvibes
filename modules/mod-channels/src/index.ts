@@ -1,10 +1,10 @@
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { lookup as dnsLookup } from 'node:dns/promises';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy-jev';
 import { redactLocalText } from '@goodvibes/redaction';
+import { assertSafePublicHttpUrlResolved, isRestrictedHost } from '@goodvibes/sandbox';
 
 export type ChannelKind = 'telegram' | 'slack' | 'discord' | 'webhook';
 
@@ -29,61 +29,6 @@ export interface ChannelInboundMessage {
 export type ChannelOutboundFn = (profile: ChannelProfile, text: string) => Promise<{ readonly delivered: boolean }>;
 
 const MAX_RETAINED_CHANNEL_MESSAGES = 5_000;
-const RESTRICTED_WEBHOOK_HOSTS = new Set([
-  'localhost',
-  'metadata.google.internal',
-  'metadata.goog',
-  'metadata',
-  '0.0.0.0',
-  '100.100.100.200',
-]);
-const IP_LITERAL_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-f]*:[0-9a-f:]+\]?)$/i;
-
-function isPrivateOrMetadataHost(rawHost: string): boolean {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (!host || RESTRICTED_WEBHOOK_HOSTS.has(host) || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
-    return true;
-  }
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (m) {
-    const a = Number.parseInt(m[1]!, 10);
-    const b = Number.parseInt(m[2]!, 10);
-    const c = Number.parseInt(m[3]!, 10);
-    return (
-      a === 0
-      || a === 10
-      || a === 127
-      || a >= 224
-      || (a === 169 && b === 254)
-      || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168)
-      || (a === 192 && b === 0 && c === 0)
-      || (a === 198 && (b === 18 || b === 19))
-      || (a === 100 && b >= 64 && b <= 127)
-    );
-  }
-  if (host.includes(':')) {
-    return (
-      host === '::'
-      || host === '::1'
-      || host.startsWith('::ffff:')
-      || host.startsWith('64:ff9b:')
-      || host.startsWith('2002:')
-      || host.startsWith('100::')
-      || /^2001:0?(:|$)/i.test(host)
-      || host.startsWith('fc')
-      || host.startsWith('fd')
-      || /^fe[89a-f][0-9a-f]:/i.test(host)
-      || host.startsWith('ff')
-      || host.includes(':5efe:')
-      || host.includes('a9fe:')
-      || host.includes('6464:64c8')
-      || host.includes('169.254.')
-      || /^::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})?$/i.test(host)
-    );
-  }
-  return false;
-}
 
 function maskChannelTarget(target: string): string {
   return redactLocalText(target)
@@ -107,7 +52,7 @@ function validateChannelTarget(kind: ChannelKind, raw: string): string {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new Error(`Channel target must use http:// or https:// (got ${parsed.protocol})`);
     }
-    if (isPrivateOrMetadataHost(parsed.hostname)) {
+    if (isRestrictedHost(parsed.hostname)) {
       throw new Error(`Blocked restricted channel host: ${parsed.hostname}`);
     }
     parsed.username = '';
@@ -251,30 +196,16 @@ export class ChannelManager {
     if (profile.kind === 'webhook' || profile.kind === 'slack' || profile.kind === 'discord' || profile.kind === 'telegram') {
       try {
         const parsed = new URL(profile.target);
-        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          throw new Error('Channel target must be an HTTP/HTTPS URL for live delivery');
-        }
-        if (isPrivateOrMetadataHost(parsed.hostname)) {
-          throw new Error(`Blocked restricted outbound channel host: ${parsed.hostname}`);
-        }
         parsed.username = '';
         parsed.password = '';
-        const host = parsed.hostname.replace(/^\[|\]$/g, '');
-        if (!IP_LITERAL_RE.test(host)) {
-          const resolved = await dnsLookup(host, { all: true });
-          for (const rec of resolved) {
-            if (isPrivateOrMetadataHost(rec.address)) {
-              throw new Error(`Blocked outbound channel host "${host}" resolving to restricted IP ${rec.address}`);
-            }
-          }
-        }
+        const safeUrl = await assertSafePublicHttpUrlResolved(parsed.toString());
         const payload =
           profile.kind === 'discord'
             ? { content: safeText }
             : profile.kind === 'telegram'
               ? { text: safeText }
               : { text: safeText };
-        const resp = await fetch(parsed.toString(), {
+        const resp = await fetch(safeUrl.toString(), {
           method: 'POST',
           redirect: 'error',
           headers: { 'content-type': 'application/json' },

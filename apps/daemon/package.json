@@ -58,6 +58,7 @@
     "@goodvibes/preview": "workspace:*",
     "@goodvibes/pty": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
+    "@goodvibes/sandbox": "workspace:*",
     "@goodvibes/secrets": "workspace:*",
     "@goodvibes/secrets-1password": "workspace:*",
     "@goodvibes/tools-core": "workspace:*",

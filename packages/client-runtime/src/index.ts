@@ -14,6 +14,7 @@ import type {
   SessionEvent,
   SessionRecord,
   ShellSnapshot,
+  TurnUsage,
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
@@ -36,6 +37,8 @@ export interface ClientRuntimeState {
   readonly queuedBySession: Readonly<Record<string, readonly QueuedMessageRecord[]>>;
   readonly checkpointsBySession: Readonly<Record<string, readonly CheckpointRecord[]>>;
   readonly ptyOutputById: Readonly<Record<string, string>>;
+  readonly thinkingByMessage: Readonly<Record<string, string>>;
+  readonly lastUsageBySession: Readonly<Record<string, TurnUsage>>;
   readonly lastError?: string | undefined;
 }
 
@@ -56,6 +59,8 @@ export function createInitialClientState(): ClientRuntimeState {
     queuedBySession: {},
     checkpointsBySession: {},
     ptyOutputById: {},
+    thinkingByMessage: {},
+    lastUsageBySession: {},
   };
 }
 
@@ -181,6 +186,19 @@ export function applySessionEvent(state: ClientRuntimeState, ev: SessionEvent): 
           : m,
       );
       return { ...state, messagesBySession: { ...state.messagesBySession, [ev.sessionId]: updated } };
+    }
+    case 'turn.thinking_delta': {
+      const prev = state.thinkingByMessage[ev.assistantMessageId] ?? '';
+      return {
+        ...state,
+        thinkingByMessage: { ...state.thinkingByMessage, [ev.assistantMessageId]: prev + ev.delta },
+      };
+    }
+    case 'turn.usage': {
+      return {
+        ...state,
+        lastUsageBySession: { ...state.lastUsageBySession, [ev.sessionId]: ev.usage },
+      };
     }
     case 'turn.tool_call': {
       const prev = state.messagesBySession[ev.sessionId] ?? [];

@@ -156,6 +156,17 @@ export function createTailscaleModule(service = new TailscaleService()): GoodVib
         inputSchema: z.object({}).optional(),
         handler: async () => service.serveDisable(),
       });
+      ctx.registerTool?.({
+        name: 'tailscale_status',
+        description: 'Inspect Tailscale tailnet status and peers.',
+        riskClass: 'read',
+        inputSchema: z.object({}),
+        activityLabel: () => 'Checking Tailscale status',
+        execute: async () => {
+          const st = await service.status();
+          return { output: JSON.stringify(st).slice(0, 1200), detail: st.backendState };
+        },
+      });
     },
   });
 }

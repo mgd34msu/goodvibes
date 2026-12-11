@@ -1,5 +1,17 @@
 import { describe, expect, test } from 'bun:test';
-import { assertWithinWorkspace, buildSanitizedEnv, buildSeatbeltProfile, runContained } from './index.ts';
+import {
+  assertSafePublicHttpUrl,
+  assertSafePublicHttpUrlResolved,
+  assertSafeServiceBaseUrl,
+  assertWithinWorkspace,
+  buildSanitizedEnv,
+  buildSeatbeltProfile,
+  isCloudMetadataHost,
+  isRestrictedHost,
+  readBoundedBytesStrict,
+  readBoundedJsonStrict,
+  runContained,
+} from './index.ts';
 
 describe('@goodvibes/sandbox', () => {
   test('assertWithinWorkspace rejects traversal outside root and resolves inner paths', () => {
@@ -52,5 +64,49 @@ describe('@goodvibes/sandbox', () => {
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toBe('hello-contained');
     expect(res.timedOut).toBe(false);
+  });
+
+  test('canonical SSRF containment blocks cloud metadata, private IPv4/IPv6, DNS rebinding, and oversized responses', async () => {
+    expect(isCloudMetadataHost('169.254.169.254')).toBe(true);
+    expect(isCloudMetadataHost('[::ffff:169.254.169.254]')).toBe(true);
+    expect(isCloudMetadataHost('[64:ff9b::169.254.169.254]')).toBe(true);
+    expect(isCloudMetadataHost('fd00:ec2::254')).toBe(true);
+    expect(isCloudMetadataHost('fd00:0ec2::254')).toBe(true);
+    expect(isCloudMetadataHost('fd00:ec2:0:0:0:0:0:254')).toBe(true);
+    expect(isCloudMetadataHost('[2002:6464:64c8::1]')).toBe(true);
+    expect(isCloudMetadataHost('metadata.google.internal')).toBe(true);
+    expect(isCloudMetadataHost('100.100.100.200')).toBe(true);
+    expect(isCloudMetadataHost('example.com')).toBe(false);
+
+    expect(isRestrictedHost('127.0.0.1')).toBe(true);
+    expect(isRestrictedHost('10.0.0.5')).toBe(true);
+    expect(isRestrictedHost('192.168.1.1')).toBe(true);
+    expect(isRestrictedHost('172.16.0.1')).toBe(true);
+    expect(isRestrictedHost('[::1]')).toBe(true);
+    expect(isRestrictedHost('[fe80::1]')).toBe(true);
+    expect(isRestrictedHost('[2002:7f00:0001::1]')).toBe(true);
+    expect(isRestrictedHost('[64:ff9b:1::169.254.169.254]')).toBe(true);
+    expect(isRestrictedHost('[64:ff9b:1::127.0.0.1]')).toBe(true);
+    expect(isRestrictedHost('8.8.8.8')).toBe(false);
+    expect(isRestrictedHost('api.example.com')).toBe(false);
+
+    expect(() => assertSafePublicHttpUrl('http://127.0.0.1/admin')).toThrow(/Blocked private or metadata host/);
+    expect(() => assertSafePublicHttpUrl('https://user:pass@example.com/')).toThrow(/Embedded credentials/);
+    expect(assertSafePublicHttpUrl('https://example.com/path').hostname).toBe('example.com');
+
+    await expect(
+      assertSafePublicHttpUrlResolved('https://rebind.example', async () => [{ address: '169.254.169.254' }]),
+    ).rejects.toThrow(/resolving to restricted IP/);
+    expect(
+      (await assertSafePublicHttpUrlResolved('https://public.example', async () => [{ address: '93.184.216.34' }])).hostname,
+    ).toBe('public.example');
+
+    expect(assertSafeServiceBaseUrl('http://192.168.1.50:8123/', 'HA')).toBe('http://192.168.1.50:8123');
+    expect(assertSafeServiceBaseUrl('http://localhost:8080/tts?fmt=wav', 'Piper', { allowQuery: true })).toBe('http://localhost:8080/tts?fmt=wav');
+    expect(() => assertSafeServiceBaseUrl('http://169.254.169.254/latest', 'HA')).toThrow(/Blocked cloud metadata host/);
+    expect(() => assertSafeServiceBaseUrl('https://example.com/?q=1', 'Jira')).toThrow(/Query parameters/);
+
+    expect(await readBoundedJsonStrict(new Response('{"ok":true}'), 64, 'Test')).toEqual({ ok: true });
+    await expect(readBoundedBytesStrict(new Response('0123456789'), 4, 'Test')).rejects.toThrow(/exceeded 4 byte limit/);
   });
 });

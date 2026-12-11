@@ -3,6 +3,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import { assertSafePublicHttpUrlResolved, isRestrictedHost } from '@goodvibes/sandbox';
 
 export interface PairingOffer {
   readonly id: string;
@@ -29,56 +30,8 @@ export interface PushSubscriptionRecord {
 
 export type PushDispatcherFn = (endpoint: string, payload: { readonly title: string; readonly body: string }) => Promise<{ readonly delivered: boolean }>;
 
-const RESTRICTED_PUSH_HOSTS = new Set(['localhost', 'metadata.google.internal', 'metadata.goog', 'metadata', '0.0.0.0']);
-
 function sha256Hex(value: string): string {
   return createHash('sha256').update(value).digest('hex');
-}
-
-function isPrivateOrMetadataHost(rawHost: string): boolean {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (!host || RESTRICTED_PUSH_HOSTS.has(host) || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
-    return true;
-  }
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (m) {
-    const a = Number.parseInt(m[1]!, 10);
-    const b = Number.parseInt(m[2]!, 10);
-    const c = Number.parseInt(m[3]!, 10);
-    return (
-      a === 0
-      || a === 10
-      || a === 127
-      || a >= 224
-      || (a === 169 && b === 254)
-      || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168)
-      || (a === 192 && b === 0 && c === 0)
-      || (a === 198 && (b === 18 || b === 19))
-      || (a === 100 && b >= 64 && b <= 127)
-    );
-  }
-  if (host.includes(':')) {
-    return (
-      host === '::'
-      || host === '::1'
-      || host.startsWith('::ffff:')
-      || host.startsWith('64:ff9b:')
-      || host.startsWith('2002:')
-      || host.startsWith('100::')
-      || /^2001:0?(:|$)/i.test(host)
-      || host.startsWith('fc')
-      || host.startsWith('fd')
-      || /^fe[89a-f][0-9a-f]:/i.test(host)
-      || host.startsWith('ff')
-      || host.includes(':5efe:')
-      || host.includes('a9fe:')
-      || host.includes('6464:64c8')
-      || host.includes('169.254.')
-      || /^::[0-9a-f]{1,4}(?::[0-9a-f]{1,4})?$/i.test(host)
-    );
-  }
-  return false;
 }
 
 function validatePushEndpoint(raw: string): string {
@@ -89,7 +42,7 @@ function validatePushEndpoint(raw: string): string {
   if (parsed.username || parsed.password) {
     throw new Error('Embedded credentials are not allowed in push endpoint');
   }
-  if (isPrivateOrMetadataHost(parsed.hostname)) {
+  if (isRestrictedHost(parsed.hostname)) {
     throw new Error(`Blocked restricted push endpoint host: ${parsed.hostname}`);
   }
   return parsed.toString();
@@ -244,6 +197,7 @@ export class RemoteAccessService {
           const res = await this.pushDispatcher(safeEndpoint, { title: safeTitle, body: safeBody });
           if (res.delivered) sent++;
         } else {
+          await assertSafePublicHttpUrlResolved(safeEndpoint);
           const resp = await fetch(safeEndpoint, {
             method: 'POST',
             redirect: 'error',
@@ -259,9 +213,36 @@ export class RemoteAccessService {
     }
     return { sent };
   }
+  verifyAnyDeviceToken(bearerToken: string): { readonly valid: boolean; readonly deviceId?: string | undefined; readonly scopes?: readonly string[] | undefined } {
+    const trimmed = bearerToken.trim();
+    if (!trimmed.startsWith('gvdev_')) return { valid: false };
+    const candidate = Buffer.from(sha256Hex(trimmed), 'utf8');
+    const rows = this.db.query<{ id: string; token_hash: string; scopes_json: string }, []>(
+      'SELECT id, token_hash, scopes_json FROM mod_paired_devices WHERE revoked_at IS NULL',
+    ).all();
+    for (const row of rows) {
+      const expected = Buffer.from(row.token_hash, 'utf8');
+      if (candidate.length === expected.length && timingSafeEqual(candidate, expected)) {
+        return { valid: true, deviceId: row.id, scopes: JSON.parse(row.scopes_json) as string[] };
+      }
+    }
+    return { valid: false };
+  }
+
+  dispatchPushToAll(input: { readonly title: string; readonly body: string }): Promise<number> {
+    const devices = this.listDevices(100).filter((d) => !d.revokedAt);
+    return Promise.all(
+      devices.map((d) => this.dispatchPush({ deviceId: d.id, title: input.title, body: input.body }).then((r) => r.sent).catch(() => 0)),
+    ).then((counts) => counts.reduce((a, b) => a + b, 0));
+  }
 }
 
-export function createRemoteAccessModule(db: Database, pushDispatcher?: PushDispatcherFn): GoodVibesModule {
+export function createRemoteAccessModule(
+  db: Database,
+  pushDispatcher?: PushDispatcherFn,
+  onServiceReady?: (svc: RemoteAccessService | null) => void,
+  onDeviceRevoked?: (deviceId: string) => void,
+): GoodVibesModule {
   let service: RemoteAccessService | null = null;
   const getService = (): RemoteAccessService => {
     if (!service) service = new RemoteAccessService(db, undefined, pushDispatcher);
@@ -285,7 +266,7 @@ export function createRemoteAccessModule(db: Database, pushDispatcher?: PushDisp
       ],
     },
     setup(ctx) {
-      getService();
+      onServiceReady?.(getService());
       ctx.registerRpc({
         method: 'remote.createPairingCode',
         riskClass: 'admin',
@@ -319,7 +300,11 @@ export function createRemoteAccessModule(db: Database, pushDispatcher?: PushDisp
         riskClass: 'admin',
         description: 'Revoke a paired device and remove its push subscriptions',
         inputSchema: z.object({ deviceId: z.string().min(1) }),
-        handler: async (p) => ({ revoked: getService().revokeDevice(p.deviceId) }),
+        handler: async (p) => {
+          const revoked = getService().revokeDevice(p.deviceId);
+          if (revoked) onDeviceRevoked?.(p.deviceId);
+          return { revoked };
+        },
       });
       ctx.registerRpc({
         method: 'remote.registerPush',
@@ -335,6 +320,9 @@ export function createRemoteAccessModule(db: Database, pushDispatcher?: PushDisp
         inputSchema: z.object({ deviceId: z.string().min(1), title: z.string().trim().min(1), body: z.string() }),
         handler: async (p) => getService().dispatchPush(p),
       });
+    },
+    dispose() {
+      onServiceReady?.(null);
     },
   });
 }

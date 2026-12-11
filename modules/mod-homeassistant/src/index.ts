@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText, redactValue } from '@goodvibes/redaction';
+import { assertSafeServiceBaseUrl, readBoundedJsonStrict } from '@goodvibes/sandbox';
 
 export interface HomeAssistantEntityState {
   readonly entity_id: string;
@@ -10,31 +11,10 @@ export interface HomeAssistantEntityState {
 
 export type HaFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
-const CLOUD_METADATA_HOSTS = new Set(['169.254.169.254', 'metadata.google.internal', 'metadata.goog', 'metadata']);
 const MAX_HA_RESPONSE_BYTES = 2 * 1024 * 1024;
 
-function isCloudMetadataHost(rawHost: string): boolean {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (CLOUD_METADATA_HOSTS.has(host) || host.startsWith('169.254.')) return true;
-  if (host === 'fd00:ec2::254' || host.includes('a9fe:') || host.includes('169.254.')) return true;
-  return false;
-}
-
 function validateHaBaseUrl(raw: string): string {
-  const parsed = new URL(raw.trim());
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Home Assistant URL must use http:// or https://');
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('Home Assistant URL must not contain embedded credentials');
-  }
-  if (parsed.search || parsed.hash) {
-    throw new Error('Home Assistant base URL must not contain query parameters or fragments');
-  }
-  if (isCloudMetadataHost(parsed.hostname)) {
-    throw new Error(`Blocked cloud metadata host: ${parsed.hostname}`);
-  }
-  return `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}`;
+  return assertSafeServiceBaseUrl(raw, 'Home Assistant URL');
 }
 
 function validateHaToken(raw: string): string {
@@ -52,37 +32,14 @@ function assertSafeHaSlug(val: string, label: string): string {
   return val;
 }
 
-async function readBoundedJson(resp: Response, maxBytes: number): Promise<unknown> {
-  if (!resp.body) return null;
-  const reader = resp.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      if (total + value.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`Home Assistant response exceeded ${maxBytes} byte limit`);
-      }
-      chunks.push(value);
-      total += value.byteLength;
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const combined = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { combined.set(c, off); off += c.byteLength; }
-  return JSON.parse(new TextDecoder().decode(combined)) as unknown;
-}
-
 export class HomeAssistantClient {
   private baseUrl?: string | undefined;
   private token?: string | undefined;
 
-  constructor(private readonly fetchImpl: HaFetchLike = fetch) {}
+  constructor(
+    private readonly fetchImpl: HaFetchLike = fetch,
+    private readonly env: Readonly<Record<string, string | undefined>> = process.env,
+  ) {}
 
   configure(baseUrl: string, token: string): void {
     this.baseUrl = validateHaBaseUrl(baseUrl);
@@ -90,8 +47,8 @@ export class HomeAssistantClient {
   }
 
   private getConfig(): { baseUrl: string; token: string } {
-    const rawUrl = this.baseUrl ?? process.env['HOME_ASSISTANT_URL'];
-    const rawToken = this.token ?? process.env['HOME_ASSISTANT_TOKEN'];
+    const rawUrl = this.baseUrl ?? this.env['HOME_ASSISTANT_URL'];
+    const rawToken = this.token ?? this.env['HOME_ASSISTANT_TOKEN'] ?? this.env['HA_TOKEN'];
     if (!rawUrl || !rawToken) throw new Error('Home Assistant URL and token are not configured');
     return {
       baseUrl: this.baseUrl ?? validateHaBaseUrl(rawUrl),
@@ -108,7 +65,7 @@ export class HomeAssistantClient {
         signal: AbortSignal.timeout(15_000),
       });
       if (!resp.ok) throw new Error(`Home Assistant states failed: HTTP ${resp.status}`);
-      const json = await readBoundedJson(resp, MAX_HA_RESPONSE_BYTES);
+      const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
       return redactValue(json, 'local', { secretValues: [token] }) as HomeAssistantEntityState[];
     } catch (err) {
       throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [token]));
@@ -128,7 +85,7 @@ export class HomeAssistantClient {
         body: JSON.stringify(data),
       });
       if (!resp.ok) throw new Error(`Home Assistant service ${d}.${s} failed: HTTP ${resp.status}`);
-      const json = await readBoundedJson(resp, MAX_HA_RESPONSE_BYTES);
+      const json = await readBoundedJsonStrict(resp, MAX_HA_RESPONSE_BYTES, 'Home Assistant response');
       return redactValue(json, 'local', { secretValues: [token] });
     } catch (err) {
       throw new Error(redactLocalText(err instanceof Error ? err.message : String(err), [token]));
@@ -179,6 +136,29 @@ export function createHomeAssistantModule(client = new HomeAssistantClient()): G
           data: z.record(z.string(), z.unknown()).optional(),
         }),
         handler: async (p) => ({ result: await client.callService(p.domain, p.service, p.data ?? {}) }),
+      });
+      ctx.registerTool?.({
+        name: 'ha_list_states',
+        description: 'List Home Assistant entity states.',
+        riskClass: 'read',
+        inputSchema: z.object({}),
+        activityLabel: () => 'Reading Home Assistant states',
+        execute: async () => {
+          const states = await client.listStates();
+          return { output: states.slice(0, 60).map((s) => `- ${s.entity_id}: ${s.state}`).join('\n') || '(no entities)', detail: `${states.length} entities` };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'ha_call_service',
+        description: 'Invoke a Home Assistant domain service (e.g. light.turn_on).',
+        riskClass: 'network',
+        inputSchema: z.object({ domain: z.string().min(1), service: z.string().min(1), data: z.record(z.string(), z.unknown()).optional() }),
+        activityLabel: (i) => `Home Assistant ${(i as { domain?: string; service?: string }).domain ?? ''}.${(i as { service?: string }).service ?? ''}`,
+        execute: async (i) => {
+          const p = i as { domain: string; service: string; data?: Record<string, unknown> };
+          const res = await client.callService(p.domain, p.service, p.data ?? {});
+          return { output: JSON.stringify(res).slice(0, 1000), detail: `${p.domain}.${p.service}` };
+        },
       });
     },
     dispose() {

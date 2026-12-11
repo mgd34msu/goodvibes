@@ -290,7 +290,9 @@ export async function revertFileChanges(cwd: string, filePath: string): Promise<
   if (!res.ok) throw new Error(`Revert failed: ${res.stderr}`);
 }
 
-export function createVcsGitModule(): GoodVibesModule {
+export function createVcsGitModule(options?: {
+  readonly rollbackDriverForSession?: ((sessionId: string, turns: number) => Promise<boolean>) | undefined;
+}): GoodVibesModule {
   return defineModule({
     manifest: {
       id: 'vcs-git',
@@ -382,11 +384,17 @@ export function createVcsGitModule(): GoodVibesModule {
             createdAt: z.number().int(),
           }),
           forceFilesystemOnly: z.boolean().optional(),
+          rollbackTurns: z.number().int().positive().max(100).optional(),
         }),
         handler: async (input) => restoreHiddenCheckpoint({
           cwd: input.cwd,
           checkpoint: input.checkpoint,
-          forceFilesystemOnly: input.forceFilesystemOnly ?? true,
+          ...(options?.rollbackDriverForSession
+            ? {
+                rollbackDriver: () => options.rollbackDriverForSession!(input.checkpoint.sessionId, input.rollbackTurns ?? 1),
+              }
+            : {}),
+          forceFilesystemOnly: input.forceFilesystemOnly ?? !options?.rollbackDriverForSession,
         }),
       });
       ctx.registerRpc({

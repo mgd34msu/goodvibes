@@ -1,4 +1,6 @@
 import type {
+  EventDomain,
+  EventEnvelope,
   GoodVibesModule,
   ModuleManifest,
   ModuleToolRegistration,
@@ -7,8 +9,9 @@ import type {
   WsClientFrame,
   WsServerFrame,
 } from '@goodvibes/contracts';
-import { WsClientFrameSchema } from '@goodvibes/contracts';
+import { getEventDomain, WsClientFrameSchema } from '@goodvibes/contracts';
 import type { EventSink } from './event-sink.ts';
+import { WebSocketMessageAssembler } from './ws-transport.ts';
 
 export interface ModuleToolBridge {
   readonly hasTool: (name: string) => boolean;
@@ -174,6 +177,8 @@ export class ModuleRegistry {
 
 export interface WsConnectionAdapter {
   send(frame: WsServerFrame): void;
+  /** Optional pre-serialized frame delivery path used for WeakMap-memoized fanout and outbox backpressure. */
+  sendRaw?: ((serializedFrame: string) => void) | undefined;
   close?: (() => void) | undefined;
   readonly deviceId?: string | undefined;
   readonly authorize?: ((method: string, riskClass: RiskClass) => string | null) | undefined;
@@ -181,31 +186,89 @@ export interface WsConnectionAdapter {
 
 interface ClientSubState {
   readonly adapter: WsConnectionAdapter;
+  readonly assembler: WebSocketMessageAssembler;
   sessionFilter?: string | undefined;
+  domainFilter?: ReadonlySet<EventDomain> | undefined;
   subscribed: boolean;
+}
+
+export interface KernelWsHubMetrics {
+  readonly connectedClients: number;
+  readonly subscribedClients: number;
+  readonly memoizedSerializationHits: number;
+  readonly memoizedSerializationMisses: number;
+  readonly broadcastDeliveries: number;
 }
 
 /**
  * Unified WebSocket RPC + cursor-resumable delta hub.
  * Every connected WebUI, Tauri Desktop, and CLI client speaks this exact protocol.
+ * Memoizes serialized event frames per `EventEnvelope` in a `WeakMap` so multi-client
+ * fanout serializes each envelope at most once.
  */
 export class KernelWsHub {
   private readonly clients = new Set<ClientSubState>();
+  private readonly serializedFrameCache = new WeakMap<EventEnvelope, string>();
   private readonly unsubSink: () => void;
+  private readonly unsubLiveDelta: () => void;
+  private memoHits = 0;
+  private memoMisses = 0;
+  private broadcastDeliveries = 0;
 
   constructor(
     private readonly sink: EventSink,
     private readonly registry: ModuleRegistry,
   ) {
-    this.unsubSink = this.sink.subscribe((envelope) => {
+    const fanout = (envelope: EventEnvelope): void => {
+      const domain = getEventDomain(envelope.event);
       for (const client of this.clients) {
         if (!client.subscribed) continue;
         if (client.sessionFilter && envelope.sessionId && envelope.sessionId !== client.sessionFilter) {
           continue;
         }
-        client.adapter.send({ kind: 'event', envelope });
+        if (client.domainFilter && !client.domainFilter.has(domain)) {
+          continue;
+        }
+        this.deliverEvent(client, envelope);
       }
-    });
+    };
+    this.unsubSink = this.sink.subscribe(fanout);
+    this.unsubLiveDelta = this.sink.subscribeLiveDelta(fanout);
+  }
+
+  private getSerializedEventFrame(envelope: EventEnvelope): string {
+    const cached = this.serializedFrameCache.get(envelope);
+    if (cached !== undefined) {
+      this.memoHits += 1;
+      return cached;
+    }
+    this.memoMisses += 1;
+    const serialized = JSON.stringify({ kind: 'event', envelope } satisfies WsServerFrame);
+    this.serializedFrameCache.set(envelope, serialized);
+    return serialized;
+  }
+
+  private deliverEvent(client: ClientSubState, envelope: EventEnvelope): void {
+    this.broadcastDeliveries += 1;
+    if (client.adapter.sendRaw) {
+      client.adapter.sendRaw(this.getSerializedEventFrame(envelope));
+    } else {
+      client.adapter.send({ kind: 'event', envelope });
+    }
+  }
+
+  getMetrics(): KernelWsHubMetrics {
+    let subscribedClients = 0;
+    for (const c of this.clients) {
+      if (c.subscribed) subscribedClients += 1;
+    }
+    return {
+      connectedClients: this.clients.size,
+      subscribedClients,
+      memoizedSerializationHits: this.memoHits,
+      memoizedSerializationMisses: this.memoMisses,
+      broadcastDeliveries: this.broadcastDeliveries,
+    };
   }
 
   /** Immediately disconnect any active WS connections authenticated as `deviceId` (or all paired devices if omitted). */
@@ -223,23 +286,43 @@ export class KernelWsHub {
     readonly onMessage: (raw: string) => Promise<void>;
     readonly onClose: () => void;
   } {
-    const state: ClientSubState = { adapter, subscribed: false };
+    const state: ClientSubState = {
+      adapter,
+      assembler: new WebSocketMessageAssembler(),
+      subscribed: false,
+    };
     this.clients.add(state);
 
     const onMessage = async (raw: string): Promise<void> => {
       if (!this.clients.has(state)) return;
-      let json: unknown;
+      let rawJson: unknown;
       try {
-        json = JSON.parse(raw);
+        rawJson = JSON.parse(raw);
       } catch {
         return;
       }
-      const parsed = WsClientFrameSchema.safeParse(json);
-      if (!parsed.success) return;
+      let assembled: unknown;
+      try {
+        assembled = state.assembler.accept(rawJson);
+      } catch {
+        state.assembler.reset();
+        return;
+      }
+      if (assembled === undefined) return;
+      const parsed = WsClientFrameSchema.safeParse(assembled);
+      if (!parsed.success) {
+        state.adapter.send({
+          kind: 'error',
+          code: 'INVALID_PARAMS',
+          message: parsed.error.issues.map((i) => `${i.path.join('.') || 'frame'}: ${i.message}`).join('; '),
+        });
+        return;
+      }
       await this.handleFrame(state, parsed.data);
     };
 
     const onClose = (): void => {
+      state.assembler.reset();
       this.clients.delete(state);
     };
 
@@ -253,12 +336,19 @@ export class KernelWsHub {
         break;
       case 'subscribe': {
         if (client.adapter.authorize?.('shell.snapshot', 'read')) {
+          client.adapter.send({ kind: 'error', code: 'FORBIDDEN', message: 'Insufficient scope for subscription' });
           return;
         }
-        client.subscribed = true;
+        // Keep subscribed=false while flushing/reading snapshot or replay so flushStreamingDeltas()
+        // cannot fanout a future seq before replay events are delivered.
+        client.subscribed = false;
         client.sessionFilter = frame.sessionId;
+        client.domainFilter = frame.domains && frame.domains.length > 0
+          ? new Set<EventDomain>(frame.domains)
+          : undefined;
         if (frame.sinceSeq === undefined || frame.sinceSeq === 0) {
           client.adapter.send({ kind: 'snapshot', snapshot: this.sink.getShellSnapshot() });
+          client.subscribed = true;
           return;
         }
         const replay = this.sink.readEventsSince(frame.sinceSeq, frame.sessionId);
@@ -269,16 +359,22 @@ export class KernelWsHub {
             currentSeq: this.sink.getCurrentSeq(),
           });
           client.adapter.send({ kind: 'snapshot', snapshot: this.sink.getShellSnapshot() });
+          client.subscribed = true;
           return;
         }
         for (const env of replay.events) {
-          client.adapter.send({ kind: 'event', envelope: env });
+          if (client.domainFilter && !client.domainFilter.has(getEventDomain(env.event))) {
+            continue;
+          }
+          this.deliverEvent(client, env);
         }
+        client.subscribed = true;
         break;
       }
       case 'unsubscribe':
         if (!frame.sessionId || client.sessionFilter === frame.sessionId) {
           client.sessionFilter = undefined;
+          client.domainFilter = undefined;
           client.subscribed = false;
         }
         break;
@@ -306,6 +402,8 @@ export class KernelWsHub {
 
   dispose(): void {
     this.unsubSink();
+    this.unsubLiveDelta();
+    for (const c of this.clients) c.assembler.reset();
     this.clients.clear();
   }
 }

@@ -26,6 +26,7 @@ import type {
 export interface OutboxEffectInput {
   readonly kind: string;
   readonly payload: Record<string, unknown>;
+  readonly maxAttempts?: number | undefined;
 }
 
 export interface OutboxRow {
@@ -34,24 +35,45 @@ export interface OutboxRow {
   readonly kind: string;
   readonly payload: Record<string, unknown>;
   readonly attempts: number;
+  readonly maxAttempts: number;
+  readonly nextAttemptAt: number;
+  readonly lastError?: string | undefined;
+  readonly deadLetteredAt?: number | undefined;
+}
+
+export interface PendingStreamingDelta {
+  readonly kind: 'turn.delta' | 'turn.thinking_delta';
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly assistantMessageId: string;
+  readonly offset: number;
+  delta: string;
 }
 
 export type EventSubscriber = (envelope: EventEnvelope) => void;
 
 const MAX_RETAINED_EVENTS = 25_000;
+const DELTA_FLUSH_INTERVAL_MS = 50;
+const DELTA_FLUSH_MAX_CHARS = 512;
 
 export class EventSink {
   readonly db: Database;
   private readonly subscribers = new Set<EventSubscriber>();
+  private readonly liveDeltaSubscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
   private eventsSincePrune = 0;
+  private readonly pendingDeltas = new Map<string, PendingStreamingDelta>();
+  private readonly deltaOffsets = new Map<string, number>();
+  private deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.db = new Database(dbPath);
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = NORMAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
@@ -231,6 +253,21 @@ export class EventSink {
     if (!msgCols.has('thinking')) {
       this.db.exec('ALTER TABLE messages ADD COLUMN thinking TEXT');
     }
+    const outboxCols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(outbox)').all().map((c) => c.name),
+    );
+    if (!outboxCols.has('next_attempt_at')) {
+      this.db.exec('ALTER TABLE outbox ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0');
+    }
+    if (!outboxCols.has('max_attempts')) {
+      this.db.exec('ALTER TABLE outbox ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 3');
+    }
+    if (!outboxCols.has('last_error')) {
+      this.db.exec('ALTER TABLE outbox ADD COLUMN last_error TEXT');
+    }
+    if (!outboxCols.has('dead_lettered_at')) {
+      this.db.exec('ALTER TABLE outbox ADD COLUMN dead_lettered_at INTEGER');
+    }
   }
 
   /**
@@ -350,7 +387,18 @@ export class EventSink {
     this.db.query('DELETE FROM session_exposure WHERE session_id = ?').run(sessionId);
   }
 
+  isClosed(): boolean {
+    return this.closed;
+  }
+
   close(): void {
+    if (this.closed) return;
+    this.flushStreamingDeltas();
+    if (this.deltaFlushTimer) {
+      clearTimeout(this.deltaFlushTimer);
+      this.deltaFlushTimer = null;
+    }
+    this.closed = true;
     this.db.close();
   }
 
@@ -358,6 +406,14 @@ export class EventSink {
     this.subscribers.add(fn);
     return () => {
       this.subscribers.delete(fn);
+    };
+  }
+
+  /** Subscribe to immediate per-token ephemeral streaming deltas (`seq: 0`, with idempotent `offset`). */
+  subscribeLiveDelta(fn: EventSubscriber): () => void {
+    this.liveDeltaSubscribers.add(fn);
+    return () => {
+      this.liveDeltaSubscribers.delete(fn);
     };
   }
 
@@ -380,12 +436,158 @@ export class EventSink {
   }
 
   /**
+   * Stream each token immediately to live subscribers (`seq: 0` + `offset`), while batching
+   * SQLite event/message persistence up to 50ms / 512 chars or until the next durable boundary.
+   */
+  emitStreamingDelta(
+    event: Extract<SessionEvent, { type: 'turn.delta' | 'turn.thinking_delta' }>,
+    sessionId?: string,
+  ): void {
+    if (this.closed || !event.delta) return;
+    const resolvedSessionId = sessionId ?? event.sessionId;
+    const key = `${event.type}:${event.turnId}:${event.assistantMessageId}`;
+
+    const offset = this.deltaOffsets.get(key) ?? 0;
+    if (this.deltaOffsets.size >= 1000 && !this.deltaOffsets.has(key)) {
+      // Evict only the oldest non-pending entry so active streaming turns never lose their offsets
+      for (const oldKey of this.deltaOffsets.keys()) {
+        if (!this.pendingDeltas.has(oldKey)) {
+          this.deltaOffsets.delete(oldKey);
+          break;
+        }
+      }
+    }
+    this.deltaOffsets.set(key, offset + event.delta.length);
+
+    if (this.liveDeltaSubscribers.size > 0) {
+      const liveEnv: EventEnvelope = {
+        seq: 0,
+        eventId: randomUUID(),
+        ts: Date.now(),
+        sessionId: resolvedSessionId,
+        event: { ...event, offset },
+      };
+      for (const fn of this.liveDeltaSubscribers) {
+        try { fn(liveEnv); } catch { /* isolate subscriber errors */ }
+      }
+    }
+
+    const existing = this.pendingDeltas.get(key);
+    if (existing) {
+      existing.delta += event.delta;
+    } else {
+      this.pendingDeltas.set(key, {
+        kind: event.type,
+        sessionId: resolvedSessionId,
+        turnId: event.turnId,
+        assistantMessageId: event.assistantMessageId,
+        offset,
+        delta: event.delta,
+      });
+    }
+
+    const current = this.pendingDeltas.get(key)!;
+    if (current.delta.length >= DELTA_FLUSH_MAX_CHARS) {
+      this.flushStreamingDeltas();
+      return;
+    }
+
+    if (!this.deltaFlushTimer) {
+      this.deltaFlushTimer = setTimeout(() => {
+        this.deltaFlushTimer = null;
+        try {
+          this.flushStreamingDeltas();
+        } catch {
+          // Retain pendingDeltas on transient SQLite errors; next boundary/timer will retry
+        }
+      }, DELTA_FLUSH_INTERVAL_MS);
+      (this.deltaFlushTimer as unknown as { unref?: () => void }).unref?.();
+    }
+  }
+
+  private purgeSessionDeltaTracking(sessionId: string): void {
+    for (const [k, item] of this.pendingDeltas.entries()) {
+      if (item.sessionId === sessionId) this.pendingDeltas.delete(k);
+    }
+    const msgIds = new Set(
+      this.db.query<{ id: string }, [string]>('SELECT id FROM messages WHERE session_id = ?').all(sessionId).map((r) => r.id),
+    );
+    for (const k of [...this.deltaOffsets.keys()]) {
+      const lastColon = k.lastIndexOf(':');
+      const msgId = lastColon >= 0 ? k.slice(lastColon + 1) : '';
+      if (msgIds.has(msgId)) this.deltaOffsets.delete(k);
+    }
+  }
+
+  /** Flush all coalesced streaming deltas to SQLite and subscribers immediately. */
+  flushStreamingDeltas(): EventEnvelope[] {
+    if (this.deltaFlushTimer) {
+      clearTimeout(this.deltaFlushTimer);
+      this.deltaFlushTimer = null;
+    }
+    if (this.closed || this.pendingDeltas.size === 0) return [];
+    const snapshotKeys: string[] = [];
+    const entries: Array<{ readonly event: SessionEvent; readonly sessionId: string }> = [];
+    for (const [key, item] of this.pendingDeltas.entries()) {
+      snapshotKeys.push(key);
+      if (!item.delta) continue;
+      entries.push({
+        sessionId: item.sessionId,
+        event: item.kind === 'turn.delta'
+          ? {
+              type: 'turn.delta',
+              sessionId: item.sessionId,
+              turnId: item.turnId,
+              assistantMessageId: item.assistantMessageId,
+              delta: item.delta,
+              offset: item.offset,
+            }
+          : {
+              type: 'turn.thinking_delta',
+              sessionId: item.sessionId,
+              turnId: item.turnId,
+              assistantMessageId: item.assistantMessageId,
+              delta: item.delta,
+              offset: item.offset,
+            },
+      });
+    }
+    if (entries.length === 0) {
+      for (const k of snapshotKeys) this.pendingDeltas.delete(k);
+      return [];
+    }
+    // Clear snapshotKeys right after SQLite tx commits and BEFORE synchronous subscriber fanout
+    // so re-entrant subscribers cannot recursively re-commit duplicates or lose newly buffered tokens
+    return this.commitRaw(entries, [], () => {
+      for (const k of snapshotKeys) this.pendingDeltas.delete(k);
+    });
+  }
+
+  /**
    * Atomically commit a batch of domain events, apply their materialized projections,
    * and enqueue outbox side effects in a single SQLite transaction.
    */
   commit(
     entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }>,
     effects: ReadonlyArray<OutboxEffectInput> = [],
+  ): EventEnvelope[] {
+    // Flush any buffered streaming deltas first so turn ordering is strictly preserved
+    this.flushStreamingDeltas();
+    for (const entry of entries) {
+      if (entry.event.type === 'turn.completed' || entry.event.type === 'turn.cancelled' || entry.event.type === 'turn.failed') {
+        this.deltaOffsets.delete(`turn.delta:${entry.event.turnId}:${entry.event.assistantMessageId}`);
+        this.deltaOffsets.delete(`turn.thinking_delta:${entry.event.turnId}:${entry.event.assistantMessageId}`);
+      } else if (entry.event.type === 'session.deleted') {
+        this.purgeSessionDeltaTracking(entry.event.sessionId);
+      }
+    }
+    return this.commitRaw(entries, effects);
+  }
+
+  private commitRaw(
+    entries: ReadonlyArray<{ readonly event: SessionEvent; readonly sessionId?: string | undefined }>,
+    effects: ReadonlyArray<OutboxEffectInput>,
+    onAfterTx?: () => void,
   ): EventEnvelope[] {
     const now = Date.now();
     const committed: EventEnvelope[] = [];
@@ -420,10 +622,11 @@ export class EventSink {
 
       if (effects.length > 0) {
         const insertOutbox = this.db.query(
-          'INSERT INTO outbox (event_seq, kind, payload_json, status, attempts, created_at) VALUES (?, ?, ?, \'pending\', 0, ?)',
+          'INSERT INTO outbox (event_seq, kind, payload_json, status, attempts, next_attempt_at, max_attempts, created_at) VALUES (?, ?, ?, \'pending\', 0, 0, ?, ?)',
         );
         for (const eff of effects) {
-          insertOutbox.run(lastSeq, eff.kind, JSON.stringify(eff.payload), now);
+          const maxAttempts = Math.max(1, Math.min(10, Math.floor(eff.maxAttempts ?? 3)));
+          insertOutbox.run(lastSeq, eff.kind, JSON.stringify(eff.payload), maxAttempts, now);
         }
       }
 
@@ -436,6 +639,7 @@ export class EventSink {
     });
 
     tx();
+    onAfterTx?.();
 
     for (const env of committed) {
       for (const sub of this.subscribers) {
@@ -678,13 +882,23 @@ export class EventSink {
   // Outbox & Idempotency
   // -------------------------------------------------------------------------
 
-  claimPendingOutbox(limit = 16): OutboxRow[] {
+  claimPendingOutbox(limit = 16, now = Date.now()): OutboxRow[] {
+    if (this.closed) return [];
     return this.db.transaction(() => {
       const rows = this.db.query<
-        { id: number; event_seq: number; kind: string; payload_json: string; attempts: number },
-        [number]
-      >('SELECT id, event_seq, kind, payload_json, attempts FROM outbox WHERE status = \'pending\' ORDER BY id ASC LIMIT ?')
-        .all(limit);
+        {
+          id: number;
+          event_seq: number;
+          kind: string;
+          payload_json: string;
+          attempts: number;
+          max_attempts: number;
+          next_attempt_at: number;
+          last_error: string | null;
+        },
+        [number, number]
+      >('SELECT id, event_seq, kind, payload_json, attempts, max_attempts, next_attempt_at, last_error FROM outbox WHERE status = \'pending\' AND next_attempt_at <= ? ORDER BY id ASC LIMIT ?')
+        .all(now, limit);
       const mark = this.db.query('UPDATE outbox SET status = \'running\', attempts = attempts + 1 WHERE id = ?');
       for (const r of rows) mark.run(r.id);
       return rows.map((r) => ({
@@ -693,16 +907,134 @@ export class EventSink {
         kind: r.kind,
         payload: JSON.parse(r.payload_json) as Record<string, unknown>,
         attempts: r.attempts + 1,
+        maxAttempts: r.max_attempts,
+        nextAttemptAt: r.next_attempt_at,
+        ...(r.last_error ? { lastError: r.last_error } : {}),
       }));
     })();
   }
 
   markOutboxDone(id: number): void {
-    this.db.query('UPDATE outbox SET status = \'done\' WHERE id = ?').run(id);
+    if (this.closed) return;
+    this.db.query('UPDATE outbox SET status = \'done\', last_error = NULL WHERE id = ?').run(id);
   }
 
-  markOutboxFailed(id: number): void {
-    this.db.query('UPDATE outbox SET status = \'failed\' WHERE id = ?').run(id);
+  markOutboxFailed(id: number, error?: string): void {
+    if (this.closed) return;
+    this.db.query('UPDATE outbox SET status = \'failed\', last_error = ? WHERE id = ?').run(error ?? null, id);
+  }
+
+  deadLetterOutbox(id: number, error: string, now = Date.now()): void {
+    if (this.closed) return;
+    this.db.query(
+      'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
+    ).run(error, now, id);
+  }
+
+  /**
+   * Schedule an exponential-backoff retry if attempts remain, otherwise transition
+   * the outbox row cleanly to `dead_letter` for inspection/manual replay.
+   */
+  retryOrDeadLetterOutbox(
+    id: number,
+    error: string,
+    backoffMs: number,
+    now = Date.now(),
+  ): { readonly status: 'pending' | 'dead_letter'; readonly nextAttemptAt?: number | undefined } {
+    if (this.closed) return { status: 'dead_letter' as const };
+    return this.db.transaction(() => {
+      const row = this.db.query<{ attempts: number; max_attempts: number }, [number]>(
+        'SELECT attempts, max_attempts FROM outbox WHERE id = ?',
+      ).get(id);
+      if (!row) return { status: 'dead_letter' as const };
+      if (row.attempts >= row.max_attempts) {
+        this.db.query(
+          'UPDATE outbox SET status = \'dead_letter\', last_error = ?, dead_lettered_at = ? WHERE id = ?',
+        ).run(error, now, id);
+        return { status: 'dead_letter' as const };
+      }
+      const nextAttemptAt = now + Math.max(0, Math.floor(backoffMs));
+      this.db.query(
+        'UPDATE outbox SET status = \'pending\', next_attempt_at = ?, last_error = ? WHERE id = ?',
+      ).run(nextAttemptAt, error, id);
+      return { status: 'pending' as const, nextAttemptAt };
+    })();
+  }
+
+  getNextOutboxDelayMs(now = Date.now()): number | null {
+    if (this.closed) return null;
+    const row = this.db.query<{ next_at: number | null }, []>(
+      'SELECT MIN(next_attempt_at) AS next_at FROM outbox WHERE status = \'pending\'',
+    ).get();
+    if (!row || row.next_at === null) return null;
+    return Math.max(0, row.next_at - now);
+  }
+
+  listDeadLetterOutbox(limit = 50): OutboxRow[] {
+    const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
+    return this.db.query<
+      {
+        id: number;
+        event_seq: number;
+        kind: string;
+        payload_json: string;
+        attempts: number;
+        max_attempts: number;
+        next_attempt_at: number;
+        last_error: string | null;
+        dead_lettered_at: number | null;
+      },
+      [number]
+    >('SELECT id, event_seq, kind, payload_json, attempts, max_attempts, next_attempt_at, last_error, dead_lettered_at FROM outbox WHERE status = \'dead_letter\' ORDER BY dead_lettered_at DESC, id DESC LIMIT ?')
+      .all(clamped)
+      .map((r) => ({
+        id: r.id,
+        eventSeq: r.event_seq,
+        kind: r.kind,
+        payload: JSON.parse(r.payload_json) as Record<string, unknown>,
+        attempts: r.attempts,
+        maxAttempts: r.max_attempts,
+        nextAttemptAt: r.next_attempt_at,
+        ...(r.last_error ? { lastError: r.last_error } : {}),
+        ...(r.dead_lettered_at !== null ? { deadLetteredAt: r.dead_lettered_at } : {}),
+      }));
+  }
+
+  requeueDeadLetterOutbox(id: number): boolean {
+    if (this.closed) return false;
+    return this.db.transaction(() => {
+      const row = this.db.query<{ kind: string; payload_json: string }, [number]>(
+        'SELECT kind, payload_json FROM outbox WHERE id = ? AND status = \'dead_letter\'',
+      ).get(id);
+      if (!row) return false;
+      if (row.kind === 'run_turn') {
+        const payload = JSON.parse(row.payload_json) as Record<string, unknown>;
+        const sessionId = typeof payload['sessionId'] === 'string' ? payload['sessionId'] : '';
+        const turnId = typeof payload['turnId'] === 'string' ? payload['turnId'] : '';
+        const assistantMessageId = typeof payload['assistantMessageId'] === 'string' ? payload['assistantMessageId'] : '';
+        if (!sessionId || !turnId) return false;
+        const sess = this.db.query<{ status: string; active_turn_id: string | null }, [string]>(
+          'SELECT status, active_turn_id FROM sessions WHERE id = ?',
+        ).get(sessionId);
+        // Refuse requeue if session was deleted or is busy running a different turn
+        if (!sess || (sess.active_turn_id !== null && sess.active_turn_id !== turnId)) {
+          return false;
+        }
+        const now = Date.now();
+        this.db.query(
+          'UPDATE sessions SET status = \'running\', active_turn_id = ?, updated_at = ? WHERE id = ?',
+        ).run(turnId, now, sessionId);
+        if (assistantMessageId) {
+          this.db.query(
+            'UPDATE messages SET content = \'\', delivery_state = \'streaming\', updated_at = ? WHERE id = ?',
+          ).run(now, assistantMessageId);
+        }
+      }
+      const res = this.db.query(
+        'UPDATE outbox SET status = \'pending\', attempts = 0, next_attempt_at = 0, dead_lettered_at = NULL WHERE id = ? AND status = \'dead_letter\'',
+      ).run(id);
+      return res.changes > 0;
+    })();
   }
 
   getIdempotentResponse(key: string, method?: string): unknown | undefined {
@@ -764,6 +1096,7 @@ export class EventSink {
     readonly sessions: SessionRecord[];
     readonly messages: Array<{ readonly sessionId: string; readonly sessionTitle: string; readonly message: MessageRecord }>;
   } {
+    this.flushStreamingDeltas();
     const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
     const needle = query.trim().toLowerCase();
     if (!needle) return { sessions: this.listSessions().slice(0, clamped), messages: [] };
@@ -839,6 +1172,8 @@ export class EventSink {
 
   /** Rewind a session's messages by removing all messages strictly after `upToMessageId` (tie-breaking on rowid). */
   rewindSessionMessages(sessionId: string, upToMessageId: string): number {
+    this.flushStreamingDeltas();
+    this.purgeSessionDeltaTracking(sessionId);
     const anchor = this.db.query<{ created_at: number; rid: number }, [string, string]>(
       'SELECT created_at, rowid AS rid FROM messages WHERE session_id = ? AND id = ?',
     ).get(sessionId, upToMessageId);
@@ -876,6 +1211,7 @@ export class EventSink {
   // -------------------------------------------------------------------------
 
   readEventsSince(sinceSeq: number, sessionId?: string): { readonly gap: boolean; readonly events: EventEnvelope[] } {
+    this.flushStreamingDeltas();
     const current = this.getCurrentSeq();
     if (sinceSeq > current) {
       return { gap: true, events: [] };
@@ -950,6 +1286,7 @@ export class EventSink {
   }
 
   listMessages(sessionId: string): MessageRecord[] {
+    this.flushStreamingDeltas();
     return this.db.query<
       {
         id: string; session_id: string; turn_id: string | null; role: string; content: string; thinking: string | null;
@@ -1051,6 +1388,7 @@ export class EventSink {
   }
 
   getShellSnapshot(): ShellSnapshot {
+    this.flushStreamingDeltas();
     return {
       cursor: this.getCurrentSeq(),
       permissionMode: this.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
@@ -1066,6 +1404,7 @@ export class EventSink {
   }
 
   getSessionDetail(sessionId: string): SessionDetailSnapshot | undefined {
+    this.flushStreamingDeltas();
     const session = this.getSession(sessionId);
     if (!session) return undefined;
     return {

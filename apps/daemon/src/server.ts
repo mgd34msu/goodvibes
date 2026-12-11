@@ -2,16 +2,21 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { join, relative, resolve, sep } from 'node:path';
+import { basename, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
   ApprovalScopeSchema,
   AttachmentRecordSchema,
   defineModule,
   DriverIdSchema,
+  EventDomainSchema,
+  getEventDomain,
   PermissionModeSchema,
   ReasoningEffortSchema,
+  RENDER_GRADE_SESSION_DOMAINS,
   type DriverId,
+  type EventDomain,
+  type EventEnvelope,
   type GoodVibesModule,
   type ModuleManifest,
   type PermissionMode,
@@ -37,7 +42,16 @@ import {
   type JudgmentConfig,
   type JudgmentFallback,
 } from '@goodvibes/judgment';
-import { EventSink, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
+import {
+  acquireHomeSingleWriterLock,
+  EventSink,
+  KernelWsHub,
+  ModuleRegistry,
+  SessionEngine,
+  sweepStaleWebSocketOutboxes,
+  WebSocketOutbox,
+  type HeldHomeLock,
+} from '@goodvibes/kernel';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
 import type { ObserveService } from '@goodvibes/mod-observe';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
@@ -54,6 +68,22 @@ import { createSecretsModule, EncryptedSecretsStore } from '@goodvibes/secrets';
 import { createBuiltinCoreTools, expandWorkspaceAtFileMentions, McpHttpClient, McpStdioPluginClient, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
 import { createHiddenCheckpoint, createVcsGitModule, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
+import { BootRollbackCoordinator, BootRollbackTriggeredError, type RollbackTargetFile } from './boot-rollback.ts';
+import { DaemonAutoUpdater, type DaemonAutoUpdaterOptions } from './auto-updater.ts';
+
+const DAEMON_VERSION = '4.0.0-alpha.1';
+
+function resolveDefaultRollbackTargets(options: DaemonOptions): readonly RollbackTargetFile[] | undefined {
+  if (options.rollbackTargets !== undefined) return options.rollbackTargets;
+  if (options.autoUpdate?.binaryPath) {
+    return [{ label: basename(options.autoUpdate.binaryPath), path: options.autoUpdate.binaryPath }];
+  }
+  const execBase = basename(process.execPath).toLowerCase();
+  if (execBase && !execBase.startsWith('bun') && !execBase.startsWith('node')) {
+    return [{ label: execBase, path: process.execPath }];
+  }
+  return undefined;
+}
 
 const FORBIDDEN_WORKSPACE_PREFIXES = ['/etc/', '/usr/', '/bin/', '/sbin/', '/proc/', '/sys/', '/dev/', '/boot/', '/root/', '/private/etc/'];
 
@@ -146,6 +176,12 @@ export interface DaemonOptions {
   readonly token?: string | undefined;
   readonly webDistDir?: string | undefined;
   readonly writeDiscoveryFile?: boolean | undefined;
+  /** Enforce single-writer SQLite home lock on `dataDir` (default `true` for file-backed DBs). */
+  readonly enforceSingleWriter?: boolean | undefined;
+  /** Optional binary targets for crash-loop auto-rollback. */
+  readonly rollbackTargets?: readonly RollbackTargetFile[] | undefined;
+  /** Optional auto-updater configuration overrides. */
+  readonly autoUpdate?: Partial<DaemonAutoUpdaterOptions> | undefined;
   readonly customDrivers?: readonly AgentDriver[] | undefined;
   readonly optInCatalog?: readonly OptInModuleEntry[] | undefined;
 }
@@ -165,6 +201,8 @@ export interface RunningDaemon {
   readonly fleet: FleetCoordinator;
   readonly pty: PtyManager;
   readonly preview: PreviewRegistry;
+  readonly bootRollback: BootRollbackCoordinator;
+  readonly autoUpdater: DaemonAutoUpdater;
   stop(): Promise<void>;
 }
 
@@ -176,6 +214,7 @@ const requestPrincipalStorage = new AsyncLocalStorage<AuthPrincipal>();
 
 interface WsData {
   principal?: AuthPrincipal | undefined;
+  outbox?: WebSocketOutbox | undefined;
   handlers?: {
     readonly onMessage: (raw: string) => Promise<void>;
     readonly onClose: () => void;
@@ -236,7 +275,36 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const dbPath = options.dbPath ?? join(dataDir, 'goodvibes.db');
   const token = options.token ?? randomBytes(24).toString('hex');
 
+  sweepStaleWebSocketOutboxes();
+
+  let homeLock: HeldHomeLock | null = null;
+  if (options.enforceSingleWriter !== false && dbPath !== ':memory:') {
+    homeLock = acquireHomeSingleWriterLock(dataDir);
+  }
+
+  let sinkCleanupRef: EventSink | null = null;
+  let engineRef: SessionEngine | null = null;
+  let hubCleanupRef: KernelWsHub | null = null;
+  let registryCleanupRef: ModuleRegistry | null = null;
+  let unsubRuntimeCleanupRef: (() => void) | null = null;
+  let autoUpdaterCleanupRef: DaemonAutoUpdater | null = null;
+  let serverCleanupRef: ReturnType<typeof Bun.serve<WsData>> | null = null;
+
+  try {
+  const bootRollback = new BootRollbackCoordinator({
+    dataDir,
+    currentVersion: DAEMON_VERSION,
+    targets: resolveDefaultRollbackTargets(options),
+  });
+  if (dbPath !== ':memory:') {
+    const bootAttempt = bootRollback.recordBootAttemptAndCheckRollback();
+    if (bootAttempt.rolledBack) {
+      throw new BootRollbackTriggeredError(bootAttempt);
+    }
+  }
+
   const sink = new EventSink(dbPath);
+  sinkCleanupRef = sink;
   // Recover any sessions/outbox rows left stuck from an unclean prior crash
   sink.recoverInterruptedWork();
 
@@ -355,6 +423,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     },
   });
   const engine = new SessionEngine(sink, policy);
+  engineRef = engine;
   engine.setSecretValuesProvider(secretValuesProvider);
   const tools = new ToolRegistry();
   const registry = new ModuleRegistry(sink, {
@@ -362,6 +431,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     registerTool: (tool) => tools.registerModuleTool(tool),
     unregisterTool: (name) => { tools.unregister(name); },
   });
+  registryCleanupRef = registry;
 
   // Live handles to enabled opt-in services (always null when disabled; zero eager state!)
   let hooksEngine: HookChainEngine | null = null;
@@ -1055,6 +1125,47 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   };
 
   let hubRef: KernelWsHub | null = null;
+  const activeSseClients = new Set<{ readonly deviceId?: string | undefined; readonly close: () => void }>();
+  const activeWsOutboxes = new Set<WebSocketOutbox>();
+  const disconnectSseDevice = (deviceId?: string): void => {
+    for (const client of [...activeSseClients]) {
+      if (!client.deviceId) continue;
+      if (deviceId === undefined || client.deviceId === deviceId) {
+        activeSseClients.delete(client);
+        try { client.close(); } catch { /* already closed */ }
+      }
+    }
+  };
+  let stopDaemonRef: (() => Promise<void>) | undefined;
+  const autoUpdater = new DaemonAutoUpdater({
+    currentVersion: DAEMON_VERSION,
+    ...(options.autoUpdate ?? {}),
+    releasesUrlNow: options.autoUpdate?.releasesUrlNow ?? (() => {
+      const saved = sink.getSetting<unknown>('update.releasesUrl', null);
+      return typeof saved === 'string' && saved.trim() ? saved.trim() : options.autoUpdate?.releasesLatestUrl;
+    }),
+    isIdle: options.autoUpdate?.isIdle ?? (() => activeTurnCount === 0 && engine.getOutboxWorkerStats().activeEffects === 0),
+    describeActiveWork: options.autoUpdate?.describeActiveWork ?? (() => {
+      const active: string[] = [];
+      for (const s of sink.listSessions()) {
+        if (s.status === 'running' || s.status === 'waiting_approval') {
+          active.push(`session:${s.id}`);
+        }
+      }
+      return active;
+    }),
+    getRejectedVersion: options.autoUpdate?.getRejectedVersion ?? (() => bootRollback.getRejectedVersion()),
+    stopGracefully: options.autoUpdate?.stopGracefully ?? (async () => { await stopDaemonRef?.(); }),
+    onInstalled: (fromVersion, toVersion) => {
+      bootRollback.recordPreviousVersion(fromVersion, toVersion);
+      options.autoUpdate?.onInstalled?.(fromVersion, toVersion);
+    },
+    onReceipt: (receipt) => {
+      bootRollback.appendReceipt(receipt);
+      options.autoUpdate?.onReceipt?.(receipt);
+    },
+  });
+  autoUpdaterCleanupRef = autoUpdater;
 
   // Opt-in module catalog (built-in Milestone 2–6 opt-in modules + any caller-supplied modules)
   const optInMap = new Map<string, OptInModuleEntry>();
@@ -1100,14 +1211,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     onObserveReady: (svc) => { observeService = svc; },
     onRemoteAccessReady: (svc) => {
       remoteAccessService = svc;
-      if (!svc) hubRef?.disconnectDevice();
+      if (!svc) {
+        hubRef?.disconnectDevice();
+        disconnectSseDevice();
+      }
     },
     onPeerLinksReady: (st) => {
       peerLinksStore = st;
-      if (!st) hubRef?.disconnectDevice();
+      if (!st) {
+        hubRef?.disconnectDevice();
+        disconnectSseDevice();
+      }
     },
     onDeviceRevoked: (deviceId) => {
       hubRef?.disconnectDevice(deviceId);
+      disconnectSseDevice(deviceId);
     },
     onTriggersReady: (eng) => { triggersEngine = eng; },
     onOwnerProfileReady: (st) => { ownerProfileStore = st; },
@@ -2038,7 +2156,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (p.key === 'remote.allowedOrigins' && (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string'))) {
             throw new Error('remote.allowedOrigins must be an array of origin strings');
           }
+          if (p.key === 'update.releasesUrl') {
+            if (p.value !== null && typeof p.value !== 'string') {
+              throw new Error('update.releasesUrl must be a string or null');
+            }
+            if (typeof p.value === 'string' && p.value.trim()) {
+              await assertSafeServiceBaseUrlResolved(p.value.trim(), 'update.releasesUrl', { allowQuery: false });
+            }
+          }
           sink.setSetting(p.key, p.value);
+          if (p.key === 'update.releasesUrl' && autoUpdater.isEnabled()) {
+            autoUpdater.start();
+          }
           if (p.key === 'decision.baseUrl' || p.key === 'decision.model' || p.key === 'decision.fallbacks' || p.key === 'decision.timeoutMs' || p.key === 'decision.policy') {
             policy.setJevEvaluator(buildJevEvaluator());
           }
@@ -2096,6 +2225,66 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           policy.reloadRules();
           return report;
         },
+      });
+      ctx.registerRpc({
+        method: 'daemon.update.status',
+        riskClass: 'read',
+        description: 'Return auto-updater state, rejected version, and update/rollback receipts',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({
+          ...autoUpdater.getStatus(),
+          receipts: bootRollback.getReceipts(),
+        }),
+      });
+      ctx.registerRpc({
+        method: 'daemon.update.check',
+        riskClass: 'admin',
+        description: 'Trigger an immediate daemon update check against the configured release feed',
+        inputSchema: z.object({}).optional(),
+        handler: async () => autoUpdater.checkNow(),
+      });
+      ctx.registerRpc({
+        method: 'daemon.boot.status',
+        riskClass: 'read',
+        description: 'Inspect crash-loop rollback lifecycle marker and boot receipts',
+        inputSchema: z.object({}).optional(),
+        handler: async () => bootRollback.readMarker(),
+      });
+      ctx.registerRpc({
+        method: 'daemon.outbox.deadLetters',
+        riskClass: 'read',
+        description: 'List dead-lettered outbox side effects for operator inspection',
+        inputSchema: z.object({ limit: z.number().int().min(1).max(200).optional() }).optional(),
+        handler: async (p) => ({ rows: sink.listDeadLetterOutbox(p?.limit ?? 50) }),
+      });
+      ctx.registerRpc({
+        method: 'daemon.outbox.requeue',
+        riskClass: 'admin',
+        description: 'Requeue a dead-lettered outbox side effect and trigger the EffectWorker',
+        inputSchema: z.object({ id: z.number().int().positive() }),
+        handler: async (p) => {
+          const requeued = sink.requeueDeadLetterOutbox(p.id);
+          if (requeued) void engine.drainOutbox();
+          return { ok: requeued };
+        },
+      });
+      ctx.registerRpc({
+        method: 'daemon.transport.metrics',
+        riskClass: 'read',
+        description: 'Inspect WebSocket fanout memoization, SSE stream count, and EffectWorker concurrency metrics',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({
+          ws: hubRef?.getMetrics() ?? {
+            connectedClients: 0,
+            subscribedClients: 0,
+            memoizedSerializationHits: 0,
+            memoizedSerializationMisses: 0,
+            broadcastDeliveries: 0,
+          },
+          sseClients: activeSseClients.size,
+          wsOutboxes: activeWsOutboxes.size,
+          outboxWorker: engine.getOutboxWorkerStats(),
+        }),
       });
     },
   });
@@ -2168,6 +2357,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
   const hub = new KernelWsHub(sink, registry);
   hubRef = hub;
+  hubCleanupRef = hub;
+  unsubRuntimeCleanupRef = unsubRuntimeEvents;
 
   const tokenBuf = Buffer.from(token, 'utf8');
   const resolveTokenPrincipal = (candidate: string | null): AuthPrincipal | null => {
@@ -2298,6 +2489,144 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const upgraded = srv.upgrade(req, { data: { principal } });
         return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
       }
+      if (url.pathname === '/api/events' && req.method === 'GET') {
+        if (!isAllowedWsOrigin(req.headers.get('origin'), originCheckOpts)) {
+          return new Response('Forbidden Origin', { status: 403 });
+        }
+        const principal = resolveRequestPrincipal(req, false);
+        if (!principal) return new Response('Unauthorized', { status: 401 });
+        const denied = authorizePrincipalRpc(principal, 'shell.snapshot', 'read');
+        if (denied) return new Response(denied, { status: 403 });
+
+        const sessionFilter = url.searchParams.get('sessionId')?.trim() || undefined;
+        const rawDomains = url.searchParams.get('domains')?.trim();
+        let domainFilter: ReadonlySet<EventDomain> | undefined;
+        if (rawDomains) {
+          const parsedDomains: EventDomain[] = [];
+          for (const part of rawDomains.split(',')) {
+            const candidate = part.trim();
+            if (!candidate) continue;
+            const checked = EventDomainSchema.safeParse(candidate);
+            if (!checked.success) {
+              return Response.json(
+                { ok: false, code: 'INVALID_PARAMS', message: `Unknown event domain: "${candidate}"` },
+                { status: 400 },
+              );
+            }
+            parsedDomains.push(checked.data);
+          }
+          if (parsedDomains.length > 0) domainFilter = new Set<EventDomain>(parsedDomains);
+        } else if (sessionFilter) {
+          // Render-grade session streams default to RENDER_GRADE_SESSION_DOMAINS (including `tools`)
+          domainFilter = new Set<EventDomain>(RENDER_GRADE_SESSION_DOMAINS);
+        }
+
+        const lastEventHeader = req.headers.get('last-event-id');
+        const sinceRaw = lastEventHeader?.trim() || url.searchParams.get('sinceSeq')?.trim() || '0';
+        const sinceSeq = Math.max(0, Number.parseInt(sinceRaw, 10) || 0);
+        const encoder = new TextEncoder();
+        let cleanup = (): void => {};
+
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            let closed = false;
+            const enqueueText = (text: string): void => {
+              if (closed) return;
+              try {
+                controller.enqueue(encoder.encode(text));
+              } catch {
+                cleanup();
+              }
+            };
+            const sendEvent = (env: EventEnvelope): boolean => {
+              if (sessionFilter && env.sessionId && env.sessionId !== sessionFilter) return false;
+              if (domainFilter && !domainFilter.has(getEventDomain(env.event))) return false;
+              const idLine = env.seq > 0 ? `id: ${env.seq}\n` : '';
+              enqueueText(`event: event\n${idLine}data: ${JSON.stringify(env)}\n\n`);
+              return !closed;
+            };
+
+            const clientHandle = {
+              ...(principal.kind === 'device' ? { deviceId: principal.deviceId } : {}),
+              close: () => {
+                if (closed) return;
+                cleanup();
+                try { controller.close(); } catch { /* already closed */ }
+              },
+            };
+
+            let unsubDurable = (): void => {};
+            let unsubLive = (): void => {};
+            let keepAlive: ReturnType<typeof setInterval> | null = null;
+            const onAbort = (): void => { clientHandle.close(); };
+
+            cleanup = (): void => {
+              if (closed) return;
+              closed = true;
+              activeSseClients.delete(clientHandle);
+              unsubDurable();
+              unsubLive();
+              if (keepAlive) {
+                clearInterval(keepAlive);
+                keepAlive = null;
+              }
+              req.signal.removeEventListener('abort', onAbort);
+            };
+
+            if (req.signal.aborted) {
+              cleanup();
+              try { controller.close(); } catch { /* already closed */ }
+              return;
+            }
+
+            activeSseClients.add(clientHandle);
+            req.signal.addEventListener('abort', onAbort, { once: true });
+
+            if (sinceSeq <= 0) {
+              const snap = sink.getShellSnapshot();
+              enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${JSON.stringify(snap)}\n\n`);
+            } else {
+              const replay = sink.readEventsSince(sinceSeq, sessionFilter);
+              if (replay.gap) {
+                enqueueText(`event: gap\ndata: ${JSON.stringify({ expectedSeq: sinceSeq + 1, currentSeq: sink.getCurrentSeq() })}\n\n`);
+                const snap = sink.getShellSnapshot();
+                enqueueText(`event: snapshot\nid: ${snap.cursor}\ndata: ${JSON.stringify(snap)}\n\n`);
+              } else {
+                let wroteAny = false;
+                for (const env of replay.events) {
+                  if (closed) break;
+                  if (sendEvent(env)) wroteAny = true;
+                }
+                if (!wroteAny && !closed) {
+                  enqueueText(': connected\n\n');
+                }
+              }
+            }
+
+            if (closed) return;
+            unsubDurable = sink.subscribe((env) => { sendEvent(env); });
+            unsubLive = sink.subscribeLiveDelta((env) => { sendEvent(env); });
+            keepAlive = setInterval(() => {
+              enqueueText(': keepalive\n\n');
+            }, 20_000);
+            (keepAlive as unknown as { unref?: () => void }).unref?.();
+          },
+          cancel() {
+            cleanup();
+          },
+        });
+
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+            ...securityHeaders(),
+          },
+        });
+      }
       if (url.pathname === '/api/rpc' && req.method === 'POST') {
         const principal = resolveRequestPrincipal(req, false);
         if (!principal) return new Response('Unauthorized', { status: 401 });
@@ -2305,6 +2634,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         if (Number.isFinite(cl) && cl > MAX_RPC_BODY_BYTES) {
           return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 });
         }
+        const headerIdempotencyKey = req.headers.get('x-idempotency-key') ?? undefined;
         return req.text().then(async (rawText) => {
           if (Buffer.byteLength(rawText, 'utf8') > MAX_RPC_BODY_BYTES) {
             return Response.json({ ok: false, code: 'PAYLOAD_TOO_LARGE', message: 'RPC body exceeds limit' }, { status: 413 });
@@ -2326,11 +2656,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (rec['idempotencyKey'] !== undefined && typeof rec['idempotencyKey'] !== 'string') {
             return Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'idempotencyKey must be a string' }, { status: 400 });
           }
+          const idempotencyKey = (rec['idempotencyKey'] as string | undefined) ?? headerIdempotencyKey;
           const res = await requestPrincipalStorage.run(principal, () =>
             registry.invoke(
               methodName,
               rec['params'],
-              rec['idempotencyKey'] as string | undefined,
+              idempotencyKey,
               (method, riskClass) => authorizePrincipalRpc(principal, method, riskClass),
             ),
           );
@@ -2363,9 +2694,27 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       maxPayloadLength: 32 * 1024 * 1024,
       open(ws) {
         const principal = ws.data.principal ?? { kind: 'owner' as const };
+        const outbox = new WebSocketOutbox({
+          send: (chunk) => ws.send(chunk),
+          close: (code, reason) => {
+            try { ws.close(code ?? 1008, reason ?? 'WebSocket outbox closed'); } catch { /* already closed */ }
+          },
+          getBufferedAmount: () => {
+            const candidate = (ws as unknown as { getBufferedAmount?: () => number }).getBufferedAmount;
+            return typeof candidate === 'function' ? candidate.call(ws) : 0;
+          },
+          get readyState() {
+            return ws.readyState;
+          },
+        });
+        ws.data.outbox = outbox;
+        activeWsOutboxes.add(outbox);
         ws.data.handlers = hub.attach({
           send: (frame) => {
-            try { ws.send(JSON.stringify(frame)); } catch { /* socket closed */ }
+            outbox.send(JSON.stringify(frame));
+          },
+          sendRaw: (serialized) => {
+            outbox.send(serialized);
           },
           close: () => {
             try { ws.close(4003, 'Device revoked'); } catch { /* already closed */ }
@@ -2379,11 +2728,25 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const principal = ws.data.principal ?? { kind: 'owner' as const };
         void requestPrincipalStorage.run(principal, () => ws.data.handlers?.onMessage(raw));
       },
+      drain(ws) {
+        ws.data.outbox?.notifyDrain();
+      },
       close(ws) {
         ws.data.handlers?.onClose();
+        if (ws.data.outbox) {
+          activeWsOutboxes.delete(ws.data.outbox);
+          ws.data.outbox.close();
+          ws.data.outbox = undefined;
+        }
       },
     },
   });
+  serverCleanupRef = server;
+
+  if (dbPath !== ':memory:') {
+    bootRollback.markBootHealthy();
+  }
+  autoUpdater.start();
 
   const actualPort = server.port ?? requestedPort;
   const connectableHost = host === '0.0.0.0'
@@ -2405,6 +2768,46 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     );
   }
 
+  let stopped = false;
+  const stopDaemon = async (): Promise<void> => {
+    if (stopped) return;
+    stopped = true;
+    autoUpdater.stop();
+    unsubRuntimeEvents();
+    for (const sse of [...activeSseClients]) {
+      try { sse.close(); } catch { /* ignore */ }
+    }
+    activeSseClients.clear();
+    for (const outbox of [...activeWsOutboxes]) {
+      try { outbox.close(); } catch { /* ignore */ }
+    }
+    activeWsOutboxes.clear();
+    engine.dispose();
+    for (const ds of activeDriverSessions.values()) {
+      await ds.session.stop().catch(() => {});
+    }
+    activeDriverSessions.clear();
+    for (const entry of mcpClients.values()) {
+      await entry.client.stop().catch(() => {});
+    }
+    mcpClients.clear();
+    stopAllBackgroundProcesses();
+    hub.dispose();
+    await registry.disposeAll();
+    server.stop(true);
+    sink.close();
+    homeLock?.release();
+    if (options.writeDiscoveryFile !== false && existsSync(discoveryPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(discoveryPath, 'utf8')) as { pid?: number };
+        if (parsed.pid === process.pid) {
+          rmSync(discoveryPath, { force: true });
+        }
+      } catch { /* ignore */ }
+    }
+  };
+  stopDaemonRef = stopDaemon;
+
   return {
     port: actualPort,
     host,
@@ -2420,29 +2823,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     fleet,
     pty,
     preview,
-    async stop() {
-      unsubRuntimeEvents();
-      for (const ds of activeDriverSessions.values()) {
-        await ds.session.stop().catch(() => {});
-      }
-      activeDriverSessions.clear();
-      for (const entry of mcpClients.values()) {
-        await entry.client.stop().catch(() => {});
-      }
-      mcpClients.clear();
-      stopAllBackgroundProcesses();
-      hub.dispose();
-      await registry.disposeAll();
-      server.stop(true);
-      sink.close();
-      if (options.writeDiscoveryFile !== false && existsSync(discoveryPath)) {
-        try {
-          const parsed = JSON.parse(readFileSync(discoveryPath, 'utf8')) as { pid?: number };
-          if (parsed.pid === process.pid) {
-            rmSync(discoveryPath, { force: true });
-          }
-        } catch { /* ignore */ }
-      }
-    },
+    bootRollback,
+    autoUpdater,
+    stop: stopDaemon,
   };
+  } catch (startupErr) {
+    try { autoUpdaterCleanupRef?.stop(); } catch { /* ignore */ }
+    try { unsubRuntimeCleanupRef?.(); } catch { /* ignore */ }
+    try { engineRef?.dispose(); } catch { /* ignore */ }
+    try { hubCleanupRef?.dispose(); } catch { /* ignore */ }
+    try { await registryCleanupRef?.disposeAll(); } catch { /* ignore */ }
+    try { serverCleanupRef?.stop(true); } catch { /* ignore */ }
+    try { sinkCleanupRef?.close(); } catch { /* ignore */ }
+    try { homeLock?.release(); } catch { /* ignore */ }
+    throw startupErr;
+  }
 }

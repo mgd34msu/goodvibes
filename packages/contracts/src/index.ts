@@ -263,6 +263,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     turnId: z.string(),
     assistantMessageId: z.string(),
     delta: z.string(),
+    offset: z.number().int().nonnegative().optional(),
   }),
   z.object({
     type: z.literal('turn.thinking_delta'),
@@ -270,6 +271,7 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
     turnId: z.string(),
     assistantMessageId: z.string(),
     delta: z.string(),
+    offset: z.number().int().nonnegative().optional(),
   }),
   z.object({
     type: z.literal('turn.usage'),
@@ -367,6 +369,91 @@ export const SessionDetailSnapshotSchema = z.object({
 });
 export type SessionDetailSnapshot = z.infer<typeof SessionDetailSnapshotSchema>;
 
+export const EVENT_DOMAINS = [
+  'session',
+  'turn',
+  'tools',
+  'approval',
+  'queue',
+  'fleet',
+  'checkpoint',
+  'preview',
+  'pty',
+  'settings',
+  'module',
+  'driver',
+  'project',
+] as const;
+export const EventDomainSchema = z.enum(EVENT_DOMAINS);
+export type EventDomain = z.infer<typeof EventDomainSchema>;
+
+/** Render-grade session domains: always includes `tools` alongside `turn`/`approval`/`queue`/`session` so tool cards are never silently dropped. */
+export const RENDER_GRADE_SESSION_DOMAINS: readonly EventDomain[] = [
+  'session',
+  'turn',
+  'tools',
+  'approval',
+  'queue',
+];
+
+export function getEventDomain(event: SessionEvent): EventDomain {
+  switch (event.type) {
+    case 'project.upserted':
+    case 'project.deleted':
+      return 'project';
+    case 'session.created':
+    case 'session.updated':
+    case 'session.deleted':
+    case 'message.upserted':
+      return 'session';
+    case 'queue.enqueued':
+    case 'queue.edited':
+    case 'queue.deleted':
+    case 'queue.dequeued':
+      return 'queue';
+    case 'turn.tool_call':
+    case 'turn.tool_result':
+      return 'tools';
+    case 'turn.started':
+    case 'turn.delta':
+    case 'turn.thinking_delta':
+    case 'turn.usage':
+    case 'turn.completed':
+    case 'turn.cancelled':
+    case 'turn.failed':
+      return 'turn';
+    case 'approval.requested':
+    case 'approval.resolved':
+      return 'approval';
+    case 'checkpoint.created':
+      return 'checkpoint';
+    case 'fleet.upserted':
+    case 'fleet.removed':
+      return 'fleet';
+    case 'preview.updated':
+      return 'preview';
+    case 'pty.output':
+    case 'pty.exited':
+      return 'pty';
+    case 'settings.updated':
+      return 'settings';
+    default:
+      return 'session';
+  }
+}
+
+export const WEBSOCKET_CHUNK_CHARS = 64 * 1024;
+export const WEBSOCKET_MAX_MESSAGE_CHARS = 64 * 1024 * 1024;
+
+export const WsChunkFrameSchema = z.object({
+  type: z.literal('chunk'),
+  id: z.string().min(1),
+  index: z.number().int().nonnegative(),
+  final: z.boolean(),
+  data: z.string().max(WEBSOCKET_CHUNK_CHARS),
+});
+export type WsChunkFrame = z.infer<typeof WsChunkFrameSchema>;
+
 export const WsClientFrameSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('rpc.request'),
@@ -379,6 +466,7 @@ export const WsClientFrameSchema = z.discriminatedUnion('kind', [
     kind: z.literal('subscribe'),
     sinceSeq: z.number().int().nonnegative().optional(),
     sessionId: z.string().optional(),
+    domains: z.array(EventDomainSchema).optional(),
   }),
   z.object({
     kind: z.literal('unsubscribe'),
@@ -407,6 +495,7 @@ export const WsServerFrameSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('snapshot'), snapshot: ShellSnapshotSchema }),
   z.object({ kind: z.literal('gap'), expectedSeq: z.number().int(), currentSeq: z.number().int() }),
   z.object({ kind: z.literal('pong'), ts: z.number().int() }),
+  z.object({ kind: z.literal('error'), code: z.string(), message: z.string() }),
 ]);
 export type WsServerFrame = z.infer<typeof WsServerFrameSchema>;
 

@@ -1,0 +1,369 @@
+import { randomUUID } from 'node:crypto';
+import { chmodSync, closeSync, constants, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { WEBSOCKET_CHUNK_CHARS, WEBSOCKET_MAX_MESSAGE_CHARS } from '@goodvibes/contracts';
+
+const OUTBOX_DIR_PREFIX = 'gv-ws-outbox-';
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+    // EPERM means the process exists and is owned by another user
+    return code === 'EPERM';
+  }
+}
+
+/**
+ * Remove stale `gv-ws-outbox-<pid>-*` spill directories left behind by dead/SIGKILL'd daemon processes.
+ */
+export function sweepStaleWebSocketOutboxes(baseTmpDir: string = tmpdir()): number {
+  let removed = 0;
+  let entries: string[];
+  try {
+    entries = readdirSync(baseTmpDir);
+  } catch {
+    return 0;
+  }
+  for (const name of entries) {
+    if (!name.startsWith(OUTBOX_DIR_PREFIX)) continue;
+    const rest = name.slice(OUTBOX_DIR_PREFIX.length);
+    const dash = rest.indexOf('-');
+    const pidStr = dash >= 0 ? rest.slice(0, dash) : rest;
+    const pid = Number.parseInt(pidStr, 10);
+    if (!Number.isInteger(pid) || pid === process.pid || isPidAlive(pid)) continue;
+    try {
+      rmSync(join(baseTmpDir, name), { recursive: true, force: true });
+      removed += 1;
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+  return removed;
+}
+
+/**
+ * WebSocket frame chunking, ordered message reassembly, and disk-spilled backpressure outbox
+ * lifted from v3 (`transport-core/src/websocket-messages.ts` + `daemon/websocket-outbox.ts`).
+ */
+
+export function* encodeWebSocketMessage(text: string): Generator<string> {
+  if (text.length > WEBSOCKET_MAX_MESSAGE_CHARS) {
+    throw new Error(`WebSocket message of ${text.length} characters exceeds the ${WEBSOCKET_MAX_MESSAGE_CHARS} character limit`);
+  }
+  if (text.length <= WEBSOCKET_CHUNK_CHARS) {
+    yield text;
+    return;
+  }
+  const id = randomUUID();
+  for (let offset = 0, index = 0; offset < text.length; offset += WEBSOCKET_CHUNK_CHARS, index += 1) {
+    yield JSON.stringify({
+      type: 'chunk',
+      id,
+      index,
+      final: offset + WEBSOCKET_CHUNK_CHARS >= text.length,
+      data: text.slice(offset, offset + WEBSOCKET_CHUNK_CHARS),
+    });
+  }
+}
+
+/** One ordered connection owns one partial message assembler. Never share across reconnects. */
+export class WebSocketMessageAssembler {
+  private id: string | undefined;
+  private parts: string[] = [];
+  private chars = 0;
+
+  reset(): void {
+    this.id = undefined;
+    this.parts = [];
+    this.chars = 0;
+  }
+
+  accept(frame: unknown): unknown | undefined {
+    if (!frame || typeof frame !== 'object' || (frame as { type?: unknown }).type !== 'chunk') {
+      return frame;
+    }
+    const chunk = frame as Record<string, unknown>;
+    if (
+      typeof chunk['id'] !== 'string'
+      || !Number.isSafeInteger(chunk['index'])
+      || typeof chunk['data'] !== 'string'
+      || typeof chunk['final'] !== 'boolean'
+      || (chunk['data'] as string).length > WEBSOCKET_CHUNK_CHARS
+      || chunk['index'] !== this.parts.length
+      || (this.id !== undefined && chunk['id'] !== this.id)
+    ) {
+      this.reset();
+      throw new Error('Invalid or out-of-order WebSocket chunk');
+    }
+    const data = chunk['data'] as string;
+    if (this.chars + data.length > WEBSOCKET_MAX_MESSAGE_CHARS) {
+      this.reset();
+      throw new Error(`WebSocket message exceeds the ${WEBSOCKET_MAX_MESSAGE_CHARS} character limit`);
+    }
+    this.id = chunk['id'] as string;
+    this.chars += data.length;
+    this.parts.push(data);
+    if (!chunk['final']) return undefined;
+    const text = this.parts.join('');
+    this.reset();
+    return JSON.parse(text) as unknown;
+  }
+}
+
+export interface BackpressureSocketLike {
+  send(data: string): unknown;
+  close?(code?: number, reason?: string): void;
+  getBufferedAmount?(): number;
+  readonly bufferedAmount?: number | undefined;
+  readonly readyState?: number | undefined;
+}
+
+interface SpillFile {
+  readonly fd: number;
+  readonly path: string;
+  written: number;
+  pending: number;
+}
+
+interface SpillRecord {
+  readonly file: SpillFile;
+  readonly offset: number;
+  readonly length: number;
+}
+
+const SOCKET_HIGH_WATER_BYTES = 4 * 1024 * 1024;
+const SPILL_FILE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_PENDING_BYTES = 32 * 1024 * 1024;
+
+function* resumeFrames(first: string, rest: Generator<string>): Generator<string> {
+  yield first;
+  yield* rest;
+}
+
+/**
+ * Per-socket WebSocket outbox with high-water-mark backpressure, chunked >64KB frame delivery,
+ * and private mode-0600 disk spillover so stalled clients never OOM the daemon.
+ */
+export class WebSocketOutbox {
+  private readonly lifetime = new AbortController();
+  private readonly records: SpillRecord[] = [];
+  private readonly files: SpillFile[] = [];
+  private directory: string | undefined;
+  private fileCount = 0;
+  private pendingBytes = 0;
+  private running = false;
+  private drainWakeup: (() => void) | null = null;
+
+  constructor(
+    private readonly socket: BackpressureSocketLike,
+    private readonly maxPendingBytes = DEFAULT_MAX_PENDING_BYTES,
+    private readonly onDropped?: (count: number) => void,
+    private readonly highWaterBytes = SOCKET_HIGH_WATER_BYTES,
+  ) {}
+
+  getPendingBytes(): number {
+    return this.pendingBytes;
+  }
+
+  /** Called by the host WebSocket `drain` callback when socket send buffers free up. */
+  notifyDrain(): void {
+    if (this.lifetime.signal.aborted) return;
+    if (this.drainWakeup) {
+      const wake = this.drainWakeup;
+      this.drainWakeup = null;
+      wake();
+    } else if (!this.running && this.records.length > 0) {
+      void this.drain();
+    }
+  }
+
+  send(text: string): void {
+    if (this.lifetime.signal.aborted) {
+      this.onDropped?.(1);
+      return;
+    }
+    if (!this.running && this.records.length === 0 && this.getSocketBuffered() <= this.highWaterBytes) {
+      this.sendNow(text);
+      return;
+    }
+    const bytes = Buffer.from(text, 'utf8');
+    if (this.pendingBytes + bytes.length > this.maxPendingBytes) {
+      this.onDropped?.(this.records.length + 1);
+      this.abandon(1013, 'WebSocket consumer too slow');
+      return;
+    }
+    try {
+      this.enqueue(bytes);
+    } catch {
+      this.onDropped?.(this.records.length + 1);
+      this.abandon(1011, 'WebSocket outbox spill failed');
+      return;
+    }
+    if (!this.running) void this.drain();
+  }
+
+  private getSocketBuffered(): number {
+    return this.socket.getBufferedAmount?.() ?? this.socket.bufferedAmount ?? 0;
+  }
+
+  private sendNow(text: string): void {
+    const frames = encodeWebSocketMessage(text);
+    try {
+      for (let index = 0; ; index += 1) {
+        const next = frames.next();
+        if (next.done) return;
+        if (index > 0 && this.getSocketBuffered() > this.highWaterBytes) {
+          void this.drain(resumeFrames(next.value, frames));
+          return;
+        }
+        if (this.socket.send(next.value) === 0) {
+          throw new Error('WebSocket dropped an outgoing frame');
+        }
+      }
+    } catch {
+      this.onDropped?.(1);
+      this.abandon(1011, 'WebSocket delivery failed');
+    }
+  }
+
+  private enqueue(bytes: Buffer): void {
+    if (this.directory === undefined) {
+      this.directory = mkdtempSync(join(tmpdir(), `gv-ws-outbox-${process.pid}-`));
+      try { chmodSync(this.directory, 0o700); } catch { /* ignore */ }
+    }
+    let file = this.files[this.files.length - 1];
+    if (file !== undefined && file.pending === 0) file.written = 0;
+    if (file === undefined || file.written >= SPILL_FILE_BYTES) {
+      const path = join(this.directory, `outbox-${this.fileCount++}`);
+      const flags = constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | (constants.O_NOFOLLOW ?? 0);
+      file = { fd: openSync(path, flags, 0o600), path, written: 0, pending: 0 };
+      this.files.push(file);
+    }
+    const offset = file.written;
+    let written = 0;
+    while (written < bytes.length) {
+      written += writeSync(file.fd, bytes, written, bytes.length - written, offset + written);
+    }
+    file.written += bytes.length;
+    file.pending += 1;
+    this.records.push({ file, offset, length: bytes.length });
+    this.pendingBytes += bytes.length;
+  }
+
+  private release(file: SpillFile): void {
+    file.pending -= 1;
+    if (file.pending > 0 || file === this.files[this.files.length - 1]) return;
+    const idx = this.files.indexOf(file);
+    if (idx >= 0) this.files.splice(idx, 1);
+    try { closeSync(file.fd); } catch { /* ignore */ }
+    try { rmSync(file.path, { force: true }); } catch { /* ignore */ }
+  }
+
+  private async drain(first?: Iterable<string>): Promise<void> {
+    this.running = true;
+    try {
+      let pending: string | Iterable<string> | undefined = first;
+      let pendingByteLength = 0;
+      while (!this.lifetime.signal.aborted) {
+        if (pending === undefined) {
+          const rec = this.records.shift();
+          if (!rec) break;
+          pendingByteLength = rec.length;
+          const bytes = Buffer.alloc(rec.length);
+          let read = 0;
+          while (read < bytes.length) {
+            const n = readSync(rec.file.fd, bytes, read, bytes.length - read, rec.offset + read);
+            if (!n) throw new Error('Incomplete WebSocket outbox spill read');
+            read += n;
+          }
+          this.release(rec.file);
+          pending = bytes.toString('utf8');
+        }
+        const frames = typeof pending === 'string' ? encodeWebSocketMessage(pending) : pending;
+        for (const frame of frames) {
+          this.lifetime.signal.throwIfAborted();
+          if (this.socket.readyState !== undefined && this.socket.readyState !== 1) {
+            throw new Error('WebSocket is no longer open');
+          }
+          while (this.getSocketBuffered() > this.highWaterBytes) {
+            if (this.socket.readyState !== undefined && this.socket.readyState !== 1) {
+              throw new Error('WebSocket closed while draining');
+            }
+            await new Promise<void>((resolveWait, rejectWait) => {
+              let settled = false;
+              const done = (): void => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(t);
+                this.drainWakeup = null;
+                this.lifetime.signal.removeEventListener('abort', onAbort);
+                resolveWait();
+              };
+              const onAbort = (): void => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(t);
+                this.drainWakeup = null;
+                rejectWait(this.lifetime.signal.reason ?? new Error('aborted'));
+              };
+              this.drainWakeup = done;
+              const t = setTimeout(done, 10);
+              (t as unknown as { unref?: () => void }).unref?.();
+              this.lifetime.signal.addEventListener('abort', onAbort, { once: true });
+            });
+          }
+          if (this.socket.send(frame) === 0) {
+            throw new Error('WebSocket dropped an outgoing frame');
+          }
+        }
+        if (pendingByteLength > 0) {
+          this.pendingBytes = Math.max(0, this.pendingBytes - pendingByteLength);
+          pendingByteLength = 0;
+        }
+        pending = undefined;
+      }
+    } catch {
+      if (!this.lifetime.signal.aborted) {
+        this.onDropped?.(this.records.length + 1);
+        this.lifetime.abort();
+        this.records.length = 0;
+        this.pendingBytes = 0;
+        this.socket.close?.(1011, 'WebSocket delivery failed');
+      }
+    } finally {
+      this.running = false;
+      this.cleanup();
+    }
+  }
+
+  private abandon(code: number, reason: string): void {
+    this.lifetime.abort();
+    this.records.length = 0;
+    this.pendingBytes = 0;
+    if (!this.running) this.cleanup();
+    this.socket.close?.(code, reason);
+  }
+
+  close(): void {
+    if (this.records.length > 0) this.onDropped?.(this.records.length);
+    this.lifetime.abort();
+    this.records.length = 0;
+    this.pendingBytes = 0;
+    if (!this.running) this.cleanup();
+  }
+
+  private cleanup(): void {
+    for (const file of this.files.splice(0)) {
+      try { closeSync(file.fd); } catch { /* ignore */ }
+    }
+    if (this.directory !== undefined) {
+      try { rmSync(this.directory, { recursive: true, force: true }); } catch { /* ignore */ }
+      this.directory = undefined;
+    }
+  }
+}

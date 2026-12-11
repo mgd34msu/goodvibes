@@ -59,10 +59,51 @@ export class SessionEngine {
     readonly systemPrompt?: string | undefined;
   }>();
   private drainingOutbox = false;
+  private readonly activeEffectIds = new Set<number>();
+  private maxConcurrentEffects = 8;
+  private outboxRetryBaseMs = 250;
+  private outboxRetryMaxMs = 15_000;
+  private outboxRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private disposed = false;
 
   constructor(sink: EventSink, policy?: PolicyGate) {
     this.sink = sink;
     this.policy = policy ?? new PolicyGate();
+  }
+
+  configureOutboxWorker(options: {
+    readonly maxConcurrentEffects?: number | undefined;
+    readonly retryBaseMs?: number | undefined;
+    readonly retryMaxMs?: number | undefined;
+  }): void {
+    if (options.maxConcurrentEffects !== undefined) {
+      this.maxConcurrentEffects = Math.max(1, Math.min(64, Math.floor(options.maxConcurrentEffects)));
+    }
+    if (options.retryBaseMs !== undefined) {
+      this.outboxRetryBaseMs = Math.max(0, Math.floor(options.retryBaseMs));
+    }
+    if (options.retryMaxMs !== undefined) {
+      this.outboxRetryMaxMs = Math.max(this.outboxRetryBaseMs, Math.floor(options.retryMaxMs));
+    }
+  }
+
+  getOutboxWorkerStats(): { readonly activeEffects: number; readonly maxConcurrentEffects: number } {
+    return {
+      activeEffects: this.activeEffectIds.size,
+      maxConcurrentEffects: this.maxConcurrentEffects,
+    };
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.outboxRetryTimer) {
+      clearTimeout(this.outboxRetryTimer);
+      this.outboxRetryTimer = null;
+    }
+    for (const controller of this.activeAbortControllers.values()) {
+      try { controller.abort(); } catch { /* ignore */ }
+    }
+    this.activeAbortControllers.clear();
   }
 
   setTurnExecutor(executor: TurnExecutor): void {
@@ -434,17 +475,19 @@ export class SessionEngine {
   emitDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
     if (!delta) return;
     const safeDelta = redactLocalText(delta, this.secretValuesProvider?.());
-    this.sink.commit([
-      { event: { type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: safeDelta }, sessionId },
-    ]);
+    this.sink.emitStreamingDelta(
+      { type: 'turn.delta', sessionId, turnId, assistantMessageId, delta: safeDelta },
+      sessionId,
+    );
   }
 
   emitThinkingDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
     if (!delta) return;
     const safeDelta = redactLocalText(delta, this.secretValuesProvider?.());
-    this.sink.commit([
-      { event: { type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: safeDelta }, sessionId },
-    ]);
+    this.sink.emitStreamingDelta(
+      { type: 'turn.thinking_delta', sessionId, turnId, assistantMessageId, delta: safeDelta },
+      sessionId,
+    );
   }
 
   emitUsage(sessionId: string, turnId: string, usage: TurnUsage): void {
@@ -503,6 +546,7 @@ export class SessionEngine {
   }
 
   private scrubPersistedThinking(assistantMessageId: string): void {
+    this.sink.flushStreamingDeltas();
     const extraSecrets = this.secretValuesProvider?.();
     const row = this.sink.db.query<{ thinking: string | null }, [string]>('SELECT thinking FROM messages WHERE id = ?').get(assistantMessageId);
     if (!row?.thinking) return;
@@ -771,20 +815,52 @@ export class SessionEngine {
   }
 
   // -------------------------------------------------------------------------
-  // Outbox EffectWorker
+  // Outbox EffectWorker (bounded cross-session concurrency + backoff + DLQ)
   // -------------------------------------------------------------------------
 
+  private scheduleNextOutboxWakeup(): void {
+    if (this.disposed || this.sink.isClosed()) return;
+    // Never spin-poll when all concurrency slots are occupied; `.finally()` triggers drainOutbox() on completion
+    if (this.activeEffectIds.size >= this.maxConcurrentEffects) return;
+    const delayMs = this.sink.getNextOutboxDelayMs();
+    if (delayMs === null) return;
+    if (this.outboxRetryTimer) {
+      clearTimeout(this.outboxRetryTimer);
+      this.outboxRetryTimer = null;
+    }
+    this.outboxRetryTimer = setTimeout(() => {
+      this.outboxRetryTimer = null;
+      void this.drainOutbox();
+    }, Math.max(1, delayMs));
+    (this.outboxRetryTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private computeOutboxBackoffMs(attempts: number): number {
+    if (this.outboxRetryBaseMs === 0) return 0;
+    const raw = this.outboxRetryBaseMs * (2 ** Math.max(0, attempts - 1));
+    return Math.min(this.outboxRetryMaxMs, raw);
+  }
+
   async drainOutbox(): Promise<void> {
-    if (this.drainingOutbox || !this.turnExecutor) return;
+    if (this.disposed || this.sink.isClosed() || this.drainingOutbox || !this.turnExecutor) return;
     this.drainingOutbox = true;
     try {
-      while (true) {
-        const rows = this.sink.claimPendingOutbox(8);
+      while (!this.disposed && !this.sink.isClosed()) {
+        const capacity = this.maxConcurrentEffects - this.activeEffectIds.size;
+        if (capacity <= 0) break;
+        const rows = this.sink.claimPendingOutbox(capacity);
         if (rows.length === 0) break;
         for (const row of rows) {
-          void this.runEffectRow(row);
+          this.activeEffectIds.add(row.id);
+          void this.runEffectRow(row).finally(() => {
+            this.activeEffectIds.delete(row.id);
+            if (!this.disposed && !this.sink.isClosed()) {
+              void this.drainOutbox();
+            }
+          });
         }
       }
+      this.scheduleNextOutboxWakeup();
     } finally {
       this.drainingOutbox = false;
     }
@@ -821,6 +897,7 @@ export class SessionEngine {
             prompt,
             cwd: session.worktreePath ?? project?.path ?? process.cwd(),
           });
+          if (this.disposed || this.sink.isClosed()) return;
           const liveAfterHook = this.sink.getSession(sessionId);
           if (controller.signal.aborted || !liveAfterHook || liveAfterHook.activeTurnId !== turnId) {
             if (liveAfterHook?.activeTurnId === turnId) {
@@ -835,6 +912,7 @@ export class SessionEngine {
             return;
           }
         } catch (err) {
+          if (this.disposed || this.sink.isClosed()) return;
           const liveAfterErr = this.sink.getSession(sessionId);
           if (liveAfterErr?.activeTurnId === turnId) {
             this.settleTurnFailed(sessionId, turnId, assistantMessageId, `Pre-turn hook error: ${err instanceof Error ? err.message : String(err)}`);
@@ -853,17 +931,38 @@ export class SessionEngine {
         explicitOwnerTurn,
         signal: controller.signal,
       });
+      if (this.disposed || this.sink.isClosed()) return;
       this.sink.markOutboxDone(row.id);
     } catch (error) {
-      this.sink.markOutboxFailed(row.id);
+      if (this.disposed || this.sink.isClosed()) return;
+      const errMsg = error instanceof Error ? error.message : String(error);
       const current = this.sink.getSession(sessionId);
-      if (current?.activeTurnId === turnId) {
-        this.settleTurnFailed(
-          sessionId,
-          turnId,
-          assistantMessageId,
-          error instanceof Error ? error.message : String(error),
+      // Aborted or superseded turns must NEVER be re-queued as pending
+      if (controller.signal.aborted || !current || current.activeTurnId !== turnId) {
+        if (controller.signal.aborted && current?.activeTurnId === turnId) {
+          const partial = this.sink.listMessages(sessionId).find((m) => m.id === assistantMessageId)?.content ?? '';
+          this.settleTurnCancelled(sessionId, turnId, assistantMessageId, partial);
+        }
+        this.sink.markOutboxDone(row.id);
+        return;
+      }
+      const isRetryable = isTransientEffectError(error);
+      if (isRetryable) {
+        const outcome = this.sink.retryOrDeadLetterOutbox(
+          row.id,
+          errMsg,
+          this.computeOutboxBackoffMs(row.attempts),
         );
+        if (outcome.status === 'pending') {
+          this.scheduleNextOutboxWakeup();
+          return;
+        }
+      } else {
+        this.sink.deadLetterOutbox(row.id, errMsg);
+      }
+      const after = this.sink.getSession(sessionId);
+      if (after?.activeTurnId === turnId) {
+        this.settleTurnFailed(sessionId, turnId, assistantMessageId, errMsg);
       }
     } finally {
       if (this.activeAbortControllers.get(sessionId) === controller) {
@@ -871,4 +970,16 @@ export class SessionEngine {
       }
     }
   }
+}
+
+function isTransientEffectError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if ('retryable' in error && (error as { retryable?: unknown }).retryable === true) return true;
+  const code = 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : '';
+  if (code === 'SQLITE_BUSY' || code === 'ECONNRESET' || code === 'ETIMEDOUT' || code === 'EAGAIN') {
+    return true;
+  }
+  return false;
 }

@@ -36,11 +36,29 @@ export interface PaletteAction {
   readonly run: () => void;
 }
 
+function fuzzyScoreWeb(query: string, text: string): number {
+  const q = query.trim().toLowerCase();
+  if (!q) return 1;
+  const t = text.toLowerCase();
+  const idx = t.indexOf(q);
+  if (idx === 0) return 100;
+  if (idx > 0) return 75 - Math.min(idx, 30);
+  // Multi-word AND match (e.g. "git diff" matches "Open Diff & Git Multibuffer")
+  const words = q.split(/\s+/).filter(Boolean);
+  if (words.length > 1 && words.every((w) => t.includes(w))) return 60;
+  let qi = 0;
+  for (let ti = 0; ti < t.length && qi < q.length; ti += 1) {
+    if (t[ti] === q[qi]) qi += 1;
+  }
+  return qi === q.length ? 30 : 0;
+}
+
 export function CommandPalette(props: {
   readonly open: boolean;
   readonly onClose: () => void;
   readonly client: GoodVibesClient | null;
   readonly actions: readonly PaletteAction[];
+  readonly recentSessions?: readonly { readonly id: string; readonly title: string }[] | undefined;
   readonly onSelectSession: (sessionId: string) => void;
 }) {
   const [query, setQuery] = useState('');
@@ -89,28 +107,39 @@ export function CommandPalette(props: {
     return () => clearTimeout(timer);
   }, [query, props.open, props.client]);
 
-  const q = query.trim().toLowerCase();
-  const filteredActions = props.actions.filter(
-    (a) => !q || a.label.toLowerCase().includes(q) || a.group.toLowerCase().includes(q),
-  );
-  const totalItems = searchResults.length + filteredActions.length;
+  const q = query.trim();
+  const visibleSessionResults = q
+    ? searchResults
+    : (props.recentSessions ?? []).slice(0, 5).map((s) => ({
+        sessionId: s.id,
+        title: s.title,
+        snippet: 'Recent chat',
+      }));
+  const filteredActions = q
+    ? props.actions
+        .map((a) => ({ a, score: Math.max(fuzzyScoreWeb(q, a.label), fuzzyScoreWeb(q, `${a.group} ${a.label}`)) }))
+        .filter((x) => x.score > 0)
+        .sort((x, y) => y.score - x.score)
+        .map((x) => x.a)
+    : [...props.actions];
+  const totalItems = visibleSessionResults.length + filteredActions.length;
 
   useEffect(() => {
     setActiveIndex(0);
-  }, [query, searchResults.length, props.open]);
+  }, [query, visibleSessionResults.length, props.open]);
 
   if (!props.open) return null;
 
   const executeIndex = (idx: number): void => {
-    if (idx < searchResults.length) {
-      const hit = searchResults[idx];
+    if (idx < visibleSessionResults.length) {
+      const hit = visibleSessionResults[idx];
       if (hit) {
         props.onSelectSession(hit.sessionId);
         props.onClose();
       }
       return;
     }
-    const action = filteredActions[idx - searchResults.length];
+    const action = filteredActions[idx - visibleSessionResults.length];
     if (action) {
       action.run();
       props.onClose();
@@ -148,10 +177,10 @@ export function CommandPalette(props: {
         </div>
 
         <div className="gv-palette-list">
-          {searchResults.length > 0 && (
+          {visibleSessionResults.length > 0 && (
             <>
-              <div className="gv-section-label">Matching Chats</div>
-              {searchResults.map((r, idx) => (
+              <div className="gv-section-label">{q ? 'Matching Chats' : 'Recent Chats'}</div>
+              {visibleSessionResults.map((r, idx) => (
                 <button
                   key={r.sessionId}
                   type="button"
@@ -169,7 +198,7 @@ export function CommandPalette(props: {
 
           <div className="gv-section-label">Actions ({filteredActions.length})</div>
           {filteredActions.map((a, idx) => {
-            const globalIdx = searchResults.length + idx;
+            const globalIdx = visibleSessionResults.length + idx;
             return (
               <button
                 key={a.id}
@@ -198,11 +227,14 @@ export function ShortcutsModal(props: { readonly open: boolean; readonly onClose
   if (!props.open) return null;
   const rows = [
     ['Ctrl/Cmd + K / P', 'Open Command Palette & Cross-Session Search'],
+    ['Ctrl/Cmd + J', 'Toggle Developer Cockpit (Fleet / Diff / Terminal / Preview)'],
+    ['Alt + N', 'Start New Chat'],
     ['Ctrl/Cmd + Shift + A', 'Open Session Artifacts Panel'],
     ['Ctrl/Cmd + F', 'In-Chat Message Search'],
     ['Ctrl/Cmd + B', 'Toggle Left Sidebar'],
     ['Ctrl/Cmd + ,', 'Open Settings Modal'],
     ['Ctrl/Cmd + Enter', 'Steer active turn immediately'],
+    ['y / a / w / n', 'Resolve pending approval (Once / Session / Workspace / Deny)'],
     ['Enter / Shift+Enter', 'Send (or Queue while running) / Newline'],
     ['Esc', 'Dismiss modal or Stop active turn'],
     ['?', 'Toggle Keyboard Shortcuts Cheatsheet'],

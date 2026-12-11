@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { createInterface, emitKeypressEvents } from 'node:readline';
@@ -24,7 +24,7 @@ import { importFromV3 } from '@goodvibes/import-v3';
 import { EventSink } from '@goodvibes/kernel';
 import { PolicyGate } from '@goodvibes/policy-jev';
 import { redactLocalText } from '@goodvibes/redaction';
-import { runContained } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, runContained } from '@goodvibes/sandbox';
 import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
 import {
   buildSlashCommandMap,
@@ -167,7 +167,9 @@ const SUBCOMMAND_ALIASES: Readonly<Record<string, CliCommand>> = {
   help: 'help',
 };
 
-/** Parse a duration string (`500ms`, `30s`, `2m`, `1h`, or bare seconds) into positive integer milliseconds (>= 1). */
+const MAX_DURATION_MS = 2_147_483_647;
+
+/** Parse a duration string (`500ms`, `30s`, `2m`, `1h`, or bare seconds) into positive integer milliseconds (>= 1, <= 2^31-1). */
 export function parseDurationMs(raw: string): number {
   const s = raw.trim().toLowerCase();
   const m = /^(\d+(?:\.\d+)?)(ms|s|m|h)?$/.exec(s);
@@ -178,6 +180,7 @@ export function parseDurationMs(raw: string): number {
   const rawMs = unit === 'ms' ? val : unit === 'm' ? val * 60_000 : unit === 'h' ? val * 3_600_000 : val * 1_000;
   const rounded = Math.round(rawMs);
   if (rounded < 1) throw new Error(`Duration must be at least 1ms (got "${raw}")`);
+  if (rounded > MAX_DURATION_MS) throw new Error(`Duration "${raw}" exceeds maximum supported timeout (~24.8 days)`);
   return rounded;
 }
 
@@ -222,20 +225,82 @@ export interface ParsedCliArgs {
   readonly parseError?: string | undefined;
 }
 
-function levenshtein(a: string, b: string): number {
-  const m = a.length;
-  const n = b.length;
-  const dp: number[][] = Array.from({ length: m + 1 }, () => Array<number>(n + 1).fill(0));
-  for (let i = 0; i <= m; i += 1) dp[i]![0] = i;
-  for (let j = 0; j <= n; j += 1) dp[0]![j] = j;
-  for (let i = 1; i <= m; i += 1) {
-    for (let j = 1; j <= n; j += 1) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[i]![j] = Math.min(dp[i - 1]![j]! + 1, dp[i]![j - 1]! + 1, dp[i - 1]![j - 1]! + cost);
+/** Strict single-slip detector (adjacent transposition or single doubled character) to catch typos like `stauts` without rejecting valid English prompts (`books`, `works`, `modes`, `states`, `remove`). */
+function isOneSlip(candidate: string, target: string): boolean {
+  if (candidate === target) return false;
+  if (candidate.length === target.length) {
+    let diffs = 0;
+    let first = -1;
+    for (let i = 0; i < candidate.length; i += 1) {
+      if (candidate[i] !== target[i]) {
+        diffs += 1;
+        if (first < 0) first = i;
+      }
+    }
+    if (diffs === 2 && first >= 0 && first + 1 < candidate.length
+      && candidate[first] === target[first + 1] && candidate[first + 1] === target[first]) {
+      return true;
+    }
+    return false;
+  }
+  if (candidate.length === target.length + 1) {
+    for (let i = 0; i < candidate.length - 1; i += 1) {
+      if (candidate[i] === candidate[i + 1] && candidate.slice(0, i) + candidate.slice(i + 1) === target) {
+        return true;
+      }
     }
   }
-  return dp[m]![n]!;
+  return false;
 }
+
+const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
+  run: [
+    'goodvibes run|exec|-p "<prompt>" — Headless non-interactive turn execution',
+    'Flags: --output text|json|stream-json|--json, --timeout <dur>, --max-turns <n>, --max-budget-usd <usd>,',
+    '       --schema <json|file>, --mode <mode>|--just-vibes|--yolo, --answer-permissions[=allow|deny|stdin],',
+    '       --prompt-file <path|->, --continue|-r|--resume <id>|--fork, --driver <id>, --model <id>, --effort <lvl>,',
+    '       --system-prompt <text>, --allowed-tools <csv>, --disallowed-tools <csv>, -c|--config k=v, --standalone',
+    'Example: goodvibes run "Summarize git status" --output json --max-turns 5',
+  ].join('\n'),
+  fleet: [
+    'goodvibes ps|fleet [list|inspect <id>|stop <id>|clean|wait <id>] — Inspect and manage active agents & harnesses',
+    'Flags: --all (include background services), -w|--wide, --flat, --sort status|label|kind, -q|--quiet, --timeout <dur>, --json',
+    'Example: goodvibes ps --wide',
+  ].join('\n'),
+  doctor: [
+    'goodvibes doctor [explain <tool|cmd>|routing|hooks] [--strict] [--json] — Diagnostics & live policy inspection',
+    'Examples:',
+    '  goodvibes doctor --strict',
+    '  goodvibes doctor explain "rm -rf build"',
+    '  goodvibes doctor routing',
+  ].join('\n'),
+  service: [
+    'goodvibes service <print|status|check|install|start|stop|restart|uninstall> [systemd|launchd]',
+    'Manages the user-level background daemon service.',
+  ].join('\n'),
+  mcp: [
+    'goodvibes mcp [list|serve|import|remove <id>] — Manage MCP servers or expose GoodVibes core tools over MCP stdio',
+    'Example: goodvibes mcp serve --mode plan',
+  ].join('\n'),
+  sessions: [
+    'goodvibes sessions [list|show <id>|export <id> [markdown|json]|resume <id>] [--json]',
+    'Inspect, export (redacted), or resume persisted WAL SQLite sessions.',
+  ].join('\n'),
+  auth: [
+    'goodvibes auth [status|set <KEY> [<VALUE>|--stdin]|delete <KEY>|login github-copilot|poll github-copilot <codeId>]',
+    'Manage encrypted credentials and OAuth device-code sign-in.',
+  ].join('\n'),
+  secrets: [
+    'goodvibes secrets [list|set <KEY> [<VALUE>|--stdin]|delete <KEY>]',
+    'Manage AES-256-GCM encrypted secrets in ~/.goodvibes/next/secrets.enc.',
+  ].join('\n'),
+  remote: [
+    'goodvibes remote [discover|pair] | goodvibes pair — Pair mobile/remote devices via single-use QR code',
+  ].join('\n'),
+  'support-bundle': [
+    'goodvibes support-bundle [export [path]|inspect <path>|import <path>] — Export or inspect redacted diagnostic bundles',
+  ].join('\n'),
+};
 
 export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, dataDir?: string): ParsedCliArgs {
   const args = [...argv];
@@ -527,10 +592,9 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
     let best: { cmd: string; dist: number } | null = null;
     for (const alias of Object.keys(SUBCOMMAND_ALIASES)) {
       if (alias.length < 4) continue;
-      const maxDist = alias.length <= 5 ? 1 : 2;
-      const dist = levenshtein(candidate, alias);
-      if (dist <= maxDist && (!best || dist < best.dist)) {
-        best = { cmd: alias, dist };
+      if (isOneSlip(candidate, alias)) {
+        best = { cmd: alias, dist: 1 };
+        break;
       }
     }
     if (best) {
@@ -810,8 +874,14 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   }
 
   if (parsed.command === 'help') {
-    if (parsed.helpTarget) {
-      out(`GoodVibes v4 — \`goodvibes ${parsed.helpTarget}\` help:\nRun \`goodvibes --help\` for full command overview and exit codes.\n`);
+    const requestedTarget = parsed.helpTarget ?? (parsed.subArgs[0] ? SUBCOMMAND_ALIASES[parsed.subArgs[0].toLowerCase()] : undefined);
+    if (requestedTarget) {
+      const detail = COMMAND_HELP_DOCS[requestedTarget];
+      if (detail) {
+        out(`${detail}\n`);
+      } else {
+        out(`GoodVibes v4 — \`goodvibes ${requestedTarget}\`\nRun \`goodvibes --help\` for full command overview and exit codes.\n`);
+      }
       return 0;
     }
     out(
@@ -935,6 +1005,82 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   if (parsed.command === 'doctor') {
     const discovery = await readLiveDiscovery(dataDir);
     const subView = parsed.subArgs[0]?.toLowerCase();
+    const configuredProviders = BUILTIN_PROVIDERS.filter((p) => Boolean(
+      (p.apiKeyEnv && process.env[p.apiKeyEnv]) || (p.altApiKeyEnv && process.env[p.altApiKeyEnv]),
+    )).map((p) => p.id);
+    if (subView === 'explain') {
+      const targetExpr = parsed.subArgs.slice(1).join(' ').trim();
+      if (!targetExpr) {
+        return emitUsageError('Usage: goodvibes doctor explain <tool-name | shell-command>', parsed.output, out, errOut);
+      }
+      const dbPath = join(dataDir, 'goodvibes.db');
+      let savedMode: PermissionMode = 'jev-decides';
+      let savedNeverRun: Array<{ id: string; pattern: string; label: string }> = [];
+      let persistedRules: ReturnType<EventSink['listPermissionRules']> = [];
+      if (existsSync(dbPath)) {
+        try {
+          const sink = new EventSink(dbPath);
+          try {
+            const rawMode = sink.getSetting<unknown>('permissions.mode', 'jev-decides');
+            if (typeof rawMode === 'string' && (PERMISSION_MODES as readonly string[]).includes(rawMode)) {
+              savedMode = rawMode as PermissionMode;
+            }
+            const rawNever = sink.getSetting<unknown>('permissions.neverRun', []);
+            if (Array.isArray(rawNever)) {
+              savedNeverRun = rawNever.filter(
+                (item): item is { id: string; pattern: string; label: string } =>
+                  Boolean(item)
+                  && typeof item === 'object'
+                  && typeof (item as Record<string, unknown>)['pattern'] === 'string'
+                  && typeof (item as Record<string, unknown>)['id'] === 'string'
+                  && typeof (item as Record<string, unknown>)['label'] === 'string',
+              );
+            }
+            persistedRules = sink.listPermissionRules();
+          } finally {
+            sink.close();
+          }
+        } catch {
+          // Fall back to default policy if DB is unreadable
+        }
+      }
+      const gate = new PolicyGate({
+        neverRunPatterns: savedNeverRun,
+        ruleStore: {
+          load: () => persistedRules,
+          save: () => {},
+          revoke: () => false,
+        },
+      });
+      const mode: PermissionMode = parsed.mode ?? savedMode;
+      const tokens = targetExpr.split(/\s+/);
+      const knownToolNames = new Set(['read', 'write', 'edit', 'multi_edit', 'exec', 'glob', 'grep', 'fetch', 'web_search', 'repo_map', 'todo', 'artifacts', 'bg_exec', 'delegate', 'delegate_wait']);
+      const isToolName = knownToolNames.has(tokens[0]!);
+      const toolName = isToolName ? tokens[0]! : 'exec';
+      const riskClass: RiskClass = toolName === 'read' || toolName === 'glob' || toolName === 'grep' || toolName === 'repo_map' || toolName === 'todo'
+        ? 'read'
+        : toolName === 'fetch' || toolName === 'web_search'
+          ? 'network'
+          : toolName === 'exec' || toolName === 'bg_exec'
+            ? 'exec'
+            : 'write';
+      const dec = await gate.evaluate({
+        sessionId: 'doctor-explain',
+        workspaceRoot: cwd,
+        toolName,
+        riskClass,
+        summary: targetExpr,
+        mode,
+        ...(toolName === 'exec' ? { command: isToolName ? tokens.slice(1).join(' ') : targetExpr } : {}),
+        ...(!isToolName ? {} : tokens[1] ? { targetPaths: [tokens[1]] } : {}),
+      });
+      const result = { target: targetExpr, toolName, riskClass, mode, decision: dec.action, decidedBy: dec.decidedBy, reason: dec.reason };
+      out(parsed.output === 'json'
+        ? `${JSON.stringify(result, null, 2)}\n`
+        : `Policy Explain (${mode}):\n  Target:   ${targetExpr}\n  Tool:     ${toolName} (${riskClass})\n  Decision: ${dec.action.toUpperCase()} (${dec.decidedBy})\n  Reason:   ${dec.reason}\n`);
+      return 0;
+    }
+
     const report = {
       version: CLI_VERSION,
       runtime: `bun ${Bun.version}`,
@@ -943,6 +1089,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       daemonRunning: Boolean(discovery),
       daemonUrl: discovery?.url ?? null,
       providersCount: BUILTIN_PROVIDERS.length,
+      configuredProvidersFromEnv: configuredProviders,
       driversInstalled: {
         native: true,
         'claude-code': Boolean(Bun.which('claude')),
@@ -961,23 +1108,40 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     if (parsed.output === 'json') {
       out(`${JSON.stringify(report, null, 2)}\n`);
     } else if (subView === 'routing') {
-      out('Driver Routing Policy:\n  Default unmapped providers: GoodVibes Native\n  Per-provider CLI harnesses: OpenAI -> codex/native, Anthropic -> claude-code/native, Meta -> muse/native, Google -> native (antigravity paused)\n');
-    } else if (subView === 'explain') {
-      out(`GoodVibes Doctor Explain:\n  State isolated in ${dataDir} (never mutates v3 ~/.goodvibes)\n  OS sandbox: bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}\n  Daemon: ${report.daemonRunning ? `running (${report.daemonUrl})` : 'stopped (start with \`goodvibes daemon\`)'}\n`);
+      out([
+        'Driver & Provider Routing:',
+        '  Default unmapped providers: GoodVibes Native',
+        `  Env-configured providers:   ${configuredProviders.length > 0 ? configuredProviders.join(', ') : '(none in process env; check encrypted store via `goodvibes auth`)'}`,
+        `  CLI harnesses installed:    ${Object.entries(report.driversInstalled).filter(([, v]) => v === true).map(([k]) => k).join(', ')}`,
+        '  Antigravity (agy):          paused pending Google ToS/AUP clarification',
+        '',
+      ].join('\n'));
     } else if (subView === 'hooks') {
-      out('Lifecycle Hooks: pre-turn, post-turn, pre-tool, post-tool (pattern, contained command, SSRF-checked HTTP, prompt). Manage via `goodvibes hooks`.\n');
+      const dbPath = join(dataDir, 'goodvibes.db');
+      let hookCount = 0;
+      if (existsSync(dbPath)) {
+        try {
+          const sink = new EventSink(dbPath);
+          try {
+            const rows = sink.db.query<{ c: number }, []>('SELECT COUNT(*) AS c FROM mod_hooks').get();
+            hookCount = rows?.c ?? 0;
+          } catch { /* mod_hooks table not enabled yet */ }
+          finally { sink.close(); }
+        } catch { /* ignore */ }
+      }
+      out(`Lifecycle Hooks: ${hookCount} registered hook rule(s) in ${dataDir} (stages: pre-turn, post-turn, pre-tool, post-tool). Manage via \`goodvibes hooks\`.\n`);
     } else {
       out([
         `GoodVibes Doctor (${report.version})`,
         `  Runtime:   ${report.runtime} (${report.platform})`,
         `  State dir: ${report.stateDir}`,
         `  Daemon:    ${report.daemonRunning ? `running at ${report.daemonUrl}` : 'not running'}`,
-        `  Providers: ${report.providersCount} built-in native providers`,
+        `  Providers: ${report.providersCount} built-in native providers (${configuredProviders.length} configured in env)`,
         `  Sandbox:   bwrap=${report.sandbox.bwrap}, seatbelt=${report.sandbox.seatbelt}`,
         '',
       ].join('\n'));
     }
-    if (parsed.strict && !report.daemonRunning) return 1;
+    if (parsed.strict && (!report.daemonRunning || (!report.sandbox.bwrap && !report.sandbox.seatbelt))) return 1;
     return 0;
   }
 
@@ -996,7 +1160,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     }
   }
 
-  if (parsed.command === 'support-bundle' && parsed.subArgs[0] === 'inspect' && parsed.subArgs[1]) {
+  if (parsed.command === 'support-bundle' && (parsed.subArgs[0] === 'inspect' || parsed.subArgs[0] === 'import') && parsed.subArgs[1]) {
     try {
       const raw = readFileSync(resolve(cwd, parsed.subArgs[1]), 'utf8');
       const parsedBundle = JSON.parse(raw) as unknown;
@@ -1004,10 +1168,17 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         return emitUsageError('Support bundle file must contain a JSON object', parsed.output, out, errOut);
       }
       const rec = parsedBundle as Record<string, unknown>;
-      out(`${JSON.stringify({ file: parsed.subArgs[1], keys: Object.keys(rec), version: rec['version'] }, null, 2)}\n`);
+      const summary = {
+        action: parsed.subArgs[0],
+        file: parsed.subArgs[1],
+        keys: Object.keys(rec),
+        version: rec['version'] ?? null,
+        validated: true,
+      };
+      out(`${JSON.stringify(summary, null, 2)}\n`);
       return 0;
     } catch (err) {
-      return emitUsageError(`Failed to inspect support bundle: ${err instanceof Error ? err.message : String(err)}`, parsed.output, out, errOut);
+      return emitUsageError(`Failed to ${parsed.subArgs[0]} support bundle: ${err instanceof Error ? err.message : String(err)}`, parsed.output, out, errOut);
     }
   }
 
@@ -1304,6 +1475,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       quiet: parsed.quiet,
       sortBy: parsed.sortBy,
       timeoutMs: parsed.timeoutMs,
+      readStdin: parsed.readStdin,
+      stdinText: options.stdinText,
       output: parsed.output,
       cwd,
       client,
@@ -1323,6 +1496,14 @@ export async function runCli(options: CliRunOptions): Promise<number> {
 
     // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail
     if (parsed.command === 'acp') {
+      // Protect ACP JSON-RPC stdout framing by diverting stray console logs to stderr
+      const origLog = console.log;
+      const origInfo = console.info;
+      const origDebug = console.debug;
+      console.log = (...a: unknown[]) => console.error(...a);
+      console.info = (...a: unknown[]) => console.error(...a);
+      console.debug = (...a: unknown[]) => console.error(...a);
+      try {
       let activeAcpTurn: { readonly sessionId: string; readonly abort: () => void } | null = null;
       const host = createAcpStdioHost(
         {
@@ -1410,6 +1591,11 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         });
       });
       return 0;
+      } finally {
+        console.log = origLog;
+        console.info = origInfo;
+        console.debug = origDebug;
+      }
     }
 
     const project = await client.call<{ id: string }>('project.upsert', {
@@ -1546,6 +1732,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
 
     const activeTools = new Map<string, { label: string; startedAt: number }>();
     let streamedRawTurn = false;
+    let repaintPromptFn: (() => void) | null = null;
     client.subscribeEvents((env) => {
       if (env.sessionId && env.sessionId !== activeSessionId) return;
       const theme = getEffectiveTheme();
@@ -1579,6 +1766,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         }, theme));
       } else if (env.event.type === 'approval.requested') {
         out(renderApprovalCard(env.event.approval, theme));
+        repaintPromptFn?.();
       } else if (env.event.type === 'queue.enqueued') {
         out(renderQueuedTray(activeClient.getState().queuedBySession[activeSessionId] ?? [], theme));
       } else if (env.event.type === 'turn.usage') {
@@ -1600,16 +1788,19 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         streamedRawTurn = false;
         mdStream.reset();
         printStatus();
+        repaintPromptFn?.();
       } else if (env.event.type === 'turn.cancelled') {
         activeTools.clear();
         streamedRawTurn = false;
         mdStream.reset();
         out('\n[Turn cancelled]\n');
+        repaintPromptFn?.();
       } else if (env.event.type === 'turn.failed') {
         activeTools.clear();
         streamedRawTurn = false;
         mdStream.reset();
         errOut(`\nError: ${env.event.error}\n`);
+        repaintPromptFn?.();
       }
     });
 
@@ -1628,12 +1819,24 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       let pendingYoloConfirmUntil = 0;
 
       const completer = (line: string): [string[], string] => {
-        // Dynamic `@file` workspace completion anywhere in the line
+        // Dynamic `@file` workspace completion supporting nested subdirectories anywhere in the line
         const atMatch = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(line);
         if (atMatch) {
           const partial = atMatch[1] ?? '';
           try {
-            const entries = readdirSync(cwd).filter((f) => !f.startsWith('.') && f.startsWith(partial)).slice(0, 20);
+            const lastSlash = partial.lastIndexOf('/');
+            const dirPart = lastSlash >= 0 ? partial.slice(0, lastSlash) : '';
+            const basePart = lastSlash >= 0 ? partial.slice(lastSlash + 1) : partial;
+            const scanDir = dirPart ? assertWithinWorkspace(cwd, dirPart) : cwd;
+            const entries = readdirSync(scanDir)
+              .filter((f) => !f.startsWith('.') && f !== 'node_modules' && f.startsWith(basePart))
+              .slice(0, 25)
+              .map((f) => {
+                const fullEntry = join(scanDir, f);
+                let isDir = false;
+                try { isDir = lstatSync(fullEntry).isDirectory(); } catch { /* ignore */ }
+                return `${dirPart ? `${dirPart}/` : ''}${f}${isDir ? '/' : ''}`;
+              });
             const prefix = line.slice(0, line.length - partial.length);
             return [entries.map((e) => `${prefix}${e}`), line];
           } catch {
@@ -1670,7 +1873,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         history: [...persistedHistory],
         historySize: 500,
       });
-      const safePrompt = (): void => { if (!rlClosed && !modalActive) rl.prompt(); };
+      const safePrompt = (): void => { if (!rlClosed && !modalActive) rl.prompt(true); };
+      repaintPromptFn = safePrompt;
 
       const liveHistory: string[] = [...persistedHistory];
 
@@ -1732,12 +1936,23 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         }
       };
 
+      const PARAMETERIZED_COMMANDS = new Set([
+        'model', 'driver', 'mode', 'effort', 'switch', 'rename', 'rewind', 'steer', 'queue',
+        'search', 'delegate', 'approve', 'deny', 'rollback', 'settings', 'secret', 'login',
+      ]);
+
       const openCommandPaletteModal = async (): Promise<void> => {
-        const pickedCommand = await runWithModalPaused<SlashCommandDef | null>(async () => {
+        const pickedAction = await runWithModalPaused<{ kind: 'run'; cmd: SlashCommandDef } | { kind: 'prefill'; text: string } | null>(async () => {
           const modalItems: PickerItem[] = [
+            { id: '__modal:model', label: 'Switch Model', category: 'Modal', detail: 'Choose from configured provider models' },
+            { id: '__modal:driver', label: 'Switch Harness / Driver', category: 'Modal', detail: 'Native, Claude Code, Codex, OpenCode, Muse, ACP' },
+            { id: '__modal:mode', label: 'Switch Permission Mode', category: 'Modal', detail: PERMISSION_MODES.join(' · ') },
+            { id: '__modal:effort', label: 'Set Reasoning Effort', category: 'Modal', detail: REASONING_EFFORTS.join(' · ') },
             { id: '__modal:sessions', label: 'Switch Session / Branch', category: 'Modal', detail: 'Interactive session & branch picker' },
             { id: '__modal:theme', label: 'Choose Terminal Theme', category: 'Modal', detail: 'Bundled + custom themes' },
             { id: '__modal:modules', label: 'Toggle Opt-In Modules', category: 'Modal', detail: 'Enable or disable platform modules' },
+            { id: '__modal:diff', label: 'View Changes / Git Diff', category: 'Modal', detail: 'Inspect working tree diff' },
+            { id: '__modal:fleet', label: 'Toggle Fleet & Approvals Cockpit', category: 'Modal', detail: 'Active subagents & pending approvals' },
             ...commands.filter((c) => c.name !== 'menu').map((c) => ({
               id: `cmd:${c.name}`,
               label: `/${c.name}`,
@@ -1754,6 +1969,110 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             out,
           });
           if (!picked) return null;
+          if (picked.id === '__modal:model') {
+            const provRes = await activeClient.call<{ providers: Array<{ id: string; displayName: string; configured: boolean; defaultModels: readonly string[] }> }>('providers.list', {});
+            const modelItems: PickerItem[] = provRes.providers.flatMap((p) =>
+              p.defaultModels.map((m) => ({
+                id: m,
+                label: m,
+                category: p.configured ? `${p.id} ✓` : p.id,
+                detail: p.displayName,
+              })),
+            );
+            const mPicked = await runInteractivePicker({
+              title: 'Switch Session Model',
+              items: modelItems,
+              placeholder: 'Filter models (e.g. gpt-5, claude, gemini, ollama)...',
+              theme: getEffectiveTheme(),
+              out,
+            });
+            if (mPicked) {
+              await activeClient.call('session.update', { sessionId: activeSessionId, model: mPicked.id });
+              printStatus();
+              out(`Session model set to "${mPicked.id}".\n`);
+            }
+            return null;
+          }
+          if (picked.id === '__modal:driver') {
+            const dPicked = await runInteractivePicker({
+              title: 'Switch Session Harness / Driver',
+              items: DRIVER_IDS.filter((id) => id !== 'antigravity').map((id) => ({
+                id,
+                label: id,
+                category: 'Harness',
+                detail: id === 'native' ? 'Default GoodVibes Native engine' : `External CLI harness (${id})`,
+              })),
+              theme: getEffectiveTheme(),
+              out,
+            });
+            if (dPicked) {
+              await activeClient.call('session.update', { sessionId: activeSessionId, driverId: dPicked.id as DriverId });
+              printStatus();
+              out(`Session driver set to "${dPicked.id}".\n`);
+            }
+            return null;
+          }
+          if (picked.id === '__modal:mode') {
+            const modePicked = await runInteractivePicker({
+              title: 'Switch Permission Mode',
+              items: PERMISSION_MODES.map((m) => ({
+                id: m,
+                label: m,
+                category: 'Mode',
+                detail: m === 'yolo' ? 'Skips confirmations (never-run still enforced)' : m === 'jev-decides' ? 'System One decision model' : m,
+              })),
+              theme: getEffectiveTheme(),
+              out,
+            });
+            if (modePicked) {
+              const nextMode = modePicked.id as PermissionMode;
+              if (nextMode === 'yolo') {
+                const confirmYolo = await runInteractivePicker({
+                  title: 'Confirm YOLO Mode (skips confirmations; never-run still enforced)',
+                  items: [
+                    { id: 'cancel', label: 'Cancel — keep current permission mode', category: 'Safe' },
+                    { id: 'confirm', label: 'Enable YOLO mode', category: 'Confirm' },
+                  ],
+                  theme: getEffectiveTheme(),
+                  out,
+                });
+                if (!confirmYolo || confirmYolo.id !== 'confirm') {
+                  out('Cancelled YOLO mode switch.\n');
+                  return null;
+                }
+              }
+              if (activeModeOverride !== undefined) {
+                activeModeOverride = nextMode;
+                await activeClient.call('session.setOverrides', { sessionId: activeSessionId, permissionMode: nextMode });
+              } else {
+                await activeClient.call('permissions.setMode', { mode: nextMode });
+              }
+              printStatus();
+              out(`Permission mode set to "${nextMode}".\n`);
+            }
+            return null;
+          }
+          if (picked.id === '__modal:effort') {
+            const effPicked = await runInteractivePicker({
+              title: 'Set Reasoning Effort',
+              items: REASONING_EFFORTS.map((e) => ({ id: e, label: e, category: 'Effort' })),
+              theme: getEffectiveTheme(),
+              out,
+            });
+            if (effPicked) {
+              await activeClient.call('settings.set', { key: 'model.reasoningEffort', value: effPicked.id });
+              out(`Reasoning effort set to "${effPicked.id}".\n`);
+            }
+            return null;
+          }
+          if (picked.id === '__modal:diff') {
+            const diffCmd = slashMap.get('diff');
+            return diffCmd ? { kind: 'run', cmd: diffCmd } : null;
+          }
+          if (picked.id === '__modal:fleet') {
+            const fleetCmd = slashMap.get('fleet');
+            return fleetCmd ? { kind: 'run', cmd: fleetCmd } : null;
+          }
           if (picked.id === '__modal:sessions') {
             const sessions = activeClient.getState().sessions;
             const sPicked = await runInteractivePicker({
@@ -1812,13 +2131,21 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             return null;
           }
           if (picked.id.startsWith('cmd:')) {
-            return slashMap.get(picked.id.slice(4)) ?? null;
+            const cmdName = picked.id.slice(4);
+            const cmd = slashMap.get(cmdName);
+            if (!cmd) return null;
+            if (PARAMETERIZED_COMMANDS.has(cmd.name)) {
+              return { kind: 'prefill', text: `/${cmd.name} ` };
+            }
+            return { kind: 'run', cmd };
           }
           return null;
         });
-        if (pickedCommand) {
-          await pickedCommand.run([], buildCmdContext());
+        if (pickedAction?.kind === 'run') {
+          await pickedAction.cmd.run([], buildCmdContext());
           safePrompt();
+        } else if (pickedAction?.kind === 'prefill') {
+          rl.write(pickedAction.text);
         }
       };
 
@@ -1834,7 +2161,8 @@ export async function runCli(options: CliRunOptions): Promise<number> {
           });
         });
         if (picked) {
-          await processTuiLine(picked.label);
+          // Load into prompt buffer for inspection/editing before pressing Enter
+          rl.write(picked.label);
         }
       };
 
@@ -2330,24 +2658,26 @@ async function executeHeadlessRun(
       }
 
       if (env.event.type === 'turn.tool_call' && env.event.tool.status === 'running') {
+        // Only trip --max-turns when a NEW tool wave begins after maxTurns waves already completed,
+        // so `--max-turns 1` allows 1 tool wave AND lets the model synthesize its final text answer!
+        if (activeToolWave.size === 0 && parsed.maxTurns !== undefined && modelTurnsObserved >= parsed.maxTurns) {
+          cancelAndFinish(1, () => {
+            if (parsed.output === 'json' || parsed.output === 'stream-json') {
+              emitFinalFrame({ ok: false, stopReason: 'max_turns', sessionId, error: `Exceeded --max-turns (${parsed.maxTurns})` });
+            } else {
+              errOut(`Exceeded --max-turns (${parsed.maxTurns}).\n`);
+            }
+          });
+          return;
+        }
         activeToolWave.add(env.event.tool.callId);
       }
 
       if (env.event.type === 'turn.tool_result') {
         activeToolWave.delete(env.event.callId);
-        // Count model turns once per completed tool-call wave (not once per parallel tool call!)
+        // Count completed tool-call waves (not individual parallel tool calls)
         if (activeToolWave.size === 0) {
           modelTurnsObserved += 1;
-          if (parsed.maxTurns !== undefined && modelTurnsObserved >= parsed.maxTurns) {
-            cancelAndFinish(1, () => {
-              if (parsed.output === 'json' || parsed.output === 'stream-json') {
-                emitFinalFrame({ ok: false, stopReason: 'max_turns', sessionId, error: `Exceeded --max-turns (${parsed.maxTurns})` });
-              } else {
-                errOut(`Exceeded --max-turns (${parsed.maxTurns}).\n`);
-              }
-            });
-            return;
-          }
         }
       }
 

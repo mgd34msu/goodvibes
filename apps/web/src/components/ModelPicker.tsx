@@ -61,13 +61,31 @@ export function ModelPicker(props: {
     [providers, selectedProviderId, filteredProviders],
   );
 
+  const [discoveredByProvider, setDiscoveredByProvider] = useState<Record<string, string[]>>({});
+  const [discovering, setDiscovering] = useState(false);
+
+  // Capture-phase Escape so closing ModelPicker NEVER cancels an active turn in App.tsx
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open, onClose]);
+
   const visibleModels = useMemo(() => {
     if (!activeProvider) return [];
-    const models = activeProvider.defaultModels ?? [];
+    const discovered = discoveredByProvider[activeProvider.id] ?? [];
+    const models = [...new Set([...discovered, ...(activeProvider.defaultModels ?? [])])];
     if (!q) return models;
     const match = models.filter((m) => m.toLowerCase().includes(q));
     return match.length > 0 ? match : models;
-  }, [activeProvider, q]);
+  }, [activeProvider, discoveredByProvider, q]);
 
   if (!open) return null;
 
@@ -120,8 +138,26 @@ export function ModelPicker(props: {
 
           {/* Step 2: Models */}
           <div className="gv-model-col">
-            <div className="gv-section-label">
-              2. Model {activeProvider ? `— ${activeProvider.displayName}` : ''}
+            <div className="gv-row-between gv-section-label">
+              <span>2. Model {activeProvider ? `— ${activeProvider.displayName}` : ''}</span>
+              {activeProvider && client && (
+                <button
+                  type="button"
+                  className="gv-btn"
+                  style={{ fontSize: 11, padding: '2px 8px' }}
+                  disabled={discovering}
+                  onClick={async () => {
+                    setDiscovering(true);
+                    try {
+                      const res = await client.call<{ models: string[] }>('providers.discoverModels', { providerId: activeProvider.id });
+                      setDiscoveredByProvider((prev) => ({ ...prev, [activeProvider.id]: res.models ?? [] }));
+                    } catch { /* fallback to defaultModels */ }
+                    finally { setDiscovering(false); }
+                  }}
+                >
+                  {discovering ? 'Discovering...' : 'Discover Live Models'}
+                </button>
+              )}
             </div>
             <div className="gv-model-list">
               {visibleModels.map((model) => {

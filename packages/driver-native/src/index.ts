@@ -69,7 +69,7 @@ export interface NativeDriverOptions {
   readonly maxContextChars?: number | undefined;
   readonly maxRetries?: number | undefined;
   readonly retryBaseDelayMs?: number | undefined;
-  readonly fallbackModels?: readonly string[] | undefined;
+  readonly fallbackModels?: readonly string[] | (() => readonly string[]) | undefined;
   readonly customProvidersPath?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
 }
@@ -299,11 +299,18 @@ async function callOpenAiCompatible(
       wireMessages.push({ role: 'tool', tool_call_id: m.toolCallId ?? 'call', content: m.content });
       if (m.images && m.images.length > 0) {
         const imgs = m.images.filter((img) => img.mimeType.startsWith('image/'));
+        const pdfs = m.images.filter((img) => img.mimeType === 'application/pdf');
         if (imgs.length > 0) {
           pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` });
           for (const img of imgs) {
             pendingToolVisionParts.push({ type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` } });
           }
+        }
+        for (const pdf of pdfs) {
+          pendingToolVisionParts.push({
+            type: 'text',
+            text: `[PDF document "${pdf.path ?? 'attachment'}" omitted by OpenAI chat/completions — switch to an Anthropic or Gemini model for native PDF reading]`,
+          });
         }
       }
       continue;
@@ -326,6 +333,11 @@ async function callOpenAiCompatible(
       for (const att of m.attachments) {
         if (att.mimeType.startsWith('image/') && att.dataBase64) {
           parts.push({ type: 'image_url', image_url: { url: `data:${att.mimeType};base64,${att.dataBase64}` } });
+        } else if (att.mimeType === 'application/pdf') {
+          parts.push({
+            type: 'text',
+            text: `[Attached PDF: ${att.name} (${att.sizeBytes ?? 0} bytes) — native PDF reading requires an Anthropic or Gemini model]`,
+          });
         } else if (att.path) {
           parts.push({ type: 'text', text: `[Attached file: ${att.name} (${att.mimeType}) at ${att.path}]` });
         }
@@ -337,23 +349,49 @@ async function callOpenAiCompatible(
   }
   flushToolVision();
 
+  const strippedModel = stripProviderPrefix(model);
+  const supportsReasoningEffort = /^(?:o[134](?:-|$)|gpt-5|deepseek-reasoner|qwq|.*-r1\b|.*sol\b)/i.test(strippedModel);
   const bodyObj: Record<string, unknown> = {
-    model: stripProviderPrefix(model),
+    model: strippedModel,
     messages: wireMessages,
     stream: true,
     stream_options: { include_usage: true },
     ...(tools.length > 0 ? { tools: openAiToolSchemas(tools) } : {}),
   };
-  if (reasoningEffort && reasoningEffort !== 'none') {
+  if (reasoningEffort && reasoningEffort !== 'none' && supportsReasoningEffort) {
     bodyObj['reasoning_effort'] = reasoningEffort === 'max' ? 'high' : reasoningEffort;
   }
 
-  const resp = await fetchWithRetry(
+  // Copilot vision header when images are present
+  const hasVision = messages.some((m) =>
+    Boolean(m.attachments?.some((a) => a.mimeType.startsWith('image/')))
+    || Boolean(m.images?.some((i) => i.mimeType.startsWith('image/'))),
+  );
+  if (hasVision && endpoint.headers?.['Editor-Version']) {
+    headers['Copilot-Vision-Request'] = 'true';
+  }
+
+  let resp = await fetchWithRetry(
     fetchImpl,
     `${endpoint.baseUrl.replace(/\/$/, '')}/chat/completions`,
     { method: 'POST', headers, signal, body: JSON.stringify(bodyObj) },
     { ...retryOpts, signal },
   );
+  if (!resp.ok && resp.status === 400 && bodyObj['reasoning_effort'] !== undefined) {
+    const errText = await resp.text();
+    if (/reasoning_effort/i.test(errText)) {
+      delete bodyObj['reasoning_effort'];
+      resp = await fetchWithRetry(
+        fetchImpl,
+        `${endpoint.baseUrl.replace(/\/$/, '')}/chat/completions`,
+        { method: 'POST', headers, signal, body: JSON.stringify(bodyObj) },
+        { ...retryOpts, signal },
+      );
+    } else {
+      const errBody = redactLocalText(errText, endpoint.apiKey ? [endpoint.apiKey] : []);
+      throw new Error(`Provider ${endpoint.kind} HTTP 400: ${errBody.slice(0, 400)}`);
+    }
+  }
   if (!resp.ok) {
     const errBody = redactLocalText(await resp.text(), endpoint.apiKey ? [endpoint.apiKey] : []);
     throw new Error(`Provider ${endpoint.kind} HTTP ${resp.status}: ${errBody.slice(0, 400)}`);
@@ -545,6 +583,14 @@ async function callAnthropic(
     ...(endpoint.headers ?? {}),
   };
   if (endpoint.apiKey) headers['x-api-key'] = endpoint.apiKey;
+  const hasImages = messages.some(
+    (m) =>
+      (m.attachments ?? []).some((a) => a.mimeType.startsWith('image/') && Boolean(a.dataBase64))
+      || (m.images ?? []).some((img) => img.mimeType.startsWith('image/')),
+  );
+  if (hasImages && endpoint.headers?.['Editor-Version']) {
+    headers['Copilot-Vision-Request'] = 'true';
+  }
 
   const toolPayload = tools.map((t, idx) => ({
     name: t.name,
@@ -731,11 +777,19 @@ async function callOpenAiResponses(
       inputItems.push({ type: 'function_call_output', call_id: m.toolCallId ?? 'call', output: m.content });
       if (m.images && m.images.length > 0) {
         const imgs = m.images.filter((img) => img.mimeType.startsWith('image/'));
+        const pdfs = m.images.filter((img) => img.mimeType === 'application/pdf');
         if (imgs.length > 0) {
           pendingRespVision.push({ type: 'input_text', text: `[Visual content from ${m.toolName ?? 'tool'}]` });
           for (const img of imgs) {
             pendingRespVision.push({ type: 'input_image', image_url: `data:${img.mimeType};base64,${img.dataBase64}` });
           }
+        }
+        for (const pdf of pdfs) {
+          pendingRespVision.push({
+            type: 'input_file',
+            filename: pdf.path ?? 'document.pdf',
+            file_data: `data:application/pdf;base64,${pdf.dataBase64}`,
+          });
         }
       }
       continue;
@@ -751,6 +805,12 @@ async function callOpenAiResponses(
       for (const att of m.attachments) {
         if (att.mimeType.startsWith('image/') && att.dataBase64) {
           parts.push({ type: 'input_image', image_url: `data:${att.mimeType};base64,${att.dataBase64}` });
+        } else if (att.mimeType === 'application/pdf' && att.dataBase64) {
+          parts.push({
+            type: 'input_file',
+            filename: att.name || 'document.pdf',
+            file_data: `data:application/pdf;base64,${att.dataBase64}`,
+          });
         }
       }
       inputItems.push({ role: 'user', content: parts });
@@ -863,11 +923,11 @@ async function callOpenAiResponses(
   };
 }
 
-/** Exchange a GitHub OAuth token for a short-lived GitHub Copilot API session token. */
+/** Exchange a GitHub OAuth token for a short-lived GitHub Copilot API session token and dynamic endpoint host. */
 export async function exchangeCopilotToken(
   githubToken: string,
   fetchImpl: FetchLike = fetch,
-): Promise<{ readonly token: string; readonly expiresAt: number }> {
+): Promise<{ readonly token: string; readonly expiresAt: number; readonly apiBaseUrl?: string | undefined }> {
   const resp = await fetchImpl('https://api.github.com/copilot_internal/v2/token', {
     method: 'GET',
     redirect: 'error',
@@ -875,13 +935,72 @@ export async function exchangeCopilotToken(
       authorization: `token ${githubToken.trim()}`,
       accept: 'application/json',
       'user-agent': 'GoodVibes/4.0',
+      'editor-version': 'vscode/1.99.0',
+      'editor-plugin-version': 'copilot-chat/0.26.0',
     },
     signal: AbortSignal.timeout(15_000),
   });
   if (!resp.ok) throw new Error(`GitHub Copilot token exchange failed: HTTP ${resp.status}`);
-  const data = (await resp.json()) as { token?: string; expires_at?: number };
+  const data = (await resp.json()) as { token?: string; expires_at?: number; endpoints?: { api?: string } };
   if (!data.token) throw new Error('GitHub Copilot token exchange returned empty token');
-  return { token: data.token, expiresAt: (data.expires_at ?? Math.floor(Date.now() / 1000) + 1500) * 1000 };
+  let apiBaseUrl: string | undefined;
+  if (typeof data.endpoints?.api === 'string' && data.endpoints.api.trim()) {
+    try {
+      const parsedApi = fetchImpl === fetch
+        ? await assertSafePublicHttpUrlResolved(data.endpoints.api.trim())
+        : assertSafePublicHttpUrl(data.endpoints.api.trim());
+      if (parsedApi.protocol === 'https:') apiBaseUrl = parsedApi.toString().replace(/\/$/, '');
+    } catch { /* fallback to default Copilot API base */ }
+  }
+  return {
+    token: data.token,
+    expiresAt: (data.expires_at ?? Math.floor(Date.now() / 1000) + 1500) * 1000,
+    ...(apiBaseUrl ? { apiBaseUrl } : {}),
+  };
+}
+
+/** Poll an RFC 8628 OAuth 2.0 Device Authorization token endpoint once (returns pending, slow_down, or accessToken). */
+export async function pollDeviceCodeOAuth(
+  input: { readonly tokenUrl: string; readonly clientId: string; readonly deviceCode: string },
+  fetchImpl: FetchLike = fetch,
+): Promise<
+  | { readonly status: 'authorized'; readonly accessToken: string; readonly tokenType?: string | undefined; readonly scope?: string | undefined }
+  | { readonly status: 'pending' | 'slow_down' | 'expired' | 'denied'; readonly error?: string | undefined }
+> {
+  const parsedTokenUrl = fetchImpl === fetch
+    ? await assertSafePublicHttpUrlResolved(input.tokenUrl.trim())
+    : assertSafePublicHttpUrl(input.tokenUrl.trim());
+  if (parsedTokenUrl.protocol !== 'https:') {
+    throw new Error('OAuth tokenUrl must use https://');
+  }
+  const resp = await fetchImpl(parsedTokenUrl.toString(), {
+    method: 'POST',
+    redirect: 'error',
+    headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: input.clientId,
+      device_code: input.deviceCode,
+      grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+    }).toString(),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!resp.ok && resp.status !== 400) throw new Error(`OAuth token poll failed: HTTP ${resp.status}`);
+  const data = (await resp.json().catch(() => null)) as { access_token?: string; token_type?: string; scope?: string; error?: string; error_description?: string } | null;
+  if (!data || (!resp.ok && typeof data.error !== 'string')) {
+    throw new Error(`OAuth token poll failed: HTTP ${resp.status}`);
+  }
+  if (data.access_token) {
+    return {
+      status: 'authorized',
+      accessToken: data.access_token,
+      ...(data.token_type ? { tokenType: data.token_type } : {}),
+      ...(data.scope ? { scope: data.scope } : {}),
+    };
+  }
+  if (data.error === 'authorization_pending') return { status: 'pending' };
+  if (data.error === 'slow_down') return { status: 'slow_down' };
+  if (data.error === 'expired_token') return { status: 'expired', error: data.error_description ?? 'Device code expired' };
+  return { status: 'denied', error: data.error_description ?? data.error ?? 'Authorization denied' };
 }
 
 /** Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub / OpenAI device auth). */
@@ -1090,7 +1209,7 @@ export class NativeAgentDriver implements AgentDriver {
 
   constructor(private readonly options: NativeDriverOptions) {}
 
-  private copilotSessionCache?: { readonly githubToken: string; readonly sessionToken: string; readonly expiresAt: number } | undefined;
+  private copilotSessionCache?: { readonly githubToken: string; readonly sessionToken: string; readonly expiresAt: number; readonly apiBaseUrl?: string | undefined } | undefined;
 
   /** Load optional user-defined custom providers from `~/.goodvibes/next/providers.json`. */
   private loadCustomProviders(): BuiltinProviderSpec[] {
@@ -1132,7 +1251,7 @@ export class NativeAgentDriver implements AgentDriver {
     }
   }
 
-  /** Live `/models` discovery for an OpenAI-compatible provider endpoint. */
+  /** Live `/models` discovery for OpenAI-compatible, Anthropic, and Google Gemini provider endpoints. */
   async discoverProviderModels(providerId: string): Promise<string[]> {
     const env = this.options.env ?? process.env;
     const spec = BUILTIN_PROVIDER_MAP.get(providerId.toLowerCase())
@@ -1146,9 +1265,61 @@ export class NativeAgentDriver implements AgentDriver {
       const safeBase = await assertSafeServiceBaseUrlResolved(rawBaseUrl, `Provider "${spec.id}" baseUrl`, {
         ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
       });
-      const resp = await fetchImpl(`${safeBase}/models`, {
+      if (spec.protocol === 'anthropic') {
+        const resp = await fetchImpl(`${safeBase.replace(/\/$/, '')}/v1/models`, {
+          redirect: 'error',
+          headers: {
+            accept: 'application/json',
+            'anthropic-version': '2023-06-01',
+            ...(apiKey ? { 'x-api-key': apiKey } : {}),
+          },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!resp.ok) return [...spec.defaultModels];
+        const data = (await readBoundedJsonStrict(resp, 512 * 1024, 'Anthropic models')) as { data?: Array<{ id?: string }> };
+        const ids = (data.data ?? [])
+          .map((m) => (typeof m.id === 'string' ? m.id.trim() : ''))
+          .filter(Boolean)
+          .slice(0, 100)
+          .map((id) => (id.includes('/') ? id : `${spec.id}/${id}`));
+        return ids.length > 0 ? ids : [...spec.defaultModels];
+      }
+      if (spec.protocol === 'gemini') {
+        const resp = await fetchImpl(`${safeBase.replace(/\/$/, '')}/models`, {
+          redirect: 'error',
+          headers: {
+            accept: 'application/json',
+            ...(apiKey ? { 'x-goog-api-key': apiKey } : {}),
+          },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (!resp.ok) return [...spec.defaultModels];
+        const data = (await readBoundedJsonStrict(resp, 512 * 1024, 'Gemini models')) as { models?: Array<{ name?: string }> };
+        const ids = (data.models ?? [])
+          .map((m) => (typeof m.name === 'string' ? m.name.replace(/^models\//, '').trim() : ''))
+          .filter((id) => Boolean(id) && !id.startsWith('embedding'))
+          .slice(0, 100)
+          .map((id) => (id.includes('/') ? id : `${spec.id}/${id}`));
+        return ids.length > 0 ? ids : [...spec.defaultModels];
+      }
+      let effectiveBase = safeBase;
+      let effectiveToken = apiKey;
+      const extraHeaders: Record<string, string> = {};
+      if (spec.id === 'github-copilot' && apiKey) {
+        const exchanged = await exchangeCopilotToken(apiKey, fetchImpl);
+        effectiveToken = exchanged.token;
+        if (exchanged.apiBaseUrl) {
+          effectiveBase = await assertSafeServiceBaseUrlResolved(exchanged.apiBaseUrl, 'GitHub Copilot API baseUrl', {
+            ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+          });
+        }
+        extraHeaders['Editor-Version'] = 'vscode/1.99.0';
+        extraHeaders['Editor-Plugin-Version'] = 'copilot-chat/0.26.0';
+        extraHeaders['Copilot-Integration-Id'] = 'vscode-chat';
+      }
+      const resp = await fetchImpl(`${effectiveBase.replace(/\/$/, '')}/models`, {
         redirect: 'error',
-        headers: { accept: 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
+        headers: { accept: 'application/json', ...extraHeaders, ...(effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}) },
         signal: AbortSignal.timeout(8_000),
       });
       if (!resp.ok) return [...spec.defaultModels];
@@ -1197,22 +1368,44 @@ export class NativeAgentDriver implements AgentDriver {
       });
       ep = { ...ep, baseUrl: safeBase };
     }
-    if (ep && model.toLowerCase().startsWith('github-copilot/') && ep.apiKey && !ep.apiKey.startsWith('tid=')) {
-      const now = Date.now();
-      if (
-        this.copilotSessionCache
-        && this.copilotSessionCache.githubToken === ep.apiKey
-        && this.copilotSessionCache.expiresAt - 60_000 > now
-      ) {
-        return { ...ep, apiKey: this.copilotSessionCache.sessionToken };
+    if (ep && model.toLowerCase().startsWith('github-copilot/') && ep.apiKey) {
+      let sessionToken = ep.apiKey;
+      let dynamicBase = ep.baseUrl;
+      if (!ep.apiKey.startsWith('tid=')) {
+        const now = Date.now();
+        if (
+          this.copilotSessionCache
+          && this.copilotSessionCache.githubToken === ep.apiKey
+          && this.copilotSessionCache.expiresAt - 60_000 > now
+        ) {
+          sessionToken = this.copilotSessionCache.sessionToken;
+          if (this.copilotSessionCache.apiBaseUrl) dynamicBase = this.copilotSessionCache.apiBaseUrl;
+        } else {
+          const exchanged = await exchangeCopilotToken(ep.apiKey, fetchImpl);
+          this.copilotSessionCache = {
+            githubToken: ep.apiKey,
+            sessionToken: exchanged.token,
+            expiresAt: exchanged.expiresAt,
+            ...(exchanged.apiBaseUrl ? { apiBaseUrl: exchanged.apiBaseUrl } : {}),
+          };
+          sessionToken = exchanged.token;
+          if (exchanged.apiBaseUrl) dynamicBase = exchanged.apiBaseUrl;
+        }
       }
-      const exchanged = await exchangeCopilotToken(ep.apiKey, fetchImpl);
-      this.copilotSessionCache = {
-        githubToken: ep.apiKey,
-        sessionToken: exchanged.token,
-        expiresAt: exchanged.expiresAt,
+      const isCopilotClaude = /^github-copilot\/claude-/i.test(model);
+      return {
+        ...ep,
+        kind: isCopilotClaude ? 'anthropic' : ep.kind,
+        baseUrl: dynamicBase,
+        apiKey: sessionToken,
+        headers: {
+          ...ep.headers,
+          'Editor-Version': 'vscode/1.99.0',
+          'Editor-Plugin-Version': 'copilot-chat/0.26.0',
+          'X-Initiator': 'user',
+          ...(isCopilotClaude ? { authorization: `Bearer ${sessionToken}` } : {}),
+        },
       };
-      return { ...ep, apiKey: exchanged.token };
     }
     return ep;
   }
@@ -1281,24 +1474,37 @@ export class NativeAgentDriver implements AgentDriver {
           ...(callbacks.attachments && callbacks.attachments.length > 0 ? { attachments: callbacks.attachments } : {}),
         });
 
-        const candidateModels = [activeModel, ...(this.options.fallbackModels ?? []).filter((m) => m !== activeModel)];
+        const dynamicFallbacks = typeof this.options.fallbackModels === 'function'
+          ? this.options.fallbackModels()
+          : (this.options.fallbackModels ?? []);
+        const candidateModels = [activeModel, ...dynamicFallbacks.filter((m) => m !== activeModel)];
         let resolvedModel = activeModel;
         let endpoint: NativeProviderEndpoint | undefined;
-        let firstUnauthenticated: { ep: NativeProviderEndpoint; model: string } | undefined;
+        let firstUnauthenticated: { ep: NativeProviderEndpoint; model: string; spec?: BuiltinProviderSpec | undefined } | undefined;
         for (const cand of candidateModels) {
           const ep = await this.resolveLiveEndpoint(cand, env, fetchImpl).catch(() => undefined);
           if (!ep) continue;
-          const isReady = Boolean(ep.apiKey) || Boolean(this.options.resolveEndpoint) || ep.kind === 'ollama';
+          const candPrefix = cand.includes('/') ? cand.slice(0, cand.indexOf('/')).toLowerCase() : '';
+          const spec = BUILTIN_PROVIDER_MAP.get(candPrefix) ?? this.loadCustomProviders().find((p) => p.id === candPrefix);
+          const isReady = Boolean(ep.apiKey) || Boolean(this.options.resolveEndpoint) || Boolean(spec?.localOnly) || ep.kind === 'ollama';
           if (isReady) {
             endpoint = ep;
             resolvedModel = cand;
             break;
           }
-          if (!firstUnauthenticated) firstUnauthenticated = { ep, model: cand };
+          if (!firstUnauthenticated) firstUnauthenticated = { ep, model: cand, spec };
         }
         if (!endpoint && firstUnauthenticated) {
-          endpoint = firstUnauthenticated.ep;
-          resolvedModel = firstUnauthenticated.model;
+          const kindDefaultEnv = firstUnauthenticated.ep.kind === 'anthropic'
+            ? 'ANTHROPIC_API_KEY'
+            : firstUnauthenticated.ep.kind === 'google'
+              ? 'GEMINI_API_KEY'
+              : 'OPENAI_API_KEY';
+          const missingKey = firstUnauthenticated.spec?.apiKeyEnv ?? kindDefaultEnv;
+          const providerName = firstUnauthenticated.spec?.displayName ?? firstUnauthenticated.ep.kind;
+          throw new Error(
+            `${providerName} credentials not configured for "${firstUnauthenticated.model}". Set ${missingKey} via Settings → Providers or \`goodvibes secrets set ${missingKey} <value>\` (or switch to a local ollama/* model or an authenticated CLI harness).`,
+          );
         }
         if (!endpoint) {
           throw new Error(`No provider endpoint configured for model "${activeModel}"`);
@@ -1351,20 +1557,37 @@ export class NativeAgentDriver implements AgentDriver {
             } catch (primaryErr) {
               const remainingFallbacks = candidateModels.slice(candidateModels.indexOf(resolvedModel) + 1);
               let recovered: ParsedLlmResponse | undefined;
+              const fallbackErrors: string[] = [];
               for (const fbModel of remainingFallbacks) {
                 if (localAbort.signal.aborted) break;
                 const fbEp = await this.resolveLiveEndpoint(fbModel, env, fetchImpl).catch(() => undefined);
-                if (!fbEp) continue;
+                if (!fbEp) {
+                  fallbackErrors.push(`${fbModel}: unconfigured`);
+                  continue;
+                }
+                const fbPrefix = fbModel.includes('/') ? fbModel.slice(0, fbModel.indexOf('/')).toLowerCase() : '';
+                const fbSpec = BUILTIN_PROVIDER_MAP.get(fbPrefix) ?? this.loadCustomProviders().find((p) => p.id === fbPrefix);
+                const fbReady = Boolean(fbEp.apiKey) || Boolean(this.options.resolveEndpoint) || Boolean(fbSpec?.localOnly) || fbEp.kind === 'ollama';
+                if (!fbReady) {
+                  fallbackErrors.push(`${fbModel}: missing credentials`);
+                  continue;
+                }
                 try {
                   recovered = await invokeEndpoint(fbEp, fbModel);
                   endpoint = fbEp;
                   resolvedModel = fbModel;
                   break;
-                } catch {
-                  // Try next configured fallback target
+                } catch (fbErr) {
+                  fallbackErrors.push(`${fbModel}: ${fbErr instanceof Error ? fbErr.message : String(fbErr)}`);
                 }
               }
-              if (!recovered) throw primaryErr;
+              if (!recovered) {
+                if (fallbackErrors.length > 0) {
+                  const baseMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+                  throw new Error(`${baseMsg} (fallbacks failed: ${fallbackErrors.join('; ')})`);
+                }
+                throw primaryErr;
+              }
               res = recovered;
             }
 
@@ -1402,19 +1625,29 @@ export class NativeAgentDriver implements AgentDriver {
               })),
             });
 
+            type PreparedCall =
+              | { readonly kind: 'error'; readonly callId: string; readonly toolName: string; readonly errMsg: string }
+              | {
+                  readonly kind: 'ready';
+                  readonly callId: string;
+                  readonly tool: CoreToolDefinition;
+                  readonly data: unknown;
+                  readonly desc: ReturnType<CoreToolDefinition['describeActivity']>;
+                };
+            const preparedCalls: PreparedCall[] = [];
             for (const call of res.toolCalls) {
               const tool = this.options.tools.get(call.name);
               if (!tool) {
                 const errMsg = `Unknown tool: ${call.name}`;
                 callbacks.onToolCall({ callId: call.id, toolName: call.name, label: `Unknown tool ${call.name}`, status: 'error', error: errMsg, startedAt: Date.now() });
-                history.push({ role: 'tool', toolCallId: call.id, toolName: call.name, content: errMsg });
+                preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
                 continue;
               }
               const parsed = tool.inputSchema.safeParse(call.args);
               if (!parsed.success) {
                 const errMsg = `Invalid arguments for ${call.name}: ${parsed.error.message}`;
                 callbacks.onToolCall({ callId: call.id, toolName: call.name, label: `Invalid ${call.name} input`, status: 'error', error: errMsg, startedAt: Date.now() });
-                history.push({ role: 'tool', toolCallId: call.id, toolName: call.name, content: errMsg });
+                preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
                 continue;
               }
               const desc = tool.describeActivity(parsed.data);
@@ -1426,6 +1659,17 @@ export class NativeAgentDriver implements AgentDriver {
                 status: 'running',
                 startedAt: Date.now(),
               });
+              preparedCalls.push({ kind: 'ready', callId: call.id, tool, data: parsed.data, desc });
+            }
+
+            for (const item of preparedCalls) {
+              if (item.kind === 'error') {
+                history.push({ role: 'tool', toolCallId: item.callId, toolName: item.toolName, content: item.errMsg });
+                continue;
+              }
+              const call = { id: item.callId };
+              const { tool, desc } = item;
+              const parsed = { data: item.data };
 
               const approved = await callbacks.onApproval({
                 callId: call.id,
@@ -1458,7 +1702,9 @@ export class NativeAgentDriver implements AgentDriver {
                   safeDetail,
                   safeError,
                 );
-                const rawToolContent = toolOut.ok ? toolOut.output : `Error: ${toolOut.error ?? 'failed'}\n${toolOut.output}`;
+                const rawToolContent = toolOut.ok
+                  ? toolOut.output
+                  : `Error: ${toolOut.error ?? 'failed'}\n${toolOut.output}`;
                 history.push({
                   role: 'tool',
                   toolCallId: call.id,

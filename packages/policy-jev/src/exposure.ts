@@ -67,6 +67,13 @@ export class ExposureTracker {
     return (this.bySession.get(sessionId)?.length ?? 0) > 0;
   }
 
+  hasAnyExposed(): boolean {
+    for (const list of this.bySession.values()) {
+      if (list.length > 0) return true;
+    }
+    return false;
+  }
+
   /**
    * Explicitly clear exposure when the owner explicitly acknowledges/resets the session's
    * untrusted-content boundary (NEVER cleared automatically by background/channel turns).

@@ -276,7 +276,14 @@ export function applySessionEvent(state: ClientRuntimeState, ev: SessionEvent): 
       const prev = state.messagesBySession[ev.sessionId] ?? [];
       const updated = prev.map((m) =>
         m.id === ev.assistantMessageId
-          ? { ...m, content: m.content || `Error: ${ev.error}`, deliveryState: 'failed' as const, updatedAt: Date.now() }
+          ? {
+              ...m,
+              content: m.content
+                ? (m.content.includes(ev.error) ? m.content : `${m.content}\n\n> **Error:** ${ev.error}`)
+                : `Error: ${ev.error}`,
+              deliveryState: 'failed' as const,
+              updatedAt: Date.now(),
+            }
           : m,
       );
       return {

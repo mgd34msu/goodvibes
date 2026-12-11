@@ -76,9 +76,57 @@ export class RemoteAccessService {
         id TEXT PRIMARY KEY,
         device_id TEXT NOT NULL,
         endpoint TEXT NOT NULL,
+        p256dh TEXT,
+        auth TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_vapid_keys (
+        id TEXT PRIMARY KEY,
+        public_key_pem TEXT NOT NULL,
+        private_key_pem TEXT NOT NULL,
+        public_key_b64 TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
     `);
+    try { this.db.exec('ALTER TABLE mod_push_subscriptions ADD COLUMN p256dh TEXT'); } catch { /* already exists */ }
+    try { this.db.exec('ALTER TABLE mod_push_subscriptions ADD COLUMN auth TEXT'); } catch { /* already exists */ }
+  }
+
+  getOrCreateVapidKeys(): { readonly publicKeyBase64Url: string; readonly publicKeyPem: string; readonly privateKeyPem: string } {
+    const existing = this.db.query<{ public_key_pem: string; private_key_pem: string; public_key_b64: string }, []>(
+      "SELECT public_key_pem, private_key_pem, public_key_b64 FROM mod_vapid_keys WHERE id = 'default'",
+    ).get();
+    if (existing) {
+      return {
+        publicKeyBase64Url: existing.public_key_b64,
+        publicKeyPem: existing.public_key_pem,
+        privateKeyPem: existing.private_key_pem,
+      };
+    }
+    const pair = generateKeyPairSync('ec', {
+      namedCurve: 'prime256v1',
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const spkiDer = createPublicKey(pair.publicKey).export({ type: 'spki', format: 'der' }) as Buffer;
+    // Uncompressed P-256 public key is the trailing 65 bytes of SPKI DER (0x04 || X || Y)
+    const rawPub = spkiDer.subarray(spkiDer.length - 65);
+    const publicKeyBase64Url = rawPub.toString('base64url');
+    this.db.query(
+      "INSERT OR IGNORE INTO mod_vapid_keys (id, public_key_pem, private_key_pem, public_key_b64, created_at) VALUES ('default', ?, ?, ?, ?)",
+    ).run(pair.publicKey, pair.privateKey, publicKeyBase64Url, this.nowFn());
+    // Re-select so concurrent initializers always return the single persisted winning keypair
+    const stored = this.db.query<{ public_key_pem: string; private_key_pem: string; public_key_b64: string }, []>(
+      "SELECT public_key_pem, private_key_pem, public_key_b64 FROM mod_vapid_keys WHERE id = 'default'",
+    ).get();
+    if (stored) {
+      return {
+        publicKeyBase64Url: stored.public_key_b64,
+        publicKeyPem: stored.public_key_pem,
+        privateKeyPem: stored.private_key_pem,
+      };
+    }
+    return { publicKeyBase64Url, publicKeyPem: pair.publicKey, privateKeyPem: pair.privateKey };
   }
 
   createPairingCode(input: { readonly scopes?: readonly string[] | undefined; readonly ttlMs?: number | undefined } = {}): PairingOffer {
@@ -164,7 +212,12 @@ export class RemoteAccessService {
     })();
   }
 
-  registerPushSubscription(input: { readonly deviceId: string; readonly endpoint: string }): PushSubscriptionRecord {
+  registerPushSubscription(input: {
+    readonly deviceId: string;
+    readonly endpoint: string;
+    readonly p256dh?: string | undefined;
+    readonly auth?: string | undefined;
+  }): PushSubscriptionRecord {
     const dev = this.db.query<{ id: string; revoked_at: number | null }, [string]>(
       'SELECT id, revoked_at FROM mod_paired_devices WHERE id = ?',
     ).get(input.deviceId);
@@ -176,40 +229,97 @@ export class RemoteAccessService {
       throw new Error(`Push subscription limit (16) reached for device ${dev.id}`);
     }
     const endpoint = validatePushEndpoint(input.endpoint);
+    const p256dh = input.p256dh?.trim();
+    const auth = input.auth?.trim();
+    if ((p256dh && !auth) || (!p256dh && auth)) {
+      throw new Error('Web Push encryption requires both p256dh and auth keys together');
+    }
+    if (p256dh && auth) {
+      const pubBuf = Buffer.from(p256dh, 'base64url');
+      if (pubBuf.length !== 65 || pubBuf[0] !== 0x04) {
+        throw new Error('Invalid Web Push p256dh key (expected 65-byte uncompressed P-256 point in base64url)');
+      }
+      const authBuf = Buffer.from(auth, 'base64url');
+      if (authBuf.length !== 16) {
+        throw new Error('Invalid Web Push auth secret (expected 16-byte secret in base64url)');
+      }
+    }
     const id = `push_${randomUUID().slice(0, 10)}`;
     const createdAt = this.nowFn();
-    this.db.query('INSERT INTO mod_push_subscriptions (id, device_id, endpoint, created_at) VALUES (?, ?, ?, ?)')
-      .run(id, dev.id, endpoint, createdAt);
+    this.db.query('INSERT INTO mod_push_subscriptions (id, device_id, endpoint, p256dh, auth, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, dev.id, endpoint, p256dh ?? null, auth ?? null, createdAt);
     return { id, deviceId: dev.id, endpoint, createdAt };
   }
 
   async dispatchPush(input: { readonly deviceId: string; readonly title: string; readonly body: string }): Promise<{ readonly sent: number }> {
     const dev = this.db.query<{ revoked_at: number | null }, [string]>('SELECT revoked_at FROM mod_paired_devices WHERE id = ?').get(input.deviceId);
     if (!dev || dev.revoked_at !== null) throw new Error(`Active paired device not found: ${input.deviceId}`);
-    const subs = this.db.query<{ endpoint: string }, [string]>('SELECT endpoint FROM mod_push_subscriptions WHERE device_id = ? LIMIT 16').all(input.deviceId);
+    const subs = this.db.query<{ id: string; endpoint: string; p256dh: string | null; auth: string | null }, [string]>(
+      'SELECT id, endpoint, p256dh, auth FROM mod_push_subscriptions WHERE device_id = ? LIMIT 16',
+    ).all(input.deviceId);
     const safeTitle = redactLocalText(input.title.trim());
     const safeBody = redactLocalText(input.body);
     let sent = 0;
+    const errors: string[] = [];
     for (const sub of subs) {
-      const safeEndpoint = validatePushEndpoint(sub.endpoint);
       try {
+        const safeEndpoint = validatePushEndpoint(sub.endpoint);
         if (this.pushDispatcher) {
           const res = await this.pushDispatcher(safeEndpoint, { title: safeTitle, body: safeBody });
           if (res.delivered) sent++;
         } else {
           await assertSafePublicHttpUrlResolved(safeEndpoint);
-          const resp = await fetch(safeEndpoint, {
-            method: 'POST',
-            redirect: 'error',
-            headers: { 'content-type': 'application/json' },
-            signal: AbortSignal.timeout(15_000),
-            body: JSON.stringify({ title: safeTitle, body: safeBody }),
-          });
-          if (resp.ok) sent++;
+          const payloadJson = JSON.stringify({ title: safeTitle, body: safeBody });
+          let resp: Response;
+          if (sub.p256dh && sub.auth) {
+            const vapid = this.getOrCreateVapidKeys();
+            const enc = encryptWebPushPayload({
+              plaintext: payloadJson,
+              clientPublicKeyBase64Url: sub.p256dh,
+              authSecretBase64Url: sub.auth,
+            });
+            const origin = new URL(safeEndpoint).origin;
+            const subject = process.env['GOODVIBES_VAPID_SUBJECT']?.trim() || 'https://goodvibes.dev';
+            const signed = signVapidJwt({
+              audience: origin,
+              subject,
+              privateKeyPem: vapid.privateKeyPem,
+            });
+            resp = await fetch(safeEndpoint, {
+              method: 'POST',
+              redirect: 'error',
+              headers: {
+                'content-type': 'application/octet-stream',
+                'content-encoding': 'aes128gcm',
+                ttl: '300',
+                urgency: 'normal',
+                authorization: `vapid t=${signed.jwt}, k=${vapid.publicKeyBase64Url}`,
+              },
+              signal: AbortSignal.timeout(15_000),
+              body: new Uint8Array(enc.ciphertext),
+            });
+          } else {
+            resp = await fetch(safeEndpoint, {
+              method: 'POST',
+              redirect: 'error',
+              headers: { 'content-type': 'application/json', ttl: '300' },
+              signal: AbortSignal.timeout(15_000),
+              body: payloadJson,
+            });
+          }
+          if (resp.status === 404 || resp.status === 410) {
+            // Prune dead browser push subscription per RFC 8030
+            this.db.query('DELETE FROM mod_push_subscriptions WHERE id = ?').run(sub.id);
+          } else if (resp.ok) {
+            sent++;
+          }
         }
       } catch (err) {
-        throw new Error(`Push dispatch failed: ${redactLocalText(err instanceof Error ? err.message : String(err))}`);
+        errors.push(redactLocalText(err instanceof Error ? err.message : String(err)));
       }
+    }
+    if (sent === 0 && errors.length > 0 && subs.length === errors.length) {
+      throw new Error(`Push dispatch failed: ${errors[0]}`);
     }
     return { sent };
   }
@@ -630,10 +740,25 @@ export function createRemoteAccessModule(
         },
       });
       ctx.registerRpc({
+        method: 'remote.vapidKey',
+        riskClass: 'read',
+        description: 'Return the daemon VAPID P-256 public key (applicationServerKey) for RFC 8291/8292 Web Push subscriptions',
+        inputSchema: z.object({}).optional(),
+        handler: async () => {
+          const k = getService().getOrCreateVapidKeys();
+          return { publicKeyBase64Url: k.publicKeyBase64Url, publicKeyPem: k.publicKeyPem };
+        },
+      });
+      ctx.registerRpc({
         method: 'remote.registerPush',
         riskClass: 'write',
-        description: 'Register an HTTPS push notification subscription for an active paired device',
-        inputSchema: z.object({ deviceId: z.string().min(1), endpoint: z.string().min(1) }),
+        description: 'Register an HTTPS push notification subscription (optional RFC 8291 p256dh + auth keys) for an active paired device',
+        inputSchema: z.object({
+          deviceId: z.string().min(1),
+          endpoint: z.string().min(1),
+          p256dh: z.string().min(16).optional(),
+          auth: z.string().min(8).optional(),
+        }),
         handler: async (p) => getService().registerPushSubscription(p),
       });
       ctx.registerRpc({

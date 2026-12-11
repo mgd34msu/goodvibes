@@ -284,7 +284,13 @@ export class PaymentVaultStore {
   }
 }
 
-export function createPaymentsModule(db: Database): GoodVibesModule {
+export function createPaymentsModule(
+  db: Database,
+  options?: {
+    readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
+    readonly hasAnyExposedSession?: (() => boolean) | undefined;
+  },
+): GoodVibesModule {
   let store: PaymentVaultStore | null = null;
   const getStore = (): PaymentVaultStore => {
     if (!store) store = new PaymentVaultStore(db);
@@ -331,15 +337,24 @@ export function createPaymentsModule(db: Database): GoodVibesModule {
       });
       ctx.registerRpc({
         method: 'payments.recordPurchase',
-        riskClass: 'write',
-        description: 'Record a verified purchase against the cumulative daily/monthly budget ledger',
+        riskClass: 'admin',
+        description: 'Record a verified owner-authorized purchase against the cumulative daily/monthly budget ledger',
         inputSchema: z.object({
           profileId: z.string().min(1),
           merchant: z.string().trim().min(1),
           amountUsd: z.number().positive(),
           note: z.string().optional(),
+          sessionId: z.string().min(1).optional(),
         }),
-        handler: async (p) => getStore().recordPurchase(p),
+        handler: async (p) => {
+          if (p.sessionId && options?.isSessionExposed?.(p.sessionId)) {
+            throw new Error(`Refused autonomous purchase for exposed session "${p.sessionId}" — clear untrusted exposure or confirm directly outside the exposed turn.`);
+          }
+          if (!p.sessionId && options?.hasAnyExposedSession?.()) {
+            throw new Error('Refused purchase without sessionId while an active session has untrusted exposure — specify a clean sessionId or clear exposure first.');
+          }
+          return getStore().recordPurchase(p);
+        },
       });
       ctx.registerRpc({
         method: 'payments.budgetStatus',

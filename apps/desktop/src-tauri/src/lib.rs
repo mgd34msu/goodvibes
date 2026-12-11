@@ -461,10 +461,35 @@ fn open_new_window(app: tauri::AppHandle, route: Option<String>) -> Result<Strin
 
 #[tauri::command]
 fn start_local_daemon() -> Result<String, String> {
-    // Prefer dedicated `goodvibes-daemon` binary; fall back to `goodvibes daemon`
-    for bin in ["goodvibes-daemon", "goodvibes"] {
-        let mut cmd = Command::new(bin);
-        if bin == "goodvibes" {
+    // Check sibling executable dir, ~/.goodvibes/bin, ~/.local/bin, then PATH
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        search_dirs.push(h.join(".goodvibes").join("bin"));
+        search_dirs.push(h.join(".local").join("bin"));
+    }
+    for dir in &search_dirs {
+        let d_bin = dir.join("goodvibes-daemon");
+        if d_bin.is_file() {
+            candidates.push((d_bin, false));
+        }
+        let cli_bin = dir.join("goodvibes");
+        if cli_bin.is_file() {
+            candidates.push((cli_bin, true));
+        }
+    }
+    candidates.push((PathBuf::from("goodvibes-daemon"), false));
+    candidates.push((PathBuf::from("goodvibes"), true));
+
+    for (bin, needs_daemon_arg) in candidates {
+        let mut cmd = Command::new(&bin);
+        if needs_daemon_arg {
             cmd.arg("daemon");
         }
         if let Ok(mut child) = cmd
@@ -477,10 +502,10 @@ fn start_local_daemon() -> Result<String, String> {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
-            return Ok(format!("Started {bin} (pid {pid})"));
+            return Ok(format!("Started {} (pid {pid})", bin.display()));
         }
     }
-    Err("Could not find `goodvibes-daemon` or `goodvibes` in PATH".to_string())
+    Err("Could not find `goodvibes-daemon` or `goodvibes` in sibling dir, ~/.goodvibes/bin, ~/.local/bin, or PATH".to_string())
 }
 
 pub fn run() {

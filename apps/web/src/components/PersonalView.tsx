@@ -46,6 +46,7 @@ export function PersonalView(props: {
   const [mailSubject, setMailSubject] = useState('');
   const [mailBody, setMailBody] = useState('');
   const [calView, setCalView] = useState<'agenda' | 'month'>('month');
+  const [calMonthOffset, setCalMonthOffset] = useState(0);
   const [payLabel, setPayLabel] = useState('');
   const [payBrand, setPayBrand] = useState('Visa');
   const [payLast4, setPayLast4] = useState('');
@@ -183,15 +184,39 @@ export function PersonalView(props: {
                 <div className="gv-row-between">
                   <strong>Calendar ({events.length} events)</strong>
                   <div className="gv-row">
+                    <button type="button" className="gv-btn" onClick={() => setCalMonthOffset((o) => o - 1)}>←</button>
+                    <button type="button" className="gv-btn" onClick={() => setCalMonthOffset(0)}>Today</button>
+                    <button type="button" className="gv-btn" onClick={() => setCalMonthOffset((o) => o + 1)}>→</button>
                     <button type="button" className={`gv-btn ${calView === 'month' ? 'gv-btn-accent' : ''}`} onClick={() => setCalView('month')}>Month</button>
                     <button type="button" className={`gv-btn ${calView === 'agenda' ? 'gv-btn-accent' : ''}`} onClick={() => setCalView('agenda')}>Agenda</button>
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={async () => {
+                        if (!client) return;
+                        try {
+                          const res = await client.call<{ ics: string }>('calendar.exportIcs', {});
+                          const blob = new Blob([res.ics], { type: 'text/calendar' });
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = 'goodvibes-calendar.ics';
+                          a.click();
+                          URL.revokeObjectURL(url);
+                          onNotify('Exported calendar ICS', 'success');
+                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                      }}
+                    >
+                      Export ICS
+                    </button>
                   </div>
                 </div>
                 {calView === 'month' && (() => {
                   const now = new Date();
-                  const year = now.getFullYear();
-                  const month = now.getMonth();
-                  const firstDow = new Date(year, month, 1).getDay();
+                  const viewDate = new Date(now.getFullYear(), now.getMonth() + calMonthOffset, 1);
+                  const year = viewDate.getFullYear();
+                  const month = viewDate.getMonth();
+                  const firstDow = viewDate.getDay();
                   const daysInMonth = new Date(year, month + 1, 0).getDate();
                   const cells: Array<number | null> = [...Array<null>(firstDow).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
                   const eventDays = new Set(
@@ -200,17 +225,22 @@ export function PersonalView(props: {
                       .filter((d) => d.getFullYear() === year && d.getMonth() === month)
                       .map((d) => d.getDate()),
                   );
+                  const monthLabel = viewDate.toLocaleString(undefined, { month: 'long', year: 'numeric' });
+                  const isCurrentMonth = year === now.getFullYear() && month === now.getMonth();
                   return (
-                    <div className="gv-cal-grid">
-                      {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((dow) => (
-                        <div key={dow} className="gv-cal-head">{dow}</div>
-                      ))}
-                      {cells.map((day, idx) => (
-                        <div key={idx} className={`gv-cal-cell ${day === now.getDate() ? 'today' : ''} ${day && eventDays.has(day) ? 'has-event' : ''}`}>
-                          {day ?? ''}
-                        </div>
-                      ))}
-                    </div>
+                    <>
+                      <div className="gv-muted" style={{ fontSize: 12, fontWeight: 600 }}>{monthLabel}</div>
+                      <div className="gv-cal-grid">
+                        {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((dow) => (
+                          <div key={dow} className="gv-cal-head">{dow}</div>
+                        ))}
+                        {cells.map((day, idx) => (
+                          <div key={idx} className={`gv-cal-cell ${isCurrentMonth && day === now.getDate() ? 'today' : ''} ${day && eventDays.has(day) ? 'has-event' : ''}`}>
+                            {day ?? ''}
+                          </div>
+                        ))}
+                      </div>
+                    </>
                   );
                 })()}
                 {events.map((e) => (
@@ -238,7 +268,23 @@ export function PersonalView(props: {
           {tab === 'mail' && (
             <div className="gv-dest-grid">
               <div className="gv-card">
-                <strong>Compose Email</strong>
+                <div className="gv-row-between">
+                  <strong>Compose Email</strong>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={async () => {
+                      if (!client) return;
+                      try {
+                        const res = await client.call<{ synced: number; provider: string }>('email.sync', { limit: 15 });
+                        await loadTab();
+                        onNotify(`Synced ${res.synced} message(s) (${res.provider})`, 'success');
+                      } catch (err) { onNotify(errMsg(err), 'error'); }
+                    }}
+                  >
+                    Sync Inbox
+                  </button>
+                </div>
                 <input className="gv-input" placeholder="To (recipient@example.com)" value={mailTo} onChange={(e) => setMailTo(e.target.value)} />
                 <input className="gv-input" placeholder="Subject" value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} />
                 <textarea className="gv-input" rows={4} placeholder="Message body..." value={mailBody} onChange={(e) => setMailBody(e.target.value)} />

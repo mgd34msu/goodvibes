@@ -1,5 +1,6 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative } from 'node:path';
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ModuleToolRegistration, RiskClass } from '@goodvibes/contracts';
@@ -29,6 +30,89 @@ export {
 } from '@goodvibes/sandbox';
 export { McpHttpClient, McpStdioPluginClient, type McpServerConfig } from './mcp-clients.ts';
 export { McpStdioServer, type McpServerPolicyCheck, type McpStdioServerOptions } from './mcp-server.ts';
+
+const MAX_READ_OUTPUT_CHARS = 48 * 1024;
+const MAX_EXEC_OUTPUT_CHARS = 32 * 1024;
+const MAX_GREP_LINE_CHARS = 500;
+
+function truncateHeadTail(text: string, maxChars: number): { readonly text: string; readonly truncated: boolean; readonly omittedChars: number } {
+  if (text.length <= maxChars) return { text, truncated: false, omittedChars: 0 };
+  const headLen = Math.floor(maxChars * 0.6);
+  const tailLen = maxChars - headLen;
+  const omitted = text.length - maxChars;
+  return {
+    text: `${text.slice(0, headLen)}\n\n... [${omitted} chars omitted for token budget] ...\n\n${text.slice(text.length - tailLen)}`,
+    truncated: true,
+    omittedChars: omitted,
+  };
+}
+
+/**
+ * Canonical workspace-contained `@path` mention expander shared by Daemon (`turn.send`), WebUI, Desktop, and CLI/TUI.
+ * Blocks path traversal and symlinks escaping the workspace, bounds total expanded text, and masks verified secrets.
+ */
+export function expandWorkspaceAtFileMentions(
+  prompt: string,
+  workspaceRoot: string,
+  secretValues?: readonly string[],
+  maxFileBytes = 64 * 1024,
+  maxFiles = 8,
+): { readonly expanded: string; readonly attachedFiles: string[]; readonly warnings: string[] } {
+  const attachedFiles: string[] = [];
+  const warnings: string[] = [];
+  const seen = new Set<string>();
+  const blocks: string[] = [];
+  const re = /(?:^|(?<=[\s(\["']))@([A-Za-z0-9_./-]{1,200})/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(prompt)) !== null) {
+    if (attachedFiles.length >= maxFiles) break;
+    const rawRel = match[1]!;
+    if (seen.has(rawRel)) continue;
+    seen.add(rawRel);
+    // First check raw un-dereferenced path for in-workspace symlinks before assertWithinWorkspace resolves realpath
+    const rawCandidate = resolve(workspaceRoot, rawRel);
+    let full: string;
+    try {
+      full = assertWithinWorkspace(workspaceRoot, rawRel);
+    } catch {
+      warnings.push(`Skipped @${rawRel}: path is outside workspace root`);
+      continue;
+    }
+    if (!existsSync(rawCandidate) && !existsSync(full)) continue;
+    try {
+      const rawSt = lstatSync(rawCandidate);
+      if (rawSt.isSymbolicLink()) {
+        warnings.push(`Skipped @${rawRel}: symlinks are not expanded`);
+        continue;
+      }
+      if (!rawSt.isFile()) continue;
+      // Bounded read (maxFileBytes + 1) so huge files can never OOM the daemon
+      const readBuf = Buffer.allocUnsafe(maxFileBytes + 1);
+      const fd = openSync(full, 'r');
+      let bytesRead = 0;
+      try {
+        bytesRead = readSync(fd, readBuf, 0, maxFileBytes + 1, 0);
+      } finally {
+        closeSync(fd);
+      }
+      const truncated = bytesRead > maxFileBytes;
+      const slice = readBuf.subarray(0, truncated ? maxFileBytes : bytesRead);
+      if (slice.includes(0)) {
+        warnings.push(`Skipped @${rawRel}: binary file`);
+        continue;
+      }
+      const content = redactLocalText(slice.toString('utf8'), secretValues)
+        .replace(/<\/file>/gi, '<\\/file>');
+      const safePath = rawRel.replace(/"/g, '&quot;');
+      blocks.push(`<file path="${safePath}"${truncated ? ' truncated="true"' : ''}>\n${content}\n</file>`);
+      attachedFiles.push(rawRel);
+    } catch {
+      warnings.push(`Skipped @${rawRel}: unreadable file`);
+    }
+  }
+  const expanded = blocks.length > 0 ? `${blocks.join('\n\n')}\n\n${prompt}` : prompt;
+  return { expanded, attachedFiles, warnings };
+}
 
 export interface ReadImage {
   readonly mimeType: string;
@@ -190,10 +274,25 @@ export function createBuiltinCoreTools(options?: {
     },
     async execute(input, ctx) {
       const full = assertWithinWorkspace(ctx.workspaceRoot, input.path);
+      if (!existsSync(full)) {
+        return {
+          ok: false,
+          output: '',
+          error: `File not found: "${input.path}". Use \`glob\` to locate the exact path in the workspace.`,
+        };
+      }
+      const st = lstatSync(full);
+      if (st.isDirectory()) {
+        const entries = readdirSync(full).filter((e) => !IGNORE_DIRS.has(e)).sort().slice(0, 50);
+        return {
+          ok: false,
+          output: '',
+          error: `"${input.path}" is a directory, not a file. Entries (${entries.length}): ${entries.join(', ')}. Use \`glob\` or read a specific file inside it.`,
+        };
+      }
       const extMatch = /\.[a-z0-9]+$/i.exec(full);
       const mime = extMatch ? IMAGE_MIME_BY_EXT[extMatch[0].toLowerCase()] : undefined;
       if (mime) {
-        const st = lstatSync(full);
         if (st.size > MAX_IMAGE_READ_BYTES) {
           return { ok: false, output: '', error: `Media file exceeds ${MAX_IMAGE_READ_BYTES} byte limit` };
         }
@@ -210,11 +309,21 @@ export function createBuiltinCoreTools(options?: {
       const lines = raw.split('\n');
       const start = Math.max(1, input.startLine ?? 1);
       const end = Math.min(lines.length, input.endLine ?? Math.min(lines.length, start + 399));
-      const body = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
+      const rawBody = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
+      const redactedBody = redactLocalText(rawBody, ctx.secretValuesProvider?.());
+      const capped = truncateHeadTail(redactedBody, MAX_READ_OUTPUT_CHARS);
+      const notices: string[] = [];
+      if (start > 1 || end < lines.length) {
+        notices.push(`[Showing lines ${start}-${end} of ${lines.length}.${end < lines.length ? ` Pass startLine=${end + 1} to read more.` : ''}]`);
+      }
+      if (capped.truncated) {
+        notices.push(`[Output truncated to ${MAX_READ_OUTPUT_CHARS} chars; pass narrower startLine/endLine to inspect specific sections.]`);
+      }
+      const output = notices.length > 0 ? `${capped.text}\n${notices.join(' ')}` : capped.text;
       return {
         ok: true,
-        output: redactLocalText(body, ctx.secretValuesProvider?.()),
-        summary: `${input.path} (${end - start + 1} lines)`,
+        output,
+        summary: `${input.path} (${end - start + 1}/${lines.length} lines)`,
       };
     },
   };
@@ -322,7 +431,11 @@ export function createBuiltinCoreTools(options?: {
       const parts = original.split(input.target);
       const count = parts.length - 1;
       if (count === 0) {
-        return { ok: false, output: '', error: `Target text not found in ${input.path}` };
+        return {
+          ok: false,
+          output: '',
+          error: `Target text not found in ${input.path}. Re-read the relevant line range with \`read\` to verify exact indentation and whitespace before retrying.`,
+        };
       }
       if (count > 1 && !input.replaceAll) {
         return {
@@ -430,24 +543,29 @@ export function createBuiltinCoreTools(options?: {
       const requireBoundary =
         Boolean(input.requireSandbox)
         || (Boolean(ctx.exposure?.isExposed(ctx.sessionId)) && Boolean(detectBubblewrapPath() || detectSeatbeltPath()));
+      const timeoutMs = input.timeoutMs ?? 60_000;
       const res = await runContained(['sh', '-c', input.command], {
         cwd,
         workspaceRoot: ctx.workspaceRoot,
         useBubblewrap: true,
         ...(requireBoundary ? { boundary: 'required' as const } : {}),
-        timeoutMs: input.timeoutMs ?? 60_000,
+        timeoutMs,
         signal: ctx.signal,
       });
       const extraSecrets = ctx.secretValuesProvider?.();
-      const combined = [
+      const rawCombined = [
         res.stdout ? redactLocalText(res.stdout, extraSecrets) : '',
         res.stderr ? `[stderr]\n${redactLocalText(res.stderr, extraSecrets)}` : '',
       ].filter(Boolean).join('\n');
+      const capped = truncateHeadTail(rawCombined, MAX_EXEC_OUTPUT_CHARS);
+      const combined = capped.text;
       if (res.exitCode !== 0 || res.timedOut) {
         return {
           ok: false,
           output: combined,
-          error: res.timedOut ? 'Command timed out' : `Exited with code ${res.exitCode}`,
+          error: res.timedOut
+            ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.`
+            : `Exited with code ${res.exitCode}`,
           summary: `exit ${res.exitCode}`,
         };
       }
@@ -475,6 +593,7 @@ export function createBuiltinCoreTools(options?: {
       const glob = new Bun.Glob(input.pattern);
       const limit = input.maxResults ?? 200;
       const matches: string[] = [];
+      let truncated = false;
       for await (const rel of glob.scan({ cwd: root, dot: false })) {
         if (rel.split('/').some((seg) => IGNORE_DIRS.has(seg))) continue;
         try {
@@ -482,11 +601,16 @@ export function createBuiltinCoreTools(options?: {
         } catch {
           continue;
         }
+        if (matches.length >= limit) {
+          truncated = true;
+          break;
+        }
         matches.push(rel);
-        if (matches.length >= limit) break;
       }
       matches.sort();
-      return { ok: true, output: matches.join('\n') || '(no matches)', summary: `${matches.length} files` };
+      const body = matches.join('\n') || '(no matches)';
+      const output = truncated ? `${body}\n[Results truncated at ${limit} files. Narrow the glob pattern or \`dir\` to see more.]` : body;
+      return { ok: true, output, summary: `${matches.length} files${truncated ? '+' : ''}` };
     },
   };
 
@@ -507,9 +631,14 @@ export function createBuiltinCoreTools(options?: {
     async execute(input, ctx) {
       const root = input.dir ? assertWithinWorkspace(ctx.workspaceRoot, input.dir) : ctx.workspaceRoot;
       const maxMatches = input.maxMatches ?? 100;
+      const extraSecrets = ctx.secretValuesProvider?.();
+      const formatLine = (l: string): string => {
+        const clean = redactLocalText(l, extraSecrets);
+        return clean.length > MAX_GREP_LINE_CHARS ? `${clean.slice(0, MAX_GREP_LINE_CHARS)}… [line truncated]` : clean;
+      };
       const rgPath = Bun.which('rg');
       if (rgPath) {
-        const rgArgs = [rgPath, '-n', '--no-heading', '-m', String(maxMatches)];
+        const rgArgs = [rgPath, '-n', '--no-heading', '-m', String(maxMatches + 1)];
         if (!input.regex) rgArgs.push('-F');
         if (input.glob && !input.glob.startsWith('-') && !input.glob.includes('..')) {
           rgArgs.push('--glob', input.glob);
@@ -517,25 +646,35 @@ export function createBuiltinCoreTools(options?: {
         rgArgs.push('--', input.query, '.');
         const res = await runContained(rgArgs, { cwd: root, workspaceRoot: ctx.workspaceRoot, signal: ctx.signal, timeoutMs: 15_000 });
         if (res.timedOut) {
-          return { ok: false, output: '', error: 'grep search timed out' };
+          return { ok: false, output: '', error: 'grep search timed out after 15s; narrow `dir` or `glob`.' };
         }
         // ripgrep exit 0 = matches found, exit 1 = no matches, exit >= 2 = syntax/IO error
         if (res.exitCode >= 2) {
-          return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`) };
+          return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`, extraSecrets) };
         }
         const rawLines = res.stdout.trim() ? res.stdout.trim().split('\n') : [];
-        const capped = rawLines.slice(0, maxMatches);
+        const truncated = rawLines.length > maxMatches;
+        const capped = rawLines.slice(0, maxMatches).map(formatLine);
+        const body = capped.join('\n') || '(no matches)';
         return {
           ok: true,
-          output: redactLocalText(capped.join('\n')) || '(no matches)',
-          summary: `${capped.length} matches${rawLines.length > maxMatches ? ` (capped at ${maxMatches})` : ''}`,
+          output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
+          summary: `${capped.length} matches${truncated ? ` (capped at ${maxMatches})` : ''}`,
         };
       }
-      const matcher = input.regex ? new RegExp(input.query) : null;
+      let matcher: RegExp | null = null;
+      if (input.regex) {
+        try {
+          matcher = new RegExp(input.query);
+        } catch (err) {
+          return { ok: false, output: '', error: `Invalid regular expression "${input.query}": ${err instanceof Error ? err.message : String(err)}` };
+        }
+      }
       const fileGlob = input.glob ? new Bun.Glob(input.glob) : null;
       const hits: string[] = [];
+      let truncated = false;
       const walk = (dir: string): void => {
-        if (hits.length >= maxMatches) return;
+        if (truncated) return;
         for (const entry of readdirSync(dir)) {
           if (IGNORE_DIRS.has(entry)) continue;
           const full = join(dir, entry);
@@ -550,15 +689,23 @@ export function createBuiltinCoreTools(options?: {
             for (let i = 0; i < lines.length; i += 1) {
               const line = lines[i]!;
               if (matcher ? matcher.test(line) : line.includes(input.query)) {
-                hits.push(`${rel}:${i + 1}:${redactLocalText(line)}`);
-                if (hits.length >= maxMatches) return;
+                if (hits.length >= maxMatches) {
+                  truncated = true;
+                  return;
+                }
+                hits.push(`${rel}:${i + 1}:${formatLine(line)}`);
               }
             }
           }
         }
       };
       walk(root);
-      return { ok: true, output: hits.join('\n') || '(no matches)', summary: `${hits.length} matches` };
+      const body = hits.join('\n') || '(no matches)';
+      return {
+        ok: true,
+        output: truncated ? `${body}\n[Truncated at ${maxMatches} matches. Narrow \`dir\`, \`glob\`, or query to see more.]` : body,
+        summary: `${hits.length} matches${truncated ? ` (capped at ${maxMatches})` : ''}`,
+      };
     },
   };
 
@@ -574,11 +721,12 @@ export function createBuiltinCoreTools(options?: {
     async execute(input, ctx) {
       const res = await fetchSafePublicText(input.url, { signal: ctx.signal, maxBytes: 128 * 1024, fetchImpl });
       ctx.exposure?.record(ctx.sessionId, 'web', new URL(res.finalUrl).origin);
-      const safe = redactLocalText(res.text);
+      const safe = redactLocalText(res.text, ctx.secretValuesProvider?.());
+      const output = res.truncated ? `${safe}\n[Response truncated at 128 KB.]` : safe;
       if (!res.ok) {
-        return { ok: false, output: safe, error: `HTTP ${res.status}` };
+        return { ok: false, output, error: `HTTP ${res.status}` };
       }
-      return { ok: true, output: safe, summary: `HTTP ${res.status} (${safe.length} chars${res.truncated ? ', truncated' : ''})` };
+      return { ok: true, output, summary: `HTTP ${res.status} (${safe.length} chars${res.truncated ? ', truncated' : ''})` };
     },
   };
 
@@ -733,7 +881,7 @@ export function createBuiltinCoreTools(options?: {
         const parsed = JSON.parse(body.text || '{}') as { results?: Array<{ title?: string; url?: string; content?: string }> };
         const rows = (parsed.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
         const extraRedactions = parsedBase.search ? [searxngUrl, parsedBase.search] : [searxngUrl];
-        return { ok: true, output: redactLocalText(rows.join('\n\n') || '(no results)', [...extraRedactions, ...(ctx.secretValuesProvider?.() ?? [])]), summary: `${rows.length} results` };
+        return saveCache(parsedBase.origin, redactLocalText(rows.join('\n\n') || '(no results)', [...extraRedactions, ...(ctx.secretValuesProvider?.() ?? [])]), `${rows.length} results`);
       }
 
       // Default zero-key DuckDuckGo HTML fallback
@@ -794,7 +942,7 @@ export function createBuiltinCoreTools(options?: {
         }
       };
       walk(root);
-      return { ok: true, output: redactLocalText(entries.join('\n') || '(no source files found)'), summary: `${entries.length} files mapped` };
+      return { ok: true, output: redactLocalText(entries.join('\n') || '(no source files found)', ctx.secretValuesProvider?.()), summary: `${entries.length} files mapped` };
     },
   };
 
@@ -854,7 +1002,7 @@ export function createBuiltinCoreTools(options?: {
       const target = assertWithinWorkspace(ctx.workspaceRoot, join('.goodvibes-artifacts', safeName));
       if (input.action === 'read') {
         if (!existsSync(target)) return { ok: false, output: '', error: `Artifact not found: ${safeName}` };
-        return { ok: true, output: redactLocalText(readFileSync(target, 'utf8')), summary: safeName };
+        return { ok: true, output: redactLocalText(readFileSync(target, 'utf8'), ctx.secretValuesProvider?.()), summary: safeName };
       }
       mkdirSync(dir, { recursive: true });
       writeFileSync(target, input.content ?? '', 'utf8');
@@ -880,13 +1028,13 @@ export function createBuiltinCoreTools(options?: {
     async execute(input, ctx) {
       if (input.action === 'list') {
         const owned = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId);
-        const lines = owned.map((p) => `${p.id} [${p.exitCode === null ? 'running' : `exit ${p.exitCode}`}] ${redactLocalText(p.command)}`);
+        const lines = owned.map((p) => `${p.id} [${p.exitCode === null ? 'running' : `exit ${p.exitCode}`}] ${redactLocalText(p.command, ctx.secretValuesProvider?.())}`);
         return { ok: true, output: lines.join('\n') || '(no background processes)', summary: `${lines.length} processes` };
       }
       if (input.action === 'output') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
         if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
-        return { ok: true, output: redactLocalText(rec.output) || '(no output yet)', summary: rec.exitCode === null ? 'running' : `exit ${rec.exitCode}` };
+        return { ok: true, output: redactLocalText(rec.output, ctx.secretValuesProvider?.()) || '(no output yet)', summary: rec.exitCode === null ? 'running' : `exit ${rec.exitCode}` };
       }
       if (input.action === 'stop') {
         const rec = input.id ? bgProcesses.get(input.id) : undefined;
@@ -903,13 +1051,24 @@ export function createBuiltinCoreTools(options?: {
         return { ok: false, output: '', error: 'Maximum concurrent background processes (8) reached for this session; stop one first.' };
       }
       const id = `bg_${randomUUID().slice(0, 8)}`;
-      const wrapped = wrapContainedCommand(['sh', '-c', cmd], { cwd: ctx.workspaceRoot, useBubblewrap: true });
-      const proc = Bun.spawn(wrapped.cmd, {
-        cwd: ctx.workspaceRoot,
-        env: buildSanitizedEnv(process.env),
-        stdin: 'ignore',
-        stdout: 'pipe',
-        stderr: 'pipe',
+      const bgTmpDir = mkdtempSync(join(tmpdir(), 'gv-bg-'));
+      let wrapped: ReturnType<typeof wrapContainedCommand>;
+      let proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
+      try {
+        wrapped = wrapContainedCommand(['sh', '-c', cmd], { cwd: ctx.workspaceRoot, useBubblewrap: true, privateTmpDir: bgTmpDir });
+        proc = Bun.spawn(wrapped.cmd, {
+          cwd: ctx.workspaceRoot,
+          env: buildSanitizedEnv(process.env),
+          stdin: 'ignore',
+          stdout: 'pipe',
+          stderr: 'pipe',
+        });
+      } catch (err) {
+        try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        throw err;
+      }
+      void proc.exited.finally(() => {
+        try { rmSync(bgTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
       });
       const rec: BackgroundProcessRecord = {
         id,

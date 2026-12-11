@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
+  createStderrRingBuffer,
   drainStream,
+  formatHandoffPrefix,
   NdjsonLineBuffer,
   redactLocalText,
   sanitizeSubscriptionCliEnv,
@@ -130,6 +132,8 @@ export class MuseAgentDriver implements AgentDriver {
       reject: (err: Error) => void;
     }
     let activeTurn: ActiveTurn | null = null;
+    const stderrRing = createStderrRingBuffer();
+    let handoffPrefix = formatHandoffPrefix(sessionOpts);
 
     const writeMsg = (payload: Record<string, unknown>): void => {
       proc.stdin.write(`${JSON.stringify(payload)}\n`);
@@ -245,17 +249,19 @@ export class MuseAgentDriver implements AgentDriver {
         }
       } finally {
         reader.releaseLock();
-        for (const p of pending.values()) p.reject(new Error('Muse CLI disconnected'));
+        const tail = stderrRing.tail();
+        const suffix = tail ? ` (stderr: ${tail})` : '';
+        for (const p of pending.values()) p.reject(new Error(`Muse CLI disconnected${suffix}`));
         pending.clear();
         if (activeTurn) {
           const turn = activeTurn;
           activeTurn = null;
-          turn.reject(new Error('Muse CLI exited before turn completed'));
+          turn.reject(new Error(`Muse CLI exited before turn completed${suffix}`));
         }
       }
     };
 
-    void drainStream(proc.stderr);
+    void drainStream(proc.stderr, stderrRing);
     void readLoop();
 
     try {
@@ -287,7 +293,9 @@ export class MuseAgentDriver implements AgentDriver {
             reject: (e) => { cleanup(); reject(e); },
           };
           signal.addEventListener('abort', onAbort, { once: true });
-          void request('turn/start', { sessionId: museSessionId, prompt }).catch((err: unknown) => {
+          const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
+          handoffPrefix = '';
+          void request('turn/start', { sessionId: museSessionId, prompt: effectivePrompt }).catch((err: unknown) => {
             if (activeTurn) {
               const t = activeTurn;
               activeTurn = null;

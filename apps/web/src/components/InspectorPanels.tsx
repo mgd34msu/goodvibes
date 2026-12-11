@@ -32,7 +32,14 @@ interface GitStatusView {
   readonly dirty: boolean;
   readonly totalAdditions: number;
   readonly totalDeletions: number;
-  readonly files: ReadonlyArray<{ readonly path: string; readonly additions: number; readonly deletions: number; readonly status?: string }>;
+  readonly files: ReadonlyArray<{
+    readonly path: string;
+    readonly additions: number;
+    readonly deletions: number;
+    readonly status?: string;
+    readonly indexStatus?: string;
+    readonly worktreeStatus?: string;
+  }>;
 }
 
 interface WorktreeView {
@@ -65,6 +72,7 @@ export function InspectorPanels(props: {
   readonly activeSessionId?: string | undefined;
   readonly onClose: () => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  readonly onSelectSession?: (sessionId: string) => void;
   readonly onSendToChat?: (text: string) => void;
 }) {
   const {
@@ -77,11 +85,13 @@ export function InspectorPanels(props: {
     activeSessionId,
     onClose,
     onNotify,
+    onSelectSession,
     onSendToChat,
   } = props;
 
   // Fleet state
   const [showBgServices, setShowBgServices] = useState(false);
+  const [fleetSteerById, setFleetSteerById] = useState<Record<string, string>>({});
   const [delegateTitle, setDelegateTitle] = useState('');
   const [delegatePrompt, setDelegatePrompt] = useState('');
   const [delegateDriver, setDelegateDriver] = useState<DriverId>('native');
@@ -89,6 +99,7 @@ export function InspectorPanels(props: {
   // Git / Diff / Worktree / PR state
   const [gitStatus, setGitStatus] = useState<GitStatusView | null>(null);
   const [gitDiff, setGitDiff] = useState('');
+  const [diffMode, setDiffMode] = useState<'head' | 'unstaged' | 'staged'>('head');
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
   const [pullRequests, setPullRequests] = useState<PullRequestView[]>([]);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
@@ -122,12 +133,13 @@ export function InspectorPanels(props: {
   const [previewNonce, setPreviewNonce] = useState(0);
   const [viewportMode, setViewportMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
 
-  const refreshGit = async (): Promise<void> => {
+  const refreshGit = async (modeOverride?: 'head' | 'unstaged' | 'staged'): Promise<void> => {
     if (!activeCwd) return;
+    const effectiveMode = modeOverride ?? diffMode;
     try {
       const [s, d, wt] = await Promise.all([
         client.call<GitStatusView>('git.status', { cwd: activeCwd }),
-        client.call<{ diff: string }>('git.diff', { cwd: activeCwd }),
+        client.call<{ diff: string }>('git.diff', { cwd: activeCwd, mode: effectiveMode }),
         client.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: activeCwd }),
       ]);
       setGitStatus(s);
@@ -257,26 +269,86 @@ export function InspectorPanels(props: {
                 No active subagents or open external harnesses. Always-on background services are hidden by default.
               </div>
             ) : (
-              visibleFleet.map((node) => (
-                <div key={node.id} className="gv-card">
-                  <div className="gv-row-between">
-                    <strong>{node.label}</strong>
-                    <span className="gv-pill">{node.status}</span>
+              (() => {
+                type FleetNode = (typeof visibleFleet)[number];
+                const byId = new Map<string, FleetNode>(visibleFleet.map((n) => [n.id, n]));
+                const childrenByParent = new Map<string, FleetNode[]>();
+                const roots: FleetNode[] = [];
+                for (const n of visibleFleet) {
+                  if (n.parentId && byId.has(n.parentId)) {
+                    const arr = childrenByParent.get(n.parentId) ?? [];
+                    arr.push(n);
+                    childrenByParent.set(n.parentId, arr);
+                  } else {
+                    roots.push(n);
+                  }
+                }
+                const ordered: Array<{ node: FleetNode; depth: number }> = [];
+                const walkTree = (list: readonly FleetNode[], depth: number, visited = new Set<string>()): void => {
+                  for (const n of list) {
+                    if (visited.has(n.id)) continue;
+                    visited.add(n.id);
+                    ordered.push({ node: n, depth });
+                    const kids = childrenByParent.get(n.id);
+                    if (kids) walkTree(kids, Math.min(depth + 1, 4), visited);
+                  }
+                };
+                walkTree(roots, 0);
+                return ordered.map(({ node, depth }) => (
+                  <div key={node.id} className="gv-card" style={depth > 0 ? { marginLeft: depth * 14, borderLeft: '2px solid var(--accent)' } : undefined}>
+                    <div className="gv-row-between">
+                      <strong>{depth > 0 ? '↳ ' : ''}{node.label}</strong>
+                      <span className="gv-pill">{node.status}</span>
+                    </div>
+                    <div className="gv-muted" style={{ fontSize: 12 }}>
+                      {node.kind}{node.driverId ? ` · ${node.driverId}` : ''}
+                    </div>
+                    <div className="gv-row-wrap" style={{ gap: 6 }}>
+                      {node.sessionId && onSelectSession && (
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          onClick={() => onSelectSession(node.sessionId!)}
+                        >
+                          Open Session
+                        </button>
+                      )}
+                      {node.status === 'running' && (
+                        <button
+                          type="button"
+                          className="gv-btn gv-btn-danger"
+                          onClick={() => void client.call('fleet.stop', { nodeId: node.id }).catch((e) => onNotify(errMsg(e), 'error'))}
+                        >
+                          Stop
+                        </button>
+                      )}
+                    </div>
+                    {node.status === 'running' && node.sessionId && (
+                      <form
+                        className="gv-row"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const steerText = (fleetSteerById[node.id] ?? '').trim();
+                          if (!steerText) return;
+                          setFleetSteerById((p) => ({ ...p, [node.id]: '' }));
+                          void client.call('turn.steer', { sessionId: node.sessionId!, content: steerText })
+                            .then(() => onNotify(`Steered ${node.label}`, 'info'))
+                            .catch((err) => onNotify(errMsg(err), 'error'));
+                        }}
+                      >
+                        <input
+                          className="gv-input"
+                          style={{ flex: 1, fontSize: 12 }}
+                          placeholder="Steer active subagent..."
+                          value={fleetSteerById[node.id] ?? ''}
+                          onChange={(e) => setFleetSteerById((p) => ({ ...p, [node.id]: e.target.value }))}
+                        />
+                        <button type="submit" className="gv-btn">Steer</button>
+                      </form>
+                    )}
                   </div>
-                  <div className="gv-muted" style={{ fontSize: 12 }}>
-                    {node.kind}{node.driverId ? ` · ${node.driverId}` : ''}
-                  </div>
-                  {node.status === 'running' && (
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-danger"
-                      onClick={() => void client.call('fleet.stop', { nodeId: node.id }).catch((e) => onNotify(errMsg(e), 'error'))}
-                    >
-                      Stop
-                    </button>
-                  )}
-                </div>
-              ))
+                ));
+              })()
             )}
 
             <div className="gv-card">
@@ -300,7 +372,7 @@ export function InspectorPanels(props: {
                   value={delegateDriver}
                   onChange={(e) => setDelegateDriver(e.target.value as DriverId)}
                 >
-                  {DRIVER_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
+                  {DRIVER_IDS.filter((id) => id !== 'antigravity').map((id) => <option key={id} value={id}>{id}</option>)}
                 </select>
                 <button
                   type="button"
@@ -404,12 +476,32 @@ export function InspectorPanels(props: {
 
             {/* Parsed Diff Multibuffer */}
             <div className="gv-card">
-              <strong>Diff Multibuffer ({parsedDiffFiles.length} files)</strong>
+              <div className="gv-row-between">
+                <strong>Diff Multibuffer ({parsedDiffFiles.length} files)</strong>
+                <div className="gv-row" style={{ gap: 4 }}>
+                  {(['head', 'unstaged', 'staged'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`gv-btn ${diffMode === m ? 'gv-btn-accent' : ''}`}
+                      style={{ fontSize: 11, padding: '2px 7px' }}
+                      onClick={() => { setDiffMode(m); void refreshGit(m); }}
+                    >
+                      {m === 'head' ? 'All' : m === 'unstaged' ? 'Unstaged' : 'Staged'}
+                    </button>
+                  ))}
+                </div>
+              </div>
               {parsedDiffFiles.length === 0 ? (
-                <div className="gv-muted" style={{ fontSize: 12 }}>Working tree clean.</div>
+                <div className="gv-muted" style={{ fontSize: 12 }}>
+                  {diffMode === 'staged' ? 'No staged changes.' : diffMode === 'unstaged' ? 'No unstaged changes.' : 'Working tree clean.'}
+                </div>
               ) : (
                 parsedDiffFiles.map((file) => {
                   const collapsed = Boolean(collapsedFiles[file.path]);
+                  const fileSt = gitStatus?.files.find((f) => f.path === file.path);
+                  const isStaged = Boolean(fileSt && fileSt.indexStatus && fileSt.indexStatus !== ' ' && fileSt.indexStatus !== '?');
+                  const isUnstaged = Boolean(fileSt && fileSt.worktreeStatus && fileSt.worktreeStatus !== ' ');
                   return (
                     <div key={file.path} className="gv-diff-file">
                       <div className="gv-diff-file-head">
@@ -422,6 +514,8 @@ export function InspectorPanels(props: {
                           <span className="gv-mono">{file.path}</span>
                         </button>
                         <div className="gv-row">
+                          {isStaged && <span className="gv-pill gv-pill-ok" style={{ fontSize: 10 }}>staged</span>}
+                          {isUnstaged && <span className="gv-pill" style={{ fontSize: 10 }}>modified</span>}
                           <span className="gv-text-success" style={{ fontSize: 11 }}>+{file.additions}</span>
                           <span className="gv-text-danger" style={{ fontSize: 11 }}>-{file.deletions}</span>
                           <button
@@ -474,6 +568,42 @@ export function InspectorPanels(props: {
                                 <div className="gv-diff-line hunk gv-row-between" style={{ paddingRight: 6 }}>
                                   <span>{hunk.header}</span>
                                   <span className="gv-row" style={{ gap: 4 }}>
+                                    {diffMode === 'unstaged' && (
+                                      <button
+                                        type="button"
+                                        className="gv-icon-btn"
+                                        title="Stage this hunk"
+                                        onClick={async () => {
+                                          try {
+                                            await client.call('git.stageHunk', { cwd: activeCwd, patch: hunk.patch });
+                                            await refreshGit();
+                                            onNotify(`Staged hunk in ${file.path}`, 'info');
+                                          } catch (err) {
+                                            onNotify(errMsg(err), 'error');
+                                          }
+                                        }}
+                                      >
+                                        +
+                                      </button>
+                                    )}
+                                    {diffMode === 'staged' && (
+                                      <button
+                                        type="button"
+                                        className="gv-icon-btn"
+                                        title="Unstage this hunk"
+                                        onClick={async () => {
+                                          try {
+                                            await client.call('git.unstageHunk', { cwd: activeCwd, patch: hunk.patch });
+                                            await refreshGit();
+                                            onNotify(`Unstaged hunk in ${file.path}`, 'info');
+                                          } catch (err) {
+                                            onNotify(errMsg(err), 'error');
+                                          }
+                                        }}
+                                      >
+                                        −
+                                      </button>
+                                    )}
                                     {onSendToChat && (
                                       <button
                                         type="button"
@@ -487,14 +617,16 @@ export function InspectorPanels(props: {
                                         <MessageSquarePlus size={11} />
                                       </button>
                                     )}
-                                    <button
-                                      type="button"
-                                      className="gv-icon-btn"
-                                      title="Revert this hunk"
-                                      onClick={() => setConfirmRevertHunk({ filePath: file.path, hunk })}
-                                    >
-                                      <RotateCcw size={11} />
-                                    </button>
+                                    {diffMode !== 'staged' && (
+                                      <button
+                                        type="button"
+                                        className="gv-icon-btn"
+                                        title="Revert this hunk"
+                                        onClick={() => setConfirmRevertHunk({ filePath: file.path, hunk })}
+                                      >
+                                        <RotateCcw size={11} />
+                                      </button>
+                                    )}
                                   </span>
                                 </div>
                                 {commentingHunkId === hunk.id && (
@@ -874,13 +1006,13 @@ export function InspectorPanels(props: {
             <div className="gv-row-between">
               <strong>Live Preview</strong>
               <div className="gv-row">
-                <button type="button" className="gv-icon-btn" title="Desktop viewport" onClick={() => setViewportMode('desktop')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'desktop' ? 'active' : ''}`} title="Desktop viewport" onClick={() => setViewportMode('desktop')}>
                   <Monitor size={14} />
                 </button>
-                <button type="button" className="gv-icon-btn" title="Tablet viewport" onClick={() => setViewportMode('tablet')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'tablet' ? 'active' : ''}`} title="Tablet viewport" onClick={() => setViewportMode('tablet')}>
                   <Tablet size={14} />
                 </button>
-                <button type="button" className="gv-icon-btn" title="Mobile viewport" onClick={() => setViewportMode('mobile')}>
+                <button type="button" className={`gv-icon-btn ${viewportMode === 'mobile' ? 'active' : ''}`} title="Mobile viewport" onClick={() => setViewportMode('mobile')}>
                   <Smartphone size={14} />
                 </button>
                 <button

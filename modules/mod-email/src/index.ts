@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { z } from 'zod';
@@ -377,6 +377,7 @@ export class EmailService {
     readonly subject: string;
     readonly body: string;
     readonly receivedAt?: number | undefined;
+    readonly externalId?: string | undefined;
   }): EmailMessageRecord {
     const id = `mail_${randomUUID().slice(0, 10)}`;
     const fromAddr = redactLocalText(assertNoHeaderInjection(input.fromAddr, 'fromAddr'));
@@ -384,10 +385,29 @@ export class EmailService {
     const subject = redactLocalText(assertNoHeaderInjection(input.subject, 'subject'));
     const body = redactLocalText(input.body);
     const receivedAt = input.receivedAt ?? Date.now();
+    const externalKey = input.externalId ? `ext_${createHash('sha256').update(input.externalId).digest('base64url').slice(0, 32)}` : undefined;
+    if (externalKey) {
+      const existing = this.db.query<
+        { id: string; folder: string; from_addr: string; to_addr: string; subject: string; body: string; received_at: number },
+        [string]
+      >('SELECT * FROM mod_emails WHERE id = ?').get(externalKey);
+      if (existing) {
+        return {
+          id: existing.id,
+          folder: existing.folder as EmailFolder,
+          fromAddr: existing.from_addr,
+          toAddr: existing.to_addr,
+          subject: existing.subject,
+          body: existing.body,
+          receivedAt: existing.received_at,
+        };
+      }
+    }
+    const finalId = externalKey ?? id;
     this.db.query(
-      'INSERT INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at) VALUES (?, \'inbox\', ?, ?, ?, ?, ?)',
-    ).run(id, fromAddr, toAddr, subject, body, receivedAt);
-    return { id, folder: 'inbox', fromAddr, toAddr, subject, body, receivedAt };
+      'INSERT OR IGNORE INTO mod_emails (id, folder, from_addr, to_addr, subject, body, received_at) VALUES (?, \'inbox\', ?, ?, ?, ?, ?)',
+    ).run(finalId, fromAddr, toAddr, subject, body, receivedAt);
+    return { id: finalId, folder: 'inbox', fromAddr, toAddr, subject, body, receivedAt };
   }
 
   /** Sync inbound mail from configured IMAP or Gmail REST API into the local inbox store. */
@@ -415,13 +435,17 @@ export class EmailService {
         };
         const headers = msg.payload?.headers ?? [];
         const hdr = (n: string): string => headers.find((h) => h.name?.toLowerCase() === n)?.value ?? '';
+        const externalId = `gmail_${item.id}`;
+        const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
+        const beforeCount = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
         this.ingestInbound({
+          externalId,
           fromAddr: hdr('from') || 'unknown@gmail.com',
           toAddr: hdr('to') || 'me@gmail.com',
           subject: hdr('subject') || '(no subject)',
           body: msg.snippet ?? '',
         });
-        synced += 1;
+        if (beforeCount === 0) synced += 1;
       }
       return { synced, provider: 'gmail' };
     }
@@ -432,15 +456,21 @@ export class EmailService {
     if (imapHost && imapUser && imapPass) {
       const imapPort = Number.parseInt(this.lookup('IMAP_PORT') ?? '993', 10) || 993;
       const fetched = await fetchRecentViaImap({ host: imapHost, port: imapPort, user: imapUser, pass: imapPass, limit });
+      let synced = 0;
       for (const m of fetched) {
+        const externalId = `imap:${imapHost}:${m.fromAddr}|${m.subject}|${m.body.slice(0, 256)}`;
+        const extKey = `ext_${createHash('sha256').update(externalId).digest('base64url').slice(0, 32)}`;
+        const beforeCount = this.db.query<{ c: number }, [string]>('SELECT COUNT(*) AS c FROM mod_emails WHERE id = ?').get(extKey)?.c ?? 0;
         this.ingestInbound({
+          externalId,
           fromAddr: m.fromAddr || 'unknown@imap',
           toAddr: m.toAddr || imapUser,
           subject: m.subject || '(no subject)',
           body: m.body,
         });
+        if (beforeCount === 0) synced += 1;
       }
-      return { synced: fetched.length, provider: 'imap' };
+      return { synced, provider: 'imap' };
     }
 
     return { synced: 0, provider: 'none' };

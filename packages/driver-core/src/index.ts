@@ -1,5 +1,6 @@
 import type { AttachmentRecord, DriverId, DriverStatusRecord, PermissionMode, ReasoningEffort, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
-export { redactLocalText } from '@goodvibes/redaction';
+import { redactLocalText } from '@goodvibes/redaction';
+export { redactLocalText };
 
 export interface DriverApprovalRequest {
   readonly callId: string;
@@ -254,14 +255,60 @@ export class NdjsonLineBuffer {
   }
 }
 
-/** Drain a child stderr/stdout stream quietly so OS pipe buffers never deadlock. */
-export async function drainStream(stream?: ReadableStream<Uint8Array>): Promise<void> {
+/** Bounded ring buffer capturing the last `maxBytes` of redacted child stderr for actionable CLI failure diagnostics. */
+export interface StderrRingBuffer {
+  append(text: string): void;
+  tail(): string;
+}
+
+export function createStderrRingBuffer(maxBytes = 2048): StderrRingBuffer {
+  let buf = '';
+  return {
+    append(text: string): void {
+      if (!text) return;
+      buf += text;
+      if (buf.length > maxBytes) {
+        buf = buf.slice(buf.length - maxBytes);
+      }
+    },
+    tail(): string {
+      return redactLocalText(buf.trim());
+    },
+  };
+}
+
+/**
+ * Format mid-thread handoff context (`systemPrompt` + prior `history`) for external CLI harnesses
+ * that do not accept structured message arrays on session creation.
+ */
+export function formatHandoffPrefix(
+  sessionOpts: Pick<DriverSessionOptions, 'systemPrompt' | 'history'>,
+  maxChars = 16_000,
+): string {
+  const sections: string[] = [];
+  if (sessionOpts.systemPrompt?.trim()) {
+    sections.push(`<system_context>\n${sessionOpts.systemPrompt.trim().slice(0, 6000)}\n</system_context>`);
+  }
+  const hist = sessionOpts.history ?? [];
+  if (hist.length > 0) {
+    const recent = hist.slice(-16).map((m) => `${m.role.toUpperCase()}: ${m.content.slice(0, 1200)}`).join('\n\n');
+    sections.push(`<prior_conversation_handoff>\n${recent.slice(-Math.max(2000, maxChars - 6000))}\n</prior_conversation_handoff>`);
+  }
+  return sections.length > 0 ? `${sections.join('\n\n')}\n\n` : '';
+}
+
+/** Drain a child stderr/stdout stream quietly (optionally capturing a bounded tail into `ringBuffer`) so OS pipe buffers never deadlock. */
+export async function drainStream(stream?: ReadableStream<Uint8Array>, ringBuffer?: StderrRingBuffer): Promise<void> {
   if (!stream) return;
   const reader = stream.getReader();
+  const decoder = ringBuffer ? new TextDecoder() : null;
   try {
     while (true) {
-      const { done } = await reader.read();
+      const { value, done } = await reader.read();
       if (done) break;
+      if (value && ringBuffer && decoder) {
+        ringBuffer.append(decoder.decode(value, { stream: true }));
+      }
     }
   } catch {
     // stream closed on kill

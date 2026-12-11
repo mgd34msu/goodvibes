@@ -8,6 +8,7 @@
   "references": [
     { "path": "../contracts" },
     { "path": "../judgment" },
+    { "path": "../redaction" },
     { "path": "../sandbox" }
   ]
 }

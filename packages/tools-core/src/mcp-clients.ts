@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { z } from 'zod';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrlResolved, buildSanitizedEnv, readBoundedTextStream, wrapContainedCommand } from '@goodvibes/sandbox';
@@ -58,18 +61,29 @@ export class McpStdioPluginClient {
     this.closed = false;
     const [bin, ...args] = this.config.command ?? [];
     if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
-    const wrapped = wrapContainedCommand([bin, ...args], {
-      cwd: this.config.cwd,
-      useBubblewrap: this.config.useBubblewrap ?? true,
-      boundary: this.config.boundary,
-      isolateNetwork: this.config.isolateNetwork,
-    });
-    const proc = Bun.spawn(wrapped.cmd, {
-      cwd: this.config.cwd,
-      env: buildSanitizedEnv(process.env, this.config.env),
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'pipe',
+    const mcpTmpDir = mkdtempSync(join(tmpdir(), 'gv-mcp-'));
+    let proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>;
+    try {
+      const wrapped = wrapContainedCommand([bin, ...args], {
+        cwd: this.config.cwd,
+        useBubblewrap: this.config.useBubblewrap ?? true,
+        boundary: this.config.boundary,
+        isolateNetwork: this.config.isolateNetwork,
+        privateTmpDir: mcpTmpDir,
+      });
+      proc = Bun.spawn(wrapped.cmd, {
+        cwd: this.config.cwd,
+        env: buildSanitizedEnv(process.env, this.config.env),
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+    } catch (err) {
+      try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      throw err;
+    }
+    void proc.exited.finally(() => {
+      try { rmSync(mcpTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
     });
     this.proc = proc;
     void this.drainStderr(proc.stderr);

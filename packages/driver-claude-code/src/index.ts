@@ -5,7 +5,9 @@ import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
+  createStderrRingBuffer,
   drainStream,
+  formatHandoffPrefix,
   NdjsonLineBuffer,
   redactLocalText,
   sanitizeSubscriptionCliEnv,
@@ -182,6 +184,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     }
 
     let activeTurn: ActiveTurn | null = null;
+    const stderrRing = createStderrRingBuffer();
+    let handoffPrefix = formatHandoffPrefix(sessionOpts);
 
     const ensureProcess = (): ClaudeSubprocessLike => {
       if (proc) return proc;
@@ -219,7 +223,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         throw err;
       }
       proc = child;
-      void drainStream(child.stderr);
+      void drainStream(child.stderr, stderrRing);
       void readLoop(child);
       return child;
     };
@@ -407,7 +411,8 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         if (activeTurn) {
           const turn = activeTurn;
           activeTurn = null;
-          turn.reject(new Error('Claude Code CLI exited before completing turn'));
+          const tail = stderrRing.tail();
+          turn.reject(new Error(`Claude Code CLI exited before completing turn${tail ? ` (stderr: ${tail})` : ''}`));
         }
       }
     };
@@ -440,9 +445,11 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
             reject: (e) => { cleanup(); reject(e); },
           };
           signal.addEventListener('abort', onAbort, { once: true });
+          const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
+          handoffPrefix = '';
           writeJson(child, {
             type: 'user',
-            message: { role: 'user', content: prompt },
+            message: { role: 'user', content: effectivePrompt },
           });
         });
       },

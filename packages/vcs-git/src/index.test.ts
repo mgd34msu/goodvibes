@@ -12,6 +12,8 @@ import {
   removeWorktree,
   restoreHiddenCheckpoint,
   revertHunkChanges,
+  stageHunkChanges,
+  unstageHunkChanges,
 } from './index.ts';
 
 describe('vcs-git', () => {
@@ -74,6 +76,16 @@ describe('vcs-git', () => {
       await expect(revertHunkChanges(dir, '--- "a/\\056\\056/outside"\n+++ "b/\\056\\056/outside"\n@@ -1 +1 @@\n-a\n+b\n')).rejects.toThrow(/Hunk patch/i);
       await expect(revertHunkChanges(dir, '--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n')).rejects.toThrow(/Unsafe hunk patch/i);
       await expect(revertHunkChanges(dir, 'diff --git a/file.txt b/file.txt\nold mode 120000\nnew mode 100644\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-a\n+b\n')).rejects.toThrow(/Hunk patch/i);
+
+      // Per-hunk stage & unstage + staged diff mode
+      writeFileSync(join(dir, 'file.txt'), 'v1\nstaged-hunk-line\n', 'utf8');
+      const unstagedDiff = await getGitDiff(dir, undefined, 'unstaged');
+      expect(unstagedDiff).toContain('+staged-hunk-line');
+      await stageHunkChanges(dir, unstagedDiff);
+      const stagedDiff = await getGitDiff(dir, undefined, 'staged');
+      expect(stagedDiff).toContain('+staged-hunk-line');
+      await unstageHunkChanges(dir, stagedDiff);
+      expect(await getGitDiff(dir, undefined, 'staged')).toBe('');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

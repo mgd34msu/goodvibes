@@ -153,6 +153,11 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
     /((?:["'])?\b(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key)\b(?:["'])?\s*[:=]\s*)(?:\[REDACTED(?:_[A-Z]+)*\][^\s,;}\]]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)/gi,
     '$1[REDACTED]',
   );
+  // Inline payment card security codes (CVV/CVC/CSC/security code)
+  out = out.replace(
+    /((?:["'])?\b(?:cvv2?|cvc2?|csc|security[\s_-]?code|card[\s_-]?code)\b(?:["'])?\s*[:=]\s*)(?:"\d{3,4}"|'\d{3,4}'|\d{3,4}(?!\d))/gi,
+    '$1[REDACTED_CVV]',
+  );
   out = redactPaymentCards(out);
   return out;
 }

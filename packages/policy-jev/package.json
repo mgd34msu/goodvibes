@@ -11,6 +11,7 @@
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/judgment": "workspace:*",
+    "@goodvibes/redaction": "workspace:*",
     "@goodvibes/sandbox": "workspace:*"
   }
 }

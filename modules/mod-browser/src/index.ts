@@ -151,8 +151,10 @@ const MAX_OPEN_PAGES = 50;
 export class BrowserController {
   private readonly pages = new Map<string, BrowserPageSession>();
   private readonly cdpClients = new Map<string, CdpSessionClient>();
+  private readonly secretFilledPages = new Set<string>();
   private readonly cdpBaseUrl?: string | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 
   constructor(
     private readonly exposure?: ExposureTracker,
@@ -160,11 +162,13 @@ export class BrowserController {
     options?: {
       readonly cdpBaseUrl?: string | undefined;
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+      readonly secretValuesProvider?: (() => readonly string[]) | undefined;
     },
   ) {
     const rawCdp = options?.cdpBaseUrl ?? process.env['GOODVIBES_BROWSER_CDP_URL'];
     this.cdpBaseUrl = rawCdp?.trim() ? assertSafeServiceBaseUrl(rawCdp, 'GOODVIBES_BROWSER_CDP_URL') : undefined;
     this.secretResolver = options?.secretResolver;
+    this.secretValuesProvider = options?.secretValuesProvider;
   }
 
   private async resolveSafeUrl(rawUrl: string): Promise<URL> {
@@ -327,11 +331,17 @@ export class BrowserController {
   async secretFill(pageId: string, selector: string, secretKey: string): Promise<{ readonly ok: boolean; readonly selector: string; readonly secretKey: string }> {
     const secretVal = this.secretResolver?.(secretKey);
     if (!secretVal) throw new Error(`Secret "${secretKey}" is not configured`);
+    this.requireCdp(pageId);
+    // Arm page-level containment lock BEFORE injecting the secret so even a partial write/error cannot be exfiltrated
+    this.secretFilledPages.add(pageId);
     await this.type(pageId, selector, secretVal);
     return { ok: true, selector, secretKey };
   }
 
   async screenshot(pageId: string): Promise<{ readonly mimeType: string; readonly dataBase64: string }> {
+    if (this.secretFilledPages.has(pageId)) {
+      throw new Error(`Refused screenshot on page "${pageId}" because a secret was filled into this page. Close or open a fresh page to resume visual capture.`);
+    }
     const { cdp } = this.requireCdp(pageId);
     const res = await cdp.send('Page.captureScreenshot', { format: 'png' });
     const data = typeof res['data'] === 'string' ? res['data'] : '';
@@ -340,11 +350,14 @@ export class BrowserController {
   }
 
   async evaluate(pageId: string, expression: string): Promise<{ readonly value: string }> {
+    if (this.secretFilledPages.has(pageId)) {
+      throw new Error(`Refused DOM evaluation on page "${pageId}" because a secret was filled into this page.`);
+    }
     const { cdp } = this.requireCdp(pageId);
     const res = await cdp.send('Runtime.evaluate', { expression, returnByValue: true });
     const val = (res['result'] as { value?: unknown } | undefined)?.value;
     const raw = typeof val === 'string' ? val : JSON.stringify(val ?? null);
-    return { value: redactLocalText(raw.slice(0, 32 * 1024)) };
+    return { value: redactLocalText(raw.slice(0, 32 * 1024), this.secretValuesProvider?.()) };
   }
 
   async cookies(pageId: string): Promise<{ readonly cookies: Array<{ readonly name: string; readonly domain: string; readonly path: string; readonly secure: boolean }> }> {
@@ -374,6 +387,7 @@ export class BrowserController {
   }
 
   close(pageId: string): boolean {
+    this.secretFilledPages.delete(pageId);
     const cdp = this.cdpClients.get(pageId);
     if (cdp) {
       cdp.close();
@@ -383,6 +397,7 @@ export class BrowserController {
   }
 
   clear(): void {
+    this.secretFilledPages.clear();
     for (const cdp of this.cdpClients.values()) cdp.close();
     this.cdpClients.clear();
     this.pages.clear();

@@ -40,9 +40,11 @@ function matchesToolPattern(pattern: string, toolName: string): boolean {
 export class HookChainEngine {
   private readonly rules = new Map<string, HookRule>();
   private readonly db?: Database | undefined;
+  private readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
 
-  constructor(db?: Database) {
+  constructor(db?: Database, options?: { readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined }) {
     this.db = db;
+    this.isNeverRun = options?.isNeverRun;
     if (db) {
       db.exec(`
         CREATE TABLE IF NOT EXISTS mod_hooks (
@@ -169,6 +171,10 @@ export class HookChainEngine {
 
       if (rule.runner === 'command' && rule.command) {
         const cwd = assertSafeWorkspaceDir(context?.cwd || process.cwd());
+        const blockedReason = this.isNeverRun?.(rule.command, cwd);
+        if (blockedReason) {
+          return { allowed: false, warnings, deniedBy: rule.name, reason: `Hook command blocked by never-run policy: ${blockedReason}` };
+        }
         const res = await runContained(['sh', '-c', rule.command], {
           cwd,
           workspaceRoot: cwd,
@@ -230,11 +236,12 @@ export class HookChainEngine {
 export function createHooksModule(
   engineOrDb?: HookChainEngine | Database,
   onEngineReady?: (engine: HookChainEngine | null) => void,
+  options?: { readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined },
 ): GoodVibesModule {
   let engine: HookChainEngine | undefined = engineOrDb instanceof HookChainEngine ? engineOrDb : undefined;
   const db = engineOrDb && !(engineOrDb instanceof HookChainEngine) ? engineOrDb : undefined;
   const getEngine = (): HookChainEngine => {
-    engine ??= new HookChainEngine(db);
+    engine ??= new HookChainEngine(db, options);
     return engine;
   };
   return defineModule({

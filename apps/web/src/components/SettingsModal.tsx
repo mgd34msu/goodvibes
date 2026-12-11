@@ -142,6 +142,7 @@ export function SettingsModal(props: {
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [voicePrefProvider, setVoicePrefProvider] = useState('');
   const [voicePrefName, setVoicePrefName] = useState('alloy');
+  const [copilotFlow, setCopilotFlow] = useState<{ deviceCode: string; userCode: string; verificationUri: string } | null>(null);
   const [pairCode, setPairCode] = useState('');
   const [pairQrSvg, setPairQrSvg] = useState('');
   const [pairUrl, setPairUrl] = useState('');
@@ -180,6 +181,8 @@ export function SettingsModal(props: {
     void client.call<{ providers: Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }> }>('voice.providers', {})
       .then((r) => setVoiceProviders(r.providers ?? []))
       .catch(() => setVoiceProviders([]));
+    void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).then((r) => setVoicePrefProvider(typeof r.value === 'string' ? r.value : '')).catch(() => {});
+    void client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).then((r) => setVoicePrefName(typeof r.value === 'string' && r.value.trim() ? r.value : 'alloy')).catch(() => {});
     void refreshUsage();
   }, [open, client, state.connection]);
 
@@ -370,6 +373,55 @@ export function SettingsModal(props: {
                       {REASONING_EFFORTS.map((e) => <option key={e} value={e}>{e}</option>)}
                     </select>
                   </div>
+                </div>
+                <div className="gv-card">
+                  <div className="gv-row-between">
+                    <strong>GitHub Copilot OAuth Sign-In</strong>
+                    <button
+                      type="button"
+                      className="gv-btn gv-btn-accent"
+                      onClick={async () => {
+                        if (!client) return;
+                        try {
+                          const flow = await client.call<{ deviceCode: string; userCode: string; verificationUri: string }>('auth.deviceFlow.start', { provider: 'github-copilot' });
+                          setCopilotFlow(flow);
+                          onNotify(`Enter code ${flow.userCode} at ${flow.verificationUri}`, 'info');
+                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                      }}
+                    >
+                      Start Device Sign-In
+                    </button>
+                  </div>
+                  {copilotFlow && (
+                    <div className="gv-row-between" style={{ fontSize: 12 }}>
+                      <span>
+                        Open <code>{copilotFlow.verificationUri}</code> and enter code <strong>{copilotFlow.userCode}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        onClick={async () => {
+                          if (!client) return;
+                          try {
+                            const poll = await client.call<{ status: string; error?: string }>('auth.deviceFlow.poll', {
+                              provider: 'github-copilot',
+                              deviceCode: copilotFlow.deviceCode,
+                            });
+                            if (poll.status === 'authorized') {
+                              setCopilotFlow(null);
+                              const refreshed = await client.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                              setProviders(refreshed.providers);
+                              onNotify('GitHub Copilot authenticated and saved securely!', 'success');
+                            } else {
+                              onNotify(`Device flow status: ${poll.status}${poll.error ? ` (${poll.error})` : ''}`, 'info');
+                            }
+                          } catch (err) { onNotify(errMsg(err), 'error'); }
+                        }}
+                      >
+                        Verify Sign-In
+                      </button>
+                    </div>
+                  )}
                 </div>
                 <div className="gv-card">
                   <strong>Built-In Native Providers ({filteredProviders.length})</strong>
@@ -687,11 +739,40 @@ export function SettingsModal(props: {
                     ))
                   )}
                   <div className="gv-row">
-                    <select className="gv-select" value={voicePrefProvider} onChange={(e) => setVoicePrefProvider(e.target.value)}>
+                    <select
+                      className="gv-select"
+                      value={voicePrefProvider}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setVoicePrefProvider(v);
+                        void client?.call('settings.set', { key: 'voice.ttsProvider', value: v }).catch(() => {});
+                      }}
+                    >
                       <option value="">Auto TTS provider</option>
                       {voiceProviders.filter((v) => v.supportsTts).map((v) => <option key={v.id} value={v.id}>{v.id}</option>)}
                     </select>
-                    <input className="gv-input" style={{ flex: 1 }} placeholder="Voice name (e.g. alloy)" value={voicePrefName} onChange={(e) => setVoicePrefName(e.target.value)} />
+                    <input
+                      className="gv-input"
+                      style={{ flex: 1 }}
+                      placeholder="Voice name (e.g. alloy)"
+                      value={voicePrefName}
+                      onChange={(e) => setVoicePrefName(e.target.value)}
+                      onBlur={() => void client?.call('settings.set', { key: 'voice.ttsVoice', value: voicePrefName.trim() || 'alloy' }).catch(() => {})}
+                    />
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={async () => {
+                        if (!client) return;
+                        try {
+                          await client.call('settings.set', { key: 'voice.ttsProvider', value: voicePrefProvider });
+                          await client.call('settings.set', { key: 'voice.ttsVoice', value: voicePrefName.trim() || 'alloy' });
+                          onNotify('Saved voice preferences', 'success');
+                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                      }}
+                    >
+                      Save
+                    </button>
                     <button
                       type="button"
                       className="gv-btn gv-btn-accent"

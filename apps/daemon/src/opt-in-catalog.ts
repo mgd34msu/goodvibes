@@ -77,6 +77,9 @@ export function createDefaultOptInCatalog(deps: {
   readonly onTriggersReady?: ((engine: TriggerEngine | null) => void) | undefined;
   readonly onOwnerProfileReady?: ((store: OwnerProfileStore | null) => void) | undefined;
   readonly onPowerReady?: ((mgr: PowerManager | null) => void) | undefined;
+  readonly onCiFailure?: ((target: { readonly id: string; readonly owner: string; readonly repo: string; readonly ref: string; readonly failingChecks: readonly string[] }) => Promise<void> | void) | undefined;
+  readonly onChannelInbound?: ((msg: { readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined }) => Promise<void> | void) | undefined;
+  readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
 }): OptInModuleEntry[] {
   const secretEnv = createSecretBackedEnv(deps.secretResolver);
   const factories = [
@@ -86,22 +89,34 @@ export function createDefaultOptInCatalog(deps: {
     () => createSchedulesModule(deps.db, { onDue: deps.onScheduleDue, getTimeZone: deps.getTimeZone }),
     () => createWatchersModule(deps.db, { onChanges: deps.onWatcherChanges, pollIntervalMs: 10_000 }),
     () => createTriggersModule(deps.db, deps.onTriggersReady),
-    () => createCiWatchModule(() => new CiWatchService(new GitHubForgeService({ secretResolver: deps.secretResolver }), deps.db)),
+    () => createCiWatchModule(
+      () => new CiWatchService(new GitHubForgeService({ secretResolver: deps.secretResolver }), deps.db),
+      { pollIntervalMs: 60_000, onFailure: deps.onCiFailure },
+    ),
     () => createWorkflowsModule(deps.db, deps.workflowStepRunner),
-    () => createBrowserModule(() => new BrowserController(deps.exposure, fetch, { secretResolver: deps.secretResolver })),
+    () => createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
+      secretResolver: deps.secretResolver,
+      secretValuesProvider: deps.getExtraSecrets,
+    })),
     () => createSkillsModule(deps.db),
     () => createTemplatesModule(deps.db),
-    () => createHooksModule(deps.db, deps.onHooksReady),
+    () => createHooksModule(deps.db, deps.onHooksReady, { isNeverRun: deps.isNeverRun }),
     // Milestone 3 — Personal Ops & Channels
     () => createEmailModule(deps.db, deps.exposure, undefined, { secretResolver: deps.secretResolver, env: secretEnv }),
     () => createCalendarModule(deps.db, { secretResolver: deps.secretResolver }),
     () => createVoiceModule(new VoiceService(fetch, secretEnv)),
-    () => createPaymentsModule(deps.db),
+    () => createPaymentsModule(deps.db, {
+      isSessionExposed: (sid) => deps.exposure.isExposed(sid),
+      hasAnyExposedSession: () => deps.exposure.hasAnyExposed(),
+    }),
     () => createHomeAssistantModule(new HomeAssistantClient(fetch, secretEnv)),
     () => createBookmarksModule(deps.db),
     () => createCheckinsModule(deps.db),
     () => createOccasionsModule(deps.db),
-    () => createChannelsModule(deps.db, deps.exposure, undefined, { secretResolver: deps.secretResolver }),
+    () => createChannelsModule(deps.db, deps.exposure, undefined, {
+      secretResolver: deps.secretResolver,
+      onInboundMessage: deps.onChannelInbound,
+    }),
     () => createOwnerProfileModule(deps.db, deps.onOwnerProfileReady),
     // Milestone 4 — Multi-Environment, Remote, Cluster & Extra Forges/Trackers
     () => createTailscaleModule(),

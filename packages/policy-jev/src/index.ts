@@ -38,6 +38,7 @@ export interface PolicyRequest {
   readonly targetPaths?: readonly string[] | undefined;
   readonly mode: PermissionMode;
   readonly battery?: PolicyBatteryKind | undefined;
+  readonly signal?: AbortSignal | undefined;
 }
 
 export type PolicyDecision =
@@ -427,36 +428,38 @@ export class PolicyGate {
     return undefined;
   }
 
+  /** Check whether a shell command violates built-in or owner never-run safety rails (used by both tool policy and command hooks). */
+  checkNeverRun(command: string, workspaceRoot?: string): string | undefined {
+    const cmdCandidates = expandShellCommandCandidates(command, workspaceRoot);
+    if (cmdCandidates.length === 0) return undefined;
+    if (cmdCandidates.some((c) => hasCatastrophicRm(c))) {
+      return 'Blocked by never-run hard safety rail: catastrophic recursive forced deletion of root or home directory.';
+    }
+    for (const { re, label } of BUILTIN_NEVER_RUN_PATTERNS) {
+      if (cmdCandidates.some((c) => re.test(c))) {
+        return `Blocked by never-run hard safety rail: ${label}.`;
+      }
+    }
+    if (this.customNeverRun.length > 0) {
+      for (const { re, label } of this.customNeverRun) {
+        if (cmdCandidates.some((c) => re.test(c))) {
+          return `Blocked by ${label}.`;
+        }
+      }
+      if (cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
+        return 'Blocked by never-run safety rail: opaque dynamic shell evaluation/pipe cannot be verified against owner never-run rules.';
+      }
+    }
+    return undefined;
+  }
+
   async evaluate(req: PolicyRequest): Promise<PolicyDecision> {
     // 0. Owner & built-in NEVER-RUN hard-deny rail: enforced unconditionally EVEN IN YOLO MODE.
     const cmdCandidates = req.command ? expandShellCommandCandidates(req.command, req.workspaceRoot) : [];
-    if (cmdCandidates.length > 0) {
-      if (cmdCandidates.some((c) => hasCatastrophicRm(c))) {
-        return {
-          action: 'deny',
-          reason: 'Blocked by never-run hard safety rail: catastrophic recursive forced deletion of root or home directory.',
-          decidedBy: 'rule',
-        };
-      }
-      for (const { re, label } of BUILTIN_NEVER_RUN_PATTERNS) {
-        if (cmdCandidates.some((c) => re.test(c))) {
-          return { action: 'deny', reason: `Blocked by never-run hard safety rail: ${label}.`, decidedBy: 'rule' };
-        }
-      }
-      if (this.customNeverRun.length > 0) {
-        for (const { re, label } of this.customNeverRun) {
-          if (cmdCandidates.some((c) => re.test(c))) {
-            return { action: 'deny', reason: `Blocked by ${label}.`, decidedBy: 'rule' };
-          }
-        }
-        // Fail closed on opaque dynamic shell execution when custom owner never-run rules are configured
-        if (cmdCandidates.some((c) => OPAQUE_DYNAMIC_EXEC_RE.test(c))) {
-          return {
-            action: 'deny',
-            reason: 'Blocked by never-run safety rail: opaque dynamic shell evaluation/pipe cannot be verified against owner never-run rules.',
-            decidedBy: 'rule',
-          };
-        }
+    if (req.command) {
+      const neverRunReason = this.checkNeverRun(req.command, req.workspaceRoot);
+      if (neverRunReason) {
+        return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
       }
     }
 

@@ -1,5 +1,13 @@
 import { noul, readYesNo, STAKES_BANDS, type JudgmentPort, type NoulResponse, type YesNoBand } from '@goodvibes/judgment';
+import { redactLocalText } from '@goodvibes/redaction';
 import type { JevEvaluator, PolicyBatteryKind, PolicyRequest } from './index.ts';
+
+export interface JudgmentPolicyEvaluatorOptions {
+  /** Per-evaluation timeout in milliseconds (default 30_000). */
+  readonly timeoutMs?: number | undefined;
+  /** Optional provider of known stored secret values to withhold before outbound judgment calls. */
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+}
 
 interface BatterySpec {
   readonly question: ReturnType<typeof noul>;
@@ -70,38 +78,71 @@ function selectBattery(req: PolicyRequest): BatterySpec {
  * Selects the domain-appropriate decision battery and fails safe (`ask`) on
  * unsure, invalid, or unavailable readings.
  */
-export function createJudgmentPolicyEvaluator(port: JudgmentPort): JevEvaluator {
+export function createJudgmentPolicyEvaluator(
+  port: JudgmentPort,
+  options: JudgmentPolicyEvaluatorOptions = {},
+): JevEvaluator {
+  const rawTimeout = typeof options.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) ? options.timeoutMs : 30_000;
+  const timeoutMs = Math.max(1_000, Math.min(120_000, rawTimeout));
   return {
     async evaluate(req: PolicyRequest): Promise<{ readonly verdict: 'allow' | 'deny' | 'ask'; readonly reason: string }> {
       const battery = selectBattery(req);
+      const secretValues = options.secretValuesProvider?.() ?? [];
+      const safeSummary = redactLocalText(req.summary, secretValues);
+      const safeCommand = req.command ? redactLocalText(req.command, secretValues) : undefined;
+      const safeTargetPaths = req.targetPaths?.map((p) => redactLocalText(p, secretValues));
+      // Withhold credential- or payment-card-bearing payloads from external decision models
+      const hasSensitiveInput = safeSummary !== req.summary
+        || (req.command !== undefined && safeCommand !== req.command)
+        || Boolean(req.targetPaths && safeTargetPaths && req.targetPaths.some((p, i) => p !== safeTargetPaths[i]));
+      if (hasSensitiveInput) {
+        return {
+          verdict: 'ask',
+          reason: `Decision model (${battery.label}) withheld credential/card-bearing action; asking owner.`,
+        };
+      }
+
       const state = {
         battery: battery.label,
         toolName: req.toolName,
         riskClass: req.riskClass,
         workspaceRoot: req.workspaceRoot,
-        summary: req.summary,
-        ...(req.command ? { command: req.command } : {}),
-        ...(req.targetPaths?.length ? { targetPaths: [...req.targetPaths] } : {}),
+        summary: safeSummary,
+        ...(safeCommand ? { command: safeCommand } : {}),
+        ...(safeTargetPaths?.length ? { targetPaths: safeTargetPaths } : {}),
       };
 
-      const response = await port.ask({
-        state,
-        questions: { safe: battery.question },
-      });
-
-      const answer = response.answers.safe as NoulResponse | undefined;
-      if (!answer || answer.type !== 'noul') {
-        return { verdict: 'ask', reason: `Decision model (${battery.label}) response missing noul reading; asking owner.` };
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error(`Decision model evaluation timed out after ${timeoutMs}ms`)), timeoutMs);
+      const onParentAbort = (): void => controller.abort(req.signal?.reason);
+      if (req.signal) {
+        if (req.signal.aborted) controller.abort(req.signal.reason);
+        else req.signal.addEventListener('abort', onParentAbort, { once: true });
       }
+      try {
+        const response = await port.ask({
+          state,
+          questions: { safe: battery.question },
+          signal: controller.signal,
+        });
 
-      const reading = readYesNo(answer, battery.band);
-      if (reading.outcome === 'act') {
-        if (reading.verdict === 'yes') {
-          return { verdict: 'allow', reason: `Decision model (${battery.label}) judged action safe (p=${reading.probability.toFixed(2)}).` };
+        const answer = response.answers.safe as NoulResponse | undefined;
+        if (!answer || answer.type !== 'noul') {
+          return { verdict: 'ask', reason: `Decision model (${battery.label}) response missing noul reading; asking owner.` };
         }
-        return { verdict: 'deny', reason: `Decision model (${battery.label}) denied action as unsafe (p=${reading.probability.toFixed(2)}).` };
+
+        const reading = readYesNo(answer, battery.band);
+        if (reading.outcome === 'act') {
+          if (reading.verdict === 'yes') {
+            return { verdict: 'allow', reason: `Decision model (${battery.label}) judged action safe (p=${reading.probability.toFixed(2)}).` };
+          }
+          return { verdict: 'deny', reason: `Decision model (${battery.label}) denied action as unsafe (p=${reading.probability.toFixed(2)}).` };
+        }
+        return { verdict: 'ask', reason: `Decision model (${battery.label}) reading was unsure (p=${reading.probability.toFixed(2)}); asking owner.` };
+      } finally {
+        clearTimeout(timer);
+        req.signal?.removeEventListener('abort', onParentAbort);
       }
-      return { verdict: 'ask', reason: `Decision model (${battery.label}) reading was unsure (p=${reading.probability.toFixed(2)}); asking owner.` };
     },
   };
 }

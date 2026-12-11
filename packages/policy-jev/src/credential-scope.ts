@@ -47,6 +47,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'QWEN_TOKEN_PLAN_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Qwen token-plan endpoints.' },
   { key: 'DASHSCOPE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Alibaba DashScope.' },
   { key: 'GITHUB_COPILOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon exchanges GitHub Copilot session tokens.' },
+  { key: 'COPILOT_GITHUB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon exchanges GitHub Copilot session tokens (v3 alias).' },
   { key: 'OPENAI_CODEX_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes OpenAI Codex Responses API.' },
   { key: 'OLLAMA_CLOUD_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Ollama Cloud.' },
   { key: 'LM_STUDIO_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes LM Studio.' },
@@ -84,7 +85,6 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'TAVILY_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Tavily.' },
   { key: 'EXA_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Exa.' },
   { key: 'FIRECRAWL_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Firecrawl.' },
-  { key: 'PERPLEXITY_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Perplexity.' },
   { key: 'ELEVENLABS_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice invokes ElevenLabs TTS.' },
   { key: 'DEEPGRAM_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice invokes Deepgram STT.' },
 

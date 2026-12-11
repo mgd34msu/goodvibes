@@ -6,6 +6,7 @@ import type { DriverStatusRecord } from '@goodvibes/contracts';
 import { AcpAgentDriver, type AcpSpawnFn } from '@goodvibes/driver-acp';
 import {
   drainStream,
+  formatHandoffPrefix,
   redactLocalText,
   sanitizeSubscriptionCliEnv,
   type AgentDriver,
@@ -287,6 +288,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
       return full;
     };
 
+    let handoffPrefix = formatHandoffPrefix(sessionOpts);
+
     return {
       driverId: 'opencode',
       sessionId: sessionOpts.sessionId,
@@ -320,6 +323,8 @@ export class OpenCodeAgentDriver implements AgentDriver {
         };
         const eventBusPromise = startEventBus();
 
+        const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
+        handoffPrefix = '';
         let resp: Response;
         try {
           resp = await fetchImpl(
@@ -329,7 +334,7 @@ export class OpenCodeAgentDriver implements AgentDriver {
               headers,
               signal,
               body: JSON.stringify({
-                parts: [{ type: 'text', text: prompt }],
+                parts: [{ type: 'text', text: effectivePrompt }],
                 ...(activeModel ? { model: activeModel } : {}),
               }),
             },

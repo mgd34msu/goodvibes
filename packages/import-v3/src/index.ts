@@ -194,7 +194,7 @@ export function importFromV3(options: ImportV3Options): ImportV3Report {
   for (const rel of [join('daemon', 'secrets.enc'), join('shared', 'secrets.enc'), 'secrets.enc']) {
     if (existsSync(join(sourceDir, rel))) {
       warnings.push(
-        `Detected v3 encrypted secrets (${rel}); secrets are intentionally not auto-migrated across versions. Re-add API keys via "goodvibes secret set <KEY>" or WebUI Settings.`,
+        `Detected v3 encrypted secrets (${rel}); secrets are intentionally not auto-migrated across versions. Re-add API keys via "goodvibes secrets set <KEY>" or WebUI Settings.`,
       );
       break;
     }

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
+  createStderrRingBuffer,
   drainStream,
   NdjsonLineBuffer,
   redactLocalText,
@@ -112,6 +113,7 @@ export class CodexAgentDriver implements AgentDriver {
       reject: (err: Error) => void;
     }
     let activeTurn: ActiveTurn | null = null;
+    const stderrRing = createStderrRingBuffer();
 
     const writeMsg = (payload: Record<string, unknown>): void => {
       proc.stdin.write(`${JSON.stringify(payload)}\n`);
@@ -225,17 +227,19 @@ export class CodexAgentDriver implements AgentDriver {
         }
       } finally {
         reader.releaseLock();
-        for (const p of pending.values()) p.reject(new Error('Codex app-server disconnected'));
+        const tail = stderrRing.tail();
+        const suffix = tail ? ` (stderr: ${tail})` : '';
+        for (const p of pending.values()) p.reject(new Error(`Codex app-server disconnected${suffix}`));
         pending.clear();
         if (activeTurn) {
           const turn = activeTurn;
           activeTurn = null;
-          turn.reject(new Error('Codex app-server exited before turn completed'));
+          turn.reject(new Error(`Codex app-server exited before turn completed${suffix}`));
         }
       }
     };
 
-    void drainStream(proc.stderr);
+    void drainStream(proc.stderr, stderrRing);
     void readLoop();
 
     try {

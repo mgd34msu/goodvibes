@@ -54,21 +54,25 @@ export async function runInteractivePicker(options: {
   let query = '';
   let cursor = 0;
   const maxVisible = 10;
-  const width = getTerminalWidth();
+  let width = getTerminalWidth();
   let renderedLines = 0;
 
   const render = (): void => {
+    width = getTerminalWidth();
+    const maxContent = Math.max(12, width - 4);
     const filtered = filterPickerItems(options.items, query);
     if (cursor >= filtered.length) cursor = Math.max(0, filtered.length - 1);
     const start = Math.max(0, Math.min(cursor - Math.floor(maxVisible / 2), Math.max(0, filtered.length - maxVisible)));
     const visible = filtered.slice(start, start + maxVisible);
 
     const lines: string[] = [];
-    const head = `─ ${options.title} `;
+    const head = `─ ${options.title.slice(0, Math.max(8, width - 8))} `;
     lines.push(ansiWrap(theme.accent, `┌${head}${'─'.repeat(Math.max(4, width - head.length - 2))}┐`));
+    const shownQuery = query.slice(-Math.max(8, maxContent - 10));
+    const shownPlaceholder = (options.placeholder ?? 'Type to filter...').slice(0, Math.max(8, maxContent - 10));
     const searchLine = query
-      ? `│ Filter: ${ansiBold(query, colorOn)}▌`
-      : `│ Filter: ${ansiWrap(theme.muted, options.placeholder ?? 'Type to filter...')}`;
+      ? `│ Filter: ${ansiBold(shownQuery, colorOn)}▌`
+      : `│ Filter: ${ansiWrap(theme.muted, shownPlaceholder)}`;
     lines.push(searchLine);
     lines.push(ansiWrap(theme.border, `├${'─'.repeat(Math.max(4, width - 2))}┤`));
     if (visible.length === 0) {
@@ -77,14 +81,24 @@ export async function runInteractivePicker(options: {
       visible.forEach((item, i) => {
         const active = start + i === cursor;
         const prefix = active ? ansiWrap(theme.accent, '▸ ') : '  ';
-        const cat = item.category ? ansiWrap(theme.muted, `[${item.category}] `) : '';
-        const det = item.detail ? ansiWrap(theme.muted, ` — ${item.detail.slice(0, Math.max(16, width - item.label.length - 22))}`) : '';
-        const label = active ? ansiBold(item.label, colorOn) : item.label;
+        const catPlain = item.category ? `[${item.category}] ` : '';
+        const budgetAfterPrefix = Math.max(6, maxContent - 2);
+        const catClamped = catPlain.slice(0, Math.floor(budgetAfterPrefix * 0.3));
+        const budgetForLabelAndDet = Math.max(4, budgetAfterPrefix - catClamped.length);
+        const labelPlain = item.label.replace(/[\r\n]+/g, ' ').slice(0, budgetForLabelAndDet);
+        const remainingForDet = budgetForLabelAndDet - labelPlain.length - 3;
+        const detPlain = item.detail && remainingForDet >= 4
+          ? ` — ${item.detail.replace(/[\r\n]+/g, ' ').slice(0, remainingForDet)}`
+          : '';
+        const cat = catClamped ? ansiWrap(theme.muted, catClamped) : '';
+        const det = detPlain ? ansiWrap(theme.muted, detPlain) : '';
+        const label = active ? ansiBold(labelPlain, colorOn) : labelPlain;
         lines.push(`│ ${prefix}${cat}${label}${det}`);
       });
     }
     lines.push(ansiWrap(theme.border, `├${'─'.repeat(Math.max(4, width - 2))}┤`));
-    lines.push(`│ ${ansiWrap(theme.muted, `↑↓ Move · Enter Select · Esc Cancel · ${filtered.length}/${options.items.length}`)}`);
+    const footerPlain = `↑↓ Move · Enter Select · Esc Cancel · ${filtered.length}/${options.items.length}`.slice(0, maxContent);
+    lines.push(`│ ${ansiWrap(theme.muted, footerPlain)}`);
     lines.push(ansiWrap(theme.accent, `└${'─'.repeat(Math.max(4, width - 2))}┘`));
 
     if (renderedLines > 0) {
@@ -102,6 +116,11 @@ export async function runInteractivePicker(options: {
     emitKeypressEvents(stdin);
     stdin.resume();
 
+    const onResize = (): void => {
+      if (settled) return;
+      try { render(); } catch { /* ignore */ }
+    };
+
     const finish = (choice: PickerItem | null): void => {
       if (settled) return;
       settled = true;
@@ -109,6 +128,7 @@ export async function runInteractivePicker(options: {
       stdin.off('end', onAbort);
       stdin.off('close', onAbort);
       process.off('SIGTERM', onAbort);
+      process.stdout.off('resize', onResize);
       try { stdin.setRawMode(Boolean(prevRaw)); } catch { /* ignore */ }
       if (renderedLines > 0) {
         try { options.out(`\x1b[${renderedLines}A\x1b[J`); } catch { /* ignore */ }
@@ -159,6 +179,7 @@ export async function runInteractivePicker(options: {
     stdin.once('end', onAbort);
     stdin.once('close', onAbort);
     process.once('SIGTERM', onAbort);
+    process.stdout.on('resize', onResize);
     try {
       render();
     } catch {

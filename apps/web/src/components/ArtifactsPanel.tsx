@@ -11,11 +11,20 @@ export interface SessionArtifact {
   readonly messageId: string;
 }
 
-/** Extract fenced code/SVG/JSON/Markdown artifacts from assistant messages cleanly without unsafe HTML injection. */
+/** Extract fenced code/SVG/JSON/Markdown artifacts AND file attachments from session messages cleanly. */
 export function extractSessionArtifacts(messages: readonly MessageRecord[]): SessionArtifact[] {
   const out: SessionArtifact[] = [];
   const fenceRe = /```([a-zA-Z0-9_+-]*)(?:[ \t]+([^\n]+))?\n([\s\S]*?)```/g;
   for (const msg of messages) {
+    for (const att of msg.attachments ?? []) {
+      out.push({
+        id: `${msg.id}_att_${att.id}`,
+        title: `Attachment: ${att.name}`,
+        language: att.mimeType === 'application/pdf' ? 'pdf' : att.mimeType.startsWith('image/') ? 'image' : 'text',
+        content: att.dataBase64 ? `data:${att.mimeType};base64,${att.dataBase64}` : (att.path ?? att.name),
+        messageId: msg.id,
+      });
+    }
     if (msg.role !== 'assistant' || !msg.content) continue;
     let match: RegExpExecArray | null;
     let idx = 0;
@@ -52,16 +61,33 @@ export function ArtifactsPanel(props: {
   const active = artifacts.find((a) => a.id === selectedId) ?? artifacts[artifacts.length - 1];
 
   const downloadArtifact = (art: SessionArtifact): void => {
-    const ext = art.language === 'typescript' || art.language === 'ts' ? 'ts'
+    const dataUriMatch = /^data:([^;,]+);base64,(.+)$/.exec(art.content);
+    let blob: Blob;
+    let ext = art.language === 'typescript' || art.language === 'ts' ? 'ts'
       : art.language === 'javascript' || art.language === 'js' ? 'js'
       : art.language === 'python' || art.language === 'py' ? 'py'
       : art.language === 'rust' || art.language === 'rs' ? 'rs'
       : art.language === 'svg' ? 'svg'
       : art.language === 'json' ? 'json'
       : art.language === 'markdown' || art.language === 'md' ? 'md'
+      : art.language === 'pdf' ? 'pdf'
       : 'txt';
-    const safeName = art.title.replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^[.-]+/, '').slice(0, 48) || 'artifact';
-    const blob = new Blob([art.content], { type: 'text/plain;charset=utf-8' });
+    if (dataUriMatch) {
+      const mime = dataUriMatch[1] ?? 'application/octet-stream';
+      const b64 = dataUriMatch[2] ?? '';
+      const raw = atob(b64);
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+      blob = new Blob([bytes], { type: mime });
+      if (mime === 'application/pdf') ext = 'pdf';
+      else if (mime === 'image/png') ext = 'png';
+      else if (mime === 'image/jpeg') ext = 'jpg';
+      else if (mime === 'image/webp') ext = 'webp';
+      else if (mime === 'image/gif') ext = 'gif';
+    } else {
+      blob = new Blob([art.content], { type: 'text/plain;charset=utf-8' });
+    }
+    const safeName = art.title.replace(/^Attachment:\s*/i, '').replace(/[^a-zA-Z0-9._-]/g, '-').replace(/^[.-]+/, '').slice(0, 48) || 'artifact';
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -74,6 +100,8 @@ export function ArtifactsPanel(props: {
   const svgDataUri = active && active.language === 'svg' && active.content.trim().startsWith('<svg')
     ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(active.content)}`
     : null;
+  const isImageDataUri = Boolean(active && active.language === 'image' && active.content.startsWith('data:image/'));
+  const isPdfDataUri = Boolean(active && active.language === 'pdf' && active.content.startsWith('data:application/pdf'));
 
   return (
     <div className="gv-modal-backdrop" onClick={onClose}>
@@ -140,7 +168,25 @@ export function ArtifactsPanel(props: {
                   </div>
                 )}
                 <div style={{ overflow: 'auto', flex: 1 }}>
-                  <HighlightedCodeBlock code={active.content} language={active.language} />
+                  {isImageDataUri ? (
+                    <div className="gv-card" style={{ alignItems: 'center', justifyContent: 'center', padding: 16 }}>
+                      <img src={active.content} alt={active.title} style={{ maxHeight: '60vh', maxWidth: '100%', borderRadius: 6 }} />
+                    </div>
+                  ) : isPdfDataUri ? (
+                    <div className="gv-card" style={{ padding: 20, gap: 10 }}>
+                      <strong>PDF Attachment</strong>
+                      <div className="gv-muted">
+                        Binary PDF document ({Math.max(1, Math.round((active.content.length * 0.75) / 1024))} KB). Use Download to save and open it locally.
+                      </div>
+                      <div>
+                        <button type="button" className="gv-btn gv-btn-accent" onClick={() => downloadArtifact(active)}>
+                          <Download size={12} /> Download PDF
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <HighlightedCodeBlock code={active.content} language={active.language} />
+                  )}
                 </div>
               </div>
             )}

@@ -184,13 +184,15 @@ export async function handleExtendedSubcommand(input: {
   readonly quiet?: boolean | undefined;
   readonly sortBy?: string | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly readStdin?: boolean | undefined;
+  readonly stdinText?: string | undefined;
   readonly output: 'text' | 'json' | 'stream-json';
   readonly cwd: string;
   readonly client: GoodVibesClient;
   readonly out: (s: string) => void;
   readonly errOut: (s: string) => void;
 }): Promise<number | null> {
-  const { command, subArgs, showAll, wide, flat, quiet, sortBy, timeoutMs, output, cwd, client, out, errOut } = input;
+  const { command, subArgs, showAll, wide, flat, quiet, sortBy, timeoutMs, readStdin, stdinText, output, cwd, client, out, errOut } = input;
   const printVal = (val: unknown): void => {
     out(`${JSON.stringify(val, null, 2)}\n`);
   };
@@ -230,10 +232,46 @@ export async function handleExtendedSubcommand(input: {
 
   if (command === 'auth') {
     const action = subArgs[0] ?? 'status';
-    if (action === 'set' && subArgs[1] && subArgs[2]) {
-      await client.call('secrets.set', { key: subArgs[1], value: subArgs.slice(2).join(' ') });
+    if (action === 'set' && subArgs[1]) {
+      const val = readStdin
+        ? (stdinText ?? await new Response(Bun.stdin.stream()).text()).trim()
+        : subArgs.slice(2).join(' ').trim();
+      if (!val) {
+        errOut('Usage: goodvibes auth set <KEY> <VALUE> (or pipe value with --stdin)\n');
+        return 2;
+      }
+      await client.call('secrets.set', { key: subArgs[1], value: val });
       out(output === 'json' ? `${JSON.stringify({ ok: true, key: subArgs[1] })}\n` : `Stored encrypted credential "${subArgs[1]}".\n`);
       return 0;
+    }
+    if (action === 'login') {
+      const provider = subArgs[1]?.trim() || 'github-copilot';
+      if (provider !== 'github-copilot') {
+        errOut(`Interactive OAuth device flow currently supports "github-copilot" (got "${provider}"). Use \`goodvibes auth set <KEY> --stdin\` for API keys.\n`);
+        return 2;
+      }
+      const flow = await client.call<{ deviceCode: string; userCode: string; verificationUri: string; expiresInSec: number }>(
+        'auth.deviceFlow.start',
+        { provider: 'github-copilot' },
+      );
+      if (output === 'json') {
+        printVal(flow);
+      } else {
+        out(`Open ${flow.verificationUri} and enter code: ${flow.userCode} (expires in ${flow.expiresInSec}s)\n`);
+        out(`Then run: goodvibes auth poll github-copilot ${flow.deviceCode}\n`);
+      }
+      return 0;
+    }
+    if (action === 'poll' && subArgs[1] === 'github-copilot' && subArgs[2]) {
+      const poll = await client.call<{ status: string; storedKey?: string; error?: string }>('auth.deviceFlow.poll', {
+        provider: 'github-copilot',
+        deviceCode: subArgs[2],
+      });
+      if (output === 'json') printVal(poll);
+      else out(poll.status === 'authorized'
+        ? `Authenticated GitHub Copilot and stored encrypted token (${poll.storedKey ?? 'GITHUB_COPILOT_TOKEN'}).\n`
+        : `Authorization status: ${poll.status}${poll.error ? ` (${poll.error})` : ''}\n`);
+      return poll.status === 'authorized' ? 0 : 1;
     }
     if (action === 'delete' && subArgs[1]) {
       await client.call('secrets.delete', { key: subArgs[1] });

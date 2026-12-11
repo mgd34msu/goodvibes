@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ExposureTracker } from '@goodvibes/policy-jev';
-import { createBuiltinCoreTools, McpStdioPluginClient, McpStdioServer, ToolRegistry } from './index.ts';
+import { createBuiltinCoreTools, expandWorkspaceAtFileMentions, McpStdioPluginClient, McpStdioServer, ToolRegistry } from './index.ts';
 
 describe('tools-core', () => {
   test('core tools execute with human-readable activity labels and workspace containment', async () => {
@@ -140,6 +140,26 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(JSON.parse(replies[0]!).result.serverInfo.name).toBe('goodvibes-mcp-server');
       expect(JSON.parse(replies[1]!).result.tools.some((t: { name: string }) => t.name === 'delegate_wait')).toBe(true);
       expect(JSON.parse(replies[2]!).result.content.some((c: { type: string }) => c.type === 'image')).toBe(true);
+
+      // Milestone 17 AX: read line-truncation notice, friendly ENOENT/EISDIR hints, edit hint, shared @file expansion
+      writeFileSync(join(root, 'big.txt'), Array.from({ length: 450 }, (_, i) => `line-${i + 1}`).join('\n'), 'utf8');
+      const bigRead = await readTool.execute({ path: 'big.txt' }, { sessionId: 's1', workspaceRoot: root, signal: new AbortController().signal });
+      expect(bigRead.ok).toBe(true);
+      expect(bigRead.output).toContain('Showing lines 1-400 of 450');
+      expect(bigRead.output).toContain('startLine=401');
+
+      const missingRead = await readTool.execute({ path: 'nope.txt' }, { sessionId: 's1', workspaceRoot: root, signal: new AbortController().signal });
+      expect(missingRead.ok).toBe(false);
+      expect(missingRead.error).toContain('glob');
+
+      const missEdit = await editTool.execute({ path: 'big.txt', target: 'not-present', replacement: 'x' }, { sessionId: 's1', workspaceRoot: root, signal: new AbortController().signal });
+      expect(missEdit.ok).toBe(false);
+      expect(missEdit.error).toContain('Re-read');
+
+      const atExp = expandWorkspaceAtFileMentions('Inspect @big.txt and @../outside.txt', root);
+      expect(atExp.attachedFiles).toEqual(['big.txt']);
+      expect(atExp.expanded).toContain('<file path="big.txt">');
+      expect(atExp.warnings.some((w) => w.includes('outside workspace'))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

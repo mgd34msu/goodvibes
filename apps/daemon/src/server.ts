@@ -19,12 +19,12 @@ import {
   type RiskClass,
 } from '@goodvibes/contracts';
 import { AcpAgentDriver } from '@goodvibes/driver-acp';
-import { AntigravityAgentDriver } from '@goodvibes/driver-antigravity';
+import { AntigravityAgentDriver, ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver } from '@goodvibes/driver-codex';
 import { DriverRegistry, type AgentDriver, type DriverMcpServerSpec, type DriverSession, type DriverTurnUsage } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
-import { BUILTIN_PROVIDERS, NativeAgentDriver, startDeviceCodeOAuth } from '@goodvibes/driver-native';
+import { BUILTIN_PROVIDERS, NativeAgentDriver, pollDeviceCodeOAuth, startDeviceCodeOAuth } from '@goodvibes/driver-native';
 import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
 import { createFleetModule, FleetCoordinator } from '@goodvibes/fleet';
 import { createForgeGitHubModule, GitHubForgeService } from '@goodvibes/forge-github';
@@ -51,7 +51,7 @@ import { createPtyModule, PtyManager } from '@goodvibes/pty';
 import { redactExportText, redactValue } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, assertSafeWorkspaceDir, assertWithinWorkspace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { createSecretsModule, EncryptedSecretsStore } from '@goodvibes/secrets';
-import { createBuiltinCoreTools, McpHttpClient, McpStdioPluginClient, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
+import { createBuiltinCoreTools, expandWorkspaceAtFileMentions, McpHttpClient, McpStdioPluginClient, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
 import { createHiddenCheckpoint, createVcsGitModule, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 
@@ -305,6 +305,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
       }
 
+      const decisionPolicy = sink.getSetting<string>('decision.policy', 'hybrid');
+      if (decisionPolicy === 'no-decision-model') return undefined;
+      const savedTimeout = sink.getSetting<unknown>('decision.timeoutMs', 30_000);
+      const timeoutMs = typeof savedTimeout === 'number' && Number.isFinite(savedTimeout)
+        ? Math.max(2_000, Math.min(120_000, Math.floor(savedTimeout)))
+        : 30_000;
       const cfg: JudgmentConfig = {
         endpoint: {
           kind,
@@ -313,11 +319,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           authentication: apiKey ? 'bearer' : 'none',
         },
         model,
-        timeoutMs: 30_000,
+        timeoutMs,
         retry: {},
         ...(fallbacks.length > 0 ? { fallbacks } : {}),
       };
-      return createJudgmentPolicyEvaluator(createSystemOnePort(cfg));
+      return createJudgmentPolicyEvaluator(createSystemOnePort(cfg), { timeoutMs, secretValuesProvider });
     } catch {
       // Invalid decision model config; PolicyGate fails safe to ask
       return undefined;
@@ -502,15 +508,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   if (options.customDrivers && options.customDrivers.length > 0) {
     for (const d of options.customDrivers) drivers.register(d);
   } else {
-    const savedFallbacks = sink.getSetting<unknown>('model.fallbackChain', []);
-    const fallbackModels = Array.isArray(savedFallbacks) ? savedFallbacks.filter((m): m is string => typeof m === 'string') : undefined;
     nativeDriver = new NativeAgentDriver({
       tools,
       exposure,
       secretResolver: (k) => secrets.resolveRef(k),
       secretValuesProvider,
       customProvidersPath: join(dataDir, 'providers.json'),
-      ...(fallbackModels && fallbackModels.length > 0 ? { fallbackModels } : {}),
+      fallbackModels: () => {
+        const raw = sink.getSetting<unknown>('model.fallbackChain', []);
+        return Array.isArray(raw) ? raw.filter((m): m is string => typeof m === 'string' && m.trim().length > 0) : [];
+      },
     });
     drivers.register(nativeDriver);
     drivers.register(new ClaudeCodeAgentDriver());
@@ -644,16 +651,30 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       if (!isDescendant) {
         throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
       }
-      const readLastAssistant = (): string => {
+      const capDelegateOutput = (raw: string): string => {
+        if (raw.length <= 32 * 1024) return raw;
+        const head = raw.slice(0, 18 * 1024);
+        const tail = raw.slice(raw.length - 12 * 1024);
+        return `${head}\n\n... [${raw.length - 30 * 1024} chars omitted] ...\n\n${tail}`;
+      };
+      const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
         exposure.inherit(child.id, req.parentSessionId);
         const msgs = sink.listMessages(req.childSessionId);
-        return msgs.findLast((m) => m.role === 'assistant')?.content ?? '';
+        const last = msgs.findLast((m) => m.role === 'assistant');
+        const status: 'completed' | 'failed' | 'cancelled' =
+          last?.deliveryState === 'failed'
+            ? 'failed'
+            : last?.deliveryState === 'cancelled'
+              ? 'cancelled'
+              : 'completed';
+        return { content: capDelegateOutput(last?.content ?? ''), status };
       };
       if (child.status === 'idle' && !child.activeTurnId) {
-        return { sessionId: child.id, status: 'completed', content: readLastAssistant() };
+        const last = readLastAssistant();
+        return { sessionId: child.id, status: last.status, content: last.content };
       }
       if (req.signal?.aborted) {
-        return { sessionId: child.id, status: 'cancelled', content: readLastAssistant() };
+        return { sessionId: child.id, status: 'cancelled', content: readLastAssistant().content };
       }
       const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
       return new Promise((resolveWait) => {
@@ -665,13 +686,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           unsub();
           req.signal?.removeEventListener('abort', onAbort);
           exposure.inherit(child.id, req.parentSessionId);
-          resolveWait(res);
+          resolveWait({ ...res, content: capDelegateOutput(res.content) });
         };
         const onAbort = (): void => {
-          finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant() });
+          finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant().content });
         };
         const timer = setTimeout(() => {
-          finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant() });
+          finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant().content });
         }, timeoutMs);
         (timer as unknown as { unref?: () => void }).unref?.();
         const unsub = sink.subscribe((env) => {
@@ -699,8 +720,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     isBackgroundService: true,
   });
 
-  const buildSystemPromptForSession = (queryHint?: string): string | undefined => {
-    const parts: string[] = [];
+  const buildSystemPromptForSession = (cwd: string, queryHint?: string): string => {
+    const parts: string[] = [
+      [
+        `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`,
+        `Workspace root: ${cwd}`,
+        'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks.',
+      ].join('\n'),
+    ];
     const owner = ownerProfileStore?.get();
     if (owner) {
       parts.push(`Operator: ${owner.displayName}${owner.timezone ? ` (${owner.timezone})` : ''}.`);
@@ -736,7 +763,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }
       }
     }
-    return parts.length > 0 ? parts.join('\n\n') : undefined;
+    return parts.join('\n\n');
   };
 
   const collectDriverMcpSpecs = (): DriverMcpServerSpec[] => {
@@ -777,6 +804,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         providerDrivers,
       });
       resolvedDriverId = driver.id;
+      if (driver.id === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
+        throw new Error(ANTIGRAVITY_TESTING_NOTE);
+      }
 
       // Conversation-level untrusted exposure stays sticky while untrusted content remains
       // in transcript (persisted across daemon restarts); owners explicitly clear via `exposure.clear`.
@@ -809,7 +839,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           .filter((m) => m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim().length > 0)
           .slice(-40)
           .map((m) => ({ role: m.role, content: m.content }));
-        const baseSystemPrompt = buildSystemPromptForSession(ctx.prompt);
+        const baseSystemPrompt = buildSystemPromptForSession(cwd, ctx.prompt);
         const systemPrompt = [baseSystemPrompt, sessionOv?.systemPrompt].filter((s): s is string => Boolean(s && s.trim())).join('\n\n') || undefined;
         const effectivePermMode = sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
         const mcpServers = collectDriverMcpSpecs();
@@ -1087,6 +1117,37 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         try { mgr.acquire('GoodVibes active turns', 'daemon:turns'); } catch { /* ignore */ }
       }
     },
+    onCiFailure: (target) => {
+      const project = sink.listProjects()[0];
+      const summary = target.failingChecks.length > 0 ? target.failingChecks.join(', ') : 'CI check failed';
+      if (remoteAccessService) {
+        void remoteAccessService.dispatchPushToAll({
+          title: `CI failed: ${target.owner}/${target.repo}@${target.ref}`,
+          body: summary.slice(0, 180),
+        }).catch(() => {});
+      }
+      if (project) {
+        const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
+        triggerOriginSessions.add(s.id);
+        exposure.record(s.id, 'ci', `${target.owner}/${target.repo}`);
+        engine.sendMessage(s.id, `CI watch detected a failing check on ${target.owner}/${target.repo} (${target.ref}):\n${summary}\n\nInspect the failure and summarize root cause and recommended fix.`, { explicitOwnerTurn: false });
+      }
+    },
+    onChannelInbound: (msg) => {
+      const targetSessionId = msg.sessionId && sink.getSession(msg.sessionId)
+        ? msg.sessionId
+        : (() => {
+            const project = sink.listProjects()[0];
+            if (!project) return undefined;
+            const created = engine.createSession({ projectId: project.id, title: `Channel: ${msg.sender.slice(0, 32)}` });
+            return created.id;
+          })();
+      if (targetSessionId) {
+        exposure.record(targetSessionId, 'channel', msg.channelId);
+        engine.sendMessage(targetSessionId, `[Channel ${msg.channelId} from ${msg.sender}]: ${msg.content}`, { explicitOwnerTurn: false });
+      }
+    },
+    isNeverRun: (cmd, wsRoot) => policy.checkNeverRun(cmd, wsRoot),
   })) {
     optInMap.set(entry.manifest.id, entry);
   }
@@ -1150,6 +1211,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           systemPrompt: z.string().optional(),
         }),
         handler: async (p) => {
+          if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
+            throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          }
           const created = engine.createSession({
             projectId: p.projectId,
             ...(p.parentSessionId !== undefined ? { parentSessionId: p.parentSessionId } : {}),
@@ -1216,10 +1280,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           worktreePath: z.string().optional(),
           branchName: z.string().optional(),
         }),
-        handler: async (p) => engine.updateSession(p.sessionId, {
-          ...p,
-          ...(p.worktreePath !== undefined ? { worktreePath: validateWorkspacePath(p.worktreePath) } : {}),
-        }),
+        handler: async (p) => {
+          if (p.driverId === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
+            throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          }
+          return engine.updateSession(p.sessionId, {
+            ...p,
+            ...(p.worktreePath !== undefined ? { worktreePath: validateWorkspacePath(p.worktreePath) } : {}),
+          });
+        },
       });
       ctx.registerRpc({
         method: 'session.search',
@@ -1359,7 +1428,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (caller?.kind === 'device' && caller.peerCeiling) {
             narrowSessionCeiling(p.sessionId);
           }
-          return engine.sendMessage(p.sessionId, p.content, {
+          // Expand @path workspace file mentions canonically on the daemon so WebUI, Desktop, CLI, and headless `run` behave identically
+          let effectiveContent = p.content;
+          if (/@[A-Za-z0-9_./-]/.test(p.content) && !p.content.includes('<file path="')) {
+            const sess = sink.getSession(p.sessionId);
+            const proj = sess ? sink.listProjects().find((pr) => pr.id === sess.projectId) : undefined;
+            const sessionCwd = sess?.worktreePath ?? proj?.path;
+            if (sessionCwd && existsSync(sessionCwd)) {
+              effectiveContent = expandWorkspaceAtFileMentions(p.content, sessionCwd, secretValuesProvider()).expanded;
+            }
+          }
+          return engine.sendMessage(p.sessionId, effectiveContent, {
             attachments: p.attachments,
             ...(caller?.kind === 'device' && caller.peerCeiling ? { explicitOwnerTurn: false } : {}),
           });
@@ -1444,7 +1523,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         riskClass: 'admin',
         description: 'Set active permission mode (ask, jev-decides, plan, just-vibes, yolo)',
         inputSchema: z.object({ mode: PermissionModeSchema }),
-        handler: async (p) => ({ mode: engine.setPermissionMode(p.mode) }),
+        handler: async (p) => {
+          const mode = engine.setPermissionMode(p.mode);
+          // Evict cached external driver sessions so CLI permission flags (e.g. --permission-mode plan) never stay stale
+          for (const [sid, active] of activeDriverSessions.entries()) {
+            if (active.session.driverId !== 'native') {
+              activeDriverSessions.delete(sid);
+              await active.session.stop().catch(() => {});
+            }
+          }
+          return { mode };
+        },
       });
       ctx.registerRpc({
         method: 'permissions.rules.list',
@@ -1752,7 +1841,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       });
       ctx.registerRpc({
         method: 'auth.deviceFlow.start',
-        riskClass: 'network',
+        riskClass: 'admin',
         description: 'Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub Copilot / OpenAI)',
         inputSchema: z.union([
           z.object({
@@ -1777,6 +1866,38 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         },
       });
       ctx.registerRpc({
+        method: 'auth.deviceFlow.poll',
+        riskClass: 'admin',
+        description: 'Poll an RFC 8628 OAuth 2.0 Device Authorization Grant and store the resulting provider token encrypted at rest',
+        inputSchema: z.union([
+          z.object({
+            provider: z.enum(['github-copilot']),
+            deviceCode: z.string().min(1),
+          }),
+          z.object({
+            tokenUrl: z.string().url(),
+            clientId: z.string().min(1),
+            deviceCode: z.string().min(1),
+            secretKey: z.string().min(1).optional(),
+          }),
+        ]),
+        handler: async (p) => {
+          const res = 'provider' in p && p.provider === 'github-copilot'
+            ? await pollDeviceCodeOAuth({
+                tokenUrl: 'https://github.com/login/oauth/access_token',
+                clientId: 'Iv1.b507a08c87ecfe98',
+                deviceCode: p.deviceCode,
+              })
+            : await pollDeviceCodeOAuth(p as { tokenUrl: string; clientId: string; deviceCode: string });
+          if (res.status === 'authorized') {
+            const targetKey = 'provider' in p ? 'GITHUB_COPILOT_TOKEN' : (p.secretKey ?? 'GITHUB_COPILOT_TOKEN');
+            secrets.set(targetKey, res.accessToken);
+            return { status: 'authorized' as const, storedKey: targetKey };
+          }
+          return res;
+        },
+      });
+      ctx.registerRpc({
         method: 'drivers.status',
         riskClass: 'read',
         description: 'Probe status of all registered AgentDrivers',
@@ -1792,14 +1913,20 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         riskClass: 'admin',
         description: 'Set the default driver for unmapped providers (recommended: native)',
         inputSchema: z.object({ driverId: DriverIdSchema }),
-        handler: async (p) => ({ defaultDriver: engine.setDefaultDriver(p.driverId) }),
+        handler: async (p) => {
+          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          return { defaultDriver: engine.setDefaultDriver(p.driverId) };
+        },
       });
       ctx.registerRpc({
         method: 'drivers.setProvider',
         riskClass: 'admin',
         description: 'Map a provider family (anthropic, openai, google, meta) to a concurrent CLI harness',
         inputSchema: z.object({ provider: z.string().min(1), driverId: DriverIdSchema }),
-        handler: async (p) => ({ providerDrivers: engine.setProviderDriver(p.provider, p.driverId) }),
+        handler: async (p) => {
+          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          return { providerDrivers: engine.setProviderDriver(p.provider, p.driverId) };
+        },
       });
       ctx.registerRpc({
         method: 'settings.get',
@@ -1822,7 +1949,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             throw new Error('Use permissions.neverRun.remove to modify never-run patterns');
           }
           const deleted = sink.deleteSetting(p.key);
-          if (p.key === 'decision.baseUrl' || p.key === 'decision.model' || p.key === 'decision.fallbacks') {
+          if (p.key === 'decision.baseUrl' || p.key === 'decision.model' || p.key === 'decision.fallbacks' || p.key === 'decision.timeoutMs' || p.key === 'decision.policy') {
             policy.setJevEvaluator(buildJevEvaluator());
           }
           sink.commit([{
@@ -1849,13 +1976,35 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             const parsed = PermissionModeSchema.safeParse(p.value);
             if (!parsed.success) throw new Error('permissions.mode must be one of ask, jev-decides, plan, just-vibes, yolo');
             engine.setPermissionMode(parsed.data);
+            for (const [sid, active] of activeDriverSessions.entries()) {
+              if (active.session.driverId !== 'native') {
+                activeDriverSessions.delete(sid);
+                await active.session.stop().catch(() => {});
+              }
+            }
             return { ok: true };
           }
           if (p.key === 'drivers.default') {
             const parsed = DriverIdSchema.safeParse(p.value);
             if (!parsed.success) throw new Error('Invalid drivers.default driver ID');
+            if (parsed.data === 'antigravity' && !(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'))) {
+              throw new Error(ANTIGRAVITY_TESTING_NOTE);
+            }
             engine.setDefaultDriver(parsed.data);
             return { ok: true };
+          }
+          if (p.key === 'drivers.providers') {
+            if (!p.value || typeof p.value !== 'object' || Array.isArray(p.value)) {
+              throw new Error('drivers.providers must be a map of provider -> driverId');
+            }
+            const allowStubAgy = Boolean(options.customDrivers && options.customDrivers.some((d) => d.id === 'antigravity'));
+            for (const [prov, val] of Object.entries(p.value as Record<string, unknown>)) {
+              const parsed = DriverIdSchema.safeParse(val);
+              if (!parsed.success) throw new Error(`Invalid driverId for provider "${prov}"`);
+              if (parsed.data === 'antigravity' && !allowStubAgy) {
+                throw new Error(ANTIGRAVITY_TESTING_NOTE);
+              }
+            }
           }
           if (p.key === 'permissions.neverRun') {
             throw new Error('Use permissions.neverRun.add / permissions.neverRun.remove to modify never-run patterns');
@@ -1890,7 +2039,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             throw new Error('remote.allowedOrigins must be an array of origin strings');
           }
           sink.setSetting(p.key, p.value);
-          if (p.key === 'decision.baseUrl' || p.key === 'decision.model' || p.key === 'decision.fallbacks') {
+          if (p.key === 'decision.baseUrl' || p.key === 'decision.model' || p.key === 'decision.fallbacks' || p.key === 'decision.timeoutMs' || p.key === 'decision.policy') {
             policy.setJevEvaluator(buildJevEvaluator());
           }
           sink.commit([{
@@ -2211,6 +2360,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       return new Response('Not Found', { status: 404 });
     },
     websocket: {
+      maxPayloadLength: 32 * 1024 * 1024,
       open(ws) {
         const principal = ws.data.principal ?? { kind: 'owner' as const };
         ws.data.handlers = hub.attach({

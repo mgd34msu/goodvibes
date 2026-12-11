@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -193,6 +193,88 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
     } finally {
       await daemon.stop();
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  test('Milestone 17: daemon expands @file mentions, supplies default workspace system prompt, preserves partial content on turn.failed, and blocks live antigravity routing', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'gv-daemon-m17-'));
+    const wsDir = mkdtempSync(join(tmpdir(), 'gv-ws-m17-'));
+    let capturedSystemPrompt = '';
+    let capturedPrompt = '';
+    const m17Driver: AgentDriver = {
+      id: 'native',
+      displayName: 'GoodVibes Native',
+      capabilities: { streaming: true, tools: true, steer: true, rollback: false, usageProbe: false },
+      async probeStatus() {
+        return { id: 'native', displayName: 'GoodVibes Native', installed: true, authenticated: true, models: ['stub'], capabilities: this.capabilities };
+      },
+      async startSession(opts) {
+        capturedSystemPrompt = opts.systemPrompt ?? '';
+        return {
+          driverId: 'native',
+          sessionId: opts.sessionId,
+          async sendTurn(prompt, cb) {
+            capturedPrompt = prompt;
+            if (prompt.includes('TRIGGER_PARTIAL_FAIL')) {
+              cb.onDelta('Partial answer before crash.');
+              throw new Error('Upstream HTTP 500');
+            }
+            cb.onDelta('OK');
+            return { content: 'OK', cancelled: false };
+          },
+          async interrupt() {},
+          async stop() {},
+        };
+      },
+    };
+    const daemon = await startDaemon({
+      port: 0,
+      dataDir,
+      writeDiscoveryFile: false,
+      customDrivers: [m17Driver],
+    });
+    try {
+      writeFileSync(join(wsDir, 'notes.txt'), 'secret-workspace-fact-123', 'utf8');
+      const client = new GoodVibesClient({ wsUrl: daemon.wsUrl, token: daemon.token });
+      await client.connect();
+      const proj = await client.call<{ id: string }>('project.upsert', { name: 'm17', path: wsDir });
+      const sess = await client.call<{ id: string }>('session.create', { projectId: proj.id, title: 'M17 Test' });
+
+      // 1. Daemon-side @file expansion + default workspace system prompt
+      const done1 = new Promise<void>((res) => {
+        const unsub = client.subscribeEvents((env) => {
+          if (env.sessionId === sess.id && env.event.type === 'turn.completed') { unsub(); res(); }
+        });
+      });
+      await client.call('turn.send', { sessionId: sess.id, content: 'Please inspect @notes.txt' });
+      await done1;
+      expect(capturedSystemPrompt).toContain(`Workspace root: ${wsDir}`);
+      expect(capturedPrompt).toContain('<file path="notes.txt">');
+      expect(capturedPrompt).toContain('secret-workspace-fact-123');
+
+      // 2. Mid-turn failure preserves partial streamed content AND appends error message
+      const doneFail = new Promise<void>((res) => {
+        const unsub = client.subscribeEvents((env) => {
+          if (env.sessionId === sess.id && env.event.type === 'turn.failed') { unsub(); res(); }
+        });
+      });
+      await client.call('turn.send', { sessionId: sess.id, content: 'TRIGGER_PARTIAL_FAIL' });
+      await doneFail;
+      const detail = await client.call<{ messages: Array<{ role: string; content: string; deliveryState: string }> }>('session.detail', { sessionId: sess.id });
+      const failedMsg = detail.messages.findLast((m) => m.role === 'assistant');
+      expect(failedMsg?.deliveryState).toBe('failed');
+      expect(failedMsg?.content).toContain('Partial answer before crash.');
+      expect(failedMsg?.content).toContain('Upstream HTTP 500');
+
+      // 3. Antigravity routing refused via RPC
+      await expect(client.call('drivers.setDefault', { driverId: 'antigravity' })).rejects.toThrow(/paused|Terms of Service/i);
+      await expect(client.call('drivers.setProvider', { provider: 'google', driverId: 'antigravity' })).rejects.toThrow(/paused|Terms of Service/i);
+
+      client.disconnect();
+    } finally {
+      await daemon.stop();
+      rmSync(dataDir, { recursive: true, force: true });
+      rmSync(wsDir, { recursive: true, force: true });
     }
   });
 });

@@ -219,20 +219,29 @@ export function ChatView(props: {
     return () => window.removeEventListener('keydown', onKey, true);
   }, [compareOpen]);
 
-  // Ctrl+F opens in-chat search
+  // Ctrl+F opens in-chat search; capture-phase Escape closes search/compare without cancelling active turn
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         setSearchOpen(true);
       } else if (e.key === 'Escape' && searchOpen) {
+        e.preventDefault();
+        e.stopPropagation();
         setSearchOpen(false);
         setSearchQuery('');
+      } else if (e.key === 'Escape' && compareOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        setCompareOpen(false);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [searchOpen]);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [searchOpen, compareOpen]);
+
+  const scrollContainerRef = useRef<HTMLElement | null>(null);
+  const pinnedToBottomRef = useRef(true);
 
   const activeSessionId = activeSession?.id;
   const messages = activeSessionId ? (state.messagesBySession[activeSessionId] ?? []) : [];
@@ -269,11 +278,38 @@ export function ChatView(props: {
     }
   }, [searchCursor, searchMatches]);
 
+  const lastMsg = messages[messages.length - 1];
+  const streamTick = `${messages.length}:${lastMsg?.content.length ?? 0}:${lastMsg?.tools?.length ?? 0}:${lastMsg?.thinking?.length ?? 0}:${queued.length}`;
   useEffect(() => {
-    if (!searchOpen) {
-      scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    if (!searchOpen && pinnedToBottomRef.current) {
+      scrollEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
     }
-  }, [messages.length, queued.length, searchOpen]);
+  }, [streamTick, searchOpen]);
+
+  // Single-key approval shortcuts (y/a/w/n) when not focused inside an input and an approval is pending
+  useEffect(() => {
+    if (!client || state.approvals.length === 0) return;
+    const onApprovalKey = (e: KeyboardEvent): void => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target
+        && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (document.querySelector('.gv-modal-backdrop')) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const k = e.key.toLowerCase();
+      if (!['y', 'a', 'w', 'n'].includes(k)) return;
+      const app = state.approvals.find((x) => x.sessionId === activeSessionId);
+      if (!app) return;
+      e.preventDefault();
+      const scope = k === 'a' ? 'session' : k === 'w' ? 'workspace' : 'once';
+      void client.call('approval.resolve', { approvalId: app.id, approved: k !== 'n', scope }).catch((err) => onNotify(errMsg(err), 'error'));
+    };
+    window.addEventListener('keydown', onApprovalKey);
+    return () => window.removeEventListener('keydown', onApprovalKey);
+  }, [activeSessionId, client, onNotify, state.approvals]);
 
   const slashMatches = useMemo(() => {
     const trimmed = composer.trimStart();
@@ -316,25 +352,35 @@ export function ChatView(props: {
 
   const ingestFiles = async (fileList: FileList | File[]): Promise<void> => {
     const next: ComposerAttachment[] = [];
-    for (const file of Array.from(fileList).slice(0, 6)) {
-      if (file.size > 512 * 1024) {
-        onNotify(`Skipped ${file.name}: exceeds 512 KB attachment limit`, 'error');
+    const maxBytes = 8 * 1024 * 1024;
+    const maxTotalBytes = 10 * 1024 * 1024;
+    let totalBytes = attachments.reduce((sum, a) => sum + a.sizeBytes, 0);
+    for (const file of Array.from(fileList).slice(0, 8)) {
+      if (file.size > maxBytes) {
+        onNotify(`Skipped ${file.name}: exceeds 8 MB attachment limit`, 'error');
         continue;
       }
+      if (totalBytes + file.size > maxTotalBytes) {
+        onNotify(`Skipped ${file.name}: combined attachments exceed 10 MB limit`, 'error');
+        continue;
+      }
+      totalBytes += file.size;
       const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      if (file.type.startsWith('image/')) {
+      const isImage = file.type.startsWith('image/');
+      const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+      if (isImage || isPdf) {
         const dataBase64 = await readFileAsBase64(file).catch(() => '');
         next.push({
           id,
           name: file.name,
-          mimeType: file.type,
+          mimeType: isPdf ? 'application/pdf' : file.type,
           sizeBytes: file.size,
           ...(dataBase64 ? { dataBase64 } : {}),
-          textPreview: `[Image: ${file.name} (${Math.round(file.size / 1024)} KB)]`,
+          textPreview: `[${isPdf ? 'PDF' : 'Image'}: ${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)]`,
         });
       } else {
         const text = await file.text().catch(() => '');
-        next.push({ id, name: file.name, mimeType: file.type || 'text/plain', sizeBytes: file.size, textPreview: text.slice(0, 8000) });
+        next.push({ id, name: file.name, mimeType: file.type || 'text/plain', sizeBytes: file.size, textPreview: text.slice(0, 16_000) });
       }
     }
     if (next.length > 0) setAttachments((prev) => [...prev, ...next]);
@@ -364,6 +410,11 @@ export function ChatView(props: {
     const raw = composer.trim();
     if (!client) return;
     if (!steer && raw.startsWith('/')) {
+      if (raw === '/model') {
+        setComposer('');
+        setModelPickerOpen(true);
+        return;
+      }
       if (raw === '/export' || raw.startsWith('/export ')) {
         const fmt = raw.includes('json') ? 'json' : 'markdown';
         setComposer('');
@@ -376,6 +427,8 @@ export function ChatView(props: {
           setComposer('');
           return;
         }
+        onNotify(`Unknown command "${raw.split(/\s+/)[0]}". Press Ctrl+K for the Command Palette.`, 'info');
+        return;
       } catch (err) {
         onNotify(errMsg(err), 'error');
         return;
@@ -560,8 +613,16 @@ export function ChatView(props: {
   const speakMessage = async (text: string): Promise<void> => {
     if (client) {
       try {
+        const [provRes, voiceRes] = await Promise.all([
+          client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsProvider' }).catch(() => ({ value: null })),
+          client.call<{ value: unknown }>('settings.get', { key: 'voice.ttsVoice' }).catch(() => ({ value: null })),
+        ]);
+        const ttsProvider = typeof provRes.value === 'string' && provRes.value.trim() ? provRes.value.trim() : undefined;
+        const ttsVoice = typeof voiceRes.value === 'string' && voiceRes.value.trim() ? voiceRes.value.trim() : undefined;
         const res = await client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
           text: text.slice(0, 1500),
+          ...(ttsProvider ? { provider: ttsProvider } : {}),
+          ...(ttsVoice ? { voice: ttsVoice } : {}),
         });
         const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
         await audio.play();
@@ -757,12 +818,30 @@ export function ChatView(props: {
         </div>
       )}
 
-      <section className="gv-chat-scroll" aria-live="polite">
-        {state.approvals.map((app) => (
+      <section
+        ref={scrollContainerRef}
+        className="gv-chat-scroll"
+        aria-live="polite"
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          pinnedToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+      >
+        {state.approvals.map((app) => {
+          const appSession = state.sessions.find((s) => s.id === app.sessionId);
+          const isOtherSession = app.sessionId !== activeSessionId;
+          return (
           <div key={app.id} className="gv-approval-card" role="alert">
             <div className="gv-approval-head">
               <strong>Approval Required ({app.riskClass})</strong>
-              <span className="gv-pill">{app.toolName}</span>
+              <span className="gv-row" style={{ gap: 6 }}>
+                {isOtherSession && (
+                  <button type="button" className="gv-pill" onClick={() => onSelectSession(app.sessionId)}>
+                    Session: {appSession?.title ?? app.sessionId.slice(0, 10)}
+                  </button>
+                )}
+                <span className="gv-pill">{app.toolName}</span>
+              </span>
             </div>
             <div>{app.summary}</div>
             {app.detail && <pre className="gv-code">{app.detail}</pre>}
@@ -772,32 +851,33 @@ export function ChatView(props: {
                 className="gv-btn gv-btn-accent"
                 onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'once' }).catch((e) => onNotify(errMsg(e), 'error'))}
               >
-                Approve Once
+                Approve Once (y)
               </button>
               <button
                 type="button"
                 className="gv-btn"
                 onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'session' }).catch((e) => onNotify(errMsg(e), 'error'))}
               >
-                Approve Session
+                Approve Session (a)
               </button>
               <button
                 type="button"
                 className="gv-btn"
                 onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'workspace' }).catch((e) => onNotify(errMsg(e), 'error'))}
               >
-                Approve Workspace
+                Approve Workspace (w)
               </button>
               <button
                 type="button"
                 className="gv-btn gv-btn-danger"
                 onClick={() => void client?.call('approval.resolve', { approvalId: app.id, approved: false }).catch((e) => onNotify(errMsg(e), 'error'))}
               >
-                Deny
+                Deny (n)
               </button>
             </div>
           </div>
-        ))}
+          );
+        })}
 
         {messages.length === 0 ? (
           <div className="gv-empty-hero">
@@ -920,6 +1000,8 @@ export function ChatView(props: {
                           alt={att.name}
                           style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--border)' }}
                         />
+                      ) : att.mimeType === 'application/pdf' ? (
+                        <span key={att.id} className="gv-pill gv-pill-ok"><Paperclip size={11} /> PDF · {att.name}</span>
                       ) : (
                         <span key={att.id} className="gv-pill"><Paperclip size={11} /> {att.name}</span>
                       ),
@@ -1092,7 +1174,20 @@ export function ChatView(props: {
                   key={item.command}
                   type="button"
                   className={`gv-slash-item ${i === slashIndex ? 'active' : ''}`}
-                  onClick={() => setComposer(item.command)}
+                  onClick={() => {
+                    if (item.command.endsWith(' ')) {
+                      setComposer(item.command);
+                    } else if (item.command === '/model') {
+                      setComposer('');
+                      setModelPickerOpen(true);
+                    } else if (item.command === '/export') {
+                      setComposer('');
+                      void handleExportSession('markdown');
+                    } else {
+                      setComposer('');
+                      void onSlashCommand(item.command).catch((err) => onNotify(errMsg(err), 'error'));
+                    }
+                  }}
                 >
                   <code>{item.command.trim()}</code>
                   <span className="gv-muted">{item.description}</span>
@@ -1145,6 +1240,13 @@ export function ChatView(props: {
             onPaste={handlePaste}
             onChange={(e) => setComposer(e.target.value)}
             onKeyDown={(e) => {
+              if (e.key === 'Escape' && (slashMatches.length > 0 || mentionFiles.length > 0)) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (mentionFiles.length > 0) setMentionFiles([]);
+                if (slashMatches.length > 0) setComposer((c) => (c.startsWith('/') ? '' : c));
+                return;
+              }
               if (slashMatches.length > 0) {
                 if (e.key === 'ArrowDown') {
                   e.preventDefault();
@@ -1241,11 +1343,16 @@ export function ChatView(props: {
                 className="gv-select"
                 value={activeSession?.driverId ?? state.defaultDriver}
                 onChange={(e) => {
-                  if (!activeSessionId) return;
-                  void client?.call('session.update', {
-                    sessionId: activeSessionId,
-                    driverId: e.target.value as DriverId,
-                  }).catch((err) => onNotify(errMsg(err), 'error'));
+                  const nextDriver = e.target.value as DriverId;
+                  void (async () => {
+                    const sid = activeSessionId ?? await onEnsureSession();
+                    if (!sid || !client) return;
+                    try {
+                      await client.call('session.update', { sessionId: sid, driverId: nextDriver });
+                    } catch (err) {
+                      onNotify(errMsg(err), 'error');
+                    }
+                  })();
                 }}
               >
                 {quickSwitchDrivers.map((id) => {
@@ -1379,6 +1486,7 @@ export function ChatView(props: {
                 {messages.map((m, i) => {
                   const other = compareMessages[i];
                   const diverges = !other || other.role !== m.role || other.content !== m.content;
+                  const otherLines = new Set((other?.content ?? '').split('\n'));
                   return (
                     <div
                       key={m.id}
@@ -1390,7 +1498,13 @@ export function ChatView(props: {
                       }}
                     >
                       <div className="gv-muted" style={{ fontSize: 11 }}>{m.role.toUpperCase()} #{i + 1}{diverges ? ' · differs' : ''}</div>
-                      <div style={{ whiteSpace: 'pre-wrap' }}>{m.content.slice(0, 500)}</div>
+                      <div style={{ whiteSpace: 'pre-wrap', maxHeight: 340, overflowY: 'auto', fontFamily: 'var(--font-mono, monospace)', fontSize: 11 }}>
+                        {m.content.split('\n').map((line, li) => (
+                          <div key={li} style={diverges && !otherLines.has(line) ? { background: 'rgba(94, 160, 255, 0.14)' } : undefined}>
+                            {line || ' '}
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   );
                 })}
@@ -1402,6 +1516,7 @@ export function ChatView(props: {
                 {compareMessages.map((m, i) => {
                   const cur = messages[i];
                   const diverges = !cur || cur.role !== m.role || cur.content !== m.content;
+                  const curLines = new Set((cur?.content ?? '').split('\n'));
                   return (
                     <div
                       key={m.id}
@@ -1413,7 +1528,13 @@ export function ChatView(props: {
                       }}
                     >
                       <div className="gv-muted" style={{ fontSize: 11 }}>{m.role.toUpperCase()} #{i + 1}{diverges ? ' · differs' : ''}</div>
-                      <div style={{ whiteSpace: 'pre-wrap' }}>{m.content.slice(0, 500)}</div>
+                      <div style={{ whiteSpace: 'pre-wrap', maxHeight: 340, overflowY: 'auto', fontFamily: 'var(--font-mono, monospace)', fontSize: 11 }}>
+                        {m.content.split('\n').map((line, li) => (
+                          <div key={li} style={diverges && !curLines.has(line) ? { background: 'rgba(80, 200, 120, 0.14)' } : undefined}>
+                            {line || ' '}
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   );
                 })}

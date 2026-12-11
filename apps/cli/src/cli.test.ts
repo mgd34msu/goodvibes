@@ -568,6 +568,35 @@ describe('unified CLI & TUI (goodvibes + goodvibes-agent)', () => {
         standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('{"not":"array"}')] },
       })).toBe(1);
       expect(JSON.parse(schemaArrayBad).stopReason).toBe('schema_error');
+
+      // Milestone 17 CLI/TUI regression checks:
+      // - `doctor explain` runs live PolicyGate evaluation and exits 2 when target missing
+      let explainOut = '';
+      expect(await runCli({ argv: ['doctor', 'explain', 'rm -rf /', '--output=json'], cwd: dir, stdout: (s) => { explainOut += s; } })).toBe(0);
+      expect(JSON.parse(explainOut).decision).toBe('deny');
+      expect(await runCli({ argv: ['doctor', 'explain'], cwd: dir, stderr: () => {} })).toBe(2);
+      // - `goodvibes help run` and `goodvibes run --help` print real per-command docs
+      let runHelpOut = '';
+      expect(await runCli({ argv: ['help', 'run'], stdout: (s) => { runHelpOut += s; } })).toBe(0);
+      expect(runHelpOut).toContain('--max-turns');
+      // - Strict single-slip typo guard allows valid English words while still catching `stauts`
+      expect(parseCliArgs(['books']).parseError).toBeUndefined();
+      expect(parseCliArgs(['works']).parseError).toBeUndefined();
+      expect(parseCliArgs(['modes']).parseError).toBeUndefined();
+      expect(parseCliArgs(['states']).parseError).toBeUndefined();
+      expect(parseCliArgs(['remove']).parseError).toBeUndefined();
+      expect(parseCliArgs(['stauts']).parseError).toContain('status');
+      // - `parseDurationMs` caps at 32-bit setTimeout maximum
+      expect(() => parseDurationMs('1000h')).toThrow(/exceeds maximum/);
+      // - `--max-turns=1` allows 1 tool wave AND lets model synthesize final text answer
+      let oneWaveOut = '';
+      expect(await runCli({
+        argv: ['run', 'single wave ok', '--standalone', '--output=json', '--max-turns=1'],
+        cwd: dir,
+        stdout: (s) => { oneWaveOut += s; },
+        standaloneDaemonOptions: { dataDir: dir, customDrivers: [makeStubDriver('Synthesized answer', 1)] },
+      })).toBe(0);
+      expect(JSON.parse(oneWaveOut).stopReason).toBe('completed');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

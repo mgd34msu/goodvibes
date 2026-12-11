@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { DriverId, DriverStatusRecord } from '@goodvibes/contracts';
 import {
+  createStderrRingBuffer,
   drainStream,
+  formatHandoffPrefix,
   NdjsonLineBuffer,
   sanitizeSubscriptionCliEnv,
   type AgentDriver,
@@ -236,14 +238,18 @@ export class AcpAgentDriver implements AgentDriver {
         }
       } finally {
         reader.releaseLock();
+        const tail = stderrRing.tail();
+        const suffix = tail ? ` (stderr: ${tail})` : '';
         for (const p of pending.values()) {
-          p.reject(new Error(`ACP driver "${this.id}" exited`));
+          p.reject(new Error(`ACP driver "${this.id}" exited${suffix}`));
         }
         pending.clear();
       }
     };
 
-    void drainStream(proc.stderr);
+    const stderrRing = createStderrRingBuffer();
+    let handoffPrefix = formatHandoffPrefix(sessionOpts);
+    void drainStream(proc.stderr, stderrRing);
     void readLoop();
 
     try {
@@ -300,9 +306,11 @@ export class AcpAgentDriver implements AgentDriver {
         };
         signal.addEventListener('abort', onAbort, { once: true });
         try {
+          const effectivePrompt = handoffPrefix ? `${handoffPrefix}${prompt}` : prompt;
+          handoffPrefix = '';
           const res = asRecord(await request('session/prompt', {
             sessionId: acpSessionId,
-            prompt: [{ type: 'text', text: prompt }],
+            prompt: [{ type: 'text', text: effectivePrompt }],
           }));
           const stopReason = String(res?.['stopReason'] ?? 'end_turn');
           return {

@@ -80,8 +80,14 @@ export async function getGitStatus(cwd: string): Promise<GitStatusSummary> {
   };
 }
 
-export async function getGitDiff(cwd: string, filePath?: string): Promise<string> {
-  const args = ['diff', '--no-color', '--src-prefix=a/', '--dst-prefix=b/', 'HEAD'];
+export async function getGitDiff(
+  cwd: string,
+  filePath?: string,
+  mode: 'head' | 'unstaged' | 'staged' = 'head',
+): Promise<string> {
+  const args = ['diff', '--no-color', '--src-prefix=a/', '--dst-prefix=b/'];
+  if (mode === 'staged') args.push('--cached');
+  else if (mode === 'head') args.push('HEAD');
   if (filePath) args.push('--', filePath);
   const res = await git(cwd, args);
   return res.stdout;
@@ -314,7 +320,7 @@ function assertSafeRelativePatchPath(rawPath: string): string {
   return clean;
 }
 
-export async function revertHunkChanges(cwd: string, patch: string): Promise<void> {
+async function applyValidatedSingleHunk(cwd: string, patch: string, applyArgs: readonly string[], actionLabel: string): Promise<void> {
   const normalized = patch.replace(/\r\n/g, '\n');
   if (!normalized.trim() || normalized.length > 512 * 1024) {
     throw new Error('Invalid hunk patch size');
@@ -363,11 +369,23 @@ export async function revertHunkChanges(cwd: string, patch: string): Promise<voi
   const patchPath = join(gitDir, `gv-hunk-${randomUUID()}.patch`);
   writeFileSync(patchPath, canonicalPatch, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
   try {
-    const res = await git(cwd, ['apply', '--reverse', '--whitespace=nowarn', '--', patchPath]);
-    if (!res.ok) throw new Error(`Hunk revert failed: ${res.stderr || res.stdout}`);
+    const res = await git(cwd, ['apply', ...applyArgs, '--whitespace=nowarn', '--', patchPath]);
+    if (!res.ok) throw new Error(`${actionLabel} failed: ${res.stderr || res.stdout}`);
   } finally {
     try { rmSync(patchPath, { force: true }); } catch { /* ignore */ }
   }
+}
+
+export async function revertHunkChanges(cwd: string, patch: string): Promise<void> {
+  await applyValidatedSingleHunk(cwd, patch, ['--reverse'], 'Hunk revert');
+}
+
+export async function stageHunkChanges(cwd: string, patch: string): Promise<void> {
+  await applyValidatedSingleHunk(cwd, patch, ['--cached'], 'Hunk stage');
+}
+
+export async function unstageHunkChanges(cwd: string, patch: string): Promise<void> {
+  await applyValidatedSingleHunk(cwd, patch, ['--cached', '--reverse'], 'Hunk unstage');
 }
 
 export function createVcsGitModule(options?: {
@@ -388,6 +406,8 @@ export function createVcsGitModule(options?: {
         'git.commit',
         'git.revertFile',
         'git.revertHunk',
+        'git.stageHunk',
+        'git.unstageHunk',
         'git.worktree.list',
         'git.worktree.create',
         'git.worktree.remove',
@@ -406,9 +426,13 @@ export function createVcsGitModule(options?: {
       ctx.registerRpc({
         method: 'git.diff',
         riskClass: 'read',
-        description: 'Return unified git diff against HEAD',
-        inputSchema: z.object({ cwd: z.string().min(1), filePath: z.string().optional() }),
-        handler: async (input) => ({ diff: await getGitDiff(input.cwd, input.filePath) }),
+        description: 'Return unified git diff (head, unstaged, or staged)',
+        inputSchema: z.object({
+          cwd: z.string().min(1),
+          filePath: z.string().optional(),
+          mode: z.enum(['head', 'unstaged', 'staged']).optional(),
+        }),
+        handler: async (input) => ({ diff: await getGitDiff(input.cwd, input.filePath, input.mode) }),
       });
       ctx.registerRpc({
         method: 'git.worktree.list',
@@ -512,6 +536,20 @@ export function createVcsGitModule(options?: {
         description: 'Revert a single unified diff hunk in the working tree via git apply --reverse',
         inputSchema: z.object({ cwd: z.string().min(1), patch: z.string().min(1) }),
         handler: async (input) => { await revertHunkChanges(input.cwd, input.patch); return { ok: true }; },
+      });
+      ctx.registerRpc({
+        method: 'git.stageHunk',
+        riskClass: 'write',
+        description: 'Stage a single unified diff hunk into the git index via git apply --cached',
+        inputSchema: z.object({ cwd: z.string().min(1), patch: z.string().min(1) }),
+        handler: async (input) => { await stageHunkChanges(input.cwd, input.patch); return { ok: true }; },
+      });
+      ctx.registerRpc({
+        method: 'git.unstageHunk',
+        riskClass: 'write',
+        description: 'Unstage a single unified diff hunk from the git index via git apply --cached --reverse',
+        inputSchema: z.object({ cwd: z.string().min(1), patch: z.string().min(1) }),
+        handler: async (input) => { await unstageHunkChanges(input.cwd, input.patch); return { ok: true }; },
       });
     },
   });

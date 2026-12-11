@@ -125,10 +125,12 @@ export class AntigravityAgentDriver implements AgentDriver {
   private readonly acp: AcpAgentDriver;
   private readonly paths: AntigravityProfilePaths;
   private readonly usageJsonProvider?: (() => Promise<string>) | undefined;
+  private readonly hasStubSpawn: boolean;
 
   constructor(options: AntigravityDriverOptions = {}) {
     this.paths = resolveAntigravityProfilePaths(options.profileId, options.baseHome);
     this.usageJsonProvider = options.usageJsonProvider;
+    this.hasStubSpawn = Boolean(options.spawnImpl);
     const bin = options.binaryPath ?? 'agy';
     this.acp = new AcpAgentDriver({
       id: 'antigravity',
@@ -169,6 +171,9 @@ export class AntigravityAgentDriver implements AgentDriver {
   }
 
   async startSession(options: DriverSessionOptions): Promise<DriverSession> {
+    if (!this.hasStubSpawn) {
+      throw new Error(ANTIGRAVITY_TESTING_NOTE);
+    }
     assertDriverModelCompatible('antigravity', options.model);
     const inner = await this.acp.startSession(options);
     return {

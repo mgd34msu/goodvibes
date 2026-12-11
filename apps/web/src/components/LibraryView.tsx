@@ -89,6 +89,19 @@ export function LibraryView(props: {
     if (state.connection === 'connected') void loadActive();
   }, [tab, state.connection, activeCwd]);
 
+  useEffect(() => {
+    if (!renderModalTpl) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setRenderModalTpl(null);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [renderModalTpl]);
+
   const enableModule = async (modId: string): Promise<void> => {
     if (!client) return;
     try {
@@ -439,7 +452,17 @@ export function LibraryView(props: {
       )}
 
       {renderModalTpl && (
-        <div className="gv-modal-backdrop" onClick={() => setRenderModalTpl(null)}>
+        <div
+          className="gv-modal-backdrop"
+          onClick={() => setRenderModalTpl(null)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              e.stopPropagation();
+              setRenderModalTpl(null);
+            }
+          }}
+        >
           <div className="gv-modal" style={{ maxWidth: 480, padding: 18 }} onClick={(e) => e.stopPropagation()}>
             <div className="gv-row-between" style={{ marginBottom: 10 }}>
               <strong>Render Template: {renderModalTpl.name}</strong>

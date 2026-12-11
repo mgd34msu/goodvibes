@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
@@ -72,10 +72,20 @@ export class EncryptedSecretsStore {
       return this.readMasterKeyFromDisk();
     }
     const fresh = randomBytes(32);
-    mkdirSync(dirname(this.keyPath), { recursive: true, mode: 0o700 });
+    const dir = dirname(this.keyPath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { chmodSync(dir, 0o700); } catch { /* ignore on filesystems without chmod */ }
+    const tmpKey = `${this.keyPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
     try {
-      // Exclusive creation prevents a concurrent initializer from overwriting an already-created master key
-      writeFileSync(this.keyPath, fresh.toString('hex'), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      // Write + fsync to a mode-0600 temp file, then atomically publish via hard link (`EEXIST`-safe, never exposes partial keyfile)
+      const fd = openSync(tmpKey, 'wx', 0o600);
+      try {
+        writeSync(fd, fresh.toString('hex'), undefined, 'utf8');
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
+      linkSync(tmpKey, this.keyPath);
       this.masterKey = fresh;
       return fresh;
     } catch (err) {
@@ -83,6 +93,8 @@ export class EncryptedSecretsStore {
         return this.readMasterKeyFromDisk();
       }
       throw err;
+    } finally {
+      try { unlinkSync(tmpKey); } catch { /* ignore */ }
     }
   }
 
@@ -119,7 +131,13 @@ export class EncryptedSecretsStore {
     };
     const tmpStore = `${this.storePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
     try {
-      writeFileSync(tmpStore, JSON.stringify(envelope, null, 2), { encoding: 'utf8', mode: 0o600 });
+      const fd = openSync(tmpStore, 'wx', 0o600);
+      try {
+        writeSync(fd, JSON.stringify(envelope, null, 2), undefined, 'utf8');
+        fsyncSync(fd);
+      } finally {
+        closeSync(fd);
+      }
       renameSync(tmpStore, this.storePath);
     } catch (err) {
       try { unlinkSync(tmpStore); } catch { /* ignore */ }
@@ -129,7 +147,7 @@ export class EncryptedSecretsStore {
 
   /**
    * Store a secret encrypted at rest. Enforces Credential Scope Registry rules:
-   * callers cannot downgrade a `daemon-only` credential into a `user-shared` scope.
+   * callers cannot downgrade a `daemon-needed` credential into a `surface-local` scope.
    */
   set(keyRaw: string, value: string, requestedScope?: CredentialScopeClass): SecretMetadataRecord {
     const key = validateSecretKey(keyRaw);

@@ -606,8 +606,9 @@ export class EventSink {
           .run(now, event.sessionId, event.turnId);
         break;
       case 'turn.failed':
-        this.db.query('UPDATE messages SET content = CASE WHEN content = \'\' THEN ? ELSE content END, delivery_state = \'failed\', updated_at = ? WHERE id = ?')
-          .run(event.error, now, event.assistantMessageId);
+        this.db.query(
+          'UPDATE messages SET content = CASE WHEN content = \'\' THEN \'Error: \' || ? WHEN INSTR(content, ?) > 0 THEN content ELSE content || CHAR(10) || CHAR(10) || \'> **Error:** \' || ? END, delivery_state = \'failed\', updated_at = ? WHERE id = ?',
+        ).run(event.error, event.error, event.error, now, event.assistantMessageId);
         this.db.query('UPDATE sessions SET status = \'idle\', active_turn_id = NULL, updated_at = ? WHERE id = ? AND active_turn_id = ?')
           .run(now, event.sessionId, event.turnId);
         break;

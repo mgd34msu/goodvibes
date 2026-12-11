@@ -323,14 +323,28 @@ export function App() {
     if (cmd === '/terminal') { setInspectorTab('terminal'); setInspectorOpen(true); return true; }
     if (cmd === '/preview') { setInspectorTab('preview'); setInspectorOpen(true); return true; }
     if (cmd === '/fleet') { setInspectorTab('fleet'); setInspectorOpen(true); return true; }
-    if (cmd === '/mode' && arg && client) {
-      await client.call('permissions.setMode', { mode: arg as PermissionMode });
-      notify(`Permission mode set to ${arg}`, 'success');
+    if (cmd === '/mode') {
+      if (!arg) {
+        openSettingsTab('permissions');
+        notify(`Permission modes: ${PERMISSION_MODES.join(', ')}`, 'info');
+        return true;
+      }
+      if (!PERMISSION_MODES.includes(arg as PermissionMode)) {
+        notify(`Invalid mode "${arg}". Expected one of: ${PERMISSION_MODES.join(', ')}`, 'error');
+        return true;
+      }
+      if (client) {
+        await client.call('permissions.setMode', { mode: arg as PermissionMode });
+        notify(`Permission mode set to ${arg}`, 'success');
+      }
       return true;
     }
-    if (cmd === '/model' && arg && client && activeSessionId) {
-      await client.call('session.update', { sessionId: activeSessionId, model: arg });
-      notify(`Session model set to ${arg}`, 'success');
+    if (cmd === '/model' && arg && client) {
+      const sid = activeSessionId ?? await ensureSession();
+      if (sid) {
+        await client.call('session.update', { sessionId: sid, model: arg });
+        notify(`Session model set to ${arg}`, 'success');
+      }
       return true;
     }
     if (cmd === '/fork' && client && activeSessionId) {
@@ -340,9 +354,9 @@ export function App() {
       return true;
     }
     return false;
-  }, [activeSessionId, handleNewChat, navigate, notify]);
+  }, [activeSessionId, ensureSession, handleNewChat, navigate, notify, openSettingsTab]);
 
-  // Global keyboard shortcuts (Ctrl/Cmd+K, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
+  // Global keyboard shortcuts (Ctrl/Cmd+K/P, Ctrl/Cmd+J, Alt+N, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent): void => {
       const target = e.target as HTMLElement | null;
@@ -350,6 +364,16 @@ export function App() {
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')) {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setInspectorOpen((v) => !v);
+        return;
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        void handleNewChat();
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'a') {
@@ -386,11 +410,39 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeSession?.status, activeSessionId, artifactsOpen, confirmDeleteId, notify, paletteOpen, renamingSessionId, settingsOpen, shortcutsOpen]);
+  }, [activeSession?.status, activeSessionId, artifactsOpen, confirmDeleteId, handleNewChat, notify, paletteOpen, renamingSessionId, settingsOpen, shortcutsOpen]);
 
   const paletteActions: PaletteAction[] = useMemo(() => [
-    { id: 'new-chat', label: 'New Chat', group: 'Chat', run: () => void handleNewChat() },
+    { id: 'new-chat', label: 'New Chat', group: 'Chat', shortcut: 'Alt+N', run: () => void handleNewChat() },
+    { id: 'toggle-cockpit', label: 'Toggle Developer Cockpit', group: 'Cockpit', shortcut: 'Ctrl+J', run: () => setInspectorOpen((v) => !v) },
     { id: 'open-artifacts', label: 'Open Session Artifacts Panel', group: 'Chat', shortcut: 'Ctrl+Shift+A', run: () => setArtifactsOpen(true) },
+    {
+      id: 'fork-session',
+      label: 'Fork Current Session',
+      group: 'Chat',
+      run: () => {
+        if (!activeSessionId) return;
+        void clientRef.current?.call<SessionRecord>('session.fork', { sessionId: activeSessionId })
+          .then((f) => { setActiveSessionId(f.id); notify('Forked active session', 'success'); })
+          .catch((err) => notify(errMsg(err), 'error'));
+      },
+    },
+    ...PERMISSION_MODES.map((m) => ({
+      id: `mode-${m}`,
+      label: `Switch Permission Mode → ${m}`,
+      group: 'Permissions',
+      run: () => {
+        void clientRef.current?.call('permissions.setMode', { mode: m })
+          .then(() => notify(`Permission mode set to ${m}`, 'success'))
+          .catch((err) => notify(errMsg(err), 'error'));
+      },
+    })),
+    ...(['dark', 'light', 'neon', 'auto'] as const).map((t) => ({
+      id: `theme-${t}`,
+      label: `Switch Theme → ${t}`,
+      group: 'Appearance',
+      run: () => { setTheme(t); notify(`Theme set to ${t}`, 'info'); },
+    })),
     { id: 'go-chat', label: 'Go to Chat', group: 'Navigate', run: () => navigate('chat') },
     { id: 'go-work', label: 'Go to Work & Contracts', group: 'Navigate', run: () => navigate('work') },
     { id: 'go-library', label: 'Go to Library (Memory, Knowledge, Skills)', group: 'Navigate', run: () => navigate('library') },
@@ -409,7 +461,7 @@ export function App() {
     { id: 'set-appearance', label: 'Settings: Theme & Density', group: 'Modals', run: () => openSettingsTab('appearance') },
     { id: 'set-migration', label: 'Settings: Import from GoodVibes v3', group: 'Modals', run: () => openSettingsTab('migration') },
     { id: 'open-shortcuts', label: 'Show Keyboard Shortcuts', group: 'App', shortcut: '?', run: () => setShortcutsOpen(true) },
-  ], [handleNewChat, navigate, openSettingsTab]);
+  ], [activeSessionId, handleNewChat, navigate, notify, openSettingsTab]);
 
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
@@ -420,6 +472,7 @@ export function App() {
       .filter((s) => !filterText.trim() || s.title.toLowerCase().includes(filterText.trim().toLowerCase()))
       .sort((a, b) => Number(pinnedSet.has(b.id)) - Number(pinnedSet.has(a.id)) || b.updatedAt - a.updatedAt);
   }, [state.sessions, selectedProjectId, showArchived, archivedSet, filterText, pinnedSet]);
+  const recentSessions = useMemo(() => filteredSessions.slice(0, 5), [filteredSessions]);
   const activeFleetCount = state.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
 
   return (
@@ -763,6 +816,7 @@ export function App() {
             activeSessionId={activeSessionId}
             onClose={() => setInspectorOpen(false)}
             onNotify={notify}
+            onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
             onSendToChat={(text) => {
               navigate('chat');
               void ensureSession().then((sid) => {
@@ -800,6 +854,7 @@ export function App() {
         onClose={() => setPaletteOpen(false)}
         client={clientRef.current}
         actions={paletteActions}
+        recentSessions={recentSessions}
         onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
       />
 

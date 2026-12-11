@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Calendar, CreditCard, Gift, Heart, Home, Mail, User } from 'lucide-react';
+import { Calendar, CreditCard, Gift, Heart, Home, Mail, Send, Trash2, User } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 
@@ -42,6 +42,21 @@ export function PersonalView(props: {
   const [ownerName, setOwnerName] = useState('');
   const [ownerEmail, setOwnerEmail] = useState('');
   const [ownerTz, setOwnerTz] = useState('');
+  const [mailTo, setMailTo] = useState('');
+  const [mailSubject, setMailSubject] = useState('');
+  const [mailBody, setMailBody] = useState('');
+  const [calView, setCalView] = useState<'agenda' | 'month'>('month');
+  const [payLabel, setPayLabel] = useState('');
+  const [payBrand, setPayBrand] = useState('Visa');
+  const [payLast4, setPayLast4] = useState('');
+  const [payLimit, setPayLimit] = useState('250');
+  const [payCheckAmt, setPayCheckAmt] = useState('25');
+  const [payCheckResult, setPayCheckResult] = useState('');
+  const [haUrl, setHaUrl] = useState('');
+  const [haToken, setHaToken] = useState('');
+  const [haDomain, setHaDomain] = useState('light');
+  const [haService, setHaService] = useState('toggle');
+  const [haEntityId, setHaEntityId] = useState('');
 
   const loadTab = async (): Promise<void> => {
     if (!client) return;
@@ -165,11 +180,55 @@ export function PersonalView(props: {
                 </button>
               </div>
               <div className="gv-card">
-                <strong>Agenda ({events.length})</strong>
+                <div className="gv-row-between">
+                  <strong>Calendar ({events.length} events)</strong>
+                  <div className="gv-row">
+                    <button type="button" className={`gv-btn ${calView === 'month' ? 'gv-btn-accent' : ''}`} onClick={() => setCalView('month')}>Month</button>
+                    <button type="button" className={`gv-btn ${calView === 'agenda' ? 'gv-btn-accent' : ''}`} onClick={() => setCalView('agenda')}>Agenda</button>
+                  </div>
+                </div>
+                {calView === 'month' && (() => {
+                  const now = new Date();
+                  const year = now.getFullYear();
+                  const month = now.getMonth();
+                  const firstDow = new Date(year, month, 1).getDay();
+                  const daysInMonth = new Date(year, month + 1, 0).getDate();
+                  const cells: Array<number | null> = [...Array<null>(firstDow).fill(null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
+                  const eventDays = new Set(
+                    events
+                      .map((ev) => new Date(ev.startIso))
+                      .filter((d) => d.getFullYear() === year && d.getMonth() === month)
+                      .map((d) => d.getDate()),
+                  );
+                  return (
+                    <div className="gv-cal-grid">
+                      {['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'].map((dow) => (
+                        <div key={dow} className="gv-cal-head">{dow}</div>
+                      ))}
+                      {cells.map((day, idx) => (
+                        <div key={idx} className={`gv-cal-cell ${day === now.getDate() ? 'today' : ''} ${day && eventDays.has(day) ? 'has-event' : ''}`}>
+                          {day ?? ''}
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
                 {events.map((e) => (
                   <div key={e.id} className="gv-card">
-                    <strong>{e.title}</strong>
-                    <div className="gv-muted" style={{ fontSize: 12 }}>{new Date(e.startIso).toLocaleString()}</div>
+                    <div className="gv-row-between">
+                      <div>
+                        <strong>{e.title}</strong>
+                        <div className="gv-muted" style={{ fontSize: 12 }}>{new Date(e.startIso).toLocaleString()}</div>
+                      </div>
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        title="Delete event"
+                        onClick={() => void client?.call('calendar.delete', { id: e.id }).then(loadTab).catch((err) => onNotify(errMsg(err), 'error'))}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -177,19 +236,43 @@ export function PersonalView(props: {
           )}
 
           {tab === 'mail' && (
-            <div className="gv-card">
-              <strong>Inbox ({emails.length})</strong>
-              {emails.length === 0 ? (
-                <div className="gv-muted">No messages ingested yet. Inbound email automatically taints session exposure.</div>
-              ) : (
-                emails.map((em) => (
-                  <div key={em.id} className="gv-card">
-                    <strong>{em.subject}</strong>
-                    <div className="gv-muted" style={{ fontSize: 12 }}>From: {em.fromAddr}</div>
-                    <div>{em.body.slice(0, 240)}</div>
-                  </div>
-                ))
-              )}
+            <div className="gv-dest-grid">
+              <div className="gv-card">
+                <strong>Compose Email</strong>
+                <input className="gv-input" placeholder="To (recipient@example.com)" value={mailTo} onChange={(e) => setMailTo(e.target.value)} />
+                <input className="gv-input" placeholder="Subject" value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} />
+                <textarea className="gv-input" rows={4} placeholder="Message body..." value={mailBody} onChange={(e) => setMailBody(e.target.value)} />
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  disabled={!mailTo.trim() || !mailSubject.trim()}
+                  onClick={async () => {
+                    if (!client) return;
+                    try {
+                      await client.call('email.send', { to: mailTo.trim(), subject: mailSubject.trim(), body: mailBody });
+                      setMailTo(''); setMailSubject(''); setMailBody('');
+                      await loadTab();
+                      onNotify('Sent email', 'success');
+                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                  }}
+                >
+                  <Send size={13} /> Send Email
+                </button>
+              </div>
+              <div className="gv-card">
+                <strong>Inbox ({emails.length})</strong>
+                {emails.length === 0 ? (
+                  <div className="gv-muted">No messages ingested yet. Inbound email automatically taints session exposure.</div>
+                ) : (
+                  emails.map((em) => (
+                    <div key={em.id} className="gv-card">
+                      <strong>{em.subject}</strong>
+                      <div className="gv-muted" style={{ fontSize: 12 }}>From: {em.fromAddr}</div>
+                      <div>{em.body.slice(0, 240)}</div>
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           )}
 
@@ -226,7 +309,12 @@ export function PersonalView(props: {
                 {occasions.map((o) => (
                   <div key={o.id} className="gv-row-between">
                     <strong>{o.title}</strong>
-                    <span className="gv-pill">{o.month}/{o.day}</span>
+                    <div className="gv-row">
+                      <span className="gv-pill">{o.month}/{o.day}</span>
+                      <button type="button" className="gv-icon-btn" onClick={() => void client?.call('occasions.delete', { id: o.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -267,7 +355,12 @@ export function PersonalView(props: {
                   <div key={c.id} className="gv-card">
                     <div className="gv-row-between">
                       <span className="gv-pill">{c.mood ?? 'note'}</span>
-                      <span className="gv-muted" style={{ fontSize: 11 }}>{new Date(c.createdAt).toLocaleString()}</span>
+                      <div className="gv-row">
+                        <span className="gv-muted" style={{ fontSize: 11 }}>{new Date(c.createdAt).toLocaleString()}</span>
+                        <button type="button" className="gv-icon-btn" onClick={() => void client?.call('checkins.delete', { id: c.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
                     </div>
                     <div>{c.note}</div>
                   </div>
@@ -277,28 +370,134 @@ export function PersonalView(props: {
           )}
 
           {tab === 'payments' && (
-            <div className="gv-card">
-              <strong>Tokenized Payment Profiles ({cards.length})</strong>
-              <p className="gv-muted">Raw PANs and CVVs are never persisted — only tokenized last-4 profiles with spend caps.</p>
-              {cards.map((c) => (
-                <div key={c.id} className="gv-row-between">
-                  <span>{c.label} · •••• {c.last4}</span>
-                  <span className="gv-pill">Cap ${c.spendLimitUsd}</span>
+            <div className="gv-dest-grid">
+              <div className="gv-card">
+                <strong>Register Tokenized Card Profile</strong>
+                <p className="gv-muted" style={{ fontSize: 12 }}>Only last-4 digits and spend caps are stored — raw PANs and CVVs are blocked by schema &amp; policy.</p>
+                <input className="gv-input" placeholder="Profile label (e.g. Ops Card)" value={payLabel} onChange={(e) => setPayLabel(e.target.value)} />
+                <div className="gv-row">
+                  <input className="gv-input" placeholder="Brand (Visa)" value={payBrand} onChange={(e) => setPayBrand(e.target.value)} />
+                  <input className="gv-input" placeholder="Last 4 digits" maxLength={4} value={payLast4} onChange={(e) => setPayLast4(e.target.value.replace(/\D/g, '').slice(0, 4))} />
                 </div>
-              ))}
+                <input className="gv-input" type="number" min={1} placeholder="Spend limit USD" value={payLimit} onChange={(e) => setPayLimit(e.target.value)} />
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  disabled={!payLabel.trim() || payLast4.length !== 4}
+                  onClick={async () => {
+                    if (!client) return;
+                    try {
+                      await client.call('payments.registerProfile', {
+                        label: payLabel.trim(),
+                        brand: payBrand.trim() || 'Card',
+                        last4: payLast4,
+                        expMonth: 12,
+                        expYear: new Date().getFullYear() + 3,
+                        spendLimitUsd: Number(payLimit) || 100,
+                      });
+                      setPayLabel(''); setPayLast4('');
+                      await loadTab();
+                      onNotify('Registered tokenized payment profile', 'success');
+                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                  }}
+                >
+                  Register Profile
+                </button>
+              </div>
+              <div className="gv-card">
+                <strong>Tokenized Payment Profiles ({cards.length})</strong>
+                <div className="gv-row">
+                  <input className="gv-input" type="number" min={1} style={{ width: 100 }} value={payCheckAmt} onChange={(e) => setPayCheckAmt(e.target.value)} placeholder="USD" />
+                  <span className="gv-muted" style={{ fontSize: 12 }}>Test spend-cap amount</span>
+                </div>
+                {cards.map((c) => (
+                  <div key={c.id} className="gv-row-between">
+                    <span>{c.label} · •••• {c.last4} <span className="gv-pill">Cap ${c.spendLimitUsd}</span></span>
+                    <div className="gv-row">
+                      <button
+                        type="button"
+                        className="gv-btn"
+                        onClick={async () => {
+                          if (!client) return;
+                          try {
+                            const res = await client.call<{ allowed: boolean; reason: string }>('payments.checkSpendCap', {
+                              profileId: c.id,
+                              amountUsd: Number(payCheckAmt) || 1,
+                            });
+                            setPayCheckResult(`${c.label}: ${res.allowed ? 'ALLOWED' : 'BLOCKED'} — ${res.reason}`);
+                          } catch (err) { onNotify(errMsg(err), 'error'); }
+                        }}
+                      >
+                        Check Cap
+                      </button>
+                      <button type="button" className="gv-icon-btn" onClick={() => void client?.call('payments.deleteProfile', { id: c.id }).then(loadTab).catch((e) => onNotify(errMsg(e), 'error'))}>
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+                {payCheckResult && <div className="gv-pill">{payCheckResult}</div>}
+              </div>
             </div>
           )}
 
           {tab === 'home' && (
-            <div className="gv-card">
-              <strong>Home Assistant Integration ({haStates.length} entities)</strong>
-              <p className="gv-muted">Configure <code>HOME_ASSISTANT_URL</code> and <code>HOME_ASSISTANT_TOKEN</code> in your daemon environment to live-query and control entities.</p>
-              {haStates.slice(0, 30).map((s) => (
-                <div key={s.entity_id} className="gv-row-between" style={{ fontSize: 12 }}>
-                  <code>{s.entity_id}</code>
-                  <span className="gv-pill">{s.state}</span>
+            <div className="gv-dest-grid">
+              <div className="gv-card">
+                <strong>Configure Home Assistant</strong>
+                <input className="gv-input" placeholder="http://homeassistant.local:8123" value={haUrl} onChange={(e) => setHaUrl(e.target.value)} />
+                <input className="gv-input" type="password" placeholder="Long-lived access token" value={haToken} onChange={(e) => setHaToken(e.target.value)} />
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  disabled={!haUrl.trim() || !haToken.trim()}
+                  onClick={async () => {
+                    if (!client) return;
+                    try {
+                      await client.call('ha.configure', { baseUrl: haUrl.trim(), token: haToken.trim() });
+                      setHaToken('');
+                      await loadTab();
+                      onNotify('Configured Home Assistant', 'success');
+                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                  }}
+                >
+                  Save &amp; Connect
+                </button>
+                <div className="gv-section-label">Call Service</div>
+                <div className="gv-row">
+                  <input className="gv-input" placeholder="domain (light)" value={haDomain} onChange={(e) => setHaDomain(e.target.value)} />
+                  <input className="gv-input" placeholder="service (toggle)" value={haService} onChange={(e) => setHaService(e.target.value)} />
                 </div>
-              ))}
+                <input className="gv-input" placeholder="entity_id (light.office)" value={haEntityId} onChange={(e) => setHaEntityId(e.target.value)} />
+                <button
+                  type="button"
+                  className="gv-btn"
+                  disabled={!haDomain.trim() || !haService.trim()}
+                  onClick={async () => {
+                    if (!client) return;
+                    try {
+                      await client.call('ha.callService', {
+                        domain: haDomain.trim(),
+                        service: haService.trim(),
+                        data: haEntityId.trim() ? { entity_id: haEntityId.trim() } : {},
+                      });
+                      await loadTab();
+                      onNotify(`Called ${haDomain}.${haService}`, 'success');
+                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                  }}
+                >
+                  Call Service
+                </button>
+              </div>
+              <div className="gv-card">
+                <strong>Home Assistant Entities ({haStates.length})</strong>
+                {haStates.slice(0, 40).map((s) => (
+                  <div key={s.entity_id} className="gv-row-between" style={{ fontSize: 12 }}>
+                    <code>{s.entity_id}</code>
+                    <span className="gv-pill">{s.state}</span>
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

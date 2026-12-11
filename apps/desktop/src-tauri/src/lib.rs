@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 
 static NEXT_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -289,6 +291,34 @@ fn send_notification(title: String, body: String) -> Result<(), String> {
         cmd.args(["-e", &script]);
         let _ = spawn_and_reap(cmd);
     }
+    #[cfg(target_os = "windows")]
+    {
+        let title_val = if safe_title.is_empty() {
+            "GoodVibes"
+        } else {
+            &safe_title
+        };
+        // Never interpolate untrusted notification text into PowerShell -Command; pass via env vars + XML escape
+        let ps = "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
+             $t = [System.Security.SecurityElement]::Escape($env:GV_TOAST_TITLE); \
+             $b = [System.Security.SecurityElement]::Escape($env:GV_TOAST_BODY); \
+             $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]::new(); \
+             $xml.LoadXml(\"<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$b</text></binding></visual></toast>\"); \
+             $toast = [Windows.UI.Notifications.ToastNotification]::new($xml); \
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('GoodVibes').Show($toast)";
+        let mut cmd = Command::new("powershell");
+        cmd.env("GV_TOAST_TITLE", title_val)
+            .env("GV_TOAST_BODY", &safe_body)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                ps,
+            ]);
+        let _ = spawn_and_reap(cmd);
+    }
     Ok(())
 }
 
@@ -312,6 +342,29 @@ pub fn validate_window_route(route: Option<&str>) -> Result<&'static str, String
         "#/places" | "/places" => Ok("index.html#/places"),
         _ => Err("Unsupported desktop window route".to_string()),
     }
+}
+
+/// Strictly map a `goodvibes://` deep-link URL to an allowlisted internal hash route.
+pub fn parse_deep_link_route(raw: &str) -> Result<&'static str, String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("goodvibes://")
+        .ok_or_else(|| "Deep link must use goodvibes:// scheme".to_string())?;
+    let host_or_path = rest.trim_matches('/');
+    match host_or_path {
+        "" | "chat" => Ok("index.html#/chat"),
+        "work" => Ok("index.html#/work"),
+        "library" => Ok("index.html#/library"),
+        "personal" => Ok("index.html#/personal"),
+        "places" => Ok("index.html#/places"),
+        _ => Err(format!("Unsupported goodvibes:// deep-link target: {host_or_path}")),
+    }
+}
+
+#[tauri::command]
+fn open_deep_link(app: tauri::AppHandle, url: String) -> Result<String, String> {
+    let route = parse_deep_link_route(&url)?;
+    open_new_window(app, Some(route.trim_start_matches("index.html").to_string()))
 }
 
 #[tauri::command]
@@ -356,12 +409,87 @@ fn start_local_daemon() -> Result<String, String> {
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
+            // Auto-start local daemon if no running daemon discovery is available (unless disabled)
+            let no_autostart = std::env::var("GOODVIBES_NO_AUTOSTART_DAEMON")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !no_autostart && resolve_daemon_discovery(&resolve_v4_home()).is_err() {
+                let _ = start_local_daemon();
+            }
+
+            // Native App & Edit Menu (ensures macOS Cmd+C/V/X/A/Z and standard desktop menus work)
+            let app_menu = SubmenuBuilder::new(app, "GoodVibes")
+                .item(&MenuItemBuilder::with_id("new-window", "New Window").build(app)?)
+                .separator()
+                .item(&PredefinedMenuItem::quit(app, None)?)
+                .build()?;
+            let edit_menu = SubmenuBuilder::new(app, "Edit")
+                .item(&PredefinedMenuItem::undo(app, None)?)
+                .item(&PredefinedMenuItem::redo(app, None)?)
+                .separator()
+                .item(&PredefinedMenuItem::cut(app, None)?)
+                .item(&PredefinedMenuItem::copy(app, None)?)
+                .item(&PredefinedMenuItem::paste(app, None)?)
+                .item(&PredefinedMenuItem::select_all(app, None)?)
+                .build()?;
+            let menu = MenuBuilder::new(app)
+                .items(&[&app_menu, &edit_menu])
+                .build()?;
+            let _ = app.set_menu(menu);
+            app.on_menu_event(|app_handle, event| {
+                if event.id().as_ref() == "new-window" {
+                    let _ = open_new_window(app_handle.clone(), None);
+                } else if event.id().as_ref() == "tray-show" {
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    }
+                } else if event.id().as_ref() == "tray-quit" {
+                    app_handle.exit(0);
+                }
+            });
+
+            // System Tray with Show / New Window / Quit actions
+            if let Ok(tray_menu) = MenuBuilder::new(app)
+                .item(&MenuItemBuilder::with_id("tray-show", "Show GoodVibes").build(app)?)
+                .item(&MenuItemBuilder::with_id("new-window", "New Window").build(app)?)
+                .separator()
+                .item(&MenuItemBuilder::with_id("tray-quit", "Quit").build(app)?)
+                .build()
+            {
+                let mut tray_builder = TrayIconBuilder::with_id("goodvibes-tray")
+                    .menu(&tray_menu)
+                    .tooltip("GoodVibes")
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            if let Some(win) = tray.app_handle().get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                        }
+                    });
+                if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+                let _ = tray_builder.build(app);
+            }
+
             if let Some(win) = app.get_webview_window("main") {
                 if let Some(saved) = load_window_state_from(&resolve_v4_home()) {
                     let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
                         saved.width as f64,
                         saved.height as f64,
                     )));
+                    if let (Some(x), Some(y)) = (saved.x, saved.y) {
+                        let _ = win.set_position(tauri::Position::Physical(
+                            tauri::PhysicalPosition::new(x, y),
+                        ));
+                    }
                     if saved.maximized {
                         let _ = win.maximize();
                     }
@@ -372,13 +500,14 @@ pub fn run() {
                         if let Ok(size) = win_clone.inner_size() {
                             let scale = win_clone.scale_factor().unwrap_or(1.0);
                             let maximized = win_clone.is_maximized().unwrap_or(false);
+                            let pos = win_clone.outer_position().ok();
                             let _ = save_window_state_to(
                                 &resolve_v4_home(),
                                 WindowState {
                                     width: ((size.width as f64) / scale).round() as u32,
                                     height: ((size.height as f64) / scale).round() as u32,
-                                    x: None,
-                                    y: None,
+                                    x: pos.map(|p| p.x),
+                                    y: pos.map(|p| p.y),
                                     maximized,
                                 },
                             );
@@ -396,6 +525,7 @@ pub fn run() {
             load_window_state,
             save_window_state,
             open_new_window,
+            open_deep_link,
             start_local_daemon,
         ])
         .run(tauri::generate_context!())
@@ -473,6 +603,12 @@ mod tests {
         assert!(validate_window_route(Some("#/work")).is_ok());
         assert!(validate_window_route(Some("/../../etc/passwd")).is_err());
         assert!(validate_window_route(Some("/index.html?ws=ws://evil")).is_err());
+
+        assert_eq!(parse_deep_link_route("goodvibes://chat").expect("chat"), "index.html#/chat");
+        assert_eq!(parse_deep_link_route("goodvibes://work").expect("work"), "index.html#/work");
+        assert_eq!(parse_deep_link_route("goodvibes://places").expect("places"), "index.html#/places");
+        assert!(parse_deep_link_route("https://goodvibes.dev/chat").is_err());
+        assert!(parse_deep_link_route("goodvibes://chat?ws=ws://evil").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

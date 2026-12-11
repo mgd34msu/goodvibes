@@ -37,6 +37,7 @@ export interface ClientRuntimeState {
   readonly queuedBySession: Readonly<Record<string, readonly QueuedMessageRecord[]>>;
   readonly checkpointsBySession: Readonly<Record<string, readonly CheckpointRecord[]>>;
   readonly ptyOutputById: Readonly<Record<string, string>>;
+  readonly ptyTotalLenById: Readonly<Record<string, number>>;
   readonly thinkingByMessage: Readonly<Record<string, string>>;
   readonly lastUsageBySession: Readonly<Record<string, TurnUsage>>;
   readonly lastError?: string | undefined;
@@ -59,6 +60,7 @@ export function createInitialClientState(): ClientRuntimeState {
     queuedBySession: {},
     checkpointsBySession: {},
     ptyOutputById: {},
+    ptyTotalLenById: {},
     thinkingByMessage: {},
     lastUsageBySession: {},
   };
@@ -313,7 +315,12 @@ export function applySessionEvent(state: ClientRuntimeState, ev: SessionEvent): 
     case 'pty.output': {
       const prev = state.ptyOutputById[ev.ptyId] ?? '';
       const next = (prev + ev.chunk).slice(-64 * 1024);
-      return { ...state, ptyOutputById: { ...state.ptyOutputById, [ev.ptyId]: next } };
+      const prevTotal = state.ptyTotalLenById[ev.ptyId] ?? 0;
+      return {
+        ...state,
+        ptyOutputById: { ...state.ptyOutputById, [ev.ptyId]: next },
+        ptyTotalLenById: { ...state.ptyTotalLenById, [ev.ptyId]: prevTotal + ev.chunk.length },
+      };
     }
     case 'pty.exited':
       return state;

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Cpu, Palette, Puzzle, Search, Shield, Upload, X } from 'lucide-react';
+import { Cpu, KeyRound, Palette, Plus, Puzzle, RefreshCw, Search, Shield, Trash2, Upload, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
@@ -37,6 +37,22 @@ interface PolicyRuleEntry {
   readonly scope: string;
   readonly toolName: string;
   readonly action: string;
+  readonly commandPrefix?: string | undefined;
+  readonly pathPrefix?: string | undefined;
+}
+
+interface NeverRunEntry {
+  readonly id: string;
+  readonly pattern: string;
+  readonly label?: string | undefined;
+  readonly builtIn?: boolean | undefined;
+}
+
+interface DriverUsageEntry {
+  readonly driverId: string;
+  readonly available: boolean;
+  readonly plan?: string | undefined;
+  readonly windows: ReadonlyArray<{ readonly label: string; readonly usedPct?: number | undefined; readonly resetsAt?: string | undefined }>;
 }
 
 type SettingsSection = 'appearance' | 'providers' | 'harnesses' | 'permissions' | 'modules' | 'migration';
@@ -46,6 +62,8 @@ export function SettingsModal(props: {
   readonly onClose: () => void;
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
+  readonly activeCwd: string;
+  readonly activeSessionId?: string | undefined;
   readonly theme: UiTheme;
   readonly density: UiDensity;
   readonly reducedMotion: boolean;
@@ -61,6 +79,8 @@ export function SettingsModal(props: {
     onClose,
     client,
     state,
+    activeCwd,
+    activeSessionId,
     theme,
     density,
     reducedMotion,
@@ -77,8 +97,34 @@ export function SettingsModal(props: {
   const [modules, setModules] = useState<ModuleEntry[]>([]);
   const [providers, setProviders] = useState<ProviderEntry[]>([]);
   const [rules, setRules] = useState<PolicyRuleEntry[]>([]);
+  const [neverRunPatterns, setNeverRunPatterns] = useState<NeverRunEntry[]>([]);
+  const [driverUsage, setDriverUsage] = useState<DriverUsageEntry[]>([]);
   const [desktopInfo, setDesktopInfo] = useState<DesktopInfo | null>(null);
   const [importStatus, setImportStatus] = useState('');
+
+  // Inline provider API key form
+  const [editingKeyEnv, setEditingKeyEnv] = useState<string | null>(null);
+  const [editingKeyValue, setEditingKeyValue] = useState('');
+
+  // Permissions rule + never-run + Jev System One forms
+  const [ruleTool, setRuleTool] = useState('exec');
+  const [ruleAction, setRuleAction] = useState<'allow' | 'deny'>('allow');
+  const [ruleScope, setRuleScope] = useState<'always' | 'workspace' | 'session'>('workspace');
+  const [ruleCmdPrefix, setRuleCmdPrefix] = useState('');
+  const [rulePathPrefix, setRulePathPrefix] = useState('');
+  const [neverRunInput, setNeverRunInput] = useState('');
+  const [neverRunLabel, setNeverRunLabel] = useState('');
+  const [jevEndpoint, setJevEndpoint] = useState('');
+  const [jevModel, setJevModel] = useState('');
+  const [jevApiKey, setJevApiKey] = useState('');
+
+  const refreshUsage = async (): Promise<void> => {
+    if (!client) return;
+    try {
+      const res = await client.call<{ usage: DriverUsageEntry[] }>('drivers.usage', {});
+      setDriverUsage(res.usage ?? []);
+    } catch { /* ignore */ }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -87,6 +133,10 @@ export function SettingsModal(props: {
     void client.call<{ modules: ModuleEntry[] }>('modules.list', {}).then((r) => setModules(r.modules)).catch(() => {});
     void client.call<{ providers: ProviderEntry[] }>('providers.list', {}).then((r) => setProviders(r.providers)).catch(() => {});
     void client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.list', {}).then((r) => setRules(r.rules)).catch(() => {});
+    void client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.list', {}).then((r) => setNeverRunPatterns(r.patterns ?? [])).catch(() => {});
+    void client.call<{ value: unknown }>('settings.get', { key: 'decision.baseUrl' }).then((r) => setJevEndpoint(typeof r.value === 'string' ? r.value : '')).catch(() => {});
+    void client.call<{ value: unknown }>('settings.get', { key: 'decision.model' }).then((r) => setJevModel(typeof r.value === 'string' ? r.value : '')).catch(() => {});
+    void refreshUsage();
   }, [open, client, state.connection]);
 
   if (!open) return null;
@@ -203,13 +253,35 @@ export function SettingsModal(props: {
                 </div>
 
                 <div className="gv-card">
-                  <strong>Installed Drivers ({state.drivers.length})</strong>
-                  {state.drivers.map((d) => (
-                    <div key={d.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                      <span><strong>{d.displayName}</strong> ({d.id})</span>
-                      <span className="gv-pill">{d.installed ? 'installed' : 'not found'}</span>
-                    </div>
-                  ))}
+                  <div className="gv-row-between">
+                    <strong>Installed Drivers &amp; Quota Windows ({state.drivers.length})</strong>
+                    <button type="button" className="gv-btn" onClick={() => void refreshUsage()}>
+                      <RefreshCw size={12} /> Probe Usage
+                    </button>
+                  </div>
+                  {state.drivers.map((d) => {
+                    const usage = driverUsage.find((u) => u.driverId === d.id);
+                    return (
+                      <div key={d.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                        <div className="gv-row-between" style={{ fontSize: 12 }}>
+                          <span><strong>{d.displayName}</strong> ({d.id})</span>
+                          <div className="gv-row">
+                            <span className={`gv-pill ${d.installed ? 'gv-pill-ok' : ''}`}>{d.installed ? 'installed' : 'not found'}</span>
+                            <span className={`gv-pill ${d.authenticated ? 'gv-pill-ok' : ''}`}>{d.authenticated ? 'auth ok' : 'unauth'}</span>
+                          </div>
+                        </div>
+                        {usage && usage.windows.length > 0 && (
+                          <div className="gv-row-wrap" style={{ fontSize: 11 }}>
+                            {usage.windows.map((w) => (
+                              <span key={w.label} className="gv-pill">
+                                {w.label}: {w.usedPct !== undefined ? `${Math.round(w.usedPct)}% used` : 'ok'}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -227,12 +299,58 @@ export function SettingsModal(props: {
                 <div className="gv-card">
                   <strong>Built-In Native Providers ({filteredProviders.length})</strong>
                   {filteredProviders.map((p) => (
-                    <div key={p.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                      <div>
-                        <strong>{p.displayName}</strong>{p.defaultModels?.[0] ? <> · <code>{p.defaultModels[0]}</code></> : null}
-                        {p.apiKeyEnv && <div className="gv-muted" style={{ fontSize: 11 }}>{p.apiKeyEnv}</div>}
+                    <div key={p.id} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      <div className="gv-row-between" style={{ fontSize: 12 }}>
+                        <div>
+                          <strong>{p.displayName}</strong>{p.defaultModels?.[0] ? <> · <code>{p.defaultModels[0]}</code></> : null}
+                          {p.apiKeyEnv && <div className="gv-muted" style={{ fontSize: 11 }}>{p.apiKeyEnv}</div>}
+                        </div>
+                        <div className="gv-row">
+                          <span className={`gv-pill ${p.configured ? 'gv-pill-ok' : ''}`}>{p.configured ? 'configured' : 'unconfigured'}</span>
+                          {p.apiKeyEnv && (
+                            <button
+                              type="button"
+                              className="gv-btn"
+                              onClick={() => {
+                                setEditingKeyEnv(editingKeyEnv === p.apiKeyEnv ? null : p.apiKeyEnv!);
+                                setEditingKeyValue('');
+                              }}
+                            >
+                              <KeyRound size={11} /> Set Key
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <span className="gv-pill">{p.configured ? 'configured' : 'unconfigured'}</span>
+                      {p.apiKeyEnv && editingKeyEnv === p.apiKeyEnv && (
+                        <div className="gv-row">
+                          <input
+                            className="gv-input"
+                            style={{ flex: 1 }}
+                            type="password"
+                            placeholder={`Enter ${p.apiKeyEnv} (encrypted with AES-256-GCM)...`}
+                            value={editingKeyValue}
+                            onChange={(e) => setEditingKeyValue(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="gv-btn gv-btn-accent"
+                            disabled={!editingKeyValue.trim()}
+                            onClick={async () => {
+                              if (!client) return;
+                              try {
+                                await client.call('secrets.set', { key: p.apiKeyEnv!, value: editingKeyValue.trim() });
+                                setEditingKeyEnv(null);
+                                setEditingKeyValue('');
+                                const refreshed = await client.call<{ providers: ProviderEntry[] }>('providers.list', {});
+                                setProviders(refreshed.providers ?? []);
+                                onNotify(`Stored encrypted key ${p.apiKeyEnv}`, 'success');
+                              } catch (err) { onNotify(errMsg(err), 'error'); }
+                            }}
+                          >
+                            Save
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -252,13 +370,90 @@ export function SettingsModal(props: {
                   </select>
                 </div>
                 <div className="gv-card">
+                  <strong>Decisions System (Jev / Local System One Model)</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    Configure hosted Jev or any self-hosted System One-compatible decision endpoint for <code>jev-decides</code> mode.
+                  </div>
+                  <input className="gv-input" placeholder="Endpoint URL (e.g. http://127.0.0.1:8080/v1)" value={jevEndpoint} onChange={(e) => setJevEndpoint(e.target.value)} />
+                  <input className="gv-input" placeholder="Decision model ID (e.g. jev-s1-7b)" value={jevModel} onChange={(e) => setJevModel(e.target.value)} />
+                  <input className="gv-input" type="password" placeholder="Optional GOODVIBES_DECISION_API_KEY (AES-256-GCM encrypted)" value={jevApiKey} onChange={(e) => setJevApiKey(e.target.value)} />
+                  <button
+                    type="button"
+                    className="gv-btn gv-btn-accent"
+                    onClick={async () => {
+                      if (!client) return;
+                      try {
+                        if (jevApiKey.trim()) {
+                          await client.call('secrets.set', { key: 'GOODVIBES_DECISION_API_KEY', value: jevApiKey.trim() });
+                          setJevApiKey('');
+                        }
+                        await client.call('settings.set', { key: 'decision.baseUrl', value: jevEndpoint.trim() });
+                        await client.call('settings.set', { key: 'decision.model', value: jevModel.trim() });
+                        onNotify('Saved & reloaded Decisions System configuration', 'success');
+                      } catch (err) { onNotify(errMsg(err), 'error'); }
+                    }}
+                  >
+                    Save Decision Model Settings
+                  </button>
+                </div>
+
+                <div className="gv-card">
                   <strong>Durable Allow / Deny Rules ({rules.length})</strong>
+                  <div className="gv-row-wrap">
+                    <input className="gv-input" style={{ width: 100 }} placeholder="Tool (exec)" value={ruleTool} onChange={(e) => setRuleTool(e.target.value)} />
+                    <select className="gv-select" value={ruleAction} onChange={(e) => setRuleAction(e.target.value as 'allow' | 'deny')}>
+                      <option value="allow">allow</option>
+                      <option value="deny">deny</option>
+                    </select>
+                    <select className="gv-select" value={ruleScope} onChange={(e) => setRuleScope(e.target.value as 'always' | 'workspace' | 'session')}>
+                      <option value="workspace">workspace</option>
+                      <option value="always">always</option>
+                      <option value="session">session</option>
+                    </select>
+                  </div>
+                  <div className="gv-row">
+                    <input className="gv-input" style={{ flex: 1 }} placeholder="Optional commandPrefix (e.g. git status)" value={ruleCmdPrefix} onChange={(e) => setRuleCmdPrefix(e.target.value)} />
+                    <input className="gv-input" style={{ flex: 1 }} placeholder="Optional pathPrefix (e.g. src/)" value={rulePathPrefix} onChange={(e) => setRulePathPrefix(e.target.value)} />
+                    <button
+                      type="button"
+                      className="gv-btn gv-btn-accent"
+                      disabled={!ruleTool.trim()}
+                      onClick={async () => {
+                        if (!client) return;
+                        if (ruleScope === 'session' && !activeSessionId) {
+                          onNotify('Open a chat session first to add a session-scoped rule', 'error');
+                          return;
+                        }
+                        try {
+                          const res = await client.call<{ rules: PolicyRuleEntry[] }>('permissions.rules.add', {
+                            scope: ruleScope,
+                            toolName: ruleTool.trim(),
+                            action: ruleAction,
+                            ...(ruleScope === 'workspace' ? { workspaceRoot: activeCwd || '.' } : {}),
+                            ...(ruleScope === 'session' && activeSessionId ? { sessionId: activeSessionId } : {}),
+                            ...(ruleCmdPrefix.trim() ? { commandPrefix: ruleCmdPrefix.trim() } : {}),
+                            ...(rulePathPrefix.trim() ? { pathPrefix: rulePathPrefix.trim() } : {}),
+                          });
+                          setRules(res.rules ?? []);
+                          setRuleCmdPrefix('');
+                          setRulePathPrefix('');
+                          onNotify('Added durable permission rule', 'success');
+                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                      }}
+                    >
+                      <Plus size={12} /> Add
+                    </button>
+                  </div>
                   {rules.length === 0 ? (
                     <div className="gv-muted" style={{ fontSize: 12 }}>No remembered permission rules yet.</div>
                   ) : (
                     rules.map((r) => (
                       <div key={r.id} className="gv-row-between" style={{ fontSize: 12 }}>
-                        <span><code>{r.toolName}</code> · {r.action} ({r.scope})</span>
+                        <span>
+                          <code>{r.toolName}</code> · {r.action} ({r.scope})
+                          {r.commandPrefix ? <> · cmd: <code>{r.commandPrefix}</code></> : null}
+                          {r.pathPrefix ? <> · path: <code>{r.pathPrefix}</code></> : null}
+                        </span>
                         <button
                           type="button"
                           className="gv-btn gv-btn-danger"
@@ -278,6 +473,59 @@ export function SettingsModal(props: {
                       </div>
                     ))
                   )}
+                </div>
+
+                <div className="gv-card">
+                  <strong>Owner Never-Run Hard-Deny Rail ({neverRunPatterns.length})</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    Hard-denied shell patterns enforced even in <code>yolo</code> mode.
+                  </div>
+                  <div className="gv-row">
+                    <input className="gv-input gv-mono" style={{ flex: 1 }} placeholder="Pattern (e.g. terraform destroy)" value={neverRunInput} onChange={(e) => setNeverRunInput(e.target.value)} />
+                    <input className="gv-input" style={{ width: 140 }} placeholder="Label (optional)" value={neverRunLabel} onChange={(e) => setNeverRunLabel(e.target.value)} />
+                    <button
+                      type="button"
+                      className="gv-btn gv-btn-danger"
+                      disabled={!neverRunInput.trim()}
+                      onClick={async () => {
+                        if (!client) return;
+                        try {
+                          const res = await client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.add', {
+                            pattern: neverRunInput.trim(),
+                            ...(neverRunLabel.trim() ? { label: neverRunLabel.trim() } : {}),
+                          });
+                          setNeverRunPatterns(res.patterns ?? []);
+                          setNeverRunInput('');
+                          setNeverRunLabel('');
+                          onNotify('Added never-run safety pattern', 'success');
+                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                      }}
+                    >
+                      Block
+                    </button>
+                  </div>
+                  {neverRunPatterns.map((p) => (
+                    <div key={p.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                      <span><code>{p.pattern}</code> {p.label ? <span className="gv-muted">({p.label})</span> : null}</span>
+                      {p.builtIn ? (
+                        <span className="gv-pill">built-in</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          onClick={async () => {
+                            if (!client) return;
+                            try {
+                              const res = await client.call<{ patterns: NeverRunEntry[] }>('permissions.neverRun.remove', { id: p.id });
+                              setNeverRunPatterns(res.patterns ?? []);
+                            } catch (err) { onNotify(errMsg(err), 'error'); }
+                          }}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
               </div>
             )}

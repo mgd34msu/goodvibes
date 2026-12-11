@@ -2,15 +2,21 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardE
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
+  Brain,
   ChevronDown,
   ChevronRight,
   Copy,
+  Cpu,
   Download,
   GitBranch,
+  Image as ImageIcon,
   Mic,
   MicOff,
   Paperclip,
+  Pencil,
+  RefreshCw,
   RotateCcw,
+  Search,
   Send,
   Square,
   Volume2,
@@ -29,11 +35,14 @@ import {
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
+import { ModelPicker } from './ModelPicker.tsx';
 
 export interface ComposerAttachment {
   readonly id: string;
   readonly name: string;
   readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly dataBase64?: string | undefined;
   readonly textPreview: string;
 }
 
@@ -59,6 +68,66 @@ const SLASH_SUGGESTIONS: readonly SlashCommandSuggestion[] = [
   { command: '/fleet', description: 'Open Agent Fleet cockpit' },
 ];
 
+/** Privacy guard for Markdown images: blocks ALL remote/cross-origin/protocol-relative images until explicitly clicked. */
+function MarkdownImage(props: { readonly src?: string | undefined; readonly alt?: string | undefined }) {
+  const [loaded, setLoaded] = useState(false);
+  const src = props.src?.trim() ?? '';
+  if (!src) return null;
+  const isInlineDataImage = /^data:image\/(?:png|jpeg|jpg|gif|webp);base64,/i.test(src);
+  let isRemote = true;
+  let hostLabel = src;
+  if (isInlineDataImage) {
+    isRemote = false;
+  } else if (!src.startsWith('//') && !src.startsWith('\\\\')) {
+    try {
+      const resolved = new URL(src, window.location.href);
+      isRemote = resolved.origin !== window.location.origin;
+      hostLabel = resolved.hostname || src;
+    } catch {
+      isRemote = true;
+    }
+  } else {
+    try {
+      const resolved = new URL(`https:${src.replace(/^\\\\/, '//')}`);
+      hostLabel = resolved.hostname || src;
+    } catch {
+      hostLabel = src;
+    }
+  }
+  if (!isRemote || loaded) {
+    return (
+      <img
+        src={src}
+        alt={props.alt ?? 'Image'}
+        referrerPolicy="no-referrer"
+        style={{ maxWidth: '100%', borderRadius: 8, margin: '6px 0' }}
+      />
+    );
+  }
+  return (
+    <span className="gv-img-guard">
+      <ImageIcon size={13} />
+      <span>Remote image blocked for privacy ({hostLabel})</span>
+      <button type="button" className="gv-btn" style={{ padding: '2px 8px', fontSize: 11 }} onClick={() => setLoaded(true)}>
+        Load image
+      </button>
+    </span>
+  );
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      const comma = result.indexOf(',');
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export function ChatView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
@@ -79,6 +148,7 @@ export function ChatView(props: {
     state,
     activeSession,
     activeProjectName,
+    activeCwd,
     reasoningEffort,
     onChangeReasoningEffort,
     onSlashCommand,
@@ -94,12 +164,27 @@ export function ChatView(props: {
   const [dragging, setDragging] = useState(false);
   const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
   const [editingQueueText, setEditingQueueText] = useState('');
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingMsgText, setEditingMsgText] = useState('');
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
-  const [modelInput, setModelInput] = useState(activeSession?.model ?? '');
+  const [expandedThinking, setExpandedThinking] = useState<Record<string, boolean>>({});
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [recording, setRecording] = useState(false);
+
+  // Slash & @file popup keyboard navigation state
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [mentionFiles, setMentionFiles] = useState<string[]>([]);
+  const [mentionIndex, setMentionIndex] = useState(0);
+
+  // In-chat search (Ctrl+F)
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchCursor, setSearchCursor] = useState(0);
+
   const recognitionRef = useRef<{ stop(): void } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const msgRefs = useRef<Record<string, HTMLElement | null>>({});
 
   useEffect(() => {
     return () => {
@@ -108,18 +193,61 @@ export function ChatView(props: {
     };
   }, []);
 
+  // Ctrl+F opens in-chat search
   useEffect(() => {
-    setModelInput(activeSession?.model ?? '');
-  }, [activeSession?.id, activeSession?.model]);
+    const onKey = (e: KeyboardEvent): void => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setSearchOpen(true);
+      } else if (e.key === 'Escape' && searchOpen) {
+        setSearchOpen(false);
+        setSearchQuery('');
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [searchOpen]);
 
   const activeSessionId = activeSession?.id;
   const messages = activeSessionId ? (state.messagesBySession[activeSessionId] ?? []) : [];
   const queued = activeSessionId ? (state.queuedBySession[activeSessionId] ?? []) : [];
+  const lastUsage = activeSessionId ? state.lastUsageBySession[activeSessionId] : undefined;
   const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
 
+  // Branch / fork siblings & children for the active session
+  const branchSiblings = useMemo(() => {
+    if (!activeSession) return [];
+    const rootId = activeSession.parentSessionId ?? activeSession.id;
+    const related = state.sessions.filter(
+      (s) => s.id === rootId || s.parentSessionId === rootId || s.parentSessionId === activeSession.id,
+    );
+    return related.length > 1 ? related : [];
+  }, [activeSession, state.sessions]);
+
+  // In-chat search matches
+  const searchMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!searchOpen || !q) return [];
+    return messages.filter((m) => m.content.toLowerCase().includes(q)).map((m) => m.id);
+  }, [messages, searchOpen, searchQuery]);
+
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages.length, queued.length]);
+    if (searchMatches.length === 0) {
+      setSearchCursor(0);
+      return;
+    }
+    const clamped = searchCursor % searchMatches.length;
+    const targetId = searchMatches[clamped];
+    if (targetId) {
+      msgRefs.current[targetId]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [searchCursor, searchMatches]);
+
+  useEffect(() => {
+    if (!searchOpen) {
+      scrollEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [messages.length, queued.length, searchOpen]);
 
   const slashMatches = useMemo(() => {
     const trimmed = composer.trimStart();
@@ -127,6 +255,38 @@ export function ChatView(props: {
     const lower = trimmed.toLowerCase();
     return SLASH_SUGGESTIONS.filter((s) => s.command.startsWith(lower)).slice(0, 7);
   }, [composer]);
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashMatches.length, composer]);
+
+  // Detect trailing @file mention token
+  const mentionQuery = useMemo(() => {
+    const m = /(?:^|\s)@([A-Za-z0-9._/-]*)$/.exec(composer);
+    return m ? (m[1] ?? '') : null;
+  }, [composer]);
+
+  useEffect(() => {
+    if (mentionQuery === null || !client || state.connection !== 'connected') {
+      setMentionFiles([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void client
+        .call<{ files: string[] }>('workspace.files', { cwd: activeCwd || '.', query: mentionQuery, limit: 10 })
+        .then((res) => {
+          setMentionFiles(res.files ?? []);
+          setMentionIndex(0);
+        })
+        .catch(() => setMentionFiles([]));
+    }, 100);
+    return () => clearTimeout(timer);
+  }, [mentionQuery, client, state.connection, activeCwd]);
+
+  const applyMention = (filePath: string): void => {
+    setComposer((prev) => prev.replace(/(^|\s)@[A-Za-z0-9._/-]*$/, `$1@${filePath} `));
+    setMentionFiles([]);
+  };
 
   const ingestFiles = async (fileList: FileList | File[]): Promise<void> => {
     const next: ComposerAttachment[] = [];
@@ -137,24 +297,41 @@ export function ChatView(props: {
       }
       const id = `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       if (file.type.startsWith('image/')) {
-        next.push({ id, name: file.name, mimeType: file.type, textPreview: `[Image attached: ${file.name} (${Math.round(file.size / 1024)} KB)]` });
+        const dataBase64 = await readFileAsBase64(file).catch(() => '');
+        next.push({
+          id,
+          name: file.name,
+          mimeType: file.type,
+          sizeBytes: file.size,
+          ...(dataBase64 ? { dataBase64 } : {}),
+          textPreview: `[Image: ${file.name} (${Math.round(file.size / 1024)} KB)]`,
+        });
       } else {
         const text = await file.text().catch(() => '');
-        next.push({ id, name: file.name, mimeType: file.type || 'text/plain', textPreview: text.slice(0, 8000) });
+        next.push({ id, name: file.name, mimeType: file.type || 'text/plain', sizeBytes: file.size, textPreview: text.slice(0, 8000) });
       }
     }
     if (next.length > 0) setAttachments((prev) => [...prev, ...next]);
   };
 
-  const buildOutboundPrompt = (): string => {
+  const buildOutboundPayload = (): {
+    readonly prompt: string;
+    readonly wireAttachments: Array<{ readonly id: string; readonly name: string; readonly mimeType: string; readonly sizeBytes: number; readonly dataBase64?: string | undefined }>;
+  } => {
     const base = composer.trim();
-    if (attachments.length === 0) return base;
-    const blocks = attachments.map((a) =>
-      a.mimeType.startsWith('image/')
-        ? a.textPreview
-        : `<attachment name="${a.name}">\n${a.textPreview}\n</attachment>`,
-    );
-    return [base, ...blocks].filter(Boolean).join('\n\n');
+    const wireAttachments = attachments.map((a) => ({
+      id: a.id,
+      name: a.name,
+      mimeType: a.mimeType,
+      sizeBytes: a.sizeBytes,
+      ...(a.dataBase64 ? { dataBase64: a.dataBase64 } : {}),
+    }));
+    const textBlocks = attachments
+      .filter((a) => !a.dataBase64)
+      .map((a) => `<attachment name="${a.name}">\n${a.textPreview}\n</attachment>`);
+    const prompt = [base, ...textBlocks].filter(Boolean).join('\n\n')
+      || (wireAttachments.length > 0 ? `Attached ${wireAttachments.map((a) => a.name).join(', ')}` : '');
+    return { prompt, wireAttachments };
   };
 
   const handleSend = async (steer = false): Promise<void> => {
@@ -178,7 +355,7 @@ export function ChatView(props: {
         return;
       }
     }
-    const prompt = buildOutboundPrompt();
+    const { prompt, wireAttachments } = buildOutboundPayload();
     if (!prompt) return;
     const sid = await onEnsureSession();
     if (!sid) return;
@@ -189,7 +366,11 @@ export function ChatView(props: {
         await client.call('turn.steer', { sessionId: sid, content: prompt });
         onNotify('Steered active turn', 'info');
       } else {
-        await client.call('turn.send', { sessionId: sid, content: prompt });
+        await client.call('turn.send', {
+          sessionId: sid,
+          content: prompt,
+          ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
+        });
       }
     } catch (err) {
       onNotify(errMsg(err), 'error');
@@ -228,7 +409,7 @@ export function ChatView(props: {
     const w = window as unknown as { SpeechRecognition?: SpeechRecCtor; webkitSpeechRecognition?: SpeechRecCtor };
     const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
     if (!Ctor) {
-      onNotify('Browser speech recognition unavailable; configure mod-voice STT in Places', 'info');
+      onNotify('Browser speech recognition unavailable; configure mod-voice STT in Places → Infra & Mesh', 'info');
       return;
     }
     if (recording) {
@@ -263,12 +444,25 @@ export function ChatView(props: {
     }
   };
 
-  const speakMessage = (text: string): void => {
+  const speakMessage = async (text: string): Promise<void> => {
+    if (client) {
+      try {
+        const res = await client.call<{ mimeType: string; audioBase64: string }>('voice.synthesize', {
+          text: text.slice(0, 1500),
+        });
+        const audio = new Audio(`data:${res.mimeType};base64,${res.audioBase64}`);
+        await audio.play();
+        onNotify('Playing speech via mod-voice TTS', 'info');
+        return;
+      } catch {
+        // Fallback cleanly to local browser Web Speech API
+      }
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text.slice(0, 1000));
       window.speechSynthesis.speak(utter);
-      onNotify('Speaking message via local TTS', 'info');
+      onNotify('Speaking message via browser TTS', 'info');
     }
   };
 
@@ -301,6 +495,49 @@ export function ChatView(props: {
     }
   };
 
+  const handleEditAndResend = async (msgIndex: number, newText: string): Promise<void> => {
+    if (!client || !activeSessionId || !newText.trim()) return;
+    try {
+      const prevMsg = msgIndex > 0 ? messages[msgIndex - 1] : undefined;
+      if (prevMsg) {
+        await client.call('session.rewind', { sessionId: activeSessionId, upToMessageId: prevMsg.id });
+        await client.loadSessionDetail(activeSessionId);
+      } else {
+        // First message: fork a clean sibling in the same project so history stays consistent
+        const created = await client.call<SessionRecord>('session.create', {
+          projectId: activeSession?.projectId ?? state.projects[0]?.id ?? 'default',
+          title: activeSession?.title ?? 'New chat',
+          driverId: activeSession?.driverId ?? state.defaultDriver,
+          ...(activeSession?.model ? { model: activeSession.model } : {}),
+        });
+        onSelectSession(created.id);
+        await client.call('turn.send', { sessionId: created.id, content: newText.trim() });
+        setEditingMsgId(null);
+        return;
+      }
+      setEditingMsgId(null);
+      await client.call('turn.send', { sessionId: activeSessionId, content: newText.trim() });
+      onNotify('Re-sent edited message', 'info');
+    } catch (err) {
+      onNotify(errMsg(err), 'error');
+    }
+  };
+
+  const handleRegenerate = async (assistantIndex: number): Promise<void> => {
+    if (!client || !activeSessionId) return;
+    // Find nearest preceding user message
+    let userIdx = -1;
+    for (let i = assistantIndex - 1; i >= 0; i -= 1) {
+      if (messages[i]?.role === 'user') {
+        userIdx = i;
+        break;
+      }
+    }
+    if (userIdx === -1) return;
+    const prompt = messages[userIdx]!.content;
+    await handleEditAndResend(userIdx, prompt);
+  };
+
   const handleExportSession = async (format: 'markdown' | 'json'): Promise<void> => {
     if (!client || !activeSessionId) return;
     try {
@@ -322,6 +559,11 @@ export function ChatView(props: {
     }
   };
 
+  // Filter out paused Antigravity from quick-switch unless already active on the current session
+  const quickSwitchDrivers = DRIVER_IDS.filter(
+    (id) => id !== 'antigravity' || activeSession?.driverId === 'antigravity',
+  );
+
   return (
     <div
       className={`gv-chat-root ${dragging ? 'dragging' : ''}`}
@@ -329,6 +571,54 @@ export function ChatView(props: {
       onDragLeave={() => setDragging(false)}
       onDrop={handleDrop}
     >
+      {/* Branch Switcher & In-Chat Search bar */}
+      {(branchSiblings.length > 0 || searchOpen) && (
+        <div className="gv-chat-search-bar">
+          {branchSiblings.length > 0 && (
+            <div className="gv-row">
+              <GitBranch size={13} />
+              <select
+                aria-label="Switch conversation branch"
+                className="gv-select"
+                value={activeSessionId ?? ''}
+                onChange={(e) => onSelectSession(e.target.value)}
+              >
+                {branchSiblings.map((b) => (
+                  <option key={b.id} value={b.id}>Branch: {b.title}</option>
+                ))}
+              </select>
+            </div>
+          )}
+          {searchOpen && (
+            <div className="gv-row" style={{ flex: 1 }}>
+              <Search size={13} />
+              <input
+                autoFocus
+                className="gv-input"
+                style={{ flex: 1, maxWidth: 280 }}
+                placeholder="Search in conversation..."
+                value={searchQuery}
+                onChange={(e) => { setSearchQuery(e.target.value); setSearchCursor(0); }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && searchMatches.length > 0) {
+                    setSearchCursor((c) => (c + 1) % searchMatches.length);
+                  }
+                }}
+              />
+              <span className="gv-muted" style={{ fontSize: 12 }}>
+                {searchMatches.length > 0 ? `${(searchCursor % searchMatches.length) + 1}/${searchMatches.length}` : '0 matches'}
+              </span>
+              {searchMatches.length > 1 && (
+                <button type="button" className="gv-btn" onClick={() => setSearchCursor((c) => (c + 1) % searchMatches.length)}>Next</button>
+              )}
+              <button type="button" className="gv-icon-btn" onClick={() => { setSearchOpen(false); setSearchQuery(''); }}>
+                <X size={13} />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <section className="gv-chat-scroll" aria-live="polite">
         {state.approvals.map((app) => (
           <div key={app.id} className="gv-approval-card" role="alert">
@@ -395,107 +685,196 @@ export function ChatView(props: {
             </div>
           </div>
         ) : (
-          messages.map((m) => (
-            <article key={m.id} className={`gv-message ${m.role}`}>
-              <div className="gv-message-meta">
-                <span>
-                  <strong>{m.role === 'user' ? 'You' : `GoodVibes${m.driverId ? ` · ${m.driverId}` : ''}`}</strong>
-                  {m.deliveryState !== 'sent' && <span className="gv-pill" style={{ marginLeft: 8 }}>{m.deliveryState}</span>}
-                </span>
-                <div className="gv-msg-actions">
-                  <button
-                    type="button"
-                    className="gv-icon-btn"
-                    title="Copy message"
-                    onClick={() => {
-                      void navigator.clipboard.writeText(m.content).catch(() => {});
-                      onNotify('Copied message', 'info');
-                    }}
-                  >
-                    <Copy size={13} />
-                  </button>
-                  <button type="button" className="gv-icon-btn" title="Fork session from here" onClick={() => void handleForkAt(m)}>
-                    <GitBranch size={13} />
-                  </button>
-                  <button type="button" className="gv-icon-btn" title="Rewind conversation to this message" onClick={() => void handleRewindTo(m)}>
-                    <RotateCcw size={13} />
-                  </button>
-                  {m.role === 'assistant' && m.content && (
-                    <button type="button" className="gv-icon-btn" title="Speak message" onClick={() => speakMessage(m.content)}>
-                      <Volume2 size={13} />
-                    </button>
-                  )}
-                  <button type="button" className="gv-icon-btn" title="Export session Markdown" onClick={() => void handleExportSession('markdown')}>
-                    <Download size={13} />
-                  </button>
-                </div>
-              </div>
-
-              {(m.tools ?? []).map((t) => {
-                const isExpanded = Boolean(expandedTools[t.callId]);
-                const durationMs = t.finishedAt ? Math.max(0, t.finishedAt - t.startedAt) : null;
-                return (
-                  <div key={t.callId} className={`gv-tool-card ${t.status}`}>
+          messages.map((m, idx) => {
+            const thinkingText = state.thinkingByMessage[m.id];
+            const isThinkingExpanded = Boolean(expandedThinking[m.id]);
+            const isSearchHit = searchMatches.includes(m.id);
+            return (
+              <article
+                key={m.id}
+                ref={(el) => { msgRefs.current[m.id] = el; }}
+                className={`gv-message ${m.role} ${isSearchHit ? 'search-match' : ''}`}
+              >
+                <div className="gv-message-meta">
+                  <span>
+                    <strong>{m.role === 'user' ? 'You' : `GoodVibes${m.driverId ? ` · ${m.driverId}` : ''}`}</strong>
+                    {m.deliveryState !== 'sent' && <span className="gv-pill" style={{ marginLeft: 8 }}>{m.deliveryState}</span>}
+                  </span>
+                  <div className="gv-msg-actions">
                     <button
                       type="button"
-                      className="gv-tool-card-head"
-                      onClick={() => setExpandedTools((prev) => ({ ...prev, [t.callId]: !prev[t.callId] }))}
+                      className="gv-icon-btn"
+                      title="Copy message"
+                      onClick={() => {
+                        void navigator.clipboard.writeText(m.content).catch(() => {});
+                        onNotify('Copied message', 'info');
+                      }}
                     >
-                      <span className="gv-tool-left">
-                        {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                        <span className={`gv-dot ${t.status}`} />
-                        <span className="gv-tool-label">{t.label}</span>
-                      </span>
-                      <span className="gv-tool-right">
-                        {durationMs !== null && <span>{durationMs}ms</span>}
-                        <span className="gv-pill">{t.status}</span>
-                      </span>
+                      <Copy size={13} />
                     </button>
-                    {isExpanded && (t.detail || t.error) && (
-                      <div className="gv-tool-detail">
-                        {t.detail && <pre className="gv-code">{t.detail}</pre>}
-                        {t.error && <div className="gv-text-danger">{t.error}</div>}
-                      </div>
+                    {m.role === 'user' && (
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        title="Edit & resend"
+                        onClick={() => {
+                          setEditingMsgId(m.id);
+                          setEditingMsgText(m.content);
+                        }}
+                      >
+                        <Pencil size={13} />
+                      </button>
+                    )}
+                    {m.role === 'assistant' && !isTurnActive && (
+                      <button
+                        type="button"
+                        className="gv-icon-btn"
+                        title="Regenerate response"
+                        onClick={() => void handleRegenerate(idx)}
+                      >
+                        <RefreshCw size={13} />
+                      </button>
+                    )}
+                    <button type="button" className="gv-icon-btn" title="Fork session from here" onClick={() => void handleForkAt(m)}>
+                      <GitBranch size={13} />
+                    </button>
+                    <button type="button" className="gv-icon-btn" title="Rewind conversation to this message" onClick={() => void handleRewindTo(m)}>
+                      <RotateCcw size={13} />
+                    </button>
+                    {m.role === 'assistant' && m.content && (
+                      <button type="button" className="gv-icon-btn" title="Speak message" onClick={() => void speakMessage(m.content)}>
+                        <Volume2 size={13} />
+                      </button>
+                    )}
+                    <button type="button" className="gv-icon-btn" title="Export session Markdown" onClick={() => void handleExportSession('markdown')}>
+                      <Download size={13} />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Live collapsible Thinking / Reasoning block */}
+                {thinkingText && (
+                  <div className="gv-thinking-block">
+                    <button
+                      type="button"
+                      className="gv-thinking-head"
+                      onClick={() => setExpandedThinking((prev) => ({ ...prev, [m.id]: !prev[m.id] }))}
+                    >
+                      <span className="gv-row">
+                        {isThinkingExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        <Brain size={13} />
+                        <span>Reasoning ({thinkingText.length} chars)</span>
+                      </span>
+                      <span className="gv-pill">{isThinkingExpanded ? 'hide' : 'show'}</span>
+                    </button>
+                    {isThinkingExpanded && <pre className="gv-thinking-body">{thinkingText}</pre>}
+                  </div>
+                )}
+
+                {/* Attached images/files preview */}
+                {(m.attachments ?? []).length > 0 && (
+                  <div className="gv-row-wrap" style={{ margin: '6px 0' }}>
+                    {m.attachments!.map((att) =>
+                      att.mimeType.startsWith('image/') && att.dataBase64 ? (
+                        <img
+                          key={att.id}
+                          src={`data:${att.mimeType};base64,${att.dataBase64}`}
+                          alt={att.name}
+                          style={{ maxHeight: 140, borderRadius: 8, border: '1px solid var(--border)' }}
+                        />
+                      ) : (
+                        <span key={att.id} className="gv-pill"><Paperclip size={11} /> {att.name}</span>
+                      ),
                     )}
                   </div>
-                );
-              })}
+                )}
 
-              <div className="gv-markdown">
-                <ReactMarkdown
-                  remarkPlugins={[remarkGfm]}
-                  components={{
-                    a({ href, children }) {
-                      return (
-                        <a
-                          href={href}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={(e) => {
-                            if (href) {
-                              e.preventDefault();
-                              void openExternalUrl(href);
-                            }
-                          }}
-                        >
-                          {children}
-                        </a>
-                      );
-                    },
-                    code({ className, children }) {
-                      const raw = String(children ?? '');
-                      const isBlock = Boolean(className) || raw.includes('\n');
-                      if (!isBlock) return <code className="gv-inline-code">{children}</code>;
-                      return <HighlightedCodeBlock code={raw} language={className} />;
-                    },
-                  }}
-                >
-                  {m.content}
-                </ReactMarkdown>
-                {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
-              </div>
-            </article>
-          ))
+                {(m.tools ?? []).map((t) => {
+                  const isExpanded = Boolean(expandedTools[t.callId]);
+                  const durationMs = t.finishedAt ? Math.max(0, t.finishedAt - t.startedAt) : null;
+                  return (
+                    <div key={t.callId} className={`gv-tool-card ${t.status}`}>
+                      <button
+                        type="button"
+                        className="gv-tool-card-head"
+                        onClick={() => setExpandedTools((prev) => ({ ...prev, [t.callId]: !prev[t.callId] }))}
+                      >
+                        <span className="gv-tool-left">
+                          {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          <span className={`gv-dot ${t.status}`} />
+                          <span className="gv-tool-label">{t.label}</span>
+                        </span>
+                        <span className="gv-tool-right">
+                          {durationMs !== null && <span>{durationMs}ms</span>}
+                          <span className="gv-pill">{t.status}</span>
+                        </span>
+                      </button>
+                      {isExpanded && (t.detail || t.error) && (
+                        <div className="gv-tool-detail">
+                          {t.detail && <pre className="gv-code">{t.detail}</pre>}
+                          {t.error && <div className="gv-text-danger">{t.error}</div>}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {editingMsgId === m.id ? (
+                  <div className="gv-dest-stack" style={{ marginTop: 6 }}>
+                    <textarea
+                      className="gv-input"
+                      rows={3}
+                      value={editingMsgText}
+                      onChange={(e) => setEditingMsgText(e.target.value)}
+                    />
+                    <div className="gv-row">
+                      <button type="button" className="gv-btn gv-btn-accent" onClick={() => void handleEditAndResend(idx, editingMsgText)}>
+                        Save &amp; Resend
+                      </button>
+                      <button type="button" className="gv-btn" onClick={() => setEditingMsgId(null)}>Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="gv-markdown">
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm]}
+                      components={{
+                        a({ href, children }) {
+                          return (
+                            <a
+                              href={href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={(e) => {
+                                if (href) {
+                                  e.preventDefault();
+                                  void openExternalUrl(href);
+                                }
+                              }}
+                            >
+                              {children}
+                            </a>
+                          );
+                        },
+                        img({ src, alt }) {
+                          return <MarkdownImage src={src} alt={alt} />;
+                        },
+                        code({ className, children }) {
+                          const raw = String(children ?? '');
+                          const isBlock = Boolean(className) || raw.includes('\n');
+                          if (!isBlock) return <code className="gv-inline-code">{children}</code>;
+                          return <HighlightedCodeBlock code={raw} language={className} />;
+                        },
+                      }}
+                    >
+                      {m.content}
+                    </ReactMarkdown>
+                    {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
+                  </div>
+                )}
+              </article>
+            );
+          })
         )}
         <div ref={scrollEndRef} />
       </section>
@@ -570,15 +949,30 @@ export function ChatView(props: {
         <div className="gv-composer">
           {slashMatches.length > 0 && (
             <div className="gv-slash-popup" role="listbox" aria-label="Slash commands">
-              {slashMatches.map((item) => (
+              {slashMatches.map((item, i) => (
                 <button
                   key={item.command}
                   type="button"
-                  className="gv-slash-item"
+                  className={`gv-slash-item ${i === slashIndex ? 'active' : ''}`}
                   onClick={() => setComposer(item.command)}
                 >
                   <code>{item.command.trim()}</code>
                   <span className="gv-muted">{item.description}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {mentionFiles.length > 0 && slashMatches.length === 0 && (
+            <div className="gv-slash-popup" role="listbox" aria-label="Workspace files">
+              {mentionFiles.map((filePath, i) => (
+                <button
+                  key={filePath}
+                  type="button"
+                  className={`gv-slash-item ${i === mentionIndex ? 'active' : ''}`}
+                  onClick={() => applyMention(filePath)}
+                >
+                  <code>@{filePath}</code>
                 </button>
               ))}
             </div>
@@ -606,17 +1000,64 @@ export function ChatView(props: {
           <textarea
             placeholder={
               isTurnActive
-                ? 'Type a follow-up (Enter queues visibly; Ctrl+Enter steers immediately; / for commands)...'
-                : 'Message GoodVibes... (Enter sends, Shift+Enter newline, / for commands, drop files to attach)'
+                ? 'Type a follow-up (Enter queues visibly; Ctrl+Enter steers immediately; / for commands, @ for files)...'
+                : 'Message GoodVibes... (Enter sends, Shift+Enter newline, / for commands, @ for files, drop images/files)'
             }
             value={composer}
             onPaste={handlePaste}
             onChange={(e) => setComposer(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Tab' && slashMatches.length > 0) {
-                e.preventDefault();
-                setComposer(slashMatches[0]!.command);
-                return;
+              if (slashMatches.length > 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setSlashIndex((i) => (i + 1) % slashMatches.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setSlashIndex((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+                  return;
+                }
+                if (e.key === 'Tab') {
+                  e.preventDefault();
+                  setComposer(slashMatches[slashIndex]?.command ?? slashMatches[0]!.command);
+                  return;
+                }
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  const chosen = slashMatches[slashIndex]?.command ?? slashMatches[0]!.command;
+                  if (chosen.endsWith(' ')) {
+                    e.preventDefault();
+                    setComposer(chosen);
+                    return;
+                  }
+                  if (composer.trim() !== chosen.trim()) {
+                    e.preventDefault();
+                    setComposer('');
+                    if (chosen === '/export') {
+                      void handleExportSession('markdown');
+                    } else {
+                      void onSlashCommand(chosen).catch((err) => onNotify(errMsg(err), 'error'));
+                    }
+                    return;
+                  }
+                }
+              }
+              if (mentionFiles.length > 0 && slashMatches.length === 0) {
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setMentionIndex((i) => (i + 1) % mentionFiles.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setMentionIndex((i) => (i - 1 + mentionFiles.length) % mentionFiles.length);
+                  return;
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                  e.preventDefault();
+                  applyMention(mentionFiles[mentionIndex] ?? mentionFiles[0]!);
+                  return;
+                }
               }
               if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
                 e.preventDefault();
@@ -636,7 +1077,7 @@ export function ChatView(props: {
               <button
                 type="button"
                 className="gv-icon-btn"
-                title="Attach files"
+                title="Attach images or files"
                 onClick={() => fileInputRef.current?.click()}
               >
                 <Paperclip size={15} />
@@ -648,6 +1089,14 @@ export function ChatView(props: {
                 onClick={toggleVoiceInput}
               >
                 {recording ? <MicOff size={15} /> : <Mic size={15} />}
+              </button>
+              <button
+                type="button"
+                className="gv-icon-btn"
+                title="Search in conversation (Ctrl+F)"
+                onClick={() => setSearchOpen((v) => !v)}
+              >
+                <Search size={14} />
               </button>
               <select
                 aria-label="Session harness"
@@ -661,37 +1110,35 @@ export function ChatView(props: {
                   }).catch((err) => onNotify(errMsg(err), 'error'));
                 }}
               >
-                {DRIVER_IDS.map((id) => (
-                  <option key={id} value={id}>Harness: {id}</option>
-                ))}
+                {quickSwitchDrivers.map((id) => {
+                  const st = state.drivers.find((d) => d.id === id);
+                  const badge = id === 'antigravity'
+                    ? ' (paused)'
+                    : st
+                      ? ` (${st.installed ? (st.authenticated ? 'ready' : 'unauth') : 'missing'})`
+                      : '';
+                  return (
+                    <option key={id} value={id}>Harness: {id}{badge}</option>
+                  );
+                })}
               </select>
-              <input
-                aria-label="Session model"
-                className="gv-input"
-                style={{ width: 195 }}
-                placeholder="provider/model (default)"
-                value={modelInput}
-                onChange={(e) => setModelInput(e.target.value)}
-                onBlur={() => {
-                  if (!activeSessionId) return;
-                  if (modelInput.trim() !== (activeSession?.model ?? '')) {
-                    void client?.call('session.update', {
-                      sessionId: activeSessionId,
-                      model: modelInput.trim() || null,
-                    }).catch((err) => onNotify(errMsg(err), 'error'));
-                  }
-                }}
-              />
-              <select
-                aria-label="Reasoning effort"
-                className="gv-select"
-                value={reasoningEffort}
-                onChange={(e) => onChangeReasoningEffort(e.target.value as ReasoningEffort)}
+              <button
+                type="button"
+                className="gv-btn"
+                title="Open 50-provider Model & Reasoning Picker"
+                onClick={() => setModelPickerOpen(true)}
               >
-                {REASONING_EFFORTS.map((eff) => (
-                  <option key={eff} value={eff}>Effort: {eff}</option>
-                ))}
-              </select>
+                <Cpu size={13} />
+                <span className="gv-mono" style={{ maxWidth: 165 }} >
+                  {activeSession?.model || 'Select model'} · {reasoningEffort}
+                </span>
+              </button>
+              {lastUsage && (
+                <span className="gv-pill" title="Latest turn token & cost usage">
+                  {lastUsage.inputTokens.toLocaleString()}in/{lastUsage.outputTokens.toLocaleString()}out
+                  {lastUsage.costUsd !== undefined ? ` · $${lastUsage.costUsd.toFixed(4)}` : ''}
+                </span>
+              )}
             </div>
 
             <div className="gv-row">
@@ -728,6 +1175,25 @@ export function ChatView(props: {
           </div>
         </div>
       </footer>
+
+      <ModelPicker
+        open={modelPickerOpen}
+        onClose={() => setModelPickerOpen(false)}
+        client={client}
+        currentModel={activeSession?.model ?? ''}
+        reasoningEffort={reasoningEffort}
+        onSelectModel={(model) => {
+          void (async () => {
+            const sid = activeSessionId ?? await onEnsureSession();
+            if (!sid || !client) return;
+            try {
+              await client.call('session.update', { sessionId: sid, model });
+              onNotify(`Model set to ${model}`, 'success');
+            } catch (err) { onNotify(errMsg(err), 'error'); }
+          })();
+        }}
+        onChangeReasoningEffort={onChangeReasoningEffort}
+      />
     </div>
   );
 }

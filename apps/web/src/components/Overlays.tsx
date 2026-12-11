@@ -162,6 +162,7 @@ export function ShortcutsModal(props: { readonly open: boolean; readonly onClose
   if (!props.open) return null;
   const rows = [
     ['Ctrl/Cmd + K', 'Open Command Palette & Cross-Session Search'],
+    ['Ctrl/Cmd + F', 'In-Chat Message Search'],
     ['Ctrl/Cmd + B', 'Toggle Left Sidebar'],
     ['Ctrl/Cmd + ,', 'Open Settings Modal'],
     ['Ctrl/Cmd + Enter', 'Steer active turn immediately'],
@@ -255,6 +256,39 @@ export function ConnectionGate(props: {
             onClick={() => props.onReconnect(wsUrl.trim(), token.trim())}
           >
             Connect
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function ConfirmDialog(props: {
+  readonly open: boolean;
+  readonly title: string;
+  readonly message: string;
+  readonly confirmLabel?: string | undefined;
+  readonly danger?: boolean | undefined;
+  readonly onConfirm: () => void;
+  readonly onCancel: () => void;
+}) {
+  if (!props.open) return null;
+  return (
+    <div className="gv-modal-backdrop" onClick={props.onCancel}>
+      <div className="gv-modal" role="alertdialog" aria-label={props.title} style={{ maxWidth: 420, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+        <div className="gv-row-between" style={{ marginBottom: 8 }}>
+          <strong>{props.title}</strong>
+          <button type="button" className="gv-icon-btn" onClick={props.onCancel}><X size={15} /></button>
+        </div>
+        <p className="gv-muted" style={{ margin: '0 0 16px' }}>{props.message}</p>
+        <div className="gv-row" style={{ justifyContent: 'flex-end' }}>
+          <button type="button" className="gv-btn" onClick={props.onCancel}>Cancel</button>
+          <button
+            type="button"
+            className={`gv-btn ${props.danger ? 'gv-btn-danger' : 'gv-btn-accent'}`}
+            onClick={props.onConfirm}
+          >
+            {props.confirmLabel ?? 'Confirm'}
           </button>
         </div>
       </div>

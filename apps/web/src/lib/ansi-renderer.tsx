@@ -1,0 +1,142 @@
+import type { CSSProperties, ReactNode } from 'react';
+
+export interface AnsiSegment {
+  readonly text: string;
+  readonly fg?: string | undefined;
+  readonly bg?: string | undefined;
+  readonly bold?: boolean | undefined;
+  readonly dim?: boolean | undefined;
+  readonly italic?: boolean | undefined;
+  readonly underline?: boolean | undefined;
+  readonly inverse?: boolean | undefined;
+}
+
+const ANSI_16: readonly string[] = [
+  '#1e293b', '#ef4444', '#22c55e', '#eab308', '#3b82f6', '#a855f7', '#06b6d4', '#e2e8f0',
+  '#64748b', '#f87171', '#4ade80', '#facc15', '#60a5fa', '#c084fc', '#22d3ee', '#f8fafc',
+];
+
+function ansi256ToHex(n: number): string {
+  if (n < 0 || n > 255) return '#e2e8f0';
+  if (n < 16) return ANSI_16[n] ?? '#e2e8f0';
+  if (n >= 232) {
+    const v = 8 + (n - 232) * 10;
+    return `rgb(${v},${v},${v})`;
+  }
+  const idx = n - 16;
+  const r = Math.floor(idx / 36);
+  const g = Math.floor((idx % 36) / 6);
+  const b = idx % 6;
+  const step = (v: number): number => (v === 0 ? 0 : 55 + v * 40);
+  return `rgb(${step(r)},${step(g)},${step(b)})`;
+}
+
+// Strip non-SGR CSI / OSC terminal control sequences (title updates, cursor moves, etc.)
+const NON_SGR_ESCAPE_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-ln-z]/g;
+const SGR_TOKEN_RE = /\x1b\[([0-9;]*)m/g;
+
+/** Parse ANSI SGR escape codes into styled plain-text segments (safe, zero HTML). */
+export function parseAnsiSegments(input: string): AnsiSegment[] {
+  const cleaned = input.replace(NON_SGR_ESCAPE_RE, '').replace(/\r\n/g, '\n').replace(/\r/g, '');
+  const segments: AnsiSegment[] = [];
+  let fg: string | undefined;
+  let bg: string | undefined;
+  let bold = false;
+  let dim = false;
+  let italic = false;
+  let underline = false;
+  let inverse = false;
+
+  const pushText = (text: string): void => {
+    if (!text) return;
+    segments.push({
+      text,
+      ...(fg ? { fg } : {}),
+      ...(bg ? { bg } : {}),
+      ...(bold ? { bold: true } : {}),
+      ...(dim ? { dim: true } : {}),
+      ...(italic ? { italic: true } : {}),
+      ...(underline ? { underline: true } : {}),
+      ...(inverse ? { inverse: true } : {}),
+    });
+  };
+
+  let lastIndex = 0;
+  SGR_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = SGR_TOKEN_RE.exec(cleaned)) !== null) {
+    if (match.index > lastIndex) {
+      pushText(cleaned.slice(lastIndex, match.index));
+    }
+    lastIndex = match.index + match[0].length;
+    const rawParams = match[1] ?? '';
+    const codes = rawParams === '' ? [0] : rawParams.split(';').map((c) => Number.parseInt(c || '0', 10));
+    for (let i = 0; i < codes.length; i += 1) {
+      const c = codes[i] ?? 0;
+      if (c === 0) {
+        fg = undefined;
+        bg = undefined;
+        bold = false;
+        dim = false;
+        italic = false;
+        underline = false;
+        inverse = false;
+      } else if (c === 1) bold = true;
+      else if (c === 2) dim = true;
+      else if (c === 3) italic = true;
+      else if (c === 4) underline = true;
+      else if (c === 7) inverse = true;
+      else if (c === 22) { bold = false; dim = false; }
+      else if (c === 23) italic = false;
+      else if (c === 24) underline = false;
+      else if (c === 27) inverse = false;
+      else if (c >= 30 && c <= 37) fg = ANSI_16[c - 30];
+      else if (c === 39) fg = undefined;
+      else if (c >= 40 && c <= 47) bg = ANSI_16[c - 40];
+      else if (c === 49) bg = undefined;
+      else if (c >= 90 && c <= 97) fg = ANSI_16[c - 90 + 8];
+      else if (c >= 100 && c <= 107) bg = ANSI_16[c - 100 + 8];
+      else if (c === 38 || c === 48) {
+        const mode = codes[i + 1];
+        if (mode === 5 && codes[i + 2] !== undefined) {
+          const col = ansi256ToHex(codes[i + 2]!);
+          if (c === 38) fg = col; else bg = col;
+          i += 2;
+        } else if (mode === 2 && codes[i + 4] !== undefined) {
+          const r = Math.max(0, Math.min(255, codes[i + 2]!));
+          const g = Math.max(0, Math.min(255, codes[i + 3]!));
+          const b = Math.max(0, Math.min(255, codes[i + 4]!));
+          const col = `rgb(${r},${g},${b})`;
+          if (c === 38) fg = col; else bg = col;
+          i += 4;
+        }
+      }
+    }
+  }
+  if (lastIndex < cleaned.length) {
+    pushText(cleaned.slice(lastIndex));
+  }
+  return segments;
+}
+
+export function AnsiText(props: { readonly text: string }): ReactNode {
+  const segments = parseAnsiSegments(props.text);
+  return (
+    <>
+      {segments.map((seg, idx) => {
+        const style: CSSProperties = {};
+        const effFg = seg.inverse ? (seg.bg ?? '#0b0e14') : seg.fg;
+        const effBg = seg.inverse ? (seg.fg ?? '#e2e8f0') : seg.bg;
+        if (effFg) style.color = effFg;
+        if (effBg) style.backgroundColor = effBg;
+        if (seg.bold) style.fontWeight = 700;
+        if (seg.dim) style.opacity = 0.65;
+        if (seg.italic) style.fontStyle = 'italic';
+        if (seg.underline) style.textDecoration = 'underline';
+        return Object.keys(style).length > 0
+          ? <span key={idx} style={style}>{seg.text}</span>
+          : <span key={idx}>{seg.text}</span>;
+      })}
+    </>
+  );
+}

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Award, Briefcase, Download, Plus, ShieldAlert, TrendingUp } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { AutomationView } from './AutomationView.tsx';
 
 interface ContractRow {
   readonly id: string;
@@ -42,11 +43,12 @@ export function WorkView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
   readonly activeProjectId?: string | undefined;
+  readonly activeCwd?: string | undefined;
   readonly onSelectSession: (id: string) => void;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, activeProjectId, onSelectSession, onNotify } = props;
-  const [subTab, setSubTab] = useState<'contracts' | 'approvals' | 'fleet' | 'usage'>('contracts');
+  const { client, state, activeProjectId, activeCwd, onSelectSession, onNotify } = props;
+  const [subTab, setSubTab] = useState<'contracts' | 'automation' | 'approvals' | 'fleet' | 'usage'>('contracts');
   const [contractsEnabled, setContractsEnabled] = useState(true);
   const [observeEnabled, setObserveEnabled] = useState(true);
   const [contracts, setContracts] = useState<ContractRow[]>([]);
@@ -129,14 +131,22 @@ export function WorkView(props: {
           <div className="gv-muted">Work contracts, DAG tasks, best-of-N attempts, approvals, fleet, and token spend.</div>
         </div>
         <div className="gv-row-wrap">
-          {(['contracts', 'approvals', 'fleet', 'usage'] as const).map((t) => (
+          {(['contracts', 'automation', 'approvals', 'fleet', 'usage'] as const).map((t) => (
             <button
               key={t}
               type="button"
               className={`gv-btn ${subTab === t ? 'gv-btn-accent' : ''}`}
               onClick={() => setSubTab(t)}
             >
-              {t === 'contracts' ? 'Contracts & Tasks' : t === 'approvals' ? `Approvals (${state.approvals.length})` : t === 'fleet' ? 'Fleet & Sessions' : 'Usage & Support'}
+              {t === 'contracts'
+                ? 'Contracts & Tasks'
+                : t === 'automation'
+                  ? 'Automation & Forges'
+                  : t === 'approvals'
+                    ? `Approvals (${state.approvals.length})`
+                    : t === 'fleet'
+                      ? 'Fleet & Sessions'
+                      : 'Usage & Support'}
             </button>
           ))}
         </div>
@@ -284,6 +294,10 @@ export function WorkView(props: {
             </div>
           </div>
         )
+      )}
+
+      {subTab === 'automation' && (
+        <AutomationView client={client} state={state} activeCwd={activeCwd ?? '.'} onNotify={onNotify} />
       )}
 
       {subTab === 'approvals' && (

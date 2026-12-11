@@ -43,12 +43,19 @@ export async function resolveDaemonConnection(): Promise<{ readonly wsUrl: strin
   if (storedWs) return { wsUrl: storedWs, token: storedToken };
 
   if (isTauriDesktop()) {
-    try {
-      const info = await invokeTauri<DaemonDiscoveryInfo>('discover_daemon');
-      if (info?.wsUrl) return { wsUrl: info.wsUrl, token: info.token };
-    } catch {
-      // Fall through to browser default
+    // Retry briefly so an auto-started local daemon has time to write daemon.json on cold boot
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try {
+        const info = await invokeTauri<DaemonDiscoveryInfo>('discover_daemon');
+        if (info?.wsUrl) return { wsUrl: info.wsUrl, token: info.token };
+      } catch {
+        // Wait briefly before retrying
+      }
+      if (attempt < 9) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 250));
+      }
     }
+    return { wsUrl: 'ws://127.0.0.1:4878/ws', token: queryToken };
   }
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return { wsUrl: `${proto}//${window.location.host}/ws`, token: queryToken };

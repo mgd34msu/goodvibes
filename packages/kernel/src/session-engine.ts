@@ -123,6 +123,7 @@ export class SessionEngine {
 
   createSession(input: {
     readonly projectId: string;
+    readonly parentSessionId?: string | undefined;
     readonly title?: string | undefined;
     readonly driverId?: DriverId | undefined;
     readonly model?: string | undefined;
@@ -134,6 +135,7 @@ export class SessionEngine {
     const session: SessionRecord = {
       id: randomUUID(),
       projectId: input.projectId,
+      ...(input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),
       title: input.title?.trim() || 'New chat',
       driverId,
       ...(input.model ? { model: input.model } : {}),
@@ -319,6 +321,7 @@ export class SessionEngine {
       content,
       driverId: session.driverId,
       deliveryState: 'sent',
+      ...(resolvedAttachments && resolvedAttachments.length > 0 ? { attachments: [...resolvedAttachments] } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -658,6 +661,7 @@ export class SessionEngine {
     if (!src) throw new Error(`Session not found: ${sourceSessionId}`);
     const forked = this.createSession({
       projectId: src.projectId,
+      parentSessionId: src.parentSessionId ?? src.id,
       title: options?.title?.trim() || `${src.title} (fork)`,
       driverId: src.driverId,
       ...(src.model !== undefined ? { model: src.model } : {}),

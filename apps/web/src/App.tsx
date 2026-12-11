@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   BookOpen,
   Briefcase,
+  GitBranch,
   Globe,
   MessageSquare,
   PanelLeft,
   PanelRight,
   Pencil,
+  Pin,
   Plus,
   Search,
   Settings,
@@ -30,6 +33,7 @@ import { InspectorPanels, type InspectorTab } from './components/InspectorPanels
 import { LibraryView } from './components/LibraryView.tsx';
 import {
   CommandPalette,
+  ConfirmDialog,
   ConnectionGate,
   ErrorBoundary,
   ShortcutsModal,
@@ -72,7 +76,16 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState('');
+  const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
   const [filterText, setFilterText] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() => {
+    try { return JSON.parse(window.localStorage.getItem('gv_pinned_sessions') ?? '[]') as string[]; } catch { return []; }
+  });
+  const [archivedIds, setArchivedIds] = useState<string[]>(() => {
+    try { return JSON.parse(window.localStorage.getItem('gv_archived_sessions') ?? '[]') as string[]; } catch { return []; }
+  });
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -82,6 +95,22 @@ export function App() {
   const [density, setDensity] = useState<UiDensity>(() => (window.localStorage.getItem('gv_density') as UiDensity) || 'comfortable');
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => window.localStorage.getItem('gv_reduced_motion') === '1');
   const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
+
+  const togglePin = (id: string): void => {
+    setPinnedIds((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
+      window.localStorage.setItem('gv_pinned_sessions', JSON.stringify(next));
+      return next;
+    });
+  };
+
+  const toggleArchive = (id: string): void => {
+    setArchivedIds((prev) => {
+      const next = prev.includes(id) ? prev.filter((x) => x !== id) : [id, ...prev];
+      window.localStorage.setItem('gv_archived_sessions', JSON.stringify(next));
+      return next;
+    });
+  };
 
   const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -163,6 +192,24 @@ export function App() {
       setActiveSessionId(state.sessions[0]!.id);
     }
   }, [activeSessionId, state.sessions]);
+
+  useEffect(() => {
+    if (state.connection !== 'connected' || !clientRef.current) return;
+    void clientRef.current
+      .call<{ value: unknown }>('settings.get', { key: 'model.reasoningEffort' })
+      .then((res) => {
+        if (
+          res.value === 'none'
+          || res.value === 'low'
+          || res.value === 'medium'
+          || res.value === 'high'
+          || res.value === 'max'
+        ) {
+          setReasoningEffort(res.value);
+        }
+      })
+      .catch(() => {});
+  }, [state.connection]);
 
   useEffect(() => {
     if (activeSessionId && state.connection === 'connected' && clientRef.current) {
@@ -311,9 +358,15 @@ export function App() {
     { id: 'open-shortcuts', label: 'Show Keyboard Shortcuts', group: 'App', shortcut: '?', run: () => setShortcutsOpen(true) },
   ], [handleNewChat, navigate]);
 
-  const filteredSessions = state.sessions.filter((s) =>
-    !filterText.trim() || s.title.toLowerCase().includes(filterText.trim().toLowerCase()),
-  );
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
+  const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
+  const filteredSessions = useMemo(() => {
+    return state.sessions
+      .filter((s) => selectedProjectId === 'all' || s.projectId === selectedProjectId)
+      .filter((s) => (showArchived ? archivedSet.has(s.id) : !archivedSet.has(s.id)))
+      .filter((s) => !filterText.trim() || s.title.toLowerCase().includes(filterText.trim().toLowerCase()))
+      .sort((a, b) => Number(pinnedSet.has(b.id)) - Number(pinnedSet.has(a.id)) || b.updatedAt - a.updatedAt);
+  }, [state.sessions, selectedProjectId, showArchived, archivedSet, filterText, pinnedSet]);
   const activeFleetCount = state.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
 
   return (
@@ -355,7 +408,20 @@ export function App() {
               ))}
             </nav>
 
-            <div className="gv-section-label">Workspace</div>
+            <div className="gv-section-label">Workspace ({state.projects.length})</div>
+            {state.projects.length > 0 && (
+              <select
+                aria-label="Filter by project"
+                className="gv-select"
+                value={selectedProjectId}
+                onChange={(e) => setSelectedProjectId(e.target.value)}
+              >
+                <option value="all">All Projects ({state.projects.length})</option>
+                {state.projects.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+            )}
             <div className="gv-row">
               <input
                 className="gv-input"
@@ -386,7 +452,17 @@ export function App() {
               </button>
             </div>
 
-            <div className="gv-section-label">Recent Chats ({filteredSessions.length})</div>
+            <div className="gv-row-between">
+              <div className="gv-section-label">Recent Chats ({filteredSessions.length})</div>
+              <button
+                type="button"
+                className="gv-icon-btn"
+                title={showArchived ? 'Show active chats' : 'Show archived chats'}
+                onClick={() => setShowArchived((v) => !v)}
+              >
+                <Archive size={12} /> {showArchived ? 'Active' : `Arch (${archivedIds.length})`}
+              </button>
+            </div>
             <input
               className="gv-input"
               placeholder="Filter chats..."
@@ -436,6 +512,36 @@ export function App() {
                         <button
                           type="button"
                           className="gv-icon-btn"
+                          title={pinnedSet.has(s.id) ? 'Unpin chat' : 'Pin chat'}
+                          onClick={() => togglePin(s.id)}
+                        >
+                          <Pin size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          title="Fork chat"
+                          onClick={async () => {
+                            try {
+                              const forked = await clientRef.current?.call<SessionRecord>('session.fork', { sessionId: s.id });
+                              if (forked) { setActiveSessionId(forked.id); navigate('chat'); }
+                              notify('Forked chat', 'success');
+                            } catch (err) { notify(errMsg(err), 'error'); }
+                          }}
+                        >
+                          <GitBranch size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          title={archivedSet.has(s.id) ? 'Unarchive chat' : 'Archive chat'}
+                          onClick={() => toggleArchive(s.id)}
+                        >
+                          <Archive size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
                           title="Rename chat"
                           onClick={() => {
                             setRenamingSessionId(s.id);
@@ -448,14 +554,7 @@ export function App() {
                           type="button"
                           className="gv-icon-btn"
                           title="Delete chat"
-                          onClick={async () => {
-                            try {
-                              await clientRef.current?.call('session.delete', { sessionId: s.id });
-                              if (activeSessionId === s.id) setActiveSessionId(undefined);
-                            } catch (err) {
-                              notify(errMsg(err), 'error');
-                            }
-                          }}
+                          onClick={() => setConfirmDeleteId(s.id)}
                         >
                           <Trash2 size={11} />
                         </button>
@@ -558,6 +657,7 @@ export function App() {
               client={clientRef.current}
               state={state}
               activeProjectId={activeProject?.id}
+              activeCwd={activeCwd}
               onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
               onNotify={notify}
             />
@@ -583,7 +683,7 @@ export function App() {
           )}
 
           {destination === 'places' && (
-            <PlacesView client={clientRef.current} state={state} onNotify={notify} />
+            <PlacesView client={clientRef.current} state={state} activeCwd={activeCwd} onNotify={notify} />
           )}
         </main>
 
@@ -613,6 +713,8 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         client={clientRef.current}
         state={state}
+        activeCwd={activeCwd}
+        activeSessionId={activeSessionId}
         theme={theme}
         density={density}
         reducedMotion={reducedMotion}
@@ -636,6 +738,27 @@ export function App() {
       />
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      <ConfirmDialog
+        open={confirmDeleteId !== null}
+        title="Delete Chat Session"
+        message="This permanently removes the conversation transcript and checkpoints from local SQLite storage."
+        confirmLabel="Delete"
+        danger
+        onCancel={() => setConfirmDeleteId(null)}
+        onConfirm={async () => {
+          const targetId = confirmDeleteId;
+          setConfirmDeleteId(null);
+          if (!targetId) return;
+          try {
+            await clientRef.current?.call('session.delete', { sessionId: targetId });
+            if (activeSessionId === targetId) setActiveSessionId(undefined);
+            notify('Deleted chat session', 'info');
+          } catch (err) {
+            notify(errMsg(err), 'error');
+          }
+        }}
+      />
 
       <ToastStack toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
     </ErrorBoundary>

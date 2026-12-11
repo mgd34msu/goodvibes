@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -19,6 +19,7 @@ import {
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { parseUnifiedDiff } from '../lib/diff-parser.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 
@@ -91,11 +92,19 @@ export function InspectorPanels(props: {
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [newBranch, setNewBranch] = useState('');
   const [commitMessage, setCommitMessage] = useState('');
+  const [stageAllOnCommit, setStageAllOnCommit] = useState(true);
   const [ghRepo, setGhRepo] = useState('');
+  const [prTitle, setPrTitle] = useState('');
+  const [prHead, setPrHead] = useState('');
+  const [prBase, setPrBase] = useState('main');
+  const [ghChecks, setGhChecks] = useState<Array<{ name: string; status: string; conclusion?: string }>>([]);
 
   // Multi-tab PTY terminal state
   const [ptyTabs, setPtyTabs] = useState<PtyTabEntry[]>([]);
   const [activePtyId, setActivePtyId] = useState<string | null>(null);
+  const [hydratedBuffers, setHydratedBuffers] = useState<Record<string, { readonly buffer: string; readonly snapshotTotalLen: number }>>({});
+  const latestPtyTotalRef = useRef(state.ptyTotalLenById);
+  latestPtyTotalRef.current = state.ptyTotalLenById;
   const [ptyInput, setPtyInput] = useState('');
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
@@ -142,6 +151,31 @@ export function InspectorPanels(props: {
         .catch(() => {});
     }
   }, [activeTab, activeCwd, state.connection]);
+
+  useEffect(() => {
+    if (activeTab !== 'terminal' || !activePtyId || state.connection !== 'connected') return;
+    let cancelled = false;
+    void client.call<{ buffer: string }>('pty.buffer', { ptyId: activePtyId })
+      .then((res) => {
+        if (cancelled || typeof res.buffer !== 'string') return;
+        const snapshotTotalLen = latestPtyTotalRef.current[activePtyId] ?? 0;
+        setHydratedBuffers((prev) => ({ ...prev, [activePtyId]: { buffer: res.buffer, snapshotTotalLen } }));
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [activeTab, activePtyId, state.connection, client]);
+
+  const activePtyOutput = useMemo(() => {
+    if (!activePtyId) return '';
+    const live = state.ptyOutputById[activePtyId] ?? '';
+    const currentTotal = state.ptyTotalLenById[activePtyId] ?? live.length;
+    const hydrated = hydratedBuffers[activePtyId];
+    if (!hydrated) return live;
+    const delta = Math.max(0, currentTotal - hydrated.snapshotTotalLen);
+    if (delta === 0) return hydrated.buffer.slice(-64 * 1024);
+    if (delta >= live.length) return live;
+    return `${hydrated.buffer}${live.slice(live.length - delta)}`.slice(-64 * 1024);
+  }, [activePtyId, state.ptyOutputById, state.ptyTotalLenById, hydratedBuffers]);
 
   const parsedDiffFiles = useMemo(() => parseUnifiedDiff(gitDiff), [gitDiff]);
   const visibleFleet = showBgServices ? state.fleet : state.fleet.filter((n) => !n.isBackgroundService);
@@ -325,6 +359,12 @@ export function InspectorPanels(props: {
                   <RefreshCw size={13} /> Refresh
                 </button>
               </div>
+              <div className="gv-row-between">
+                <label className="gv-check-label" style={{ fontSize: 12 }}>
+                  <input type="checkbox" checked={stageAllOnCommit} onChange={(e) => setStageAllOnCommit(e.target.checked)} />
+                  Stage all modified files on commit
+                </label>
+              </div>
               <div className="gv-row">
                 <input
                   className="gv-input"
@@ -339,11 +379,13 @@ export function InspectorPanels(props: {
                   disabled={!commitMessage.trim() || !activeCwd}
                   onClick={async () => {
                     try {
-                      await client.call('git.stage', { cwd: activeCwd, paths: ['.'] });
+                      if (stageAllOnCommit) {
+                        await client.call('git.stage', { cwd: activeCwd, paths: ['.'] });
+                      }
                       await client.call('git.commit', { cwd: activeCwd, message: commitMessage.trim() });
                       setCommitMessage('');
                       await refreshGit();
-                      onNotify('Committed staged changes', 'success');
+                      onNotify(stageAllOnCommit ? 'Staged all & committed' : 'Committed staged changes', 'success');
                     } catch (err) {
                       onNotify(err instanceof Error ? err.message : String(err), 'error');
                     }
@@ -390,6 +432,21 @@ export function InspectorPanels(props: {
                             }}
                           >
                             +
+                          </button>
+                          <button
+                            type="button"
+                            className="gv-icon-btn"
+                            title="Unstage file"
+                            onClick={async () => {
+                              try {
+                                await client.call('git.unstage', { cwd: activeCwd, paths: [file.path] });
+                                onNotify(`Unstaged ${file.path}`, 'info');
+                              } catch (err) {
+                                onNotify(errMsg(err), 'error');
+                              }
+                            }}
+                          >
+                            −
                           </button>
                           <button
                             type="button"
@@ -538,8 +595,69 @@ export function InspectorPanels(props: {
                   >
                     Load
                   </button>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={async () => {
+                      const [owner, repo] = ghRepo.trim().split('/');
+                      if (!owner || !repo) return;
+                      try {
+                        const res = await client.call<{ checks: typeof ghChecks }>('github.checks', {
+                          owner,
+                          repo,
+                          ref: gitStatus?.branch || 'HEAD',
+                        });
+                        setGhChecks(res.checks ?? []);
+                        onNotify(`Loaded ${(res.checks ?? []).length} CI check(s)`, 'info');
+                      } catch (err) {
+                        onNotify(errMsg(err), 'error');
+                      }
+                    }}
+                  >
+                    Checks
+                  </button>
                 </div>
               </div>
+              <div className="gv-row-wrap">
+                <input className="gv-input" style={{ flex: 1, minWidth: 120 }} placeholder="PR title..." value={prTitle} onChange={(e) => setPrTitle(e.target.value)} />
+                <input className="gv-input" style={{ width: 95 }} placeholder="head" value={prHead} onChange={(e) => setPrHead(e.target.value)} />
+                <input className="gv-input" style={{ width: 70 }} placeholder="base" value={prBase} onChange={(e) => setPrBase(e.target.value)} />
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  disabled={!ghRepo.includes('/') || !prTitle.trim()}
+                  onClick={async () => {
+                    const [owner, repo] = ghRepo.trim().split('/');
+                    if (!owner || !repo) return;
+                    try {
+                      await client.call('github.pr.create', {
+                        owner,
+                        repo,
+                        title: prTitle.trim(),
+                        head: prHead.trim() || gitStatus?.branch || 'HEAD',
+                        base: prBase.trim() || 'main',
+                      });
+                      setPrTitle('');
+                      const res = await client.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
+                      setPullRequests(res.pullRequests ?? []);
+                      onNotify('Created GitHub pull request', 'success');
+                    } catch (err) {
+                      onNotify(errMsg(err), 'error');
+                    }
+                  }}
+                >
+                  Create PR
+                </button>
+              </div>
+              {ghChecks.length > 0 && (
+                <div className="gv-row-wrap" style={{ fontSize: 11 }}>
+                  {ghChecks.map((c, idx) => (
+                    <span key={idx} className={`gv-pill ${c.conclusion === 'success' ? 'gv-pill-ok' : ''}`}>
+                      {c.name}: {c.conclusion ?? c.status}
+                    </span>
+                  ))}
+                </div>
+              )}
               {pullRequests.map((pr) => (
                 <div key={pr.number} className="gv-row-between" style={{ fontSize: 12 }}>
                   <span>#{pr.number} {pr.title}</span>
@@ -560,14 +678,23 @@ export function InspectorPanels(props: {
               </button>
               {activePtyId && (
                 <>
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    title="Send Ctrl+C"
-                    onClick={() => void client.call('pty.write', { ptyId: activePtyId, data: '\u0003' }).catch((e) => onNotify(errMsg(e), 'error'))}
-                  >
-                    Ctrl+C
-                  </button>
+                  {([
+                    ['Ctrl+C', '\u0003'],
+                    ['Ctrl+D', '\u0004'],
+                    ['Ctrl+L', '\u000c'],
+                    ['Tab', '\t'],
+                    ['Esc', '\u001b'],
+                  ] as const).map(([label, seq]) => (
+                    <button
+                      key={label}
+                      type="button"
+                      className="gv-btn"
+                      title={`Send ${label}`}
+                      onClick={() => void client.call('pty.write', { ptyId: activePtyId, data: seq }).catch((e) => onNotify(errMsg(e), 'error'))}
+                    >
+                      {label}
+                    </button>
+                  ))}
                   <button
                     type="button"
                     className="gv-btn"
@@ -586,7 +713,7 @@ export function InspectorPanels(props: {
                       type="button"
                       className="gv-btn"
                       onClick={() => {
-                        const out = (state.ptyOutputById[activePtyId] ?? '').slice(-2000);
+                        const out = activePtyOutput.slice(-2000);
                         if (out) onSendToChat(`Terminal output:\n\`\`\`\n${out}\n\`\`\``);
                       }}
                     >
@@ -617,7 +744,11 @@ export function InspectorPanels(props: {
 
             <pre className="gv-code gv-terminal-out">
               {activePtyId
-                ? (state.ptyOutputById[activePtyId] ?? 'Shell started — type a command below...')
+                ? (
+                  <AnsiText
+                    text={activePtyOutput || 'Shell started — type a command below...'}
+                  />
+                )
                 : 'Click "New Tab" to open a real kernel PTY terminal.'}
             </pre>
 

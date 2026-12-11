@@ -4,6 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type {
   ApprovalRecord,
+  AttachmentRecord,
   CheckpointRecord,
   DriverId,
   DriverStatusRecord,
@@ -105,6 +106,7 @@ export class EventSink {
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL,
+        parent_session_id TEXT,
         title TEXT NOT NULL,
         driver_id TEXT NOT NULL,
         model TEXT,
@@ -125,6 +127,7 @@ export class EventSink {
         driver_id TEXT,
         delivery_state TEXT NOT NULL,
         tools_json TEXT,
+        attachments_json TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -206,6 +209,18 @@ export class EventSink {
     }
     if (!permCols.has('path_prefix')) {
       this.db.exec('ALTER TABLE permission_rules ADD COLUMN path_prefix TEXT');
+    }
+    const sessCols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(sessions)').all().map((c) => c.name),
+    );
+    if (!sessCols.has('parent_session_id')) {
+      this.db.exec('ALTER TABLE sessions ADD COLUMN parent_session_id TEXT');
+    }
+    const msgCols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(messages)').all().map((c) => c.name),
+    );
+    if (!msgCols.has('attachments_json')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN attachments_json TEXT');
     }
   }
 
@@ -448,9 +463,10 @@ export class EventSink {
       case 'session.updated': {
         const s = event.session;
         this.db.query(`
-          INSERT INTO sessions (id, project_id, title, driver_id, model, worktree_path, branch_name, status, active_turn_id, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO sessions (id, project_id, parent_session_id, title, driver_id, model, worktree_path, branch_name, status, active_turn_id, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
+            parent_session_id = COALESCE(excluded.parent_session_id, sessions.parent_session_id),
             title = excluded.title,
             driver_id = excluded.driver_id,
             model = excluded.model,
@@ -460,7 +476,7 @@ export class EventSink {
             active_turn_id = excluded.active_turn_id,
             updated_at = excluded.updated_at
         `).run(
-          s.id, s.projectId, s.title, s.driverId, s.model ?? null, s.worktreePath ?? null,
+          s.id, s.projectId, s.parentSessionId ?? null, s.title, s.driverId, s.model ?? null, s.worktreePath ?? null,
           s.branchName ?? null, s.status, s.activeTurnId, s.createdAt, s.updatedAt,
         );
         break;
@@ -477,16 +493,18 @@ export class EventSink {
       case 'message.upserted': {
         const m = event.message;
         this.db.query(`
-          INSERT INTO messages (id, session_id, turn_id, role, content, driver_id, delivery_state, tools_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          INSERT INTO messages (id, session_id, turn_id, role, content, driver_id, delivery_state, tools_json, attachments_json, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(id) DO UPDATE SET
             content = excluded.content,
             delivery_state = excluded.delivery_state,
             tools_json = excluded.tools_json,
+            attachments_json = COALESCE(excluded.attachments_json, messages.attachments_json),
             updated_at = excluded.updated_at
         `).run(
           m.id, m.sessionId, m.turnId ?? null, m.role, m.content, m.driverId ?? null,
-          m.deliveryState, m.tools ? JSON.stringify(m.tools) : null, m.createdAt, m.updatedAt,
+          m.deliveryState, m.tools ? JSON.stringify(m.tools) : null,
+          m.attachments ? JSON.stringify(m.attachments) : null, m.createdAt, m.updatedAt,
         );
         break;
       }
@@ -888,7 +906,7 @@ export class EventSink {
   listSessions(): SessionRecord[] {
     return this.db.query<
       {
-        id: string; project_id: string; title: string; driver_id: string; model: string | null;
+        id: string; project_id: string; parent_session_id: string | null; title: string; driver_id: string; model: string | null;
         worktree_path: string | null; branch_name: string | null; status: string;
         active_turn_id: string | null; created_at: number; updated_at: number;
       },
@@ -899,7 +917,7 @@ export class EventSink {
   getSession(id: string): SessionRecord | undefined {
     const row = this.db.query<
       {
-        id: string; project_id: string; title: string; driver_id: string; model: string | null;
+        id: string; project_id: string; parent_session_id: string | null; title: string; driver_id: string; model: string | null;
         worktree_path: string | null; branch_name: string | null; status: string;
         active_turn_id: string | null; created_at: number; updated_at: number;
       },
@@ -912,7 +930,7 @@ export class EventSink {
     return this.db.query<
       {
         id: string; session_id: string; turn_id: string | null; role: string; content: string;
-        driver_id: string | null; delivery_state: string; tools_json: string | null;
+        driver_id: string | null; delivery_state: string; tools_json: string | null; attachments_json: string | null;
         created_at: number; updated_at: number;
       },
       [string]
@@ -925,6 +943,7 @@ export class EventSink {
       ...(r.driver_id ? { driverId: r.driver_id as DriverId } : {}),
       deliveryState: r.delivery_state as MessageRecord['deliveryState'],
       ...(r.tools_json ? { tools: JSON.parse(r.tools_json) as ToolActivitySummary[] } : {}),
+      ...(r.attachments_json ? { attachments: JSON.parse(r.attachments_json) as AttachmentRecord[] } : {}),
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     }));
@@ -1036,13 +1055,14 @@ export class EventSink {
 }
 
 function rowToSession(r: {
-  id: string; project_id: string; title: string; driver_id: string; model: string | null;
+  id: string; project_id: string; parent_session_id?: string | null; title: string; driver_id: string; model: string | null;
   worktree_path: string | null; branch_name: string | null; status: string;
   active_turn_id: string | null; created_at: number; updated_at: number;
 }): SessionRecord {
   return {
     id: r.id,
     projectId: r.project_id,
+    ...(r.parent_session_id ? { parentSessionId: r.parent_session_id } : {}),
     title: r.title,
     driverId: r.driver_id as DriverId,
     ...(r.model ? { model: r.model } : {}),

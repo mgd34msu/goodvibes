@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
   ApprovalScopeSchema,
@@ -200,23 +200,31 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     deleteSession: (sessionId) => sink.clearSessionExposure(sessionId),
   });
 
-  // Wire System One / Jev decision model evaluator automatically when configured
-  let jevEvaluator: ReturnType<typeof createJudgmentPolicyEvaluator> | undefined;
-  const decisionEnv: Record<string, string | undefined> = {
-    ...process.env,
-    ...(secrets.get('TYPESAFE_API_KEY') ? { TYPESAFE_API_KEY: secrets.get('TYPESAFE_API_KEY') } : {}),
-    ...(secrets.get('GOODVIBES_DECISION_API_KEY') ? { TYPESAFE_API_KEY: secrets.get('GOODVIBES_DECISION_API_KEY') } : {}),
-  };
-  const savedDecisionUrl = sink.getSetting<string | null>('decision.baseUrl', null);
-  if (savedDecisionUrl) decisionEnv['TYPESAFE_BASE_URL'] = savedDecisionUrl;
-  if (decisionEnv['TYPESAFE_API_KEY']) {
+  // Wire System One / Jev decision model evaluator automatically when configured (and support live reload)
+  const buildJevEvaluator = (): ReturnType<typeof createJudgmentPolicyEvaluator> | undefined => {
+    const decisionEnv: Record<string, string | undefined> = {
+      ...process.env,
+      ...(secrets.get('TYPESAFE_API_KEY') ? { TYPESAFE_API_KEY: secrets.get('TYPESAFE_API_KEY') } : {}),
+      ...(secrets.get('GOODVIBES_DECISION_API_KEY') ? { TYPESAFE_API_KEY: secrets.get('GOODVIBES_DECISION_API_KEY') } : {}),
+    };
+    const savedDecisionUrl = sink.getSetting<unknown>('decision.baseUrl', null);
+    if (typeof savedDecisionUrl === 'string' && savedDecisionUrl.trim()) {
+      decisionEnv['TYPESAFE_BASE_URL'] = savedDecisionUrl.trim();
+    }
+    const savedDecisionModel = sink.getSetting<unknown>('decision.model', null);
+    if (typeof savedDecisionModel === 'string' && savedDecisionModel.trim()) {
+      decisionEnv['TYPESAFE_DEFAULT_MODEL'] = savedDecisionModel.trim();
+    }
+    if (!decisionEnv['TYPESAFE_API_KEY']) return undefined;
     try {
       const cfg = judgmentConfigFromEnv(decisionEnv);
-      jevEvaluator = createJudgmentPolicyEvaluator(createSystemOnePort(cfg));
+      return createJudgmentPolicyEvaluator(createSystemOnePort(cfg));
     } catch {
       // Invalid decision model config; PolicyGate fails safe to ask
+      return undefined;
     }
-  }
+  };
+  const jevEvaluator = buildJevEvaluator();
 
   const rawSavedNeverRun = sink.getSetting<unknown>('permissions.neverRun', []);
   const savedNeverRun = Array.isArray(rawSavedNeverRun)
@@ -1080,6 +1088,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           pathPrefix: z.string().min(1).optional(),
         }),
         handler: async (p) => {
+          if (p.scope === 'workspace' && !p.workspaceRoot?.trim()) {
+            throw new Error('workspace-scoped permission rule requires workspaceRoot');
+          }
+          if (p.scope === 'session' && !p.sessionId?.trim()) {
+            throw new Error('session-scoped permission rule requires sessionId');
+          }
           policy.remember({
             scope: p.scope,
             toolName: p.toolName,
@@ -1181,6 +1195,49 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         handler: async () => ({
           tools: tools.list().map((t) => ({ name: t.name, riskClass: t.riskClass, description: t.description })),
         }),
+      });
+      ctx.registerRpc({
+        method: 'workspace.files',
+        riskClass: 'read',
+        description: 'List non-ignored relative file paths under a workspace directory for @file mentions',
+        inputSchema: z.object({
+          cwd: z.string().min(1),
+          query: z.string().optional(),
+          limit: z.number().int().min(1).max(400).optional(),
+        }),
+        handler: async (p) => {
+          const root = validateWorkspacePath(p.cwd);
+          const maxFiles = p.limit ?? 120;
+          const q = (p.query ?? '').trim().toLowerCase();
+          const ignore = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', 'build']);
+          const out: string[] = [];
+          let visited = 0;
+          const MAX_VISITED = 5_000;
+          const walk = (dir: string, depth: number): void => {
+            if (out.length >= maxFiles || visited >= MAX_VISITED || depth > 6) return;
+            let entries: string[];
+            try { entries = readdirSync(dir); } catch { return; }
+            for (const name of entries) {
+              if (out.length >= maxFiles || visited >= MAX_VISITED) return;
+              visited += 1;
+              if (ignore.has(name)) continue;
+              const full = join(dir, name);
+              let st: ReturnType<typeof lstatSync>;
+              try { st = lstatSync(full); } catch { continue; }
+              if (st.isSymbolicLink()) continue;
+              if (st.isDirectory()) {
+                walk(full, depth + 1);
+              } else if (st.isFile()) {
+                const relPath = relative(root, full).replace(/\\/g, '/');
+                if (!q || relPath.toLowerCase().includes(q)) {
+                  out.push(relPath);
+                }
+              }
+            }
+          };
+          walk(root, 0);
+          return { files: out };
+        },
       });
       ctx.registerRpc({
         method: 'mcp.servers.list',
@@ -1398,7 +1455,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             const parsed = ReasoningEffortSchema.safeParse(p.value);
             if (!parsed.success) throw new Error('model.reasoningEffort must be one of none, low, medium, high, max');
           }
+          if (p.key === 'decision.baseUrl' || p.key === 'decision.model') {
+            if (p.value !== null && typeof p.value !== 'string') {
+              throw new Error(`${p.key} must be a string or null`);
+            }
+          }
           sink.setSetting(p.key, p.value);
+          if (p.key === 'decision.baseUrl' || p.key === 'decision.model') {
+            policy.setJevEvaluator(buildJevEvaluator());
+          }
           sink.commit([{
             event: {
               type: 'settings.updated',

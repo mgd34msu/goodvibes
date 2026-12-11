@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BookOpen, Bookmark, Brain, FileText, Network, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
@@ -39,12 +39,18 @@ export function LibraryView(props: {
   const [nodes, setNodes] = useState<KnowledgeNode[]>([]);
   const [nodeTitle, setNodeTitle] = useState('');
   const [nodeBody, setNodeBody] = useState('');
+  const [linkFromId, setLinkFromId] = useState('');
+  const [linkToId, setLinkToId] = useState('');
+  const [linkRelation, setLinkRelation] = useState('relates_to');
 
   const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [skillPreview, setSkillPreview] = useState<{ name: string; content: string } | null>(null);
 
   const [templates, setTemplates] = useState<TemplateItem[]>([]);
   const [tplName, setTplName] = useState('');
   const [tplBody, setTplBody] = useState('');
+  const [renderModalTpl, setRenderModalTpl] = useState<TemplateItem | null>(null);
+  const [renderVars, setRenderVars] = useState<Record<string, string>>({});
 
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
   const [bmTitle, setBmTitle] = useState('');
@@ -210,6 +216,35 @@ export function LibraryView(props: {
                 >
                   Save Node
                 </button>
+
+                {nodes.length >= 2 && (
+                  <>
+                    <div className="gv-section-label">Link Knowledge Nodes</div>
+                    <select className="gv-select" value={linkFromId} onChange={(e) => setLinkFromId(e.target.value)}>
+                      <option value="">From node...</option>
+                      {nodes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+                    </select>
+                    <input className="gv-input" placeholder="Relation (e.g. depends_on, relates_to)" value={linkRelation} onChange={(e) => setLinkRelation(e.target.value)} />
+                    <select className="gv-select" value={linkToId} onChange={(e) => setLinkToId(e.target.value)}>
+                      <option value="">To node...</option>
+                      {nodes.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+                    </select>
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      disabled={!linkFromId || !linkToId || !linkRelation.trim() || linkFromId === linkToId}
+                      onClick={async () => {
+                        if (!client) return;
+                        try {
+                          await client.call('knowledge.link', { fromId: linkFromId, toId: linkToId, relation: linkRelation.trim() });
+                          onNotify('Linked knowledge nodes', 'success');
+                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                      }}
+                    >
+                      <Link2 size={13} /> Link Nodes
+                    </button>
+                  </>
+                )}
               </div>
               <div className="gv-card">
                 <strong>Knowledge Nodes ({nodes.length})</strong>
@@ -217,7 +252,23 @@ export function LibraryView(props: {
                   <div key={n.id} className="gv-card">
                     <div className="gv-row-between">
                       <strong>{n.title}</strong>
-                      <span className="gv-pill">rev {n.revision}</span>
+                      <div className="gv-row">
+                        <span className="gv-pill">rev {n.revision}</span>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          title="Delete node"
+                          onClick={async () => {
+                            if (!client) return;
+                            try {
+                              await client.call('knowledge.deleteNode', { id: n.id });
+                              await loadActive();
+                            } catch (err) { onNotify(errMsg(err), 'error'); }
+                          }}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     </div>
                     <div className="gv-muted" style={{ fontSize: 13 }}>{(n.body ?? '').slice(0, 220)}</div>
                   </div>
@@ -235,13 +286,39 @@ export function LibraryView(props: {
                 ) : (
                   skills.map((s) => (
                     <div key={s.id} className="gv-card">
-                      <strong>{s.name}</strong>
-                      <div className="gv-muted" style={{ fontSize: 12 }}>{s.description}</div>
-                      <code style={{ fontSize: 11 }}>{s.path}</code>
+                      <div className="gv-row-between">
+                        <div>
+                          <strong>{s.name}</strong>
+                          <div className="gv-muted" style={{ fontSize: 12 }}>{s.description}</div>
+                          <code style={{ fontSize: 11 }}>{s.path}</code>
+                        </div>
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          onClick={async () => {
+                            if (!client) return;
+                            try {
+                              const res = await client.call<{ skill: { name: string }; content: string }>('skills.read', { id: s.id });
+                              setSkillPreview({ name: res.skill?.name ?? s.name, content: res.content ?? '' });
+                            } catch (err) { onNotify(errMsg(err), 'error'); }
+                          }}
+                        >
+                          <Eye size={13} /> Preview
+                        </button>
+                      </div>
                     </div>
                   ))
                 )}
               </div>
+              {skillPreview && (
+                <div className="gv-card">
+                  <div className="gv-row-between">
+                    <strong>Skill Preview: {skillPreview.name}</strong>
+                    <button type="button" className="gv-icon-btn" onClick={() => setSkillPreview(null)}><X size={14} /></button>
+                  </div>
+                  <pre className="gv-code" style={{ maxHeight: 340, overflowY: 'auto' }}>{skillPreview.content}</pre>
+                </div>
+              )}
             </div>
           )}
 
@@ -277,9 +354,32 @@ export function LibraryView(props: {
                   <div key={t.id} className="gv-card">
                     <div className="gv-row-between">
                       <strong>{t.name}</strong>
-                      <button type="button" className="gv-btn" onClick={() => onInsertPrompt(t.body)}>
-                        Use in Chat
-                      </button>
+                      <div className="gv-row">
+                        <button
+                          type="button"
+                          className="gv-btn"
+                          onClick={() => {
+                            if (t.variables && t.variables.length > 0) {
+                              const init: Record<string, string> = {};
+                              for (const v of t.variables) init[v] = '';
+                              setRenderVars(init);
+                              setRenderModalTpl(t);
+                            } else {
+                              onInsertPrompt(t.body);
+                            }
+                          }}
+                        >
+                          {t.variables?.length ? 'Render & Use' : 'Use in Chat'}
+                        </button>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          title="Delete template"
+                          onClick={() => void client?.call('templates.delete', { id: t.id }).then(loadActive).catch((e) => onNotify(errMsg(e), 'error'))}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     </div>
                     <pre className="gv-code">{t.body}</pre>
                   </div>
@@ -322,12 +422,63 @@ export function LibraryView(props: {
                       <span>{b.title}</span>
                       <span className="gv-muted" style={{ fontSize: 11 }}>{b.url}</span>
                     </button>
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      title="Delete bookmark"
+                      onClick={() => void client?.call('bookmarks.delete', { id: b.id }).then(loadActive).catch((e) => onNotify(errMsg(e), 'error'))}
+                    >
+                      <Trash2 size={13} />
+                    </button>
                   </div>
                 ))}
               </div>
             </div>
           )}
         </>
+      )}
+
+      {renderModalTpl && (
+        <div className="gv-modal-backdrop" onClick={() => setRenderModalTpl(null)}>
+          <div className="gv-modal" style={{ maxWidth: 480, padding: 18 }} onClick={(e) => e.stopPropagation()}>
+            <div className="gv-row-between" style={{ marginBottom: 10 }}>
+              <strong>Render Template: {renderModalTpl.name}</strong>
+              <button type="button" className="gv-icon-btn" onClick={() => setRenderModalTpl(null)}><X size={15} /></button>
+            </div>
+            <div className="gv-dest-stack">
+              {renderModalTpl.variables.map((v) => (
+                <label key={v} style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 12 }}>
+                  <span><code>{`{{${v}}}`}</code></span>
+                  <input
+                    className="gv-input"
+                    value={renderVars[v] ?? ''}
+                    onChange={(e) => setRenderVars((prev) => ({ ...prev, [v]: e.target.value }))}
+                  />
+                </label>
+              ))}
+              <div className="gv-row" style={{ justifyContent: 'flex-end' }}>
+                <button type="button" className="gv-btn" onClick={() => setRenderModalTpl(null)}>Cancel</button>
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  onClick={async () => {
+                    if (!client) return;
+                    try {
+                      const res = await client.call<{ rendered: string }>('templates.render', {
+                        nameOrId: renderModalTpl.id,
+                        values: renderVars,
+                      });
+                      setRenderModalTpl(null);
+                      onInsertPrompt(res.rendered);
+                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                  }}
+                >
+                  Send Rendered Prompt
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

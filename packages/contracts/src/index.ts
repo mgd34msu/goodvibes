@@ -112,6 +112,7 @@ export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
 export const SessionRecordSchema = z.object({
   id: z.string().min(1),
   projectId: z.string().min(1),
+  parentSessionId: z.string().min(1).optional(),
   title: z.string().min(1),
   driverId: DriverIdSchema,
   model: z.string().optional(),
@@ -145,6 +146,7 @@ export const MessageRecordSchema = z.object({
   driverId: DriverIdSchema.optional(),
   deliveryState: MessageDeliveryStateSchema,
   tools: z.array(ToolActivitySummarySchema).optional(),
+  attachments: z.array(AttachmentRecordSchema).optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });

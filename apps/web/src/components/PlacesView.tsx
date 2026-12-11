@@ -1,16 +1,18 @@
 import { useEffect, useState } from 'react';
-import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Trash2 } from 'lucide-react';
+import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Trash2, Upload } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { InfraView } from './InfraView.tsx';
 
-type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'power';
+type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'power' | 'infra';
 
 export function PlacesView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
+  readonly activeCwd?: string | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, onNotify } = props;
+  const { client, state, activeCwd, onNotify } = props;
   const [tab, setTab] = useState<PlacesTab>('mcp');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
 
@@ -34,6 +36,9 @@ export function PlacesView(props: {
   const [chTarget, setChTarget] = useState('');
 
   const [pairingCode, setPairingCode] = useState<string | null>(null);
+  const [pairedDevices, setPairedDevices] = useState<Array<{ id: string; name: string; principalId: string; scopes: readonly string[]; revokedAt?: number }>>([]);
+  const [pushDeviceId, setPushDeviceId] = useState('');
+  const [pushEndpoint, setPushEndpoint] = useState('');
   const [powerStatus, setPowerStatus] = useState<{ active: boolean; backend: string; reason?: string } | null>(null);
 
   const loadTab = async (): Promise<void> => {
@@ -56,7 +61,8 @@ export function PlacesView(props: {
         const res = await client.call<{ active: boolean; backend: string; reason?: string }>('power.status', {});
         setPowerStatus(res);
       } else if (tab === 'remote') {
-        await client.call('remote.listDevices', {});
+        const res = await client.call<{ devices: typeof pairedDevices }>('remote.listDevices', {});
+        setPairedDevices(res.devices ?? []);
       }
     } catch (err) {
       const modMap: Partial<Record<PlacesTab, string>> = {
@@ -100,6 +106,7 @@ export function PlacesView(props: {
             ['channels', 'Channels', MessageSquare],
             ['remote', 'Remote & Pairing', Radio],
             ['power', 'Power Lock', Power],
+            ['infra', 'Infra & Mesh', Server],
           ] as const).map(([id, label, Icon]) => (
             <button key={id} type="button" className={`gv-btn ${tab === id ? 'gv-btn-accent' : ''}`} onClick={() => setTab(id)}>
               <Icon size={13} /> {label}
@@ -148,6 +155,24 @@ export function PlacesView(props: {
                   }}
                 >
                   Connect MCP Server
+                </button>
+                <button
+                  type="button"
+                  className="gv-btn"
+                  onClick={async () => {
+                    if (!client) return;
+                    try {
+                      const res = await client.call<{ imported: string[]; warnings: string[] }>('mcp.servers.importProjectConfig', {
+                        workspaceRoot: activeCwd || '.',
+                      });
+                      await loadTab();
+                      onNotify(`Imported ${res.imported.length} server(s) from .mcp.json`, 'success');
+                    } catch (err) {
+                      onNotify(errMsg(err), 'error');
+                    }
+                  }}
+                >
+                  <Upload size={13} /> Import Workspace .mcp.json
                 </button>
               </div>
               <div className="gv-card">
@@ -333,27 +358,86 @@ export function PlacesView(props: {
           )}
 
           {tab === 'remote' && (
-            <div className="gv-card" style={{ maxWidth: 540 }}>
-              <strong>Remote Device Pairing</strong>
-              <p className="gv-muted">Issue a short-lived, single-use pairing code to connect a remote mobile or companion client safely.</p>
-              <button
-                type="button"
-                className="gv-btn gv-btn-accent"
-                onClick={async () => {
-                  if (!client) return;
-                  try {
-                    const res = await client.call<{ code: string }>('remote.createPairingCode', { ttlMs: 300_000 });
-                    setPairingCode(res.code);
-                    onNotify('Issued 5-minute single-use pairing code', 'success');
-                  } catch (err) {
-                    onNotify(errMsg(err), 'error');
-                  }
-                }}
-              >
-                Generate Pairing Code
-              </button>
-              {pairingCode && <pre className="gv-code" style={{ fontSize: 18, letterSpacing: '0.15em', textAlign: 'center' }}>{pairingCode}</pre>}
+            <div className="gv-dest-grid">
+              <div className="gv-card">
+                <strong>Remote Device Pairing</strong>
+                <p className="gv-muted">Issue a short-lived, single-use pairing code to connect a remote mobile or companion client safely.</p>
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  onClick={async () => {
+                    if (!client) return;
+                    try {
+                      const res = await client.call<{ code: string }>('remote.createPairingCode', { ttlMs: 300_000 });
+                      setPairingCode(res.code);
+                      onNotify('Issued 5-minute single-use pairing code', 'success');
+                    } catch (err) {
+                      onNotify(errMsg(err), 'error');
+                    }
+                  }}
+                >
+                  Generate Pairing Code
+                </button>
+                {pairingCode && <pre className="gv-code" style={{ fontSize: 18, letterSpacing: '0.15em', textAlign: 'center' }}>{pairingCode}</pre>}
+
+                <div className="gv-section-label">Register HTTPS Push Relay</div>
+                <input className="gv-input" placeholder="Device ID" value={pushDeviceId} onChange={(e) => setPushDeviceId(e.target.value)} />
+                <input className="gv-input" placeholder="https://push.example.com/hook" value={pushEndpoint} onChange={(e) => setPushEndpoint(e.target.value)} />
+                <button
+                  type="button"
+                  className="gv-btn"
+                  disabled={!pushDeviceId.trim() || !pushEndpoint.trim()}
+                  onClick={async () => {
+                    if (!client) return;
+                    try {
+                      await client.call('remote.registerPush', { deviceId: pushDeviceId.trim(), endpoint: pushEndpoint.trim() });
+                      setPushEndpoint('');
+                      onNotify('Registered push notification endpoint', 'success');
+                    } catch (err) { onNotify(errMsg(err), 'error'); }
+                  }}
+                >
+                  Register Push
+                </button>
+              </div>
+
+              <div className="gv-card">
+                <strong>Paired Devices ({pairedDevices.length})</strong>
+                {pairedDevices.length === 0 ? (
+                  <div className="gv-muted" style={{ fontSize: 12 }}>No paired remote devices yet.</div>
+                ) : (
+                  pairedDevices.map((d) => (
+                    <div key={d.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                      <div>
+                        <strong>{d.name}</strong> <code>({d.id})</code>
+                        <div className="gv-muted" style={{ fontSize: 11 }}>Scopes: {d.scopes.join(', ')}</div>
+                      </div>
+                      {d.revokedAt ? (
+                        <span className="gv-pill">revoked</span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="gv-btn gv-btn-danger"
+                          onClick={async () => {
+                            if (!client) return;
+                            try {
+                              await client.call('remote.revokeDevice', { deviceId: d.id });
+                              await loadTab();
+                              onNotify(`Revoked ${d.name}`, 'info');
+                            } catch (err) { onNotify(errMsg(err), 'error'); }
+                          }}
+                        >
+                          Revoke
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
+          )}
+
+          {tab === 'infra' && (
+            <InfraView client={client} state={state} onNotify={onNotify} />
           )}
 
           {tab === 'power' && (

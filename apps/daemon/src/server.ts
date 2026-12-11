@@ -1425,7 +1425,35 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         riskClass: 'read',
         description: 'Read a daemon setting',
         inputSchema: z.object({ key: z.string().min(1) }),
-        handler: async (p) => ({ key: p.key, value: sink.getSetting<unknown>(p.key, null) }),
+        handler: async (p) => ({
+          key: p.key,
+          exists: sink.hasSetting(p.key),
+          value: sink.getSetting<unknown>(p.key, null),
+        }),
+      });
+      ctx.registerRpc({
+        method: 'settings.delete',
+        riskClass: 'admin',
+        description: 'Remove a persisted daemon setting so its built-in default applies',
+        inputSchema: z.object({ key: z.string().min(1) }),
+        handler: async (p) => {
+          if (p.key === 'permissions.neverRun') {
+            throw new Error('Use permissions.neverRun.remove to modify never-run patterns');
+          }
+          const deleted = sink.deleteSetting(p.key);
+          if (p.key === 'decision.baseUrl' || p.key === 'decision.model') {
+            policy.setJevEvaluator(buildJevEvaluator());
+          }
+          sink.commit([{
+            event: {
+              type: 'settings.updated',
+              permissionMode: sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+              defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
+              providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+            },
+          }]);
+          return { ok: true, deleted };
+        },
       });
       ctx.registerRpc({
         method: 'settings.set',

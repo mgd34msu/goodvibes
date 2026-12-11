@@ -73,6 +73,14 @@ export class FleetCoordinator {
   removeNode(nodeId: string): void {
     this.sink.commit([{ event: { type: 'fleet.removed', nodeId } }]);
   }
+
+  cleanFinishedNodes(): number {
+    const finished = this.listNodes(false).filter((n) => n.status === 'done' || n.status === 'error');
+    for (const node of finished) {
+      this.removeNode(node.id);
+    }
+    return finished.length;
+  }
 }
 
 export function createFleetModule(fleet: FleetCoordinator): GoodVibesModule {
@@ -83,7 +91,7 @@ export function createFleetModule(fleet: FleetCoordinator): GoodVibesModule {
       version: '4.0.0-alpha.1',
       kind: 'core',
       description: 'Active subagents and external CLI harnesses (background services hidden by default)',
-      capabilities: ['fleet.list', 'fleet.register', 'fleet.stop'],
+      capabilities: ['fleet.list', 'fleet.register', 'fleet.stop', 'fleet.clean'],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -118,6 +126,13 @@ export function createFleetModule(fleet: FleetCoordinator): GoodVibesModule {
           const stopped = fleet.stopNode(p.nodeId);
           return { ok: Boolean(stopped), node: stopped };
         },
+      });
+      ctx.registerRpc({
+        method: 'fleet.clean',
+        riskClass: 'write',
+        description: 'Remove finished (done/error) non-background fleet nodes',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({ cleaned: fleet.cleanFinishedNodes() }),
       });
     },
   });

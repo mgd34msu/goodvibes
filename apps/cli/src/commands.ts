@@ -3,6 +3,7 @@ import {
   DRIVER_IDS,
   PERMISSION_MODES,
   REASONING_EFFORTS,
+  type CheckpointRecord,
   type DriverId,
   type FleetNodeRecord,
   type PermissionMode,
@@ -12,8 +13,9 @@ import {
 import { redactLocalText } from '@goodvibes/redaction';
 import { renderAgentCockpitPane } from './tui/renderer.ts';
 import { BUNDLED_TUI_THEMES, TUI_THEME_IDS } from './tui/themes.ts';
+import { copyToClipboard } from './tui-helpers.ts';
 
-export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'system';
+export type SlashCommandCategory = 'session' | 'model' | 'permissions' | 'fleet' | 'workspace' | 'modules' | 'system';
 
 export interface SlashCommandContext {
   readonly client: GoodVibesClient;
@@ -25,6 +27,9 @@ export interface SlashCommandContext {
   readonly toggleAgentPane: () => boolean;
   readonly setSessionId: (id: string) => void;
   readonly setTheme: (themeId: string) => void;
+  readonly pushUndoPrompt?: (prompt: string) => void;
+  readonly popUndoPrompt?: () => string | undefined;
+  readonly refreshStatus?: () => void;
   readonly exit: () => void;
 }
 
@@ -65,8 +70,27 @@ export function redactCommandLineForHistory(line: string, registry: ReadonlyMap<
   return redactLocalText(masked.join(' '));
 }
 
+async function callWithAutoEnable<T>(
+  ctx: SlashCommandContext,
+  moduleId: string,
+  method: string,
+  params: Record<string, unknown>,
+): Promise<T> {
+  try {
+    return await ctx.client.call<T>(method, params);
+  } catch (err) {
+    const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+    if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
+      await ctx.client.call('modules.setEnabled', { moduleId, enabled: true });
+      return ctx.client.call<T>(method, params);
+    }
+    throw err;
+  }
+}
+
 export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
   const commands: SlashCommandDef[] = [
+    // --- System & Help ---
     defineCommand({
       name: 'help',
       aliases: ['?'],
@@ -82,10 +106,12 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ctx.write(`No command matching "${filter}".\n`);
           return;
         }
-        const lines = list.map((c) => `  /${c.name.padEnd(13)} ${c.summary} (${c.usage})`);
-        ctx.write(`GoodVibes Slash Commands:\n${lines.join('\n')}\n`);
+        const lines = list.map((c) => `  /${c.name.padEnd(14)} ${c.summary} (${c.usage})`);
+        ctx.write(`GoodVibes Slash Commands (${list.length}):\n${lines.join('\n')}\n`);
       },
     }),
+
+    // --- Session & Turn Control ---
     defineCommand({
       name: 'new',
       category: 'session',
@@ -98,6 +124,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           title,
         });
         ctx.setSessionId(created.id);
+        ctx.refreshStatus?.();
         ctx.write(`Created and switched to session ${created.id} ("${created.title}").\n`);
       },
     }),
@@ -127,7 +154,41 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (!id) { ctx.write('Usage: /switch <sessionId>\n'); return; }
         await ctx.client.loadSessionDetail(id);
         ctx.setSessionId(id);
+        ctx.refreshStatus?.();
         ctx.write(`Switched to session ${id}.\n`);
+      },
+    }),
+    defineCommand({
+      name: 'rename',
+      category: 'session',
+      summary: 'Rename the active session',
+      usage: '/rename <new title>',
+      async run(args, ctx) {
+        const title = args.join(' ').trim();
+        if (!title) { ctx.write('Usage: /rename <new title>\n'); return; }
+        await ctx.client.call('session.update', { sessionId: ctx.sessionId, title });
+        ctx.write(`Renamed session to "${title}".\n`);
+      },
+    }),
+    defineCommand({
+      name: 'delete',
+      category: 'session',
+      summary: 'Delete a session by ID (defaults to active session and opens a fresh one)',
+      usage: '/delete [sessionId]',
+      async run(args, ctx) {
+        const targetId = args[0] ?? ctx.sessionId;
+        await ctx.client.call('session.delete', { sessionId: targetId });
+        if (targetId === ctx.sessionId) {
+          const fresh = await ctx.client.call<SessionRecord>('session.create', {
+            projectId: ctx.projectId,
+            title: 'New terminal chat',
+          });
+          ctx.setSessionId(fresh.id);
+          ctx.refreshStatus?.();
+          ctx.write(`Deleted session ${targetId} and switched to ${fresh.id}.\n`);
+        } else {
+          ctx.write(`Deleted session ${targetId}.\n`);
+        }
       },
     }),
     defineCommand({
@@ -142,7 +203,29 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           ...(title ? { title } : {}),
         });
         ctx.setSessionId(forked.id);
+        ctx.refreshStatus?.();
         ctx.write(`Forked into session ${forked.id} ("${forked.title}").\n`);
+      },
+    }),
+    defineCommand({
+      name: 'compact',
+      category: 'session',
+      summary: 'Compact conversation context into a fresh summary branch session',
+      usage: '/compact [focus instructions]',
+      async run(args, ctx) {
+        await ctx.client.loadSessionDetail(ctx.sessionId);
+        const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
+        const focus = args.join(' ').trim();
+        const summaryLines = msgs.slice(-12).map((m) => `- [${m.role}]: ${m.content.replace(/\s+/g, ' ').slice(0, 180)}`);
+        const compacted = await ctx.client.call<SessionRecord>('session.create', {
+          projectId: ctx.projectId,
+          title: `Compacted (${msgs.length} msgs)`,
+        });
+        ctx.setSessionId(compacted.id);
+        ctx.refreshStatus?.();
+        const seedPrompt = `Continuing compacted conversation (${msgs.length} prior messages).${focus ? ` Focus: ${focus}` : ''}\nRecent context:\n${summaryLines.join('\n')}\nAcknowledge briefly and stand by.`;
+        await ctx.client.call('turn.send', { sessionId: compacted.id, content: seedPrompt });
+        ctx.write(`Compacted ${msgs.length} messages into session ${compacted.id}.\n`);
       },
     }),
     defineCommand({
@@ -157,7 +240,142 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           upToMessageId: msgId,
         });
+        await ctx.client.loadSessionDetail(ctx.sessionId);
         ctx.write(`Rewound session (${res.removedMessages} messages removed).\n`);
+      },
+    }),
+    defineCommand({
+      name: 'undo',
+      category: 'session',
+      summary: 'Undo the last user/assistant exchange in the active session',
+      usage: '/undo',
+      async run(_args, ctx) {
+        await ctx.client.loadSessionDetail(ctx.sessionId);
+        const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
+        let lastUserIdx = -1;
+        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+          if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
+        }
+        if (lastUserIdx <= 0) {
+          ctx.write('Nothing earlier to rewind to (use /new to start fresh).\n');
+          return;
+        }
+        const undonePrompt = msgs[lastUserIdx]!.content;
+        const anchor = msgs[lastUserIdx - 1]!;
+        const res = await ctx.client.call<{ removedMessages: number }>('session.rewind', {
+          sessionId: ctx.sessionId,
+          upToMessageId: anchor.id,
+        });
+        ctx.pushUndoPrompt?.(undonePrompt);
+        await ctx.client.loadSessionDetail(ctx.sessionId);
+        ctx.write(`Undid last turn (${res.removedMessages} messages removed). Use /redo to resend.\n`);
+      },
+    }),
+    defineCommand({
+      name: 'redo',
+      category: 'session',
+      summary: 'Re-send the last undone prompt',
+      usage: '/redo',
+      async run(_args, ctx) {
+        const prompt = ctx.popUndoPrompt?.();
+        if (!prompt) { ctx.write('Nothing to redo.\n'); return; }
+        await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
+        ctx.write(`Re-sent undone prompt.\n`);
+      },
+    }),
+    defineCommand({
+      name: 'retry',
+      category: 'session',
+      summary: 'Regenerate the last assistant response',
+      usage: '/retry',
+      async run(_args, ctx) {
+        await ctx.client.loadSessionDetail(ctx.sessionId);
+        const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
+        let lastUserIdx = -1;
+        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+          if (msgs[i]?.role === 'user') { lastUserIdx = i; break; }
+        }
+        if (lastUserIdx < 0) { ctx.write('No prior user prompt to retry.\n'); return; }
+        const prompt = msgs[lastUserIdx]!.content;
+        if (lastUserIdx > 0) {
+          await ctx.client.call('session.rewind', { sessionId: ctx.sessionId, upToMessageId: msgs[lastUserIdx - 1]!.id });
+          await ctx.client.loadSessionDetail(ctx.sessionId);
+        }
+        await ctx.client.call('turn.send', { sessionId: ctx.sessionId, content: prompt });
+        ctx.write('Retrying last prompt...\n');
+      },
+    }),
+    defineCommand({
+      name: 'steer',
+      category: 'session',
+      summary: 'Interrupt the active turn and steer immediately with a new instruction',
+      usage: '/steer <instruction>',
+      async run(args, ctx) {
+        const content = args.join(' ').trim();
+        if (!content) { ctx.write('Usage: /steer <instruction>\n'); return; }
+        await ctx.client.call('turn.steer', { sessionId: ctx.sessionId, content });
+        ctx.write('Steered active turn.\n');
+      },
+    }),
+    defineCommand({
+      name: 'queue',
+      category: 'session',
+      summary: 'List, edit, or delete queued follow-up prompts',
+      usage: '/queue [list|edit <id> <text>|delete <id>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'edit', 'delete'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'delete' && args[1]) {
+          await ctx.client.call('queue.delete', { sessionId: ctx.sessionId, itemId: args[1] });
+          ctx.write(`Removed queued item ${args[1]}.\n`);
+          return;
+        }
+        if (args[0] === 'edit' && args[1] && args.length >= 3) {
+          await ctx.client.call('queue.edit', { sessionId: ctx.sessionId, itemId: args[1], content: args.slice(2).join(' ') });
+          ctx.write(`Updated queued item ${args[1]}.\n`);
+          return;
+        }
+        const items = ctx.client.getState().queuedBySession[ctx.sessionId] ?? [];
+        if (items.length === 0) { ctx.write('No queued follow-ups.\n'); return; }
+        for (const [idx, item] of items.entries()) {
+          ctx.write(`  #${idx + 1} [${item.id}] ${item.content}\n`);
+        }
+      },
+    }),
+    defineCommand({
+      name: 'copy',
+      category: 'session',
+      summary: 'Copy the last assistant message to the OS clipboard',
+      usage: '/copy',
+      async run(_args, ctx) {
+        const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
+        const lastAssistant = [...msgs].reverse().find((m) => m.role === 'assistant' && m.content.trim());
+        if (!lastAssistant) { ctx.write('No assistant message to copy.\n'); return; }
+        const res = await copyToClipboard(lastAssistant.content, ctx.cwd);
+        ctx.write(res.ok ? `Copied ${lastAssistant.content.length} chars via ${res.backend}.\n` : 'No OS clipboard tool found (wl-copy/xclip/pbcopy/clip).\n');
+      },
+    }),
+    defineCommand({
+      name: 'cost',
+      aliases: ['usage'],
+      category: 'session',
+      summary: 'Show session and 7-day token/cost usage summary',
+      usage: '/cost [windowHours]',
+      async run(args, ctx) {
+        const last = ctx.client.getState().lastUsageBySession[ctx.sessionId];
+        if (last) {
+          ctx.write(`Last turn: ${last.inputTokens} in / ${last.outputTokens} out${last.costUsd !== undefined ? ` ($${last.costUsd.toFixed(4)})` : ''}\n`);
+        }
+        const windowHours = args[0] ? Math.max(1, Number.parseInt(args[0], 10) || 168) : 168;
+        const summary = await callWithAutoEnable<{
+          totalInputTokens: number;
+          totalOutputTokens: number;
+          totalCostUsd: number;
+          byModel: Array<{ model: string; turns: number; costUsd: number }>;
+        }>(ctx, 'mod-observe', 'observe.summary', { windowHours });
+        ctx.write(`Window (${windowHours}h): ${summary.totalInputTokens.toLocaleString()} in / ${summary.totalOutputTokens.toLocaleString()} out · $${summary.totalCostUsd.toFixed(4)}\n`);
+        for (const m of summary.byModel.slice(0, 10)) {
+          ctx.write(`  ${m.model}: ${m.turns} turns ($${m.costUsd.toFixed(4)})\n`);
+        }
       },
     }),
     defineCommand({
@@ -165,7 +383,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       category: 'session',
       summary: 'Export the active session as redacted Markdown or JSON',
       usage: '/export [markdown|json]',
-      complete: () => ['markdown', 'json'],
+      complete: (a) => (a.length <= 1 ? ['markdown', 'json'] : []),
       async run(args, ctx) {
         const format = args[0] === 'json' ? 'json' : 'markdown';
         const res = await ctx.client.call<{ content: string }>('session.export', {
@@ -205,6 +423,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         ctx.write('\x1b[2J\x1b[H');
       },
     }),
+
+    // --- Fleet & Autonomy ---
     defineCommand({
       name: 'agent',
       category: 'fleet',
@@ -221,7 +441,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       category: 'fleet',
       summary: 'Show active agent fleet (--all includes background services)',
       usage: '/fleet [--all]',
-      complete: () => ['--all'],
+      complete: (a) => (a.length <= 1 ? ['--all'] : []),
       async run(args, ctx) {
         const includeBackground = args.includes('--all');
         const res = await ctx.client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', { includeBackground });
@@ -249,11 +469,44 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       },
     }),
     defineCommand({
+      name: 'work',
+      category: 'fleet',
+      summary: 'List or create autonomous Work Contracts',
+      usage: '/work [list|create <title> :: <goal>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'create'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'create') {
+          const raw = args.slice(1).join(' ');
+          const sepIdx = raw.indexOf('::');
+          const title = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : '';
+          const goal = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
+          if (!title || !goal) { ctx.write('Usage: /work create <title> :: <goal>\n'); return; }
+          const created = await callWithAutoEnable<{ id: string; title: string }>(ctx, 'mod-contracts', 'contracts.create', {
+            projectId: ctx.projectId,
+            title,
+            goal,
+          });
+          ctx.write(`Created work contract ${created.id} ("${created.title}").\n`);
+          return;
+        }
+        const res = await callWithAutoEnable<{ contracts: Array<{ id: string; title: string; status: string }> }>(
+          ctx,
+          'mod-contracts',
+          'contracts.list',
+          {},
+        );
+        if (res.contracts.length === 0) { ctx.write('No work contracts.\n'); return; }
+        for (const c of res.contracts) ctx.write(`  ${c.id}  [${c.status}]  ${c.title}\n`);
+      },
+    }),
+
+    // --- Models & Drivers ---
+    defineCommand({
       name: 'driver',
       category: 'model',
       summary: 'Switch active session AgentDriver',
       usage: `/driver <${DRIVER_IDS.join('|')}>`,
-      complete: () => DRIVER_IDS,
+      complete: (a) => (a.length <= 1 ? DRIVER_IDS : []),
       async run(args, ctx) {
         const next = args[0] as DriverId | undefined;
         if (!next || !DRIVER_IDS.includes(next)) {
@@ -261,6 +514,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         await ctx.client.call('session.update', { sessionId: ctx.sessionId, driverId: next });
+        ctx.refreshStatus?.();
         ctx.write(`Session driver switched to "${next}".\n`);
       },
     }),
@@ -270,9 +524,10 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       summary: 'Probe installation status and routing of all AgentDrivers',
       usage: '/drivers',
       async run(_args, ctx) {
-        const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName: string; installed: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
+        const res = await ctx.client.call<{ drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
         for (const d of res.drivers) {
-          ctx.write(`  ${d.installed ? '✓' : '·'} ${d.id.padEnd(13)} ${d.displayName}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+          const authTag = d.authenticated ? ' [auth]' : '';
+          ctx.write(`  ${d.installed ? '✓' : '·'} ${d.id.padEnd(13)} ${d.displayName}${authTag}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
         }
       },
     }),
@@ -288,6 +543,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           sessionId: ctx.sessionId,
           model: model === 'default' ? null : model,
         });
+        ctx.refreshStatus?.();
         ctx.write(model === 'default' ? 'Session model reset to default.\n' : `Session model set to "${model}".\n`);
       },
     }),
@@ -296,7 +552,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       category: 'model',
       summary: 'Set default reasoning effort level',
       usage: `/effort <${REASONING_EFFORTS.join('|')}>`,
-      complete: () => REASONING_EFFORTS,
+      complete: (a) => (a.length <= 1 ? REASONING_EFFORTS : []),
       async run(args, ctx) {
         const eff = args[0] as ReasoningEffort | undefined;
         if (!eff || !REASONING_EFFORTS.includes(eff)) {
@@ -322,12 +578,14 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         if (matched.length > 30) ctx.write(`  ...and ${matched.length - 30} more (use /providers <filter>)\n`);
       },
     }),
+
+    // --- Permissions & Safety ---
     defineCommand({
       name: 'mode',
       category: 'permissions',
       summary: 'Switch permission mode',
       usage: `/mode <${PERMISSION_MODES.join('|')}>`,
-      complete: () => PERMISSION_MODES,
+      complete: (a) => (a.length <= 1 ? PERMISSION_MODES : []),
       async run(args, ctx) {
         const mode = args[0] as PermissionMode | undefined;
         if (!mode || !PERMISSION_MODES.includes(mode)) {
@@ -335,18 +593,60 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         await ctx.client.call('permissions.setMode', { mode });
+        ctx.refreshStatus?.();
         ctx.write(`Permission mode set to "${mode}".\n`);
+      },
+    }),
+    defineCommand({
+      name: 'permissions',
+      category: 'permissions',
+      summary: 'Inspect permission mode, durable rules, and owner never-run patterns',
+      usage: '/permissions [never-run list|never-run add <pattern>|never-run remove <id>]',
+      complete: (a) => (a.length <= 1 ? ['never-run'] : a[0] === 'never-run' && a.length === 2 ? ['list', 'add', 'remove'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'never-run') {
+          if (args[1] === 'add' && args.length >= 3) {
+            const pattern = args.slice(2).join(' ').trim();
+            await ctx.client.call('permissions.neverRun.add', { pattern });
+            ctx.write(`Added hard-deny never-run pattern "${pattern}".\n`);
+            return;
+          }
+          if (args[1] === 'remove' && args[2]) {
+            await ctx.client.call('permissions.neverRun.remove', { id: args[2] });
+            ctx.write(`Removed never-run pattern ${args[2]}.\n`);
+            return;
+          }
+          const res = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string; label?: string }> }>('permissions.neverRun.list', {});
+          for (const p of res.patterns) ctx.write(`  ${p.id}  ${p.pattern}${p.label ? ` (${p.label})` : ''}\n`);
+          return;
+        }
+        const st = ctx.client.getState();
+        const rules = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string }> }>('permissions.rules.list', {});
+        const nr = await ctx.client.call<{ patterns: Array<{ id: string; pattern: string }> }>('permissions.neverRun.list', {});
+        ctx.write(`Permission Mode: ${st.permissionMode} | Durable Rules: ${rules.rules.length} | Never-Run Patterns: ${nr.patterns.length}\n`);
       },
     }),
     defineCommand({
       name: 'rules',
       category: 'permissions',
-      summary: 'List or revoke remembered permission rules',
-      usage: '/rules [revoke <id>]',
+      summary: 'List, add, or revoke remembered permission rules',
+      usage: '/rules [list|add <allow|deny> <tool> [workspace|always]|revoke <id>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'add', 'revoke'] : a[0] === 'add' && a.length === 2 ? ['allow', 'deny'] : []),
       async run(args, ctx) {
         if (args[0] === 'revoke' && args[1]) {
           await ctx.client.call('permissions.rules.revoke', { id: args[1] });
           ctx.write(`Revoked permission rule ${args[1]}.\n`);
+          return;
+        }
+        if (args[0] === 'add' && (args[1] === 'allow' || args[1] === 'deny') && args[2]) {
+          const scope = args[3] === 'always' ? 'always' : 'workspace';
+          await ctx.client.call('permissions.rules.add', {
+            scope,
+            action: args[1],
+            toolName: args[2],
+            ...(scope === 'workspace' ? { workspaceRoot: ctx.cwd } : {}),
+          });
+          ctx.write(`Added ${args[1]} rule for "${args[2]}" (${scope}).\n`);
           return;
         }
         const res = await ctx.client.call<{ rules: Array<{ id: string; toolName: string; action: string; scope: string }> }>('permissions.rules.list', {});
@@ -359,7 +659,7 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       category: 'permissions',
       summary: 'Approve a pending policy request',
       usage: '/approve <id> [once|session|workspace]',
-      complete: () => ['once', 'session', 'workspace'],
+      complete: (a) => (a.length === 2 ? ['once', 'session', 'workspace'] : []),
       async run(args, ctx) {
         const id = args[0];
         if (!id) { ctx.write('Usage: /approve <id> [once|session|workspace]\n'); return; }
@@ -380,6 +680,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         ctx.write(`Denied ${id}.\n`);
       },
     }),
+
+    // --- Workspace, Git & Checkpoints ---
     defineCommand({
       name: 'diff',
       category: 'workspace',
@@ -392,12 +694,37 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       },
     }),
     defineCommand({
+      name: 'changes',
+      category: 'workspace',
+      summary: 'Show full unified Git diff of uncommitted changes',
+      usage: '/changes',
+      async run(_args, ctx) {
+        const res = await ctx.client.call<{ diff: string }>('git.diff', { cwd: ctx.cwd });
+        ctx.write(res.diff.trim() ? `${res.diff}\n` : 'Working tree clean.\n');
+      },
+    }),
+    defineCommand({
       name: 'checkpoint',
       category: 'workspace',
-      summary: 'Create a hidden-ref git checkpoint for the current workspace',
-      usage: '/checkpoint',
-      async run(_args, ctx) {
-        const cp = await ctx.client.call<{ id: string; commitSha: string }>('git.checkpoint.create', {
+      summary: 'Create, list, or restore hidden-ref Git checkpoints',
+      usage: '/checkpoint [create|list|restore <id>]',
+      complete: (a) => (a.length <= 1 ? ['create', 'list', 'restore'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'list') {
+          const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
+          if (cps.length === 0) { ctx.write('No checkpoints in active session.\n'); return; }
+          for (const cp of cps) ctx.write(`  ${cp.id}  ${cp.commitSha.slice(0, 8)}  ${cp.label}\n`);
+          return;
+        }
+        if (args[0] === 'restore' && args[1]) {
+          const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
+          const target = cps.find((c) => c.id === args[1] || c.commitSha.startsWith(args[1]!));
+          if (!target) { ctx.write(`Checkpoint not found: ${args[1]}\n`); return; }
+          await ctx.client.call('git.checkpoint.restore', { cwd: ctx.cwd, checkpoint: target });
+          ctx.write(`Restored checkpoint ${target.id} (${target.commitSha.slice(0, 8)}).\n`);
+          return;
+        }
+        const cp = await ctx.client.call<CheckpointRecord>('git.checkpoint.create', {
           cwd: ctx.cwd,
           sessionId: ctx.sessionId,
           turnNumber: ctx.nextCheckpointNum(),
@@ -406,21 +733,53 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       },
     }),
     defineCommand({
+      name: 'rollback',
+      category: 'workspace',
+      summary: 'Restore a Git checkpoint and roll back driver conversation state',
+      usage: '/rollback <checkpointId>',
+      async run(args, ctx) {
+        const id = args[0];
+        const cps = ctx.client.getState().checkpointsBySession[ctx.sessionId] ?? [];
+        const target = id ? cps.find((c) => c.id === id || c.commitSha.startsWith(id)) : cps[0];
+        if (!target) { ctx.write('No matching checkpoint to roll back to.\n'); return; }
+        await ctx.client.call('git.checkpoint.restore', { cwd: ctx.cwd, checkpoint: target });
+        ctx.write(`Rolled back workspace & driver to checkpoint ${target.id} (${target.commitSha.slice(0, 8)}).\n`);
+      },
+    }),
+    defineCommand({
       name: 'worktrees',
       category: 'workspace',
-      summary: 'List Git worktrees for the current repository',
-      usage: '/worktrees',
-      async run(_args, ctx) {
+      summary: 'List, create, or remove Git worktrees',
+      usage: '/worktrees [list|create <branch>|remove <path>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'create', 'remove'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'create' && args[1]) {
+          const safe = args[1].replace(/[^a-zA-Z0-9._/-]/g, '-');
+          await ctx.client.call('git.worktree.create', {
+            repoRoot: ctx.cwd,
+            branchName: safe,
+            worktreePath: `${ctx.cwd}/../wt-${safe.replace(/\//g, '-')}`,
+          });
+          ctx.write(`Created worktree for branch "${safe}".\n`);
+          return;
+        }
+        if (args[0] === 'remove' && args[1]) {
+          await ctx.client.call('git.worktree.remove', { repoRoot: ctx.cwd, worktreePath: args[1] });
+          ctx.write(`Removed worktree ${args[1]}.\n`);
+          return;
+        }
         const res = await ctx.client.call<{ worktrees: Array<{ branch: string; path: string; isMain: boolean }> }>('git.worktree.list', { cwd: ctx.cwd });
         for (const w of res.worktrees) ctx.write(`  ${w.branch}${w.isMain ? ' (main)' : ''} — ${w.path}\n`);
       },
     }),
+
+    // --- Opt-in Modules & Integrations ---
     defineCommand({
       name: 'modules',
       category: 'system',
       summary: 'List or toggle opt-in modules live',
       usage: '/modules [enable|disable <id>]',
-      complete: () => ['enable', 'disable'],
+      complete: (a) => (a.length <= 1 ? ['enable', 'disable'] : []),
       async run(args, ctx) {
         if ((args[0] === 'enable' || args[0] === 'disable') && args[1]) {
           await ctx.client.call('modules.setEnabled', { moduleId: args[1], enabled: args[0] === 'enable' });
@@ -435,9 +794,28 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'mcp',
       category: 'system',
-      summary: 'List connected out-of-process MCP servers',
-      usage: '/mcp',
-      async run(_args, ctx) {
+      summary: 'List, add, remove, or import out-of-process MCP servers',
+      usage: '/mcp [list|add <id> <url|cmd...>|remove <id>|import]',
+      complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove', 'import'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'import') {
+          const res = await ctx.client.call<{ imported: string[]; warnings: string[] }>('mcp.servers.importProjectConfig', { workspaceRoot: ctx.cwd });
+          ctx.write(`Imported ${res.imported.length} MCP server(s) from .mcp.json.${res.warnings.length ? ` Warnings: ${res.warnings.join('; ')}` : ''}\n`);
+          return;
+        }
+        if (args[0] === 'remove' && args[1]) {
+          await ctx.client.call('mcp.servers.remove', { id: args[1] });
+          ctx.write(`Disconnected MCP server "${args[1]}".\n`);
+          return;
+        }
+        if (args[0] === 'add' && args[1] && args[2]) {
+          const isHttp = /^https?:\/\//i.test(args[2]);
+          await ctx.client.call('mcp.servers.add', isHttp
+            ? { id: args[1], transport: 'http', url: args[2] }
+            : { id: args[1], transport: 'stdio', command: args.slice(2), cwd: ctx.cwd });
+          ctx.write(`Connected MCP server "${args[1]}".\n`);
+          return;
+        }
         const res = await ctx.client.call<{ servers: Array<{ id: string; transport: string; toolCount: number }> }>('mcp.servers.list', {});
         if (res.servers.length === 0) { ctx.write('No MCP servers connected.\n'); return; }
         for (const s of res.servers) ctx.write(`  ${s.id} (${s.transport}) — ${s.toolCount} tools\n`);
@@ -446,14 +824,19 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     defineCommand({
       name: 'secret',
       category: 'system',
-      summary: 'Store or list encrypted secrets (value redacted in history)',
-      usage: '/secret [set <key> <value>|list]',
+      summary: 'Store, list, or delete encrypted secrets (value redacted in history)',
+      usage: '/secret [list|set <key> <value>|delete <key>]',
       secretArgIndices: [2],
-      complete: () => ['list', 'set'],
+      complete: (a) => (a.length <= 1 ? ['list', 'set', 'delete'] : []),
       async run(args, ctx) {
         if (args[0] === 'set' && args[1] && args[2]) {
-          await ctx.client.call('secrets.set', { key: args[1], value: args[2] });
+          await ctx.client.call('secrets.set', { key: args[1], value: args.slice(2).join(' ') });
           ctx.write(`Stored encrypted secret "${args[1]}".\n`);
+          return;
+        }
+        if (args[0] === 'delete' && args[1]) {
+          await ctx.client.call('secrets.delete', { key: args[1] });
+          ctx.write(`Deleted secret "${args[1]}".\n`);
           return;
         }
         const res = await ctx.client.call<{ secrets: Array<{ key: string; scope: string }> }>('secrets.list', {});
@@ -462,39 +845,319 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       },
     }),
     defineCommand({
-      name: 'memory',
+      name: 'settings',
       category: 'system',
-      summary: 'Search persistent memory (enables mod-memory if requested)',
-      usage: '/memory <query>',
+      summary: 'Read or update a daemon setting',
+      usage: '/settings <get|set> <key> [value]',
+      complete: (a) => (a.length <= 1 ? ['get', 'set'] : []),
       async run(args, ctx) {
-        const q = args.join(' ').trim();
-        const queryMemory = async (): Promise<{ memories: Array<{ id: string; title: string; content: string }> }> =>
-          q
-            ? ctx.client.call<{ memories: Array<{ id: string; title: string; content: string }> }>('memory.search', { query: q })
-            : ctx.client.call<{ memories: Array<{ id: string; title: string; content: string }> }>('memory.list', {});
-        let res: { memories: Array<{ id: string; title: string; content: string }> };
-        try {
-          res = await queryMemory();
-        } catch (err) {
-          const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-          if (msg.includes('unknown rpc') || msg.includes('unknown method') || msg.includes('method not found')) {
-            await ctx.client.call('modules.setEnabled', { moduleId: 'mod-memory', enabled: true });
-            res = await queryMemory();
-          } else {
-            throw err;
-          }
+        if (args[0] === 'get' && args[1]) {
+          const res = await ctx.client.call<{ key: string; value: unknown }>('settings.get', { key: args[1] });
+          ctx.write(`${res.key} = ${JSON.stringify(res.value)}\n`);
+          return;
         }
+        if (args[0] === 'set' && args[1] && args[2] !== undefined) {
+          let val: unknown = args.slice(2).join(' ');
+          try { val = JSON.parse(String(val)); } catch { /* string */ }
+          await ctx.client.call('settings.set', { key: args[1], value: val });
+          ctx.write(`Updated setting "${args[1]}".\n`);
+          return;
+        }
+        ctx.write('Usage: /settings <get|set> <key> [value]\n');
+      },
+    }),
+    defineCommand({
+      name: 'memory',
+      category: 'modules',
+      summary: 'Search, save, list, or delete persistent memories',
+      usage: '/memory [list|search <q>|save <title> :: <content>|delete <id>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'search', 'save', 'delete'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'save') {
+          const raw = args.slice(1).join(' ');
+          const sepIdx = raw.indexOf('::');
+          const title = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : '';
+          const content = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
+          if (!title || !content) { ctx.write('Usage: /memory save <title> :: <content>\n'); return; }
+          const saved = await callWithAutoEnable<{ id: string }>(ctx, 'mod-memory', 'memory.save', { title, content });
+          ctx.write(`Saved memory ${saved.id}.\n`);
+          return;
+        }
+        if (args[0] === 'delete' && args[1]) {
+          await callWithAutoEnable(ctx, 'mod-memory', 'memory.delete', { id: args[1] });
+          ctx.write(`Deleted memory ${args[1]}.\n`);
+          return;
+        }
+        const q = args[0] === 'search' ? args.slice(1).join(' ').trim() : (args[0] === 'list' ? '' : args.join(' ').trim());
+        const res = q
+          ? await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.search', { query: q })
+          : await callWithAutoEnable<{ memories: Array<{ id: string; title: string; content: string }> }>(ctx, 'mod-memory', 'memory.list', {});
         if (res.memories.length === 0) { ctx.write('No memories found.\n'); return; }
         for (const m of res.memories.slice(0, 15)) ctx.write(`  [${m.id}] ${m.title}: ${m.content.slice(0, 100)}\n`);
       },
     }),
     defineCommand({
+      name: 'knowledge',
+      category: 'modules',
+      summary: 'Search, save, or delete knowledge graph nodes',
+      usage: '/knowledge [search <q>|save <title> :: <body>|delete <id>]',
+      complete: (a) => (a.length <= 1 ? ['search', 'save', 'delete'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'save') {
+          const raw = args.slice(1).join(' ');
+          const sepIdx = raw.indexOf('::');
+          const title = sepIdx >= 0 ? raw.slice(0, sepIdx).trim() : '';
+          const body = sepIdx >= 0 ? raw.slice(sepIdx + 2).trim() : '';
+          if (!title || !body) { ctx.write('Usage: /knowledge save <title> :: <body>\n'); return; }
+          const n = await callWithAutoEnable<{ id: string }>(ctx, 'mod-knowledge', 'knowledge.upsertNode', { title, body });
+          ctx.write(`Saved knowledge node ${n.id}.\n`);
+          return;
+        }
+        if (args[0] === 'delete' && args[1]) {
+          await callWithAutoEnable(ctx, 'mod-knowledge', 'knowledge.deleteNode', { id: args[1] });
+          ctx.write(`Deleted knowledge node ${args[1]}.\n`);
+          return;
+        }
+        const query = args[0] === 'search' ? args.slice(1).join(' ') : args.join(' ');
+        const res = await callWithAutoEnable<{ nodes: Array<{ id: string; title: string; revision: number }> }>(ctx, 'mod-knowledge', 'knowledge.search', { query });
+        if (res.nodes.length === 0) { ctx.write('No knowledge nodes found.\n'); return; }
+        for (const n of res.nodes.slice(0, 15)) ctx.write(`  [${n.id}] ${n.title} (rev ${n.revision})\n`);
+      },
+    }),
+    defineCommand({
+      name: 'skills',
+      category: 'modules',
+      summary: 'Discover, list, or read workspace SKILL.md packages',
+      usage: '/skills [list|discover|read <id>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'discover', 'read'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'discover') {
+          const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string }> }>(ctx, 'mod-skills', 'skills.discover', { rootDir: ctx.cwd });
+          ctx.write(`Discovered ${res.skills.length} skill(s).\n`);
+          return;
+        }
+        if (args[0] === 'read' && args[1]) {
+          const res = await callWithAutoEnable<{ content: string }>(ctx, 'mod-skills', 'skills.read', { id: args[1] });
+          ctx.write(`${res.content}\n`);
+          return;
+        }
+        const res = await callWithAutoEnable<{ skills: Array<{ id: string; name: string; description: string }> }>(ctx, 'mod-skills', 'skills.list', {});
+        if (res.skills.length === 0) { ctx.write('No skills discovered (run /skills discover).\n'); return; }
+        for (const s of res.skills) ctx.write(`  ${s.id}  ${s.name} — ${s.description}\n`);
+      },
+    }),
+    defineCommand({
+      name: 'hooks',
+      category: 'modules',
+      summary: 'List, register, or remove lifecycle hooks',
+      usage: '/hooks [list|add <stage> <pattern> <action> <msg...>|remove <id>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'add', 'remove'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'remove' && args[1]) {
+          await callWithAutoEnable(ctx, 'mod-hooks', 'hooks.remove', { id: args[1] });
+          ctx.write(`Removed hook ${args[1]}.\n`);
+          return;
+        }
+        if (args[0] === 'add' && args.length >= 5) {
+          const [, stage, toolPattern, action, ...msgParts] = args;
+          const h = await callWithAutoEnable<{ id: string }>(ctx, 'mod-hooks', 'hooks.register', {
+            name: `${stage}-${toolPattern}`,
+            stage,
+            toolPattern,
+            action,
+            message: msgParts.join(' '),
+          });
+          ctx.write(`Registered hook ${h.id}.\n`);
+          return;
+        }
+        const res = await callWithAutoEnable<{ hooks: Array<{ id: string; stage: string; toolPattern: string; action: string }> }>(ctx, 'mod-hooks', 'hooks.list', {});
+        if (res.hooks.length === 0) { ctx.write('No lifecycle hooks registered.\n'); return; }
+        for (const h of res.hooks) ctx.write(`  ${h.id}  [${h.stage}] ${h.toolPattern} -> ${h.action}\n`);
+      },
+    }),
+    defineCommand({
+      name: 'workflows',
+      category: 'modules',
+      summary: 'List or run multi-step DAG workflows',
+      usage: '/workflows [list|run <id>|runs]',
+      complete: (a) => (a.length <= 1 ? ['list', 'run', 'runs'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'run' && args[1]) {
+          const run = await callWithAutoEnable<{ runId: string; status: string }>(ctx, 'mod-workflows', 'workflows.run', { workflowId: args[1] });
+          ctx.write(`Workflow run ${run.runId}: ${run.status}\n`);
+          return;
+        }
+        if (args[0] === 'runs') {
+          const res = await callWithAutoEnable<{ runs: Array<{ runId: string; workflowId: string; status: string }> }>(ctx, 'mod-workflows', 'workflows.runs', {});
+          for (const r of res.runs.slice(0, 15)) ctx.write(`  ${r.runId}  ${r.workflowId} [${r.status}]\n`);
+          return;
+        }
+        const res = await callWithAutoEnable<{ workflows: Array<{ id: string; name: string }> }>(ctx, 'mod-workflows', 'workflows.list', {});
+        if (res.workflows.length === 0) { ctx.write('No workflows defined.\n'); return; }
+        for (const w of res.workflows) ctx.write(`  ${w.id}  ${w.name}\n`);
+      },
+    }),
+    defineCommand({
+      name: 'schedules',
+      category: 'modules',
+      summary: 'List, toggle, or delete cron schedules',
+      usage: '/schedules [list|toggle <id> <on|off>|delete <id>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'toggle', 'delete'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'toggle' && args[1] && args[2]) {
+          await callWithAutoEnable(ctx, 'mod-schedules', 'schedules.toggle', { id: args[1], enabled: args[2] === 'on' });
+          ctx.write(`Schedule ${args[1]} ${args[2] === 'on' ? 'enabled' : 'disabled'}.\n`);
+          return;
+        }
+        if (args[0] === 'delete' && args[1]) {
+          await callWithAutoEnable(ctx, 'mod-schedules', 'schedules.delete', { id: args[1] });
+          ctx.write(`Deleted schedule ${args[1]}.\n`);
+          return;
+        }
+        const res = await callWithAutoEnable<{ schedules: Array<{ id: string; name: string; cron: string; enabled: boolean }> }>(ctx, 'mod-schedules', 'schedules.list', {});
+        if (res.schedules.length === 0) { ctx.write('No schedules configured.\n'); return; }
+        for (const s of res.schedules) ctx.write(`  [${s.enabled ? 'on ' : 'off'}] ${s.id}  ${s.cron}  ${s.name}\n`);
+      },
+    }),
+    defineCommand({
+      name: 'channels',
+      category: 'modules',
+      summary: 'List messaging channels or send a channel message',
+      usage: '/channels [list|send <channelId> <message...>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'send'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'send' && args[1] && args.length >= 3) {
+          await callWithAutoEnable(ctx, 'mod-channels', 'channels.send', { channelId: args[1], text: args.slice(2).join(' ') });
+          ctx.write(`Sent message to channel ${args[1]}.\n`);
+          return;
+        }
+        const res = await callWithAutoEnable<{ profiles: Array<{ id: string; kind: string; label: string; enabled: boolean }> }>(ctx, 'mod-channels', 'channels.listProfiles', {});
+        if (res.profiles.length === 0) { ctx.write('No channels configured.\n'); return; }
+        for (const c of res.profiles) ctx.write(`  [${c.enabled ? 'on ' : 'off'}] ${c.id} (${c.kind}) ${c.label}\n`);
+      },
+    }),
+    defineCommand({
+      name: 'templates',
+      category: 'modules',
+      summary: 'List, render, or delete prompt templates',
+      usage: '/templates [list|render <nameOrId> [k=v...]|delete <id>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'render', 'delete'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'delete' && args[1]) {
+          await callWithAutoEnable(ctx, 'mod-templates', 'templates.delete', { id: args[1] });
+          ctx.write(`Deleted template ${args[1]}.\n`);
+          return;
+        }
+        if (args[0] === 'render' && args[1]) {
+          const values: Record<string, string> = {};
+          for (const kv of args.slice(2)) {
+            const idx = kv.indexOf('=');
+            if (idx > 0) values[kv.slice(0, idx)] = kv.slice(idx + 1);
+          }
+          const res = await callWithAutoEnable<{ rendered: string }>(ctx, 'mod-templates', 'templates.render', { nameOrId: args[1], values });
+          ctx.write(`${res.rendered}\n`);
+          return;
+        }
+        const res = await callWithAutoEnable<{ templates: Array<{ id: string; name: string; variables: readonly string[] }> }>(ctx, 'mod-templates', 'templates.list', {});
+        if (res.templates.length === 0) { ctx.write('No templates saved.\n'); return; }
+        for (const t of res.templates) ctx.write(`  ${t.id}  ${t.name} (${t.variables.join(', ') || 'no vars'})\n`);
+      },
+    }),
+    defineCommand({
+      name: 'browser',
+      category: 'modules',
+      summary: 'Open, list, or close SSRF-safe browser page sessions',
+      usage: '/browser [list|open <url>|close <pageId>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'open', 'close'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'open' && args[1]) {
+          const p = await callWithAutoEnable<{ pageId: string; title: string; url: string }>(ctx, 'mod-browser', 'browser.open', { url: args[1], sessionId: ctx.sessionId });
+          ctx.write(`Opened ${p.pageId}: ${p.title} (${p.url})\n`);
+          return;
+        }
+        if (args[0] === 'close' && args[1]) {
+          await callWithAutoEnable(ctx, 'mod-browser', 'browser.close', { pageId: args[1] });
+          ctx.write(`Closed browser page ${args[1]}.\n`);
+          return;
+        }
+        const res = await callWithAutoEnable<{ pages: Array<{ pageId: string; title: string; url: string }> }>(ctx, 'mod-browser', 'browser.list', {});
+        if (res.pages.length === 0) { ctx.write('No open browser pages.\n'); return; }
+        for (const p of res.pages) ctx.write(`  ${p.pageId}  ${p.title} (${p.url})\n`);
+      },
+    }),
+    defineCommand({
+      name: 'tailscale',
+      category: 'modules',
+      summary: 'Inspect Tailscale tailnet status and peers',
+      usage: '/tailscale [status|peers]',
+      complete: (a) => (a.length <= 1 ? ['status', 'peers'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'peers') {
+          const res = await callWithAutoEnable<{ peers: Array<{ hostName?: string; dnsName?: string; online?: boolean }> }>(ctx, 'mod-tailscale', 'tailscale.peers', {});
+          for (const p of res.peers) ctx.write(`  ${p.hostName ?? p.dnsName ?? 'peer'} (${p.online ? 'online' : 'offline'})\n`);
+          return;
+        }
+        const st = await callWithAutoEnable<{ backendState?: string; self?: { dnsName?: string; online?: boolean } }>(ctx, 'mod-tailscale', 'tailscale.status', {});
+        ctx.write(`Tailscale: ${st.backendState ?? 'unknown'} | Online: ${String(Boolean(st.self?.online))} | DNS: ${st.self?.dnsName ?? '—'}\n`);
+      },
+    }),
+    defineCommand({
+      name: 'ssh',
+      category: 'modules',
+      summary: 'List registered SSH hosts or execute a remote command',
+      usage: '/ssh [list|exec <hostId> <command...>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'exec'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'exec' && args[1] && args.length >= 3) {
+          const res = await callWithAutoEnable<{ exitCode: number; stdout: string; stderr: string }>(ctx, 'mod-ssh', 'ssh.exec', {
+            hostId: args[1],
+            command: args.slice(2).join(' '),
+          });
+          ctx.write(`[exit ${res.exitCode}]\n${res.stdout}${res.stderr ? `\n${res.stderr}` : ''}\n`);
+          return;
+        }
+        const res = await callWithAutoEnable<{ hosts: Array<{ id: string; label: string; username: string; host: string; port: number }> }>(ctx, 'mod-ssh', 'ssh.hosts.list', {});
+        if (res.hosts.length === 0) { ctx.write('No SSH hosts registered.\n'); return; }
+        for (const h of res.hosts) ctx.write(`  ${h.id}  ${h.label} (${h.username}@${h.host}:${h.port})\n`);
+      },
+    }),
+    defineCommand({
+      name: 'cluster',
+      category: 'modules',
+      summary: 'List cluster worker nodes or route a job by capability',
+      usage: '/cluster [list|route <capability...>]',
+      complete: (a) => (a.length <= 1 ? ['list', 'route'] : []),
+      async run(args, ctx) {
+        if (args[0] === 'route') {
+          const res = await callWithAutoEnable<{ node: { id: string; label: string; endpoint: string } | null }>(ctx, 'mod-cluster', 'cluster.routeJob', {
+            requiredCapabilities: args.slice(1),
+          });
+          ctx.write(res.node ? `Routed to ${res.node.label} (${res.node.endpoint})\n` : 'No matching healthy cluster node available.\n');
+          return;
+        }
+        const res = await callWithAutoEnable<{ nodes: Array<{ id: string; label: string; online: boolean; draining: boolean; loadScore: number }> }>(ctx, 'mod-cluster', 'cluster.listNodes', {});
+        if (res.nodes.length === 0) { ctx.write('No cluster nodes registered.\n'); return; }
+        for (const n of res.nodes) ctx.write(`  ${n.id}  ${n.label} [${n.online ? 'online' : 'stale'}${n.draining ? '/draining' : ''}] load=${n.loadScore}\n`);
+      },
+    }),
+    defineCommand({
+      name: 'bug',
+      category: 'system',
+      summary: 'Generate a redacted diagnostic support bundle',
+      usage: '/bug [note]',
+      async run(args, ctx) {
+        const note = args.join(' ').trim() || 'Generated via TUI /bug';
+        const res = await callWithAutoEnable<{ bundle: Record<string, unknown> }>(ctx, 'mod-observe', 'support.bundle', { note });
+        ctx.write(`${JSON.stringify(res.bundle, null, 2)}\n`);
+      },
+    }),
+    defineCommand({
       name: 'theme',
       category: 'system',
-      summary: 'List or switch terminal ANSI color theme (12 bundled + system)',
+      summary: 'List or switch terminal ANSI color theme (persisted to display.theme)',
       usage: `/theme [list|${TUI_THEME_IDS.slice(0, 4).join('|')}|...]`,
-      complete: () => ['list', ...TUI_THEME_IDS],
-      run(args, ctx) {
+      complete: (a) => (a.length <= 1 ? ['list', ...TUI_THEME_IDS] : []),
+      async run(args, ctx) {
         const next = args[0]?.toLowerCase();
         if (!next || next === 'list') {
           const lines = BUNDLED_TUI_THEMES.map((t) => `  ${t.id.padEnd(18)} ${t.name}`);
@@ -506,6 +1169,8 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
           return;
         }
         ctx.setTheme(next);
+        await ctx.client.call('settings.set', { key: 'display.theme', value: next }).catch(() => {});
+        ctx.refreshStatus?.();
         ctx.write(`Terminal theme set to "${next}".\n`);
       },
     }),

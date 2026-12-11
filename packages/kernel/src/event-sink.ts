@@ -843,9 +843,18 @@ export class EventSink {
     return row ? (JSON.parse(row.value_json) as T) : fallback;
   }
 
+  hasSetting(key: string): boolean {
+    const row = this.db.query<{ key: string }, [string]>('SELECT key FROM settings WHERE key = ?').get(key);
+    return Boolean(row);
+  }
+
   setSetting(key: string, value: unknown): void {
     this.db.query('INSERT OR REPLACE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)')
       .run(key, JSON.stringify(value), Date.now());
+  }
+
+  deleteSetting(key: string): boolean {
+    return this.db.query('DELETE FROM settings WHERE key = ?').run(key).changes > 0;
   }
 
   // -------------------------------------------------------------------------

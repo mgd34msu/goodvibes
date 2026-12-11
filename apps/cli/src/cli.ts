@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { createInterface } from 'node:readline';
+import { createInterface, emitKeypressEvents } from 'node:readline';
 import { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
   DRIVER_IDS,
@@ -14,12 +14,15 @@ import {
   type ReasoningEffort,
   type SessionRecord,
   type ShellSnapshot,
+  type TurnUsage,
 } from '@goodvibes/contracts';
 import { resolveGoodVibesNextHome, startDaemon, type DaemonOptions, type RunningDaemon } from '@goodvibes/daemon';
 import { createAcpStdioHost } from '@goodvibes/driver-acp';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { importFromV3 } from '@goodvibes/import-v3';
 import { EventSink } from '@goodvibes/kernel';
+import { redactLocalText } from '@goodvibes/redaction';
+import { runContained } from '@goodvibes/sandbox';
 import {
   buildSlashCommandMap,
   createBuiltinSlashCommands,
@@ -28,6 +31,7 @@ import {
   type SlashCommandContext,
   type SlashCommandDef,
 } from './commands.ts';
+import { generateServiceConfig, handleExtendedSubcommand } from './subcommands.ts';
 import {
   renderAgentCockpitPane,
   renderApprovalCard,
@@ -37,11 +41,15 @@ import {
   renderToolCard,
 } from './tui/renderer.ts';
 import { resolveTuiTheme, TUI_THEME_IDS } from './tui/themes.ts';
+import { expandAtFileMentions, loadCliHistory, saveCliHistory } from './tui-helpers.ts';
 
 export {
   buildSlashCommandMap,
   createBuiltinSlashCommands,
   defineCommand,
+  expandAtFileMentions,
+  generateServiceConfig,
+  loadCliHistory,
   redactCommandLineForHistory,
   renderAgentCockpitPane,
   renderApprovalCard,
@@ -50,6 +58,7 @@ export {
   renderStatusBar,
   renderToolCard,
   resolveTuiTheme,
+  saveCliHistory,
   TUI_THEME_IDS,
   type SlashCommandContext,
   type SlashCommandDef,
@@ -65,6 +74,9 @@ export type CliCommand =
   | 'acp'
   | 'status'
   | 'doctor'
+  | 'setup'
+  | 'auth'
+  | 'service'
   | 'providers'
   | 'drivers'
   | 'sessions'
@@ -75,6 +87,18 @@ export type CliCommand =
   | 'config'
   | 'work'
   | 'pair'
+  | 'memory'
+  | 'knowledge'
+  | 'skills'
+  | 'hooks'
+  | 'schedules'
+  | 'workflows'
+  | 'channels'
+  | 'tailscale'
+  | 'ssh'
+  | 'cluster'
+  | 'browser'
+  | 'ci'
   | 'support-bundle'
   | 'import-v3'
   | 'completion'
@@ -91,6 +115,9 @@ const SUBCOMMAND_ALIASES: Readonly<Record<string, CliCommand>> = {
   acp: 'acp',
   status: 'status',
   doctor: 'doctor',
+  setup: 'setup',
+  auth: 'auth',
+  service: 'service',
   providers: 'providers',
   models: 'providers',
   drivers: 'drivers',
@@ -105,6 +132,18 @@ const SUBCOMMAND_ALIASES: Readonly<Record<string, CliCommand>> = {
   tasks: 'work',
   pair: 'pair',
   remote: 'pair',
+  memory: 'memory',
+  knowledge: 'knowledge',
+  skills: 'skills',
+  hooks: 'hooks',
+  schedules: 'schedules',
+  workflows: 'workflows',
+  channels: 'channels',
+  tailscale: 'tailscale',
+  ssh: 'ssh',
+  cluster: 'cluster',
+  browser: 'browser',
+  ci: 'ci',
   'support-bundle': 'support-bundle',
   'import-v3': 'import-v3',
   completion: 'completion',
@@ -137,17 +176,27 @@ export interface ParsedCliArgs {
   readonly model?: string | undefined;
   readonly effort?: ReasoningEffort | undefined;
   readonly mode?: PermissionMode | undefined;
-  readonly answerPermissions?: 'allow' | 'deny' | undefined;
+  readonly answerPermissions?: 'allow' | 'deny' | 'stdin' | undefined;
   readonly cwd?: string | undefined;
   readonly promptFile?: string | undefined;
   readonly resumeSessionId?: string | undefined;
   readonly continueLast?: boolean | undefined;
   readonly forkSession?: boolean | undefined;
   readonly maxTurns?: number | undefined;
+  readonly maxBudgetUsd?: number | undefined;
+  readonly systemPrompt?: string | undefined;
+  readonly allowedTools?: readonly string[] | undefined;
+  readonly disallowedTools?: readonly string[] | undefined;
+  readonly schema?: string | undefined;
+  readonly configOverrides?: readonly { readonly key: string; readonly value: unknown }[] | undefined;
+  readonly noColor?: boolean | undefined;
+  readonly verbose?: boolean | undefined;
+  readonly quiet?: boolean | undefined;
   readonly theme?: string | undefined;
   readonly port?: number | undefined;
   readonly sourceDir?: string | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly showAll?: boolean | undefined;
   readonly parseError?: string | undefined;
 }
 
@@ -155,23 +204,34 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false):
   const args = [...argv];
   let command: CliCommand = 'tui';
   let output: ParsedCliArgs['output'] = 'text';
+  let printMode = false;
   let standalone = false;
   let agentPane = defaultAgentPane;
   let driver: DriverId | undefined;
   let model: string | undefined;
   let effort: ReasoningEffort | undefined;
   let mode: PermissionMode | undefined;
-  let answerPermissions: 'allow' | 'deny' | undefined;
+  let answerPermissions: 'allow' | 'deny' | 'stdin' | undefined;
   let cwd: string | undefined;
   let promptFile: string | undefined;
   let resumeSessionId: string | undefined;
   let continueLast = false;
   let forkSession = false;
   let maxTurns: number | undefined;
+  let maxBudgetUsd: number | undefined;
+  let systemPrompt: string | undefined;
+  let allowedTools: string[] | undefined;
+  let disallowedTools: string[] | undefined;
+  let schema: string | undefined;
+  const configOverrides: Array<{ readonly key: string; readonly value: unknown }> = [];
+  let noColor = false;
+  let verbose = false;
+  let quiet = false;
   let theme: string | undefined;
   let port: number | undefined;
   let sourceDir: string | undefined;
   let timeoutMs: number | undefined;
+  let showAll = false;
   const positional: string[] = [];
 
   const fail = (msg: string): ParsedCliArgs => ({
@@ -184,9 +244,11 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false):
   });
 
   let stopFlags = false;
+  let firstPosAfterDashDash = false;
   for (let i = 0; i < args.length; i += 1) {
     const raw = args[i]!;
     if (stopFlags) {
+      if (positional.length === 0) firstPosAfterDashDash = true;
       positional.push(raw);
       continue;
     }
@@ -197,7 +259,7 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false):
     if (raw === '--help' || raw === '-h') {
       return { command: 'help', subArgs: [], output, standalone, agentPane };
     }
-    if (raw === '--version' || raw === '-V') {
+    if (raw === '--version' || raw === '-V' || raw === '-v') {
       return { command: 'version', subArgs: [], output, standalone, agentPane };
     }
     if (!raw.startsWith('-')) {
@@ -229,6 +291,16 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false):
         case '--fork': assertNoValue(); forkSession = true; break;
         case '--just-vibes': assertNoValue(); mode = 'just-vibes'; break;
         case '--yolo': assertNoValue(); mode = 'yolo'; break;
+        case '--json': assertNoValue(); output = 'json'; break;
+        case '--print': assertNoValue(); printMode = true; break;
+        case '--no-color': assertNoValue(); noColor = true; break;
+        case '--verbose': assertNoValue(); verbose = true; break;
+        case '--all': assertNoValue(); showAll = true; break;
+        case '--quiet':
+        case '-q':
+          assertNoValue();
+          quiet = true;
+          break;
         case '--output':
         case '-o': {
           const v = takeVal();
@@ -261,12 +333,26 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false):
           break;
         }
         case '--answer-permissions': {
-          const v = takeVal();
-          if (v !== 'allow' && v !== 'deny') return fail(`Invalid --answer-permissions "${v}" (expected allow or deny)`);
-          answerPermissions = v;
+          if (inlineVal !== undefined) {
+            if (inlineVal !== 'allow' && inlineVal !== 'deny' && inlineVal !== 'stdin') {
+              return fail(`Invalid --answer-permissions "${inlineVal}" (expected allow, deny, or stdin)`);
+            }
+            answerPermissions = inlineVal;
+          } else {
+            const peek = args[i + 1];
+            if (peek === 'allow' || peek === 'deny' || peek === 'stdin') {
+              answerPermissions = peek;
+              i += 1;
+            } else {
+              // Bare `--answer-permissions` enables interactive stdin NDJSON approval protocol in stream-json
+              answerPermissions = 'stdin';
+            }
+          }
           break;
         }
         case '--cwd':
+        case '--working-dir':
+        case '--cd':
         case '-C':
           cwd = takeVal();
           break;
@@ -274,7 +360,9 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false):
           promptFile = takeVal();
           break;
         case '--resume':
+        case '-r':
         case '--session':
+        case '-s':
           resumeSessionId = takeVal();
           break;
         case '--max-turns': {
@@ -283,6 +371,41 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false):
           const n = Number.parseInt(rawTurns, 10);
           if (n < 1 || n > 500) return fail('Invalid --max-turns (expected integer 1..500)');
           maxTurns = n;
+          break;
+        }
+        case '--max-budget-usd': {
+          const rawBudget = takeVal().trim();
+          if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(rawBudget)) {
+            return fail(`Invalid --max-budget-usd "${rawBudget}" (expected positive USD number)`);
+          }
+          const num = Number.parseFloat(rawBudget);
+          if (!Number.isFinite(num) || num <= 0) return fail(`Invalid --max-budget-usd "${rawBudget}" (expected positive USD number)`);
+          maxBudgetUsd = num;
+          break;
+        }
+        case '--system-prompt':
+          systemPrompt = takeVal();
+          break;
+        case '--allowed-tools':
+          allowedTools = takeVal().split(',').map((s) => s.trim()).filter(Boolean);
+          break;
+        case '--disallowed-tools':
+          disallowedTools = takeVal().split(',').map((s) => s.trim()).filter(Boolean);
+          break;
+        case '--schema':
+          schema = takeVal();
+          break;
+        case '--config':
+        case '-c': {
+          const kv = takeVal();
+          const eq = kv.indexOf('=');
+          if (eq <= 0) return fail(`Invalid --config "${kv}" (expected key=value)`);
+          const key = kv.slice(0, eq).trim();
+          if (!key) return fail(`Invalid --config "${kv}" (expected non-empty key=value)`);
+          const rawVal = kv.slice(eq + 1);
+          let val: unknown = rawVal;
+          try { val = JSON.parse(rawVal); } catch { /* plain string */ }
+          configOverrides.push({ key, value: val });
           break;
         }
         case '--theme': {
@@ -315,7 +438,12 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false):
   }
 
   const firstPos = positional[0];
-  if (firstPos && Object.hasOwn(SUBCOMMAND_ALIASES, firstPos)) {
+  if (printMode) {
+    command = 'run';
+    if (!firstPosAfterDashDash && (firstPos === 'run' || firstPos === 'exec')) {
+      positional.shift();
+    }
+  } else if (!firstPosAfterDashDash && firstPos && Object.hasOwn(SUBCOMMAND_ALIASES, firstPos)) {
     command = SUBCOMMAND_ALIASES[firstPos]!;
     positional.shift();
   }
@@ -338,10 +466,20 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false):
     continueLast,
     forkSession,
     maxTurns,
+    maxBudgetUsd,
+    systemPrompt,
+    allowedTools,
+    disallowedTools,
+    schema,
+    ...(configOverrides.length > 0 ? { configOverrides } : {}),
+    noColor,
+    verbose,
+    quiet,
     theme,
     port,
     sourceDir,
     timeoutMs,
+    showAll,
   };
 }
 
@@ -391,7 +529,22 @@ export interface CliRunOptions {
   readonly stdout?: (chunk: string) => void;
   readonly stderr?: (chunk: string) => void;
   readonly stdinText?: string | undefined;
+  readonly isTty?: boolean | undefined;
   readonly standaloneDaemonOptions?: DaemonOptions | undefined;
+}
+
+function emitUsageError(
+  message: string,
+  output: 'text' | 'json' | 'stream-json',
+  out: (s: string) => void,
+  errOut: (s: string) => void,
+): number {
+  if (output === 'json' || output === 'stream-json') {
+    out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'usage_error', error: message })}\n`);
+  } else {
+    errOut(`Error: ${message}\n`);
+  }
+  return 2;
 }
 
 /**
@@ -403,8 +556,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   const parsed = parseCliArgs(options.argv, options.openAgentPaneByDefault ?? false);
 
   if (parsed.parseError) {
-    errOut(`Error: ${parsed.parseError}\n`);
-    return 2;
+    return emitUsageError(parsed.parseError, parsed.output, out, errOut);
   }
 
   const cwd = resolve(parsed.cwd ?? options.cwd ?? process.cwd());
@@ -420,28 +572,52 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     return 0;
   }
 
+  if (parsed.command === 'service') {
+    const target = parsed.subArgs[0] === 'print' ? parsed.subArgs[1] : parsed.subArgs[0];
+    const kind: 'systemd' | 'launchd' =
+      target === 'launchd' || (target === undefined && process.platform === 'darwin') ? 'launchd' : 'systemd';
+    out(generateServiceConfig(kind));
+    return 0;
+  }
+
   if (parsed.command === 'help') {
     out(
       [
         `GoodVibes v4 (${CLI_VERSION}) — Unified Terminal Coding & Autonomy CLI`,
         '',
         'Usage:',
-        '  goodvibes [tui] [--agent] [--standalone] [--driver <id>] [--model <id>] [--theme <name>]',
-        '  goodvibes run|exec "<prompt>" [--output text|json|stream-json] [--timeout 30s] [--max-turns 20]',
-        '                     [--mode <mode>|--just-vibes|--yolo] [--answer-permissions allow|deny]',
-        '                     [--prompt-file <path|->] [--continue|--resume <id>|--fork] [--standalone]',
+        '  goodvibes [tui] ["<prompt>"] [--agent] [--standalone] [--driver <id>] [--model <id>] [--theme <name>] [--no-color]',
+        '  goodvibes run|exec|--print "<prompt>" [--output text|json|stream-json|--json] [--timeout 30s] [--max-turns 20]',
+        '                     [--max-budget-usd <num>] [--system-prompt <text>] [--allowed-tools <csv>] [--disallowed-tools <csv>]',
+        '                     [--schema <json|file>] [--mode <mode>|--just-vibes|--yolo] [--answer-permissions[=allow|deny|stdin]]',
+        '                     [--prompt-file <path|->] [--continue|-r|--resume <id>|--fork] [-c|--config k=v] [--standalone]',
         '  goodvibes daemon|serve [--port 4878]       Start local GoodVibes v4 daemon',
         '  goodvibes web [--port 4878]                Start daemon serving WebUI',
         '  goodvibes acp                              Run GoodVibes as an ACP stdio host for IDEs',
-        '  goodvibes status | doctor | providers | drivers | sessions | fleet | modules | mcp | secrets | config | work | pair | support-bundle',
+        '  goodvibes setup | auth | doctor | status | service [systemd|launchd] | providers | drivers | sessions',
+        '  goodvibes ps|fleet [list|stop|clean|wait] | modules | mcp | secrets | config | work | pair | support-bundle',
+        '  goodvibes memory | knowledge | skills | hooks | schedules | workflows | channels | tailscale | ssh | cluster | browser | ci',
         '  goodvibes import-v3 [--source ~/.goodvibes] One-way read-only migration from v3',
         '  goodvibes completion [bash|zsh|fish]       Print shell completions',
         '',
-        'Exit codes: 0 success, 1 error, 2 invalid usage, 3 unsettled, 124 timeout, 130 cancelled.',
+        'Exit codes: 0 success, 1 error, 2 invalid usage, 3 unsettled/budget, 124 timeout, 130 cancelled.',
         '',
       ].join('\n'),
     );
     return 0;
+  }
+
+  // Non-TTY refusal for interactive TUI BEFORE starting any daemon
+  if (parsed.command === 'tui') {
+    const tty = options.isTty ?? Boolean(process.stdin.isTTY);
+    if (!tty) {
+      return emitUsageError(
+        'Interactive TUI requires a TTY. Use `goodvibes run "<prompt>"` (or `--print`) for piped/non-interactive execution.',
+        parsed.output,
+        out,
+        errOut,
+      );
+    }
   }
 
   // Validate and read headless prompt BEFORE starting daemon or creating any session
@@ -456,12 +632,44 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         resolvedRunPrompt = parsed.prompt ?? '';
       }
     } catch (err) {
-      errOut(`Error reading --prompt-file: ${err instanceof Error ? err.message : String(err)}\n`);
-      return 2;
+      return emitUsageError(
+        `Error reading --prompt-file: ${err instanceof Error ? err.message : String(err)}`,
+        parsed.output,
+        out,
+        errOut,
+      );
     }
     if (!resolvedRunPrompt.trim()) {
-      errOut('Error: `goodvibes run` requires a prompt or `--prompt-file <path|->`.\n');
-      return 2;
+      return emitUsageError(
+        '`goodvibes run` requires a prompt or `--prompt-file <path|->`.',
+        parsed.output,
+        out,
+        errOut,
+      );
+    }
+    if (parsed.schema) {
+      let schemaText = parsed.schema.trim();
+      if (!schemaText.startsWith('{')) {
+        try {
+          schemaText = readFileSync(resolve(cwd, schemaText), 'utf8').trim();
+        } catch (err) {
+          return emitUsageError(
+            `Error reading --schema file: ${err instanceof Error ? err.message : String(err)}`,
+            parsed.output,
+            out,
+            errOut,
+          );
+        }
+      }
+      try {
+        JSON.parse(schemaText);
+      } catch {
+        return emitUsageError('Invalid JSON passed to --schema', parsed.output, out, errOut);
+      }
+      resolvedRunPrompt = `${resolvedRunPrompt}\n\nRespond ONLY with valid JSON conforming to this schema:\n${schemaText}`;
+    }
+    if (parsed.systemPrompt) {
+      resolvedRunPrompt = `[System instruction]\n${parsed.systemPrompt}\n\n[User prompt]\n${resolvedRunPrompt}`;
     }
   }
 
@@ -551,8 +759,11 @@ export async function runCli(options: CliRunOptions): Promise<number> {
   let ephemeralStandaloneDir: string | null = null;
   let client: GoodVibesClient | null = null;
   let priorModeToRestore: PermissionMode | null = null;
+  let priorEffortExists = false;
   let priorEffortToRestore: unknown = undefined;
   let restoreEffort = false;
+  const priorConfigToRestore = new Map<string, { readonly exists: boolean; readonly value: unknown }>();
+  const transientRuleIds: string[] = [];
 
   try {
     let wsUrl: string;
@@ -576,7 +787,6 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         wsUrl = existing.wsUrl;
         token = existing.token;
       } else {
-        // Ephemeral fallback daemon must NOT publish daemon.json so concurrent CLI invocations don't attach to it
         embeddedDaemon = await startDaemon({
           port: 0,
           dataDir,
@@ -591,7 +801,6 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     const activeClient = new GoodVibesClient({ wsUrl, token, reconnect: false });
     client = activeClient;
     await activeClient.connect();
-    // Explicitly fetch authoritative shell.snapshot so status/sessions/--resume/--continue never race WS subscribe
     const snapshot = await activeClient.call<ShellSnapshot>('shell.snapshot', {});
 
     if (parsed.command === 'status') {
@@ -620,10 +829,10 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     }
 
     if (parsed.command === 'drivers') {
-      const res = await client.call<{ drivers: Array<{ id: string; displayName: string; installed: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
+      const res = await client.call<{ drivers: Array<{ id: string; displayName: string; installed: boolean; authenticated?: boolean; e2eTestingPaused?: boolean }> }>('drivers.status', {});
       if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
       for (const d of res.drivers) {
-        out(`${d.installed ? '✓' : '·'} ${d.id.padEnd(13)} ${d.displayName}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
+        out(`${d.installed ? '✓' : '·'} ${d.id.padEnd(13)} ${d.displayName}${d.authenticated ? ' [auth]' : ''}${d.e2eTestingPaused ? ' [E2E testing paused]' : ''}\n`);
       }
       return 0;
     }
@@ -632,13 +841,6 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       const sessions = snapshot.sessions;
       if (parsed.output === 'json') { out(`${JSON.stringify({ sessions }, null, 2)}\n`); return 0; }
       for (const s of sessions) out(`${s.id}  [${s.driverId}]  ${s.status.padEnd(8)}  ${s.title}\n`);
-      return 0;
-    }
-
-    if (parsed.command === 'fleet') {
-      const res = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
-      if (parsed.output === 'json') { out(`${JSON.stringify(res, null, 2)}\n`); return 0; }
-      out(renderAgentCockpitPane(true, res.nodes));
       return 0;
     }
 
@@ -658,6 +860,16 @@ export async function runCli(options: CliRunOptions): Promise<number> {
     }
 
     if (parsed.command === 'mcp') {
+      if (parsed.subArgs[0] === 'import') {
+        const res = await client.call('mcp.servers.importProjectConfig', { workspaceRoot: cwd });
+        out(`${JSON.stringify(res, null, 2)}\n`);
+        return 0;
+      }
+      if (parsed.subArgs[0] === 'remove' && parsed.subArgs[1]) {
+        const res = await client.call('mcp.servers.remove', { id: parsed.subArgs[1] });
+        out(`${JSON.stringify(res, null, 2)}\n`);
+        return 0;
+      }
       const res = await client.call<{ servers: Array<{ id: string; transport: string; toolCount: number }> }>('mcp.servers.list', {});
       out(`${JSON.stringify(res, null, 2)}\n`);
       return 0;
@@ -694,8 +906,7 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         out(`${JSON.stringify(res, null, 2)}\n`);
         return 0;
       }
-      errOut('Usage: goodvibes config <get|set> <key> [value]\n');
-      return 2;
+      return emitUsageError('Usage: goodvibes config <get|set> <key> [value]', parsed.output, out, errOut);
     }
 
     if (parsed.command === 'work') {
@@ -719,16 +930,38 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       return 0;
     }
 
-    // Apply CLI mode/effort overrides transiently BEFORE `acp` / `run` / `tui` — restore original daemon settings in `finally`
+    // Extended subcommands (`setup`, `auth`, `ps`/`fleet`, `memory`, `knowledge`, `skills`, `hooks`, `schedules`, `workflows`, `channels`, `tailscale`, `ssh`, `cluster`, `browser`, `ci`)
+    const extCode = await handleExtendedSubcommand({
+      command: parsed.command,
+      subArgs: parsed.subArgs,
+      showAll: parsed.showAll,
+      timeoutMs: parsed.timeoutMs,
+      output: parsed.output,
+      cwd,
+      client,
+      out,
+      errOut,
+    });
+    if (extCode !== null) return extCode;
+
+    // Apply transient CLI overrides (`--mode`, `--effort`, `-c/--config`) — restored in `finally`
     if (parsed.mode && parsed.mode !== snapshot.permissionMode) {
       priorModeToRestore = snapshot.permissionMode;
       await client.call('permissions.setMode', { mode: parsed.mode });
     }
     if (parsed.effort) {
-      const prev = await client.call<{ value: unknown }>('settings.get', { key: 'model.reasoningEffort' }).catch(() => ({ value: null }));
+      const prev = await client.call<{ exists?: boolean; value: unknown }>('settings.get', { key: 'model.reasoningEffort' }).catch(() => ({ exists: false, value: null }));
+      priorEffortExists = Boolean(prev.exists);
       priorEffortToRestore = prev.value;
       restoreEffort = true;
       await client.call('settings.set', { key: 'model.reasoningEffort', value: parsed.effort });
+    }
+    for (const ov of parsed.configOverrides ?? []) {
+      if (!priorConfigToRestore.has(ov.key)) {
+        const prev = await client.call<{ exists?: boolean; value: unknown }>('settings.get', { key: ov.key }).catch(() => ({ exists: false, value: null }));
+        priorConfigToRestore.set(ov.key, { exists: Boolean(prev.exists), value: prev.value });
+      }
+      await client.call('settings.set', { key: ov.key, value: ov.value });
     }
 
     // Handle `goodvibes acp` BEFORE project.upsert(cwd) so GUI IDEs launching from `/` don't fail
@@ -827,19 +1060,21 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       path: cwd,
     });
 
-    // Resolve or create session (supports --resume, --continue, --fork against hydrated snapshot)
+    // Resolve or create session (explicit error on --continue when no prior session exists)
     let session: SessionRecord;
     const existingSessions = snapshot.sessions;
     if (parsed.resumeSessionId) {
       const target = existingSessions.find((s) => s.id === parsed.resumeSessionId);
       if (!target) {
-        errOut(`Error: Session not found: ${parsed.resumeSessionId}\n`);
-        return 2;
+        return emitUsageError(`Session not found: ${parsed.resumeSessionId}`, parsed.output, out, errOut);
       }
       session = parsed.forkSession
         ? await client.call<SessionRecord>('session.fork', { sessionId: target.id })
         : target;
-    } else if (parsed.continueLast && existingSessions[0]) {
+    } else if (parsed.continueLast) {
+      if (!existingSessions[0]) {
+        return emitUsageError('No prior session exists to --continue', parsed.output, out, errOut);
+      }
       session = parsed.forkSession
         ? await client.call<SessionRecord>('session.fork', { sessionId: existingSessions[0].id })
         : existingSessions[0];
@@ -852,46 +1087,96 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       });
     }
 
+    // Apply transient session-scoped --allowed-tools / --disallowed-tools rules
+    if ((parsed.allowedTools?.length ?? 0) > 0 || (parsed.disallowedTools?.length ?? 0) > 0) {
+      const beforeRules = await client.call<{ rules: Array<{ id: string; scope?: string; sessionId?: string }> }>('permissions.rules.list', {});
+      const knownSessionRuleIds = new Set(
+        beforeRules.rules
+          .filter((r) => r.scope === 'session' && r.sessionId === session.id)
+          .map((r) => r.id),
+      );
+      const addTransientRule = async (toolName: string, action: 'allow' | 'deny'): Promise<void> => {
+        const res = await client!.call<{ rules?: Array<{ id: string; scope?: string; sessionId?: string }> }>('permissions.rules.add', {
+          scope: 'session',
+          sessionId: session.id,
+          toolName,
+          action,
+        });
+        for (const r of res.rules ?? []) {
+          if (r.scope === 'session' && r.sessionId === session.id && !knownSessionRuleIds.has(r.id)) {
+            knownSessionRuleIds.add(r.id);
+            transientRuleIds.push(r.id);
+          }
+        }
+      };
+      for (const toolName of parsed.allowedTools ?? []) {
+        await addTransientRule(toolName, 'allow');
+      }
+      for (const toolName of parsed.disallowedTools ?? []) {
+        await addTransientRule(toolName, 'deny');
+      }
+    }
+
     if (parsed.command === 'run') {
-      return await executeHeadlessRun(client, session.id, { ...parsed, prompt: resolvedRunPrompt.trim() }, out, errOut);
+      return await executeHeadlessRun(client, session.id, { ...parsed, prompt: resolvedRunPrompt.trim() }, out, errOut, options.stdinText);
     }
 
     // Interactive ANSI TUI loop
     let activeSessionId = session.id;
+    if (parsed.resumeSessionId || parsed.continueLast) {
+      await activeClient.loadSessionDetail(activeSessionId).catch(() => {});
+    }
     let agentPaneOpen = parsed.agentPane;
-    let themeId = parsed.theme ?? 'goodvibes-dark';
+    const savedThemeSetting = await client.call<{ value: unknown }>('settings.get', { key: 'display.theme' }).catch(() => ({ value: null }));
+    let themeId = parsed.theme
+      ?? (typeof savedThemeSetting.value === 'string' && TUI_THEME_IDS.includes(savedThemeSetting.value) ? savedThemeSetting.value : 'goodvibes-dark');
+    const getEffectiveTheme = () =>
+      resolveTuiTheme(themeId, parsed.noColor ? { ...process.env, NO_COLOR: '1' } : process.env);
+
     let checkpointCounter = 0;
+    const undoStack: string[] = [];
     const commands = createBuiltinSlashCommands();
     const slashMap = buildSlashCommandMap(commands);
 
     const printStatus = (): void => {
+      if (parsed.quiet) return;
       const st = activeClient.getState();
       const s = st.sessions.find((x) => x.id === activeSessionId) ?? session;
       out(
-        renderStatusBar({
-          driverId: s.driverId,
-          model: s.model,
-          permissionMode: st.permissionMode,
-          themeId,
-          gitBranch: s.branchName,
-          activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
-          pendingApprovals: st.approvals.filter((a) => a.sessionId === activeSessionId).length,
-          queuedCount: (st.queuedBySession[activeSessionId] ?? []).length,
-        }),
+        renderStatusBar(
+          {
+            driverId: s.driverId,
+            model: s.model,
+            permissionMode: st.permissionMode,
+            themeId,
+            gitBranch: s.branchName,
+            activeFleetCount: st.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length,
+            pendingApprovals: st.approvals.filter((a) => a.sessionId === activeSessionId).length,
+            queuedCount: (st.queuedBySession[activeSessionId] ?? []).length,
+          },
+          getEffectiveTheme(),
+        ),
       );
     };
 
     printStatus();
     if (agentPaneOpen) {
       const f = await client.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {});
-      out(renderAgentCockpitPane(true, f.nodes, { approvals: snapshot.approvals, theme: resolveTuiTheme(themeId) }));
+      out(renderAgentCockpitPane(true, f.nodes, { approvals: snapshot.approvals, theme: getEffectiveTheme() }));
     }
 
     const activeTools = new Map<string, { label: string; startedAt: number }>();
+    let streamedRawTurn = false;
     client.subscribeEvents((env) => {
       if (env.sessionId && env.sessionId !== activeSessionId) return;
-      const theme = resolveTuiTheme(themeId);
-      if (env.event.type === 'turn.delta') {
+      const theme = getEffectiveTheme();
+      if (env.event.type === 'turn.started') {
+        activeTools.clear();
+        streamedRawTurn = false;
+      } else if (env.event.type === 'turn.thinking_delta') {
+        if (parsed.verbose) out(env.event.delta);
+      } else if (env.event.type === 'turn.delta') {
+        streamedRawTurn = true;
         out(env.event.delta);
       } else if (env.event.type === 'turn.tool_call') {
         activeTools.set(env.event.tool.callId, { label: env.event.tool.label, startedAt: env.event.tool.startedAt });
@@ -913,30 +1198,109 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         out(renderApprovalCard(env.event.approval, theme));
       } else if (env.event.type === 'queue.enqueued') {
         out(renderQueuedTray(activeClient.getState().queuedBySession[activeSessionId] ?? [], theme));
-      } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled') {
+      } else if (env.event.type === 'turn.usage') {
+        if (!parsed.quiet) {
+          const u = env.event.usage;
+          out(`\n[usage: ${u.inputTokens} in / ${u.outputTokens} out${u.costUsd !== undefined ? ` · $${u.costUsd.toFixed(4)}` : ''}]\n`);
+        }
+      } else if (env.event.type === 'turn.completed') {
         activeTools.clear();
-        out('\n');
+        if (!streamedRawTurn && env.event.content) {
+          out(`${renderMarkdownAnsi(env.event.content, theme)}\n`);
+        } else {
+          out('\n');
+        }
+        streamedRawTurn = false;
+        printStatus();
+      } else if (env.event.type === 'turn.cancelled') {
+        activeTools.clear();
+        streamedRawTurn = false;
+        out('\n[Turn cancelled]\n');
       } else if (env.event.type === 'turn.failed') {
         activeTools.clear();
+        streamedRawTurn = false;
         errOut(`\nError: ${env.event.error}\n`);
       }
     });
+
+    // If a positional prompt was passed to `goodvibes "<prompt>"`, dispatch it right away!
+    if (parsed.prompt?.trim()) {
+      const expanded = expandAtFileMentions(parsed.prompt.trim(), cwd);
+      for (const w of expanded.warnings) errOut(`${w}\n`);
+      await activeClient.call('turn.send', { sessionId: activeSessionId, content: expanded.expanded });
+    }
+
+    const persistedHistory = loadCliHistory(dataDir);
 
     await new Promise<void>((resolveLoop) => {
       let rlClosed = false;
       const completer = (line: string): [string[], string] => {
         if (!line.startsWith('/')) return [[], line];
-        const names = commands.map((c) => `/${c.name}`);
-        const hits = names.filter((n) => n.startsWith(line));
-        return [hits.length ? hits : names, line];
+        const spaceIdx = line.indexOf(' ');
+        if (spaceIdx === -1) {
+          const names = commands.map((c) => `/${c.name}`);
+          const hits = names.filter((n) => n.startsWith(line));
+          return [hits.length ? hits : names, line];
+        }
+        const cmdName = line.slice(1, spaceIdx).toLowerCase();
+        const cmd = slashMap.get(cmdName);
+        if (!cmd?.complete) return [[], line];
+        const afterSpace = line.slice(spaceIdx + 1);
+        const partialArgs = afterSpace.split(/\s+/);
+        const currentArg = partialArgs[partialArgs.length - 1] ?? '';
+        const suggestions = cmd.complete(partialArgs);
+        const prefix = line.slice(0, line.length - currentArg.length);
+        const hits = suggestions.filter((s) => s.startsWith(currentArg)).map((s) => `${prefix}${s}`);
+        return [hits, line];
       };
-      const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: 'gv> ', completer });
+
+      const rl = createInterface({
+        input: process.stdin,
+        output: process.stdout,
+        prompt: 'gv> ',
+        completer,
+        history: [...persistedHistory],
+        historySize: 500,
+      });
       const safePrompt = (): void => { if (!rlClosed) rl.prompt(); };
 
-      // Redact sensitive slash command args (e.g. `/secret set KEY VALUE`) immediately in readline history
+      // Live keypress shortcuts on interactive TTY (Shift+Tab cycles mode, Ctrl+O / F2 toggles Agent cockpit)
+      const onKeypress = (_ch: string, key?: { name?: string; shift?: boolean; ctrl?: boolean }): void => {
+        if (rlClosed || !key) return;
+        if (key.name === 'tab' && key.shift) {
+          const curMode = activeClient.getState().permissionMode;
+          const nextIdx = (PERMISSION_MODES.indexOf(curMode) + 1) % PERMISSION_MODES.length;
+          const nextMode = PERMISSION_MODES[nextIdx]!;
+          void activeClient.call('permissions.setMode', { mode: nextMode })
+            .then(() => {
+              out(`\n[Mode cycled to ${nextMode}]\n`);
+              printStatus();
+              safePrompt();
+            })
+            .catch(() => {});
+        } else if ((key.ctrl && key.name === 'o') || key.name === 'f2') {
+          agentPaneOpen = !agentPaneOpen;
+          void activeClient.call<{ nodes: FleetNodeRecord[] }>('fleet.list', {})
+            .then((f) => {
+              out(`\n${renderAgentCockpitPane(agentPaneOpen, f.nodes, { approvals: activeClient.getState().approvals, theme: getEffectiveTheme() })}`);
+              safePrompt();
+            })
+            .catch(() => {});
+        }
+      };
+      if (process.stdin.isTTY) {
+        emitKeypressEvents(process.stdin, rl);
+        process.stdin.on('keypress', onKeypress);
+      }
+
+      // Redact sensitive slash command args immediately in readline history and persist
+      const liveHistory: string[] = [...persistedHistory];
       rl.on('history', (history) => {
         if (history[0]) {
-          history[0] = redactCommandLineForHistory(history[0], slashMap);
+          const clean = redactCommandLineForHistory(history[0], slashMap);
+          history[0] = clean;
+          liveHistory.unshift(clean);
+          if (liveHistory.length > 500) liveHistory.length = 500;
         }
       });
 
@@ -953,7 +1317,6 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       };
       const onSigterm = (): void => { rl.close(); };
 
-      // Attach on both `rl` (interactive TTY raw mode intercepts Ctrl+C) and `process`
       rl.on('SIGINT', onSigint);
       process.on('SIGINT', onSigint);
       process.on('SIGTERM', onSigterm);
@@ -978,6 +1341,23 @@ export async function runCli(options: CliRunOptions): Promise<number> {
             return;
           }
 
+          // `!cmd` / `!shell cmd` contained shell passthrough
+          if (trimmed.startsWith('!')) {
+            const rawCmd = trimmed.replace(/^!(?:shell\s+)?/, '').trim();
+            if (!rawCmd) { out('Usage: !<shell command>\n'); safePrompt(); return; }
+            const res = await runContained(['sh', '-c', rawCmd], {
+              cwd,
+              workspaceRoot: cwd,
+              timeoutMs: 60_000,
+              maxOutputBytes: 256 * 1024,
+            });
+            if (res.stdout) out(`${redactLocalText(res.stdout)}${res.stdout.endsWith('\n') ? '' : '\n'}`);
+            if (res.stderr) errOut(`${redactLocalText(res.stderr)}${res.stderr.endsWith('\n') ? '' : '\n'}`);
+            if (res.exitCode !== 0) out(`[exit ${res.exitCode}]\n`);
+            safePrompt();
+            return;
+          }
+
           if (trimmed.startsWith('/')) {
             const [cmdName, ...rest] = trimmed.slice(1).split(/\s+/);
             const cmd = cmdName ? slashMap.get(cmdName.toLowerCase()) : undefined;
@@ -992,13 +1372,21 @@ export async function runCli(options: CliRunOptions): Promise<number> {
                 nextCheckpointNum: () => ++checkpointCounter,
                 write: out,
                 toggleAgentPane: () => { agentPaneOpen = !agentPaneOpen; return agentPaneOpen; },
-                setSessionId: (id) => { activeSessionId = id; },
+                setSessionId: (id) => { activeSessionId = id; streamedRawTurn = false; activeTools.clear(); },
                 setTheme: (nextTheme) => { themeId = nextTheme; },
+                pushUndoPrompt: (p) => { undoStack.push(p); },
+                popUndoPrompt: () => undoStack.pop(),
+                refreshStatus: printStatus,
                 exit: () => { rlClosed = true; rl.close(); },
               });
             }
           } else {
-            await activeClient.call('turn.send', { sessionId: activeSessionId, content: trimmed });
+            const expanded = expandAtFileMentions(trimmed, cwd);
+            for (const w of expanded.warnings) errOut(`${w}\n`);
+            if (expanded.attachedFiles.length > 0 && !parsed.quiet) {
+              out(`[attached ${expanded.attachedFiles.map((f) => `@${f}`).join(', ')}]\n`);
+            }
+            await activeClient.call('turn.send', { sessionId: activeSessionId, content: expanded.expanded });
           }
         } catch (err) {
           errOut(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
@@ -1012,22 +1400,48 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       });
       rl.on('close', () => {
         rlClosed = true;
+        process.stdin.off('keypress', onKeypress);
         rl.off('SIGINT', onSigint);
         process.off('SIGINT', onSigint);
         process.off('SIGTERM', onSigterm);
+        try { saveCliHistory(dataDir, liveHistory, slashMap); } catch { /* ignore history write errors */ }
         void lineChain.finally(resolveLoop);
       });
     });
     return 0;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (parsed.output === 'json' || parsed.output === 'stream-json') {
+      out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', error: msg })}\n`);
+    } else {
+      errOut(`Error: ${msg}\n`);
+    }
+    return 1;
   } finally {
-    // Restore any transient CLI mode/effort overrides on shared daemon before disconnecting
-    if (client && priorModeToRestore) {
-      await client.call('permissions.setMode', { mode: priorModeToRestore }).catch(() => {});
+    if (client) {
+      for (const ruleId of transientRuleIds) {
+        await client.call('permissions.rules.revoke', { id: ruleId }).catch(() => {});
+      }
+      const configEntries = [...priorConfigToRestore.entries()].reverse();
+      for (const [key, prior] of configEntries) {
+        if (!prior.exists) {
+          await client.call('settings.delete', { key }).catch(() => {});
+        } else {
+          await client.call('settings.set', { key, value: prior.value }).catch(() => {});
+        }
+      }
+      if (priorModeToRestore) {
+        await client.call('permissions.setMode', { mode: priorModeToRestore }).catch(() => {});
+      }
+      if (restoreEffort) {
+        if (!priorEffortExists) {
+          await client.call('settings.delete', { key: 'model.reasoningEffort' }).catch(() => {});
+        } else {
+          await client.call('settings.set', { key: 'model.reasoningEffort', value: priorEffortToRestore }).catch(() => {});
+        }
+      }
+      client.disconnect();
     }
-    if (client && restoreEffort) {
-      await client.call('settings.set', { key: 'model.reasoningEffort', value: priorEffortToRestore ?? 'medium' }).catch(() => {});
-    }
-    client?.disconnect();
     if (embeddedDaemon) await embeddedDaemon.stop();
     if (ephemeralStandaloneDir) rmSync(ephemeralStandaloneDir, { recursive: true, force: true });
   }
@@ -1059,6 +1473,7 @@ async function executeHeadlessRun(
   parsed: ParsedCliArgs,
   out: (s: string) => void,
   errOut: (s: string) => void,
+  stdinOverrideText?: string | undefined,
 ): Promise<number> {
   return new Promise<number>((resolveRun) => {
     let settled = false;
@@ -1067,13 +1482,22 @@ async function executeHeadlessRun(
     let sendResolved = false;
     let targetTurnId: string | undefined;
     let queuedMessageId: string | undefined;
-    let toolCallsObserved = 0;
+    let modelTurnsObserved = 0;
+    let latestUsage: TurnUsage | undefined;
+    let cumulativeCostUsd = 0;
+    let emittedTextDelta = false;
     const bufferedEnvelopes: EventEnvelope[] = [];
+    let stdinPermRl: ReturnType<typeof createInterface> | null = null;
+    let stdinClosed = false;
+    const pendingApprovalIds = new Set<string>();
+    const preloadedDecisions = new Map<string, { readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace'; readonly reason?: string | undefined }>();
+    const wildcardDecisions: Array<{ readonly approved: boolean; readonly scope: 'once' | 'session' | 'workspace'; readonly reason?: string | undefined }> = [];
 
     const finish = (code: number): void => {
       if (settled) return;
       settled = true;
       if (timer) { clearTimeout(timer); timer = null; }
+      if (stdinPermRl) { try { stdinPermRl.close(); } catch { /* ignore */ } stdinPermRl = null; }
       process.off('SIGINT', onSignal);
       process.off('SIGTERM', onSignal);
       unsub();
@@ -1081,16 +1505,76 @@ async function executeHeadlessRun(
       resolveRun(code);
     };
 
+    const resolveApprovalNow = (
+      approvalId: string,
+      approved: boolean,
+      scope: 'once' | 'session' | 'workspace',
+      reason?: string,
+    ): void => {
+      pendingApprovalIds.delete(approvalId);
+      void client.call('approval.resolve', {
+        approvalId,
+        approved,
+        scope,
+        ...(reason ? { reason } : {}),
+      }).catch(() => {});
+    };
+
+    const handleInteractivePermissionLine = (line: string, deferIfUnknown = false): void => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const msg = JSON.parse(trimmed) as { approvalId?: unknown; approved?: unknown; scope?: unknown; reason?: unknown };
+        if (typeof msg.approved === 'boolean') {
+          const scope = msg.scope === 'session' || msg.scope === 'workspace' ? msg.scope : 'once';
+          const reason = typeof msg.reason === 'string' ? msg.reason : undefined;
+          if (msg.approvalId === '*' || msg.approvalId === undefined) {
+            const nextPending = pendingApprovalIds.values().next().value as string | undefined;
+            if (nextPending) {
+              resolveApprovalNow(nextPending, msg.approved, scope, reason);
+            } else {
+              wildcardDecisions.push({ approved: msg.approved, scope, reason });
+            }
+            return;
+          }
+          if (typeof msg.approvalId === 'string') {
+            if (deferIfUnknown && !pendingApprovalIds.has(msg.approvalId)) {
+              preloadedDecisions.set(msg.approvalId, { approved: msg.approved, scope, reason });
+            } else {
+              resolveApprovalNow(msg.approvalId, msg.approved, scope, reason);
+            }
+          }
+        }
+      } catch { /* ignore malformed stdin line */ }
+    };
+
+    // Interactive stdin NDJSON permission responses in stream-json when bare `--answer-permissions` is passed
+    if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
+      if (stdinOverrideText !== undefined) {
+        for (const line of stdinOverrideText.split('\n')) {
+          handleInteractivePermissionLine(line, true);
+        }
+        stdinClosed = true;
+      } else {
+        stdinPermRl = createInterface({ input: process.stdin });
+        stdinPermRl.on('line', (line) => handleInteractivePermissionLine(line, false));
+        stdinPermRl.on('close', () => {
+          stdinClosed = true;
+          for (const approvalId of [...pendingApprovalIds]) {
+            resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
+          }
+        });
+      }
+    }
+
     const cancelAndFinish = (code: number, emit: () => void): void => {
       if (settled || cancelling) return;
       cancelling = true;
       if (timer) { clearTimeout(timer); timer = null; }
-      // Unsubscribe BEFORE sending cancel so `turn.cancelled` cannot steal `timeout` (124) or `max_turns` (3)
       unsub();
       unsubState();
       const performCancel = async (): Promise<void> => {
         if (!sendResolved) {
-          // Wait briefly for `turn.send` ACK so we know whether to delete our queued item vs cancel our own turn
           const ack = await Promise.race([
             sendPromise.catch(() => null),
             new Promise<null>((r) => {
@@ -1121,11 +1605,17 @@ async function executeHeadlessRun(
       });
     };
 
+    const emitFinalFrame = (payload: Record<string, unknown>): void => {
+      if (parsed.output === 'json') {
+        out(`${JSON.stringify({ schemaVersion: 1, ...payload, ...(latestUsage ? { usage: latestUsage } : {}) })}\n`);
+      } else if (parsed.output === 'stream-json') {
+        out(`${JSON.stringify({ schemaVersion: 1, type: 'TURN_RESULT', ...payload, ...(latestUsage ? { usage: latestUsage } : {}) })}\n`);
+      }
+    };
+
     const onSignal = (): void => {
       cancelAndFinish(130, () => {
-        if (parsed.output === 'json') {
-          out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' })}\n`);
-        }
+        emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' });
       });
     };
 
@@ -1134,8 +1624,8 @@ async function executeHeadlessRun(
 
     const unsubState = client.subscribeState((st) => {
       if (st.connection === 'disconnected' && !settled && !cancelling) {
-        if (parsed.output === 'json') {
-          out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'disconnected', sessionId, error: 'Daemon connection lost during headless run' })}\n`);
+        if (parsed.output === 'json' || parsed.output === 'stream-json') {
+          emitFinalFrame({ ok: false, stopReason: 'disconnected', sessionId, error: 'Daemon connection lost during headless run' });
         } else {
           errOut('Daemon connection lost during headless run.\n');
         }
@@ -1146,8 +1636,8 @@ async function executeHeadlessRun(
     if (parsed.timeoutMs && parsed.timeoutMs > 0) {
       timer = setTimeout(() => {
         cancelAndFinish(124, () => {
-          if (parsed.output === 'json') {
-            out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'timeout', sessionId, error: 'Timed out waiting for turn completion' })}\n`);
+          if (parsed.output === 'json' || parsed.output === 'stream-json') {
+            emitFinalFrame({ ok: false, stopReason: 'timeout', sessionId, error: 'Timed out waiting for turn completion' });
           } else {
             errOut('Timed out waiting for turn completion.\n');
           }
@@ -1165,14 +1655,11 @@ async function executeHeadlessRun(
       if (settled || cancelling) return;
       if (env.sessionId !== sessionId) return;
 
-      // Correlate queued headless run on a busy resumed session directly via `queue.dequeued` / `queue.deleted`
       if (queuedMessageId && !targetTurnId) {
         if (env.event.type === 'queue.dequeued' && env.event.itemId === queuedMessageId) {
           targetTurnId = env.event.turnId;
         } else if (env.event.type === 'queue.deleted' && env.event.itemId === queuedMessageId) {
-          if (parsed.output === 'json') {
-            out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' })}\n`);
-          }
+          emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: '' });
           finish(130);
         }
         return;
@@ -1184,15 +1671,34 @@ async function executeHeadlessRun(
       if (parsed.output === 'stream-json') {
         out(`${JSON.stringify({ schemaVersion: 1, ...env })}\n`);
       } else if (parsed.output === 'text' && env.event.type === 'turn.delta') {
+        emittedTextDelta = true;
         out(env.event.delta);
       }
 
-      if (env.event.type === 'turn.tool_call') {
-        toolCallsObserved += 1;
-        if (parsed.maxTurns !== undefined && toolCallsObserved > parsed.maxTurns) {
+      if (env.event.type === 'turn.usage') {
+        latestUsage = env.event.usage;
+        if (env.event.usage.costUsd !== undefined) {
+          // `turn.usage.costUsd` is cumulative for the turn; take max rather than summing repeated step updates
+          cumulativeCostUsd = Math.max(cumulativeCostUsd, env.event.usage.costUsd);
+          if (parsed.maxBudgetUsd !== undefined && cumulativeCostUsd > parsed.maxBudgetUsd) {
+            cancelAndFinish(3, () => {
+              if (parsed.output === 'json' || parsed.output === 'stream-json') {
+                emitFinalFrame({ ok: false, stopReason: 'budget_exceeded', sessionId, error: `Exceeded --max-budget-usd ($${parsed.maxBudgetUsd})` });
+              } else {
+                errOut(`Exceeded --max-budget-usd ($${parsed.maxBudgetUsd}).\n`);
+              }
+            });
+            return;
+          }
+        }
+      }
+
+      if (env.event.type === 'turn.tool_result') {
+        modelTurnsObserved += 1;
+        if (parsed.maxTurns !== undefined && modelTurnsObserved >= parsed.maxTurns) {
           cancelAndFinish(3, () => {
-            if (parsed.output === 'json') {
-              out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'max_turns', sessionId, error: `Exceeded --max-turns (${parsed.maxTurns})` })}\n`);
+            if (parsed.output === 'json' || parsed.output === 'stream-json') {
+              emitFinalFrame({ ok: false, stopReason: 'max_turns', sessionId, error: `Exceeded --max-turns (${parsed.maxTurns})` });
             } else {
               errOut(`Exceeded --max-turns (${parsed.maxTurns}).\n`);
             }
@@ -1201,7 +1707,30 @@ async function executeHeadlessRun(
         }
       }
 
-      if (env.event.type === 'approval.requested') {
+      if (env.event.type === 'approval.resolved') {
+        pendingApprovalIds.delete(env.event.approval.id);
+      } else if (env.event.type === 'approval.requested') {
+        // In interactive stdin mode under stream-json, use preloaded/live stdin NDJSON responses or fail-closed on EOF
+        if (parsed.answerPermissions === 'stdin' && parsed.output === 'stream-json') {
+          const approvalId = env.event.approval.id;
+          const exact = preloadedDecisions.get(approvalId);
+          if (exact) {
+            preloadedDecisions.delete(approvalId);
+            resolveApprovalNow(approvalId, exact.approved, exact.scope, exact.reason);
+            return;
+          }
+          const wildcard = wildcardDecisions.shift();
+          if (wildcard) {
+            resolveApprovalNow(approvalId, wildcard.approved, wildcard.scope, wildcard.reason);
+            return;
+          }
+          if (stdinClosed) {
+            resolveApprovalNow(approvalId, false, 'once', 'Permission stdin closed before approval response');
+            return;
+          }
+          pendingApprovalIds.add(approvalId);
+          return;
+        }
         const allow = parsed.answerPermissions === 'allow';
         void client.call('approval.resolve', {
           approvalId: env.event.approval.id,
@@ -1212,20 +1741,21 @@ async function executeHeadlessRun(
             : 'Headless run requires explicit permission mode or --answer-permissions=allow',
         }).catch(() => {});
       } else if (env.event.type === 'turn.completed') {
-        if (parsed.output === 'json') {
-          out(`${JSON.stringify({ schemaVersion: 1, ok: true, stopReason: 'completed', sessionId, content: env.event.content })}\n`);
+        if (parsed.output === 'json' || parsed.output === 'stream-json') {
+          emitFinalFrame({ ok: true, stopReason: 'completed', sessionId, content: env.event.content });
         } else if (parsed.output === 'text') {
+          if (!emittedTextDelta && env.event.content) {
+            out(env.event.content);
+          }
           out('\n');
         }
         finish(0);
       } else if (env.event.type === 'turn.cancelled') {
-        if (parsed.output === 'json') {
-          out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: env.event.partialContent })}\n`);
-        }
+        emitFinalFrame({ ok: false, stopReason: 'cancelled', cancelled: true, sessionId, content: env.event.partialContent });
         finish(130);
       } else if (env.event.type === 'turn.failed') {
-        if (parsed.output === 'json') {
-          out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', sessionId, error: env.event.error })}\n`);
+        if (parsed.output === 'json' || parsed.output === 'stream-json') {
+          emitFinalFrame({ ok: false, stopReason: 'error', sessionId, error: env.event.error });
         } else {
           errOut(`Error: ${env.event.error}\n`);
         }
@@ -1263,8 +1793,8 @@ async function executeHeadlessRun(
       .catch((e: unknown) => {
         if (settled || cancelling) return;
         const msg = e instanceof Error ? e.message : String(e);
-        if (parsed.output === 'json') {
-          out(`${JSON.stringify({ schemaVersion: 1, ok: false, stopReason: 'error', sessionId, error: msg })}\n`);
+        if (parsed.output === 'json' || parsed.output === 'stream-json') {
+          emitFinalFrame({ ok: false, stopReason: 'error', sessionId, error: msg });
         } else {
           errOut(`${msg}\n`);
         }

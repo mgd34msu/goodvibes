@@ -243,6 +243,32 @@ export function createKnowledgeModule(db: Database): GoodVibesModule {
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getStore().deleteNode(p.id) }),
       });
+      ctx.registerTool?.({
+        name: 'knowledge_search',
+        description: 'Search the workspace knowledge graph and wiki nodes.',
+        riskClass: 'read',
+        inputSchema: z.object({ query: z.string().min(1), space: z.string().optional(), limit: z.number().int().min(1).max(30).optional() }),
+        activityLabel: (input) => `Searching knowledge: ${(input as { query?: string }).query ?? ''}`,
+        execute: async (input) => {
+          const p = input as { query: string; space?: string; limit?: number };
+          const nodes = getStore().search(p.query, p.space, p.limit ?? 10);
+          return {
+            output: nodes.map((n) => `## ${n.title} (${n.space}/${n.slug})\n${n.body.slice(0, 400)}`).join('\n\n') || '(no knowledge nodes found)',
+            detail: `${nodes.length} nodes`,
+          };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'knowledge_upsert',
+        description: 'Create or update a versioned knowledge graph wiki node.',
+        riskClass: 'write',
+        inputSchema: z.object({ title: z.string().trim().min(1), body: z.string(), space: z.string().optional() }),
+        activityLabel: (input) => `Updating knowledge: ${(input as { title?: string }).title ?? ''}`,
+        execute: async (input) => {
+          const node = getStore().upsertNode(input as { title: string; body: string; space?: string });
+          return { output: `Saved knowledge node ${node.id} (${node.space}/${node.slug} rev ${node.revision})`, detail: node.slug };
+        },
+      });
     },
   });
 }

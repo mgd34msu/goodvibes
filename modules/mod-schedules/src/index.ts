@@ -164,8 +164,15 @@ export class ScheduleStore {
   }
 }
 
-export function createSchedulesModule(db: Database): GoodVibesModule {
+export function createSchedulesModule(
+  db: Database,
+  options?: {
+    readonly onDue?: ((schedule: ScheduleRecord) => Promise<void> | void) | undefined;
+    readonly tickIntervalMs?: number | undefined;
+  },
+): GoodVibesModule {
   let store: ScheduleStore | null = null;
+  let ticker: ReturnType<typeof setInterval> | null = null;
   const getStore = (): ScheduleStore => {
     if (!store) store = new ScheduleStore(db);
     return store;
@@ -176,11 +183,24 @@ export function createSchedulesModule(db: Database): GoodVibesModule {
       name: 'Scheduled Automation',
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
-      description: 'Cron-based scheduled agent tasks and recurring jobs',
+      description: 'Cron-based scheduled agent tasks with live background ticker dispatch',
       capabilities: ['schedules.create', 'schedules.list', 'schedules.toggle', 'schedules.delete', 'schedules.due', 'schedules.markRun'],
     },
     setup(ctx) {
       getStore();
+      if (options?.onDue) {
+        const intervalMs = Math.max(10_000, options.tickIntervalMs ?? 30_000);
+        ticker = setInterval(() => {
+          const now = new Date();
+          const nowMs = now.getTime();
+          const due = getStore().findDue(now);
+          for (const sched of due) {
+            getStore().markRun(sched.id, nowMs);
+            void Promise.resolve().then(() => options.onDue!(sched)).catch(() => {});
+          }
+        }, intervalMs);
+        (ticker as unknown as { unref?: () => void }).unref?.();
+      }
       ctx.registerRpc({
         method: 'schedules.create',
         riskClass: 'write',
@@ -226,6 +246,12 @@ export function createSchedulesModule(db: Database): GoodVibesModule {
         inputSchema: z.object({ id: z.string().min(1), atMs: z.number().int().positive().optional() }),
         handler: async (p) => ({ updated: getStore().markRun(p.id, p.atMs) }),
       });
+    },
+    dispose() {
+      if (ticker) {
+        clearInterval(ticker);
+        ticker = null;
+      }
     },
   });
 }

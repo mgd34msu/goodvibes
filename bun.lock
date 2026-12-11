@@ -56,15 +56,18 @@
         "@goodvibes/mod-ci-watch": "workspace:*",
         "@goodvibes/mod-cloudflare": "workspace:*",
         "@goodvibes/mod-cluster": "workspace:*",
+        "@goodvibes/mod-contracts": "workspace:*",
         "@goodvibes/mod-email": "workspace:*",
         "@goodvibes/mod-homeassistant": "workspace:*",
         "@goodvibes/mod-hooks": "workspace:*",
         "@goodvibes/mod-knowledge": "workspace:*",
         "@goodvibes/mod-memory": "workspace:*",
+        "@goodvibes/mod-observe": "workspace:*",
         "@goodvibes/mod-occasions": "workspace:*",
         "@goodvibes/mod-owner-profile": "workspace:*",
         "@goodvibes/mod-payments": "workspace:*",
         "@goodvibes/mod-peer-links": "workspace:*",
+        "@goodvibes/mod-power": "workspace:*",
         "@goodvibes/mod-remote-access": "workspace:*",
         "@goodvibes/mod-schedules": "workspace:*",
         "@goodvibes/mod-skills": "workspace:*",
@@ -203,6 +206,15 @@
         "zod": "^3.24.2",
       },
     },
+    "modules/mod-contracts": {
+      "name": "@goodvibes/mod-contracts",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
     "modules/mod-email": {
       "name": "@goodvibes/mod-email",
       "version": "4.0.0-alpha.1",
@@ -248,6 +260,15 @@
         "zod": "^3.24.2",
       },
     },
+    "modules/mod-observe": {
+      "name": "@goodvibes/mod-observe",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
     "modules/mod-occasions": {
       "name": "@goodvibes/mod-occasions",
       "version": "4.0.0-alpha.1",
@@ -277,6 +298,15 @@
     },
     "modules/mod-peer-links": {
       "name": "@goodvibes/mod-peer-links",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-power": {
+      "name": "@goodvibes/mod-power",
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
@@ -650,6 +680,8 @@
 
     "@goodvibes/mod-cluster": ["@goodvibes/mod-cluster@workspace:modules/mod-cluster"],
 
+    "@goodvibes/mod-contracts": ["@goodvibes/mod-contracts@workspace:modules/mod-contracts"],
+
     "@goodvibes/mod-email": ["@goodvibes/mod-email@workspace:modules/mod-email"],
 
     "@goodvibes/mod-homeassistant": ["@goodvibes/mod-homeassistant@workspace:modules/mod-homeassistant"],
@@ -660,6 +692,8 @@
 
     "@goodvibes/mod-memory": ["@goodvibes/mod-memory@workspace:modules/mod-memory"],
 
+    "@goodvibes/mod-observe": ["@goodvibes/mod-observe@workspace:modules/mod-observe"],
+
     "@goodvibes/mod-occasions": ["@goodvibes/mod-occasions@workspace:modules/mod-occasions"],
 
     "@goodvibes/mod-owner-profile": ["@goodvibes/mod-owner-profile@workspace:modules/mod-owner-profile"],
@@ -667,6 +701,8 @@
     "@goodvibes/mod-payments": ["@goodvibes/mod-payments@workspace:modules/mod-payments"],
 
     "@goodvibes/mod-peer-links": ["@goodvibes/mod-peer-links@workspace:modules/mod-peer-links"],
+
+    "@goodvibes/mod-power": ["@goodvibes/mod-power@workspace:modules/mod-power"],
 
     "@goodvibes/mod-remote-access": ["@goodvibes/mod-remote-access@workspace:modules/mod-remote-access"],
 

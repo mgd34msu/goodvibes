@@ -177,6 +177,26 @@ export class MuseAgentDriver implements AgentDriver {
           activeTurn.output += delta;
           activeTurn.callbacks.onDelta(delta);
         }
+      } else if (method === 'item/toolCall') {
+        const callId = String(params['callId'] ?? params['id'] ?? randomUUID());
+        const toolName = String(params['toolName'] ?? params['name'] ?? 'muse_tool');
+        activeTurn.callbacks.onToolCall({
+          callId,
+          toolName,
+          label: redactLocalText(String(params['label'] ?? `Muse ${toolName}`)),
+          status: 'running',
+          startedAt: Date.now(),
+        });
+      } else if (method === 'item/toolResult') {
+        const callId = String(params['callId'] ?? params['id'] ?? '');
+        if (callId) {
+          const isErr = params['isError'] === true || params['status'] === 'error';
+          const detail = typeof params['detail'] === 'string' ? redactLocalText(params['detail']).slice(0, 200) : undefined;
+          const errText = isErr
+            ? (typeof params['error'] === 'string' ? redactLocalText(params['error']).slice(0, 200) : (detail ?? 'Tool error'))
+            : undefined;
+          activeTurn.callbacks.onToolResult(callId, isErr ? 'error' : 'done', detail, errText);
+        }
       } else if (method === 'turn/completed') {
         const turn = activeTurn;
         activeTurn = null;

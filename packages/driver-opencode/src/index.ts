@@ -3,6 +3,7 @@ import type { DriverStatusRecord } from '@goodvibes/contracts';
 import { AcpAgentDriver, type AcpSpawnFn } from '@goodvibes/driver-acp';
 import {
   drainStream,
+  redactLocalText,
   sanitizeSubscriptionCliEnv,
   type AgentDriver,
   type DriverSession,
@@ -95,8 +96,9 @@ export class OpenCodeAgentDriver implements AgentDriver {
       authorization: authHeader,
     };
 
-    let createResp: Response | undefined;
+    let created: { id?: string };
     try {
+      let createResp: Response | undefined;
       const attempts = proc ? 25 : 1;
       let lastErr: unknown;
       for (let i = 0; i < attempts; i += 1) {
@@ -118,15 +120,26 @@ export class OpenCodeAgentDriver implements AgentDriver {
       }
       if (!createResp) throw lastErr ?? new Error('OpenCode session create failed');
       if (!createResp.ok) {
+        await createResp.body?.cancel().catch(() => {});
         throw new Error(`OpenCode session create failed: HTTP ${createResp.status}`);
       }
+      created = (await createResp.json()) as { id?: string };
     } catch (err) {
       if (proc) {
         try { proc.kill('SIGTERM'); } catch { /* exited */ }
       }
+      // Automatic fallback to `opencode acp` when local `opencode serve` fails to boot
+      if (!this.options.baseUrl && !this.options.fetchImpl) {
+        const acp = new AcpAgentDriver({
+          id: 'opencode',
+          displayName: this.displayName,
+          command: [this.options.binaryPath ?? 'opencode', 'acp'],
+          spawnImpl: this.options.acpSpawnImpl,
+        });
+        return acp.startSession(sessionOpts);
+      }
       throw err;
     }
-    const created = (await createResp.json()) as { id?: string };
     const remoteSessionId = created.id ?? sessionOpts.sessionId;
     let activeModel = sessionOpts.model;
 
@@ -134,25 +147,127 @@ export class OpenCodeAgentDriver implements AgentDriver {
       driverId: 'opencode',
       sessionId: sessionOpts.sessionId,
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
-        const resp = await fetchImpl(
-          `${baseUrl!.replace(/\/$/, '')}/session/${encodeURIComponent(remoteSessionId)}/message`,
-          {
-            method: 'POST',
-            headers,
-            signal,
-            body: JSON.stringify({
-              parts: [{ type: 'text', text: prompt }],
-              ...(activeModel ? { model: activeModel } : {}),
-            }),
-          },
-        );
+        let resp: Response;
+        try {
+          resp = await fetchImpl(
+            `${baseUrl!.replace(/\/$/, '')}/session/${encodeURIComponent(remoteSessionId)}/message`,
+            {
+              method: 'POST',
+              headers,
+              signal,
+              body: JSON.stringify({
+                parts: [{ type: 'text', text: prompt }],
+                ...(activeModel ? { model: activeModel } : {}),
+              }),
+            },
+          );
+        } catch (err) {
+          if (signal.aborted) return { content: '', cancelled: true };
+          throw err;
+        }
         if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
           throw new Error(`OpenCode message failed: HTTP ${resp.status}`);
         }
-        const json = (await resp.json()) as {
+        const contentType = resp.headers.get('content-type') ?? '';
+        if (contentType.includes('text/event-stream') && resp.body) {
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder();
+          let buf = '';
+          let full = '';
+          try {
+            while (!signal.aborted) {
+              let chunk: Awaited<ReturnType<typeof reader.read>>;
+              try {
+                chunk = await reader.read();
+              } catch (readErr) {
+                if (signal.aborted) break;
+                throw readErr;
+              }
+              if (chunk.done) break;
+              if (!chunk.value) continue;
+              buf += decoder.decode(chunk.value, { stream: true });
+              while (true) {
+                const idx = buf.indexOf('\n');
+                if (idx === -1) break;
+                const line = buf.slice(0, idx).replace(/\r$/, '');
+                buf = buf.slice(idx + 1);
+                if (!line.startsWith('data:')) continue;
+                const payload = line.slice(5).trim();
+                if (!payload || payload === '[DONE]') continue;
+                let ev: {
+                  type?: string;
+                  delta?: string;
+                  text?: string;
+                  tool?: { id?: string; name?: string; status?: string; detail?: string; error?: string };
+                  permission?: { id?: string; toolName?: string; summary?: string };
+                };
+                try {
+                  ev = JSON.parse(payload) as typeof ev;
+                } catch {
+                  continue;
+                }
+                const delta = ev.delta ?? ev.text ?? '';
+                if (delta) {
+                  full += delta;
+                  callbacks.onDelta(delta);
+                }
+                if (ev.tool) {
+                  const callId = ev.tool.id ?? (ev.tool.name ? `oc_${Date.now()}` : undefined);
+                  const redactedDetail = ev.tool.detail !== undefined ? redactLocalText(ev.tool.detail) : undefined;
+                  if (callId && (ev.tool.status === 'done' || ev.tool.status === 'error')) {
+                    const errText = ev.tool.status === 'error'
+                      ? redactLocalText(ev.tool.error ?? ev.tool.detail ?? 'Tool error')
+                      : undefined;
+                    callbacks.onToolResult(callId, ev.tool.status, redactedDetail, errText);
+                  } else if (callId && ev.tool.name) {
+                    callbacks.onToolCall({
+                      callId,
+                      toolName: ev.tool.name,
+                      label: `OpenCode ${ev.tool.name}`,
+                      status: 'running',
+                      startedAt: Date.now(),
+                    });
+                  }
+                }
+                if (ev.permission?.id) {
+                  let approved = false;
+                  try {
+                    approved = await callbacks.onApproval({
+                      callId: ev.permission.id,
+                      toolName: ev.permission.toolName ?? 'opencode_action',
+                      riskClass: 'exec',
+                      summary: redactLocalText(ev.permission.summary ?? 'OpenCode permission request'),
+                    });
+                  } catch {
+                    approved = false;
+                  }
+                  await fetchImpl(`${baseUrl!.replace(/\/$/, '')}/session/${encodeURIComponent(remoteSessionId)}/permissions/${encodeURIComponent(ev.permission.id)}`, {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({ response: approved ? 'once' : 'reject' }),
+                  }).catch(() => {});
+                }
+              }
+            }
+          } finally {
+            if (signal.aborted) {
+              await reader.cancel().catch(() => {});
+            }
+            reader.releaseLock();
+          }
+          return { content: full, cancelled: signal.aborted };
+        }
+        let json: {
           parts?: Array<{ type?: string; text?: string }>;
           text?: string;
         };
+        try {
+          json = (await resp.json()) as typeof json;
+        } catch (err) {
+          if (signal.aborted) return { content: '', cancelled: true };
+          throw err;
+        }
         const text = json.text
           ?? (json.parts ?? []).filter((p) => p.type === 'text' && p.text).map((p) => p.text!).join('');
         if (text) callbacks.onDelta(text);

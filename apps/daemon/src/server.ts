@@ -344,7 +344,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
   });
 
-  // Opt-in module catalog (built-in Milestone 2–4 opt-in modules + any caller-supplied modules)
+  // Opt-in module catalog (built-in Milestone 2–6 opt-in modules + any caller-supplied modules)
   const optInMap = new Map<string, OptInModuleEntry>();
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
@@ -352,6 +352,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     getHostCeiling: () => {
       const parsed = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
       return parsed.success ? parsed.data : 'ask';
+    },
+    getExtraSecrets: () => secrets.allSecretValuesForRedaction(),
+    onScheduleDue: (sched) => {
+      const projects = sink.listProjects();
+      const project = projects[0];
+      if (!project) return;
+      const session = engine.createSession({ projectId: project.id, title: `Schedule: ${sched.name}` });
+      engine.sendMessage(session.id, sched.prompt, { explicitOwnerTurn: false });
     },
   })) {
     optInMap.set(entry.manifest.id, entry);

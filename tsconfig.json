@@ -56,6 +56,9 @@
     { "path": "modules/tracker-linear" },
     { "path": "modules/tracker-jira" },
     { "path": "modules/secrets-1password" },
+    { "path": "modules/mod-contracts" },
+    { "path": "modules/mod-power" },
+    { "path": "modules/mod-observe" },
     { "path": "apps/daemon" },
     { "path": "apps/web" },
     { "path": "apps/cli" }

@@ -11,17 +11,20 @@ import { createCheckinsModule } from '@goodvibes/mod-checkins';
 import { createCiWatchModule } from '@goodvibes/mod-ci-watch';
 import { createCloudflareModule } from '@goodvibes/mod-cloudflare';
 import { createClusterModule } from '@goodvibes/mod-cluster';
+import { createContractsModule } from '@goodvibes/mod-contracts';
 import { createEmailModule } from '@goodvibes/mod-email';
 import { createHomeAssistantModule } from '@goodvibes/mod-homeassistant';
 import { createHooksModule } from '@goodvibes/mod-hooks';
 import { createKnowledgeModule } from '@goodvibes/mod-knowledge';
 import { createMemoryModule } from '@goodvibes/mod-memory';
+import { createObserveModule } from '@goodvibes/mod-observe';
 import { createOccasionsModule } from '@goodvibes/mod-occasions';
 import { createOwnerProfileModule } from '@goodvibes/mod-owner-profile';
 import { createPaymentsModule } from '@goodvibes/mod-payments';
 import { createPeerLinksModule } from '@goodvibes/mod-peer-links';
+import { createPowerModule } from '@goodvibes/mod-power';
 import { createRemoteAccessModule } from '@goodvibes/mod-remote-access';
-import { createSchedulesModule } from '@goodvibes/mod-schedules';
+import { createSchedulesModule, type ScheduleRecord } from '@goodvibes/mod-schedules';
 import { createSkillsModule } from '@goodvibes/mod-skills';
 import { createSshModule } from '@goodvibes/mod-ssh';
 import { createTailscaleModule } from '@goodvibes/mod-tailscale';
@@ -45,12 +48,14 @@ export function createDefaultOptInCatalog(deps: {
   readonly db: Database;
   readonly exposure: ExposureTracker;
   readonly getHostCeiling?: () => PermissionMode;
+  readonly getExtraSecrets?: () => readonly string[];
+  readonly onScheduleDue?: (schedule: ScheduleRecord) => Promise<void> | void;
 }): OptInModuleEntry[] {
   const factories = [
     // Milestone 2 — Intelligence, Browser & Automation
     () => createMemoryModule(deps.db),
     () => createKnowledgeModule(deps.db),
-    () => createSchedulesModule(deps.db),
+    () => createSchedulesModule(deps.db, { onDue: deps.onScheduleDue }),
     () => createWatchersModule(),
     () => createTriggersModule(deps.db),
     () => createCiWatchModule(),
@@ -82,6 +87,10 @@ export function createDefaultOptInCatalog(deps: {
     () => createLinearTrackerModule(),
     () => createJiraTrackerModule(),
     () => createOnePasswordModule(),
+    // Milestone 6 — Work Contracts, Power & Observability
+    () => createContractsModule(deps.db),
+    () => createPowerModule(),
+    () => createObserveModule(deps.db, deps.getExtraSecrets),
   ];
   return factories.map((create) => ({
     manifest: create().manifest,

@@ -172,6 +172,37 @@ export function createMemoryModule(db: Database): GoodVibesModule {
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getStore().delete(p.id) }),
       });
+      ctx.registerTool?.({
+        name: 'memory_save',
+        description: 'Save a durable memory about the user, preferences, or project conventions.',
+        riskClass: 'write',
+        inputSchema: z.object({
+          title: z.string().trim().min(1),
+          content: z.string().trim().min(1),
+          tags: z.array(z.string()).optional(),
+          scope: z.enum(['global', 'project', 'session']).optional(),
+        }),
+        activityLabel: (input) => `Saving memory: ${(input as { title?: string }).title ?? ''}`,
+        execute: async (input) => {
+          const saved = getStore().save(input as { title: string; content: string; tags?: string[]; scope?: 'global' | 'project' | 'session' });
+          return { output: `Saved memory ${saved.id}: ${saved.title}`, detail: saved.id };
+        },
+      });
+      ctx.registerTool?.({
+        name: 'memory_search',
+        description: 'Search persistent cross-session memories by keywords.',
+        riskClass: 'read',
+        inputSchema: z.object({ query: z.string().min(1), limit: z.number().int().min(1).max(30).optional() }),
+        activityLabel: (input) => `Searching memory: ${(input as { query?: string }).query ?? ''}`,
+        execute: async (input) => {
+          const p = input as { query: string; limit?: number };
+          const found = getStore().search(p.query, p.limit ?? 10);
+          return {
+            output: found.map((m) => `- [${m.id}] ${m.title}: ${m.content}`).join('\n') || '(no matching memories)',
+            detail: `${found.length} memories`,
+          };
+        },
+      });
     },
   });
 }

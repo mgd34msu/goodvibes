@@ -168,6 +168,11 @@ export class CodexAgentDriver implements AgentDriver {
         if (callId && type !== 'agentMessage') {
           activeTurn.callbacks.onToolResult(callId, item['status'] === 'failed' ? 'error' : 'done');
         }
+      } else if (method === 'thread/tokenUsage/updated') {
+        const usage = asRecord(params['usage']) ?? params;
+        const inputTokens = typeof usage['inputTokens'] === 'number' ? usage['inputTokens'] : typeof usage['input_tokens'] === 'number' ? usage['input_tokens'] : 0;
+        const outputTokens = typeof usage['outputTokens'] === 'number' ? usage['outputTokens'] : typeof usage['output_tokens'] === 'number' ? usage['output_tokens'] : 0;
+        activeTurn.callbacks.onUsage?.({ inputTokens, outputTokens });
       } else if (method === 'turn/completed') {
         const turn = activeTurn;
         activeTurn = null;
@@ -231,9 +236,18 @@ export class CodexAgentDriver implements AgentDriver {
       });
       writeMsg({ jsonrpc: '2.0', method: 'initialized', params: {} });
 
+      const mcpServersCfg: Record<string, unknown> = {};
+      for (const s of sessionOpts.mcpServers ?? []) {
+        if (s.command && s.command.length > 0 && s.command[0]) {
+          mcpServersCfg[s.id] = { command: s.command[0], args: s.command.slice(1), ...(s.env ? { env: s.env } : {}) };
+        } else if (s.url) {
+          mcpServersCfg[s.id] = { url: s.url };
+        }
+      }
       const started = asRecord(await request('thread/start', {
         cwd: sessionOpts.cwd,
         ...(sessionOpts.model ? { model: sessionOpts.model.replace(/^openai\//i, '') } : {}),
+        ...(Object.keys(mcpServersCfg).length > 0 ? { config: { mcp_servers: mcpServersCfg } } : {}),
       }));
       const threadObj = asRecord(started?.['thread']);
       threadId = String(threadObj?.['id'] ?? started?.['threadId'] ?? sessionOpts.sessionId);
@@ -270,6 +284,9 @@ export class CodexAgentDriver implements AgentDriver {
           void request('turn/start', {
             threadId,
             input: [{ type: 'text', text: prompt }],
+            ...(sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none'
+              ? { effort: sessionOpts.reasoningEffort === 'max' ? 'high' : sessionOpts.reasoningEffort }
+              : {}),
           }).then((res) => {
             const r = asRecord(res);
             const t = asRecord(r?.['turn']);
@@ -299,6 +316,10 @@ export class CodexAgentDriver implements AgentDriver {
         if (activeTurnId) {
           await request('turn/interrupt', { threadId, turnId: activeTurnId });
         }
+      },
+      setModel: async (model: string) => {
+        assertDriverModelCompatible('codex', model);
+        await request('thread/setModel', { threadId, model: model.replace(/^openai\//i, '') }).catch(() => {});
       },
       rollback: async (turns: number) => {
         await request('thread/rollback', { threadId, numTurns: turns });

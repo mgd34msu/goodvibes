@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { DriverStatusRecord } from '@goodvibes/contracts';
 import {
   assertDriverModelCompatible,
@@ -57,6 +60,8 @@ export function buildClaudeCodeArgs(opts: {
   readonly model?: string | undefined;
   readonly resumeSessionId?: string | undefined;
   readonly permissionMode?: 'default' | 'plan' | undefined;
+  readonly reasoningEffort?: string | undefined;
+  readonly mcpConfigPath?: string | undefined;
 }): string[] {
   const args = [
     '--input-format', 'stream-json',
@@ -69,6 +74,13 @@ export function buildClaudeCodeArgs(opts: {
   if (opts.model) args.push('--model', opts.model.replace(/^anthropic\//i, ''));
   if (opts.resumeSessionId) args.push('--resume', opts.resumeSessionId);
   if (opts.permissionMode) args.push('--permission-mode', opts.permissionMode);
+  if (opts.reasoningEffort && opts.reasoningEffort !== 'none') {
+    const effort = opts.reasoningEffort === 'max' ? 'high' : opts.reasoningEffort;
+    args.push('--effort', effort);
+  }
+  if (opts.mcpConfigPath) {
+    args.push('--mcp-config', opts.mcpConfigPath);
+  }
   return args;
 }
 
@@ -142,7 +154,15 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
     let activeModel = sessionOpts.model;
     let claudeSessionId: string | undefined;
     let proc: ClaudeSubprocessLike | null = null;
+    let mcpConfigFile: string | null = null;
     let closed = false;
+
+    const cleanupMcpConfig = (): void => {
+      if (mcpConfigFile) {
+        try { rmSync(mcpConfigFile, { force: true }); } catch { /* ignore */ }
+        mcpConfigFile = null;
+      }
+    };
 
     interface ActiveTurn {
       callbacks: DriverTurnCallbacks;
@@ -158,11 +178,38 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
 
     const ensureProcess = (): ClaudeSubprocessLike => {
       if (proc) return proc;
+      cleanupMcpConfig();
+      let mcpConfigPath: string | undefined;
+      if (sessionOpts.mcpServers && sessionOpts.mcpServers.length > 0) {
+        const servers: Record<string, unknown> = {};
+        for (const s of sessionOpts.mcpServers) {
+          if (s.command && s.command.length > 0) {
+            servers[s.id] = { command: s.command[0], args: s.command.slice(1), ...(s.env ? { env: s.env } : {}) };
+          } else if (s.url) {
+            servers[s.id] = { type: 'http', url: s.url };
+          }
+        }
+        if (Object.keys(servers).length > 0) {
+          // Write MCP config (which may contain server env secrets) to a mode-0600 file
+          // rather than exposing secrets via CLI argv (`ps` / `/proc/pid/cmdline`).
+          mcpConfigPath = join(tmpdir(), `goodvibes-claude-mcp-${randomUUID()}.json`);
+          writeFileSync(mcpConfigPath, JSON.stringify({ mcpServers: servers }), { encoding: 'utf8', mode: 0o600 });
+          mcpConfigFile = mcpConfigPath;
+        }
+      }
       const args = buildClaudeCodeArgs({
         model: activeModel,
         resumeSessionId: claudeSessionId,
+        reasoningEffort: sessionOpts.reasoningEffort,
+        mcpConfigPath,
       });
-      const child = spawnImpl([bin, ...args], { cwd: sessionOpts.cwd, env });
+      let child: ClaudeSubprocessLike;
+      try {
+        child = spawnImpl([bin, ...args], { cwd: sessionOpts.cwd, env });
+      } catch (err) {
+        cleanupMcpConfig();
+        throw err;
+      }
       proc = child;
       void drainStream(child.stderr);
       void readLoop(child);
@@ -240,6 +287,38 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         if (delta?.['type'] === 'text_delta' && typeof delta['text'] === 'string') {
           activeTurn.output += delta['text'];
           activeTurn.callbacks.onDelta(delta['text']);
+        } else if (delta?.['type'] === 'thinking_delta' && typeof delta['thinking'] === 'string') {
+          activeTurn.callbacks.onThinkingDelta?.(delta['thinking']);
+        }
+      } else if (type === 'user') {
+        // Track completed tool_result blocks so tool cards transition cleanly from running -> done/error
+        const message = asRecord(msg['message']);
+        const blocks = Array.isArray(message?.['content']) ? message['content'] : [];
+        for (const block of blocks) {
+          const b = asRecord(block);
+          if (b?.['type'] === 'tool_result' && typeof b['tool_use_id'] === 'string') {
+            const isErr = b['is_error'] === true;
+            let rawText: string | undefined;
+            if (typeof b['content'] === 'string') {
+              rawText = b['content'];
+            } else if (Array.isArray(b['content'])) {
+              const joined = b['content']
+                .map((part) => {
+                  const p = asRecord(part);
+                  return typeof p?.['text'] === 'string' ? p['text'] : '';
+                })
+                .filter(Boolean)
+                .join('\n');
+              if (joined) rawText = joined;
+            }
+            const rawDetail = rawText !== undefined ? redactLocalText(rawText).slice(0, 200) : undefined;
+            activeTurn.callbacks.onToolResult(
+              b['tool_use_id'],
+              isErr ? 'error' : 'done',
+              rawDetail,
+              isErr ? rawDetail ?? 'Tool error' : undefined,
+            );
+          }
         }
       } else if (type === 'assistant') {
         const message = asRecord(msg['message']);
@@ -313,7 +392,10 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
         }
       } finally {
         reader.releaseLock();
-        if (proc === child) proc = null;
+        if (proc === child) {
+          proc = null;
+          cleanupMcpConfig();
+        }
         if (activeTurn) {
           const turn = activeTurn;
           activeTurn = null;
@@ -387,6 +469,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
           try { proc.kill('SIGTERM'); } catch { /* exited */ }
           proc = null;
         }
+        cleanupMcpConfig();
       },
     };
   }

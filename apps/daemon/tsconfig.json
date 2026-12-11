@@ -59,6 +59,9 @@
     { "path": "../../modules/forge-forgejo" },
     { "path": "../../modules/tracker-linear" },
     { "path": "../../modules/tracker-jira" },
-    { "path": "../../modules/secrets-1password" }
+    { "path": "../../modules/secrets-1password" },
+    { "path": "../../modules/mod-contracts" },
+    { "path": "../../modules/mod-power" },
+    { "path": "../../modules/mod-observe" }
   ]
 }

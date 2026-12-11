@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy-jev';
@@ -11,15 +12,21 @@ const BLOCKED_HOSTNAMES = new Set([
   'metadata.google.internal',
   'metadata.goog',
   'metadata',
+  '0.0.0.0',
+  '100.100.100.200',
 ]);
+const IP_LITERAL_RE = /^(?:\d{1,3}(?:\.\d{1,3}){3}|\[?[0-9a-f]*:[0-9a-f:]+\]?)$/i;
 
-function isPrivateIpv4(a: number, b: number): boolean {
+function isPrivateIpv4(a: number, b: number, c = 0): boolean {
   if (a === 0) return true; // 0.0.0.0/8
   if (a === 10) return true; // 10.0.0.0/8
   if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud IMDS
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
   return false;
 }
@@ -67,9 +74,9 @@ function isRestrictedHost(rawHost: string): boolean {
   if (ipv4) {
     const octets = ipv4.slice(1).map((n) => Number.parseInt(n, 10));
     if (octets.some((o) => o > 255)) return true;
-    return isPrivateIpv4(octets[0]!, octets[1]!);
+    return isPrivateIpv4(octets[0]!, octets[1]!, octets[2]!);
   }
-  // IPv6 (full canonical hextet parsing: ::, ::1, ::/96, ::ffff:0:0/96, ::ffff:0:0:0/96, 64:ff9b::/96, 2002::/16, fc00::/7, fe80::/10, ff00::/8)
+  // IPv6 (full canonical hextet parsing including Teredo, ISATAP, discard, ULA, link-local, site-local, multicast)
   if (host.includes(':')) {
     const h = parseIpv6Hextets(host);
     if (!h) return true; // fail closed on unparseable IPv6 literal
@@ -82,20 +89,24 @@ function isRestrictedHost(rawHost: string): boolean {
     const isIpv4Translated = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0;
     const isNat64 = h[0] === 0x0064 && h[1] === 0xff9b && h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0;
     if (isIpv4Compatible || isIpv4Mapped || isIpv4Translated || isNat64) {
-      return isPrivateIpv4((h[6]! >> 8) & 0xff, h[6]! & 0xff);
+      return isPrivateIpv4((h[6]! >> 8) & 0xff, h[6]! & 0xff, (h[7]! >> 8) & 0xff);
     }
     // 6to4 (2002::/16) embeds IPv4 in h[1], h[2]
     if (h[0] === 0x2002) {
-      return isPrivateIpv4((h[1]! >> 8) & 0xff, h[1]! & 0xff);
+      return isPrivateIpv4((h[1]! >> 8) & 0xff, h[1]! & 0xff, (h[2]! >> 8) & 0xff);
     }
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true; // 100::/64 discard
+    if (h[0] === 0x2001 && h[1] === 0x0000) return true; // 2001:0000::/32 Teredo
+    if (h[5] === 0x5efe) return true; // ISATAP embedded IPv4
     if ((h[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA (includes fd00:ec2::254)
     if ((h[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((h[0]! & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
     if ((h[0]! & 0xff00) === 0xff00) return true; // ff00::/8 multicast
   }
   return false;
 }
 
-/** Network guard lifted from v3: blocks non-HTTP(S) schemes and loopback/private/metadata SSRF targets. */
+/** Network guard lifted from v3: blocks non-HTTP(S) schemes, embedded credentials, and loopback/private/metadata SSRF targets. */
 export function assertSafeBrowserUrl(rawUrl: string): URL {
   const parsed = new URL(rawUrl);
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -104,6 +115,9 @@ export function assertSafeBrowserUrl(rawUrl: string): URL {
   if (isRestrictedHost(parsed.hostname)) {
     throw new Error(`Blocked restricted metadata/internal host: ${parsed.hostname}`);
   }
+  // Strip embedded credentials BEFORE any outbound network request is issued
+  parsed.username = '';
+  parsed.password = '';
   return parsed;
 }
 
@@ -195,8 +209,24 @@ export class BrowserController {
     private readonly fetchImpl: BrowserFetchLike = fetch,
   ) {}
 
+  private async resolveSafeUrl(rawUrl: string): Promise<URL> {
+    const parsed = assertSafeBrowserUrl(rawUrl);
+    if (this.fetchImpl === fetch) {
+      const host = parsed.hostname.replace(/^\[|\]$/g, '');
+      if (!IP_LITERAL_RE.test(host)) {
+        const records = await dnsLookup(host, { all: true });
+        for (const rec of records) {
+          if (isRestrictedHost(rec.address)) {
+            throw new Error(`Blocked host "${host}" resolving to restricted IP ${rec.address}`);
+          }
+        }
+      }
+    }
+    return parsed;
+  }
+
   async open(url: string, sessionId?: string): Promise<BrowserPageSession> {
-    let currentUrl = assertSafeBrowserUrl(url);
+    let currentUrl = await this.resolveSafeUrl(url);
     const visited = new Set<string>();
     let resp: Response | undefined;
 
@@ -221,7 +251,7 @@ export class BrowserController {
         if (hop === MAX_REDIRECTS) {
           throw new Error(`Exceeded maximum redirect limit (${MAX_REDIRECTS})`);
         }
-        currentUrl = assertSafeBrowserUrl(new URL(loc, currentUrl).toString());
+        currentUrl = await this.resolveSafeUrl(new URL(loc, currentUrl).toString());
         continue;
       }
       break;
@@ -309,6 +339,29 @@ export function createBrowserModule(controller = new BrowserController()): GoodV
         description: 'Close a browser page session',
         inputSchema: z.object({ pageId: z.string().min(1) }),
         handler: async (p) => ({ closed: controller.close(p.pageId) }),
+      });
+      ctx.registerTool?.({
+        name: 'browser_open',
+        description: 'Open a public web URL via GoodVibes Browser (SSRF-protected, extracts readable text, taints session exposure).',
+        riskClass: 'network',
+        inputSchema: z.object({ url: z.string().url() }),
+        activityLabel: (input) => {
+          const rawUrl = (input as { url?: string }).url;
+          if (!rawUrl) return 'Opening URL';
+          try {
+            const parsed = new URL(rawUrl);
+            parsed.username = '';
+            parsed.password = '';
+            return `Opening ${redactLocalText(parsed.toString())}`;
+          } catch {
+            return 'Opening URL';
+          }
+        },
+        execute: async (input, toolCtx) => {
+          const p = input as { url: string };
+          const page = await controller.open(p.url, toolCtx.sessionId);
+          return { output: `# ${page.title}\nURL: ${page.url}\n\n${page.textExcerpt}`, detail: page.title || page.url };
+        },
       });
     },
     dispose() {

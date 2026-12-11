@@ -148,9 +148,9 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
   out = out.replace(BEARER_RE, (full, prefix: string, token: string) =>
     isPlainEnglishWord(token) ? full : `${prefix}[REDACTED_TOKEN]`,
   );
-  // Explicit credential-named inline assignments (handles both bare api_key=... and JSON-quoted "api_key": "...")
+  // Explicit credential-named inline assignments (idempotent on all [REDACTED_*] tokens, handles bare api_key=... and JSON-quoted "api_key": "...")
   out = out.replace(
-    /((?:["'])?\b(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key)\b(?:["'])?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)/gi,
+    /((?:["'])?\b(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key)\b(?:["'])?\s*[:=]\s*)(?:\[REDACTED(?:_[A-Z]+)*\][^\s,;}\]]*|"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)/gi,
     '$1[REDACTED]',
   );
   out = redactPaymentCards(out);

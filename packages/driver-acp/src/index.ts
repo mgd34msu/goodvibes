@@ -253,9 +253,22 @@ export class AcpAgentDriver implements AgentDriver {
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       });
 
+      const acpMcpServers: Array<Record<string, unknown>> = [];
+      for (const s of sessionOpts.mcpServers ?? []) {
+        if (s.url) {
+          acpMcpServers.push({ name: s.id, type: 'http', url: s.url });
+        } else if (s.command && s.command.length > 0 && s.command[0]) {
+          acpMcpServers.push({
+            name: s.id,
+            command: s.command[0],
+            args: s.command.slice(1),
+            env: Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value })),
+          });
+        }
+      }
       const created = asRecord(await request('session/new', {
         cwd: sessionOpts.cwd,
-        mcpServers: [],
+        mcpServers: acpMcpServers,
       }));
       acpSessionId = String(created?.['sessionId'] ?? sessionOpts.sessionId);
 
@@ -317,4 +330,95 @@ export class AcpAgentDriver implements AgentDriver {
       },
     };
   }
+}
+
+/**
+ * ACP Host / Server adapter allowing GoodVibes to serve external ACP clients
+ * (such as Zed or IDEs) over JSON-RPC 2.0 stdio (`goodvibes acp`).
+ */
+export interface AcpHostTurnHandler {
+  createSession(cwd: string): Promise<string>;
+  runPrompt(sessionId: string, prompt: string, onDelta: (text: string) => void): Promise<void>;
+}
+
+export function createAcpStdioHost(
+  handler: AcpHostTurnHandler,
+  io: {
+    readonly writeLine: (line: string) => void;
+  },
+): { handleLine: (raw: string) => Promise<void> } {
+  const send = (obj: Record<string, unknown>): void => {
+    io.writeLine(JSON.stringify(obj));
+  };
+  return {
+    async handleLine(raw: string): Promise<void> {
+      const trimmed = raw.trim();
+      if (!trimmed) return;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      const msg = asRecord(parsed);
+      if (!msg) return;
+      const id = msg['id'];
+      const method = typeof msg['method'] === 'string' ? msg['method'] : '';
+      const params = asRecord(msg['params']) ?? {};
+      if (!method) return;
+      try {
+        if (method === 'initialize') {
+          if (id !== undefined) {
+            send({
+              jsonrpc: '2.0',
+              id,
+              result: {
+                protocolVersion: 1,
+                agentInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
+                agentCapabilities: { loadSession: false },
+              },
+            });
+          }
+          return;
+        }
+        if (method === 'session/new') {
+          const cwd = typeof params['cwd'] === 'string' && params['cwd'] ? params['cwd'] : process.cwd();
+          const sessionId = await handler.createSession(cwd);
+          if (id !== undefined) {
+            send({ jsonrpc: '2.0', id, result: { sessionId } });
+          }
+          return;
+        }
+        if (method === 'session/prompt') {
+          const sessionId = String(params['sessionId'] ?? '');
+          const blocks = Array.isArray(params['prompt']) ? params['prompt'] : [];
+          const prompt = blocks
+            .map((b) => (b && typeof b === 'object' && typeof (b as { text?: unknown }).text === 'string' ? (b as { text: string }).text : ''))
+            .join('\n')
+            .trim();
+          await handler.runPrompt(sessionId, prompt, (delta) => {
+            send({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId,
+                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: delta } },
+              },
+            });
+          });
+          if (id !== undefined) {
+            send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+          }
+          return;
+        }
+        if (id !== undefined) {
+          send({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
+        }
+      } catch (err) {
+        if (id !== undefined) {
+          send({ jsonrpc: '2.0', id, error: { code: -32000, message: err instanceof Error ? err.message : String(err) } });
+        }
+      }
+    },
+  };
 }

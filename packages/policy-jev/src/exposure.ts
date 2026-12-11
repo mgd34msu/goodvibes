@@ -3,9 +3,9 @@
  * (`security/conversation-exposure.ts` + `security/turn-boundary.ts`).
  *
  * When a session reads untrusted external text (web page, inbound email, external
- * webhook), it becomes exposed for the remainder of the current untrusted window.
- * Only an explicit fresh owner request (`resetOnOwnerTurn`) clears the turn window;
- * automated/background/channel inputs NEVER clear exposure.
+ * webhook, MCP tool result), it becomes exposed and stays exposed across restarts
+ * (when backed by SQLite `ExposurePersistenceStore`) until explicitly cleared by the
+ * owner or a new session is started. Automated/background/channel inputs NEVER clear exposure.
  */
 
 export interface ConversationExposure {
@@ -14,17 +14,39 @@ export interface ConversationExposure {
   readonly at: number;
 }
 
+export interface ExposurePersistenceStore {
+  loadAll(): ReadonlyArray<{ readonly sessionId: string; readonly surface: string; readonly origin: string; readonly at: number }>;
+  save(sessionId: string, entry: ConversationExposure): void;
+  deleteSession(sessionId: string): void;
+}
+
 const MAX_EXPOSURES_PER_SESSION = 16;
 
 export class ExposureTracker {
   private readonly bySession = new Map<string, ConversationExposure[]>();
+  private readonly store?: ExposurePersistenceStore | undefined;
+
+  constructor(store?: ExposurePersistenceStore) {
+    this.store = store;
+    if (store) {
+      for (const row of store.loadAll()) {
+        const list = this.bySession.get(row.sessionId) ?? [];
+        if (list.length < MAX_EXPOSURES_PER_SESSION && !list.some((e) => e.surface === row.surface && e.origin === row.origin)) {
+          list.push({ surface: row.surface, origin: row.origin, at: row.at });
+          this.bySession.set(row.sessionId, list);
+        }
+      }
+    }
+  }
 
   record(sessionId: string, surface: string, origin: string): void {
     const list = this.bySession.get(sessionId) ?? [];
     if (list.some((e) => e.surface === surface && e.origin === origin)) return;
     if (list.length < MAX_EXPOSURES_PER_SESSION) {
-      list.push({ surface, origin, at: Date.now() });
+      const entry: ConversationExposure = { surface, origin, at: Date.now() };
+      list.push(entry);
       this.bySession.set(sessionId, list);
+      this.store?.save(sessionId, entry);
     }
   }
 
@@ -45,13 +67,21 @@ export class ExposureTracker {
     return (this.bySession.get(sessionId)?.length ?? 0) > 0;
   }
 
-  /** Only a fresh explicit owner turn resets the session's untrusted-content window. */
-  resetOnOwnerTurn(sessionId: string, explicitOwnerRequest: boolean): boolean {
-    if (!explicitOwnerRequest) return false;
-    return this.bySession.delete(sessionId);
+  /**
+   * Explicitly clear exposure when the owner explicitly acknowledges/resets the session's
+   * untrusted-content boundary (NEVER cleared automatically by background/channel turns).
+   */
+  resetOnOwnerTurn(sessionId: string, explicitOwnerReset: boolean): boolean {
+    if (!explicitOwnerReset) return false;
+    const existed = this.bySession.delete(sessionId);
+    if (existed) {
+      this.store?.deleteSession(sessionId);
+    }
+    return existed;
   }
 
   clear(sessionId: string): void {
     this.bySession.delete(sessionId);
+    this.store?.deleteSession(sessionId);
   }
 }

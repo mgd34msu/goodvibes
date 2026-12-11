@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
@@ -56,22 +56,34 @@ export class EncryptedSecretsStore {
     this.load();
   }
 
+  private readMasterKeyFromDisk(): Buffer {
+    const hex = readFileSync(this.keyPath, 'utf8').trim();
+    const buf = Buffer.from(hex, 'hex');
+    if (buf.length !== 32) {
+      throw new Error('Corrupt secrets.key master keyfile (expected 32 bytes)');
+    }
+    this.masterKey = buf;
+    return buf;
+  }
+
   private ensureMasterKey(): Buffer {
     if (this.masterKey) return this.masterKey;
     if (existsSync(this.keyPath)) {
-      const hex = readFileSync(this.keyPath, 'utf8').trim();
-      const buf = Buffer.from(hex, 'hex');
-      if (buf.length !== 32) {
-        throw new Error('Corrupt secrets.key master keyfile (expected 32 bytes)');
-      }
-      this.masterKey = buf;
-      return buf;
+      return this.readMasterKeyFromDisk();
     }
     const fresh = randomBytes(32);
     mkdirSync(dirname(this.keyPath), { recursive: true, mode: 0o700 });
-    writeFileSync(this.keyPath, fresh.toString('hex'), { encoding: 'utf8', mode: 0o600 });
-    this.masterKey = fresh;
-    return fresh;
+    try {
+      // Exclusive creation prevents a concurrent initializer from overwriting an already-created master key
+      writeFileSync(this.keyPath, fresh.toString('hex'), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      this.masterKey = fresh;
+      return fresh;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        return this.readMasterKeyFromDisk();
+      }
+      throw err;
+    }
   }
 
   private load(): void {
@@ -105,7 +117,14 @@ export class EncryptedSecretsStore {
       tag: tag.toString('base64'),
       ciphertext: ciphertext.toString('base64'),
     };
-    writeFileSync(this.storePath, JSON.stringify(envelope, null, 2), { encoding: 'utf8', mode: 0o600 });
+    const tmpStore = `${this.storePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+    try {
+      writeFileSync(tmpStore, JSON.stringify(envelope, null, 2), { encoding: 'utf8', mode: 0o600 });
+      renameSync(tmpStore, this.storePath);
+    } catch (err) {
+      try { unlinkSync(tmpStore); } catch { /* ignore */ }
+      throw err;
+    }
   }
 
   /**
@@ -118,8 +137,16 @@ export class EncryptedSecretsStore {
     const resolved = resolveEffectiveCredentialScope(key, requestedScope ?? classifyCredentialScope(key)?.scope ?? 'daemon-needed');
     const effectiveScope: CredentialScopeClass = resolved.scope;
     const updatedAt = Date.now();
+    const hadPrevious = Object.prototype.hasOwnProperty.call(this.entries, key);
+    const previous = this.entries[key];
     this.entries[key] = { value, scope: effectiveScope, updatedAt };
-    this.persist();
+    try {
+      this.persist();
+    } catch (err) {
+      if (hadPrevious && previous) this.entries[key] = previous;
+      else delete this.entries[key];
+      throw err;
+    }
     return { key, scope: effectiveScope, updatedAt };
   }
 
@@ -144,8 +171,14 @@ export class EncryptedSecretsStore {
   delete(keyRaw: string): boolean {
     const key = validateSecretKey(keyRaw);
     if (!Object.prototype.hasOwnProperty.call(this.entries, key)) return false;
+    const previous = this.entries[key]!;
     delete this.entries[key];
-    this.persist();
+    try {
+      this.persist();
+    } catch (err) {
+      this.entries[key] = previous;
+      throw err;
+    }
     return true;
   }
 

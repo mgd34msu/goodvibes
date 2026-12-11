@@ -168,6 +168,7 @@ export class SessionEngine {
   deleteSession(sessionId: string): void {
     this.activeAbortControllers.get(sessionId)?.abort();
     this.activeAbortControllers.delete(sessionId);
+    this.policy.exposure.clear(sessionId);
     this.sink.commit([{ event: { type: 'session.deleted', sessionId }, sessionId }]);
   }
 

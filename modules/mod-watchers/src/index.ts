@@ -1,3 +1,4 @@
+import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -36,6 +37,43 @@ function hashRegularFileSafe(fullPath: string): string | null {
 
 export class WatcherRegistry {
   private readonly watchers = new Map<string, WatcherRecord>();
+  private readonly db?: Database | undefined;
+
+  constructor(db?: Database) {
+    this.db = db;
+    if (db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS mod_watchers (
+          id TEXT PRIMARY KEY,
+          workspace_root TEXT NOT NULL,
+          path TEXT NOT NULL,
+          label TEXT NOT NULL,
+          last_hash TEXT,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      this.loadFromDb();
+    }
+  }
+
+  private loadFromDb(): void {
+    if (!this.db) return;
+    const rows = this.db.query<
+      { id: string; workspace_root: string; path: string; label: string; last_hash: string | null; updated_at: number },
+      []
+    >('SELECT id, workspace_root, path, label, last_hash, updated_at FROM mod_watchers ORDER BY updated_at DESC').all();
+    for (const r of rows) {
+      if (this.watchers.has(r.id)) continue;
+      this.watchers.set(r.id, {
+        id: r.id,
+        workspaceRoot: r.workspace_root,
+        path: r.path,
+        label: r.label,
+        lastHash: r.last_hash,
+        updatedAt: r.updated_at,
+      });
+    }
+  }
 
   register(input: { readonly workspaceRoot: string; readonly path: string; readonly label?: string | undefined }): WatcherRecord {
     const canonicalRoot = realpathSync(resolve(input.workspaceRoot));
@@ -50,15 +88,21 @@ export class WatcherRegistry {
       updatedAt: Date.now(),
     };
     this.watchers.set(id, record);
+    this.db?.query(
+      'INSERT OR REPLACE INTO mod_watchers (id, workspace_root, path, label, last_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(record.id, record.workspaceRoot, record.path, record.label, record.lastHash, record.updatedAt);
     return record;
   }
 
   list(): WatcherRecord[] {
+    this.loadFromDb();
     return [...this.watchers.values()];
   }
 
   remove(id: string): boolean {
-    return this.watchers.delete(id);
+    const removedMem = this.watchers.delete(id);
+    const removedDb = this.db ? this.db.query('DELETE FROM mod_watchers WHERE id = ?').run(id).changes > 0 : false;
+    return removedMem || removedDb;
   }
 
   clear(): void {
@@ -66,6 +110,7 @@ export class WatcherRegistry {
   }
 
   poll(): WatcherChange[] {
+    this.loadFromDb();
     const changes: WatcherChange[] = [];
     for (const [id, w] of this.watchers.entries()) {
       let currentHash: string | null = null;
@@ -84,14 +129,22 @@ export class WatcherRegistry {
           previousHash: w.lastHash,
           currentHash,
         });
-        this.watchers.set(id, { ...w, lastHash: currentHash, updatedAt: Date.now() });
+        const updatedAt = Date.now();
+        this.watchers.set(id, { ...w, lastHash: currentHash, updatedAt });
+        this.db?.query('UPDATE mod_watchers SET last_hash = ?, updated_at = ? WHERE id = ?').run(currentHash, updatedAt, id);
       }
     }
     return changes;
   }
 }
 
-export function createWatchersModule(registry = new WatcherRegistry()): GoodVibesModule {
+export function createWatchersModule(registryOrDb?: WatcherRegistry | Database): GoodVibesModule {
+  let registry: WatcherRegistry | undefined = registryOrDb instanceof WatcherRegistry ? registryOrDb : undefined;
+  const db = registryOrDb && !(registryOrDb instanceof WatcherRegistry) ? registryOrDb : undefined;
+  const getRegistry = (): WatcherRegistry => {
+    registry ??= new WatcherRegistry(db);
+    return registry;
+  };
   return defineModule({
     manifest: {
       id: 'mod-watchers',
@@ -102,37 +155,38 @@ export function createWatchersModule(registry = new WatcherRegistry()): GoodVibe
       capabilities: ['watchers.register', 'watchers.list', 'watchers.poll', 'watchers.remove'],
     },
     setup(ctx) {
+      const reg = getRegistry();
       ctx.registerRpc({
         method: 'watchers.register',
         riskClass: 'write',
         description: 'Register a workspace file watcher',
         inputSchema: z.object({ workspaceRoot: z.string().min(1), path: z.string().min(1), label: z.string().optional() }),
-        handler: async (p) => registry.register(p),
+        handler: async (p) => reg.register(p),
       });
       ctx.registerRpc({
         method: 'watchers.list',
         riskClass: 'read',
         description: 'List active file watchers',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ watchers: registry.list() }),
+        handler: async () => ({ watchers: reg.list() }),
       });
       ctx.registerRpc({
         method: 'watchers.poll',
         riskClass: 'read',
         description: 'Poll watchers and report changed files',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ changes: registry.poll() }),
+        handler: async () => ({ changes: reg.poll() }),
       });
       ctx.registerRpc({
         method: 'watchers.remove',
         riskClass: 'write',
         description: 'Remove a watcher',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => ({ removed: registry.remove(p.id) }),
+        handler: async (p) => ({ removed: reg.remove(p.id) }),
       });
     },
     dispose() {
-      registry.clear();
+      registry?.clear();
     },
   });
 }

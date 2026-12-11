@@ -5,6 +5,30 @@ import ts from 'typescript';
 const IGNORE_DIRS = new Set(['node_modules', 'dist', 'dist-types', 'target', '.git']);
 const UPWARD_PKG_RE = /^@goodvibes\/(?:mod-|forge-|tracker-|secrets-1password|daemon|cli|web)/;
 
+/**
+ * Product-owned files permitted to call `Bun.spawn` / `Bun.spawnSync` directly.
+ * Any model-, project-, or plugin-chosen command MUST go through `runContained` or
+ * `wrapContainedCommand` from `@goodvibes/sandbox`.
+ */
+const ALLOWED_DIRECT_SPAWN_FILES = new Set([
+  'packages/sandbox/src/index.ts',
+  'packages/pty/src/index.ts',
+  'packages/tools-core/src/index.ts',
+  'packages/tools-core/src/mcp-clients.ts',
+  'packages/driver-acp/src/index.ts',
+  'packages/driver-claude-code/src/index.ts',
+  'packages/driver-codex/src/index.ts',
+  'packages/driver-muse/src/index.ts',
+  'packages/driver-opencode/src/index.ts',
+  'modules/mod-power/src/index.ts',
+]);
+
+/** Files allowed to call Bun.spawn ONLY because they wrap argv with `wrapContainedCommand` from `@goodvibes/sandbox`. */
+const MUST_USE_CONTAINED_WRAPPER = new Set([
+  'packages/tools-core/src/index.ts',
+  'packages/tools-core/src/mcp-clients.ts',
+]);
+
 function collectTs(dir: string): string[] {
   const out: string[] = [];
   const walk = (d: string): void => {
@@ -70,7 +94,43 @@ for (const spinePkg of ['contracts', 'redaction', 'judgment', 'policy-jev', 'san
   }
 }
 
-// 2. Hard safety rule: NO test anywhere in the repo may spawn live `agy` or instantiate AntigravityAgentDriver without `spawnImpl`
+// 2. Contained-spawn boundary: non-test files under packages/ and modules/ may only call Bun.spawn or import child_process if allowlisted
+const runtimeSourceFiles = [
+  ...collectTs(resolve('packages')),
+  ...collectTs(resolve('modules')),
+].filter((f) => !f.endsWith('.test.ts') && !f.endsWith('.test.tsx'));
+
+for (const file of runtimeSourceFiles) {
+  const rel = relative(repoRoot, file).replace(/\\/g, '/');
+  const text = readFileSync(file, 'utf8');
+  const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
+  const specs = collectModuleSpecifiers(sf);
+  let usesRawSpawn = specs.some((s) => s === 'child_process' || s === 'node:child_process');
+  const visitSpawn = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const exprText = node.expression.getText(sf);
+      if (exprText === 'Bun.spawn' || exprText === 'Bun.spawnSync') {
+        usesRawSpawn = true;
+      }
+    }
+    ts.forEachChild(node, visitSpawn);
+  };
+  visitSpawn(sf);
+
+  if (usesRawSpawn && !ALLOWED_DIRECT_SPAWN_FILES.has(rel)) {
+    console.error(`ARCHITECTURE VIOLATION ${rel}: direct process spawn is not allowlisted; route through runContained/wrapContainedCommand (@goodvibes/sandbox)`);
+    violations += 1;
+  }
+  if (MUST_USE_CONTAINED_WRAPPER.has(rel)) {
+    const importsSandbox = specs.includes('@goodvibes/sandbox');
+    if (!importsSandbox || !/\bwrapContainedCommand\b/.test(text)) {
+      console.error(`ARCHITECTURE VIOLATION ${rel}: must wrap spawned commands via wrapContainedCommand from @goodvibes/sandbox`);
+      violations += 1;
+    }
+  }
+}
+
+// 3. Hard safety rule: NO test anywhere in the repo may spawn live `agy` or instantiate AntigravityAgentDriver without `spawnImpl`
 const allTests = [
   ...collectTs(resolve('packages')),
   ...collectTs(resolve('modules')),
@@ -81,7 +141,6 @@ for (const file of allTests) {
   const text = readFileSync(file, 'utf8');
   const sf = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true, file.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
   const visit = (node: ts.Node): void => {
-    // Check live `agy` spawns via Bun.spawn / Bun.spawnSync / child_process
     if (ts.isCallExpression(node)) {
       const exprText = node.expression.getText(sf);
       if (/\b(?:Bun\.spawn|Bun\.spawnSync|spawn|spawnSync|execFile|execFileSync|exec|execSync)$/.test(exprText)) {
@@ -92,7 +151,6 @@ for (const file of allTests) {
         }
       }
     }
-    // Check `new AntigravityAgentDriver(...)` in tests must pass `spawnImpl`
     if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'AntigravityAgentDriver') {
       const arg = node.arguments?.[0];
       const hasSpawnStub = arg && ts.isObjectLiteralExpression(arg) && arg.properties.some(
@@ -112,4 +170,4 @@ if (violations > 0) {
   console.error(`architecture:check FAILED (${violations} violation(s)).`);
   process.exit(1);
 }
-console.log('architecture:check OK (AST spine layering + Antigravity safety boundary verified).');
+console.log('architecture:check OK (AST spine layering, contained-spawn allowlist, and Antigravity safety boundary verified).');

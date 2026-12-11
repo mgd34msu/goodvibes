@@ -16,6 +16,8 @@
     "architecture:check": "bun scripts/architecture-check.ts",
     "commands:check": "bun scripts/commands-check.ts",
     "credential-literals:check": "bun scripts/credential-literals-check.ts",
+    "credential-scope:check": "bun scripts/credential-scope-check.ts",
+    "contracts:check": "bun scripts/contracts-check.ts",
     "llms:generate": "bun scripts/generate-llms-full.ts",
     "llms:check": "bun scripts/generate-llms-full.ts --check",
     "dev:daemon": "bun apps/daemon/src/index.ts",

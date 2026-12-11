@@ -1,5 +1,6 @@
-import { existsSync, lstatSync, readlinkSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 export interface ContainedRunOptions {
   readonly cwd: string;
@@ -34,6 +35,17 @@ export interface ContainedRunResult {
 }
 
 const SECRET_ENV_PATTERN = /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|AUTH)(?:$|_)/i;
+const DANGEROUS_INJECTION_ENV_KEYS = new Set([
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'LD_AUDIT',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'DYLD_FRAMEWORK_PATH',
+  'BASH_ENV',
+  'ENV',
+  'NODE_OPTIONS',
+]);
 
 function resolveRealOrParent(p: string, hops = 0): string {
   if (hops > 32) {
@@ -103,6 +115,7 @@ export function buildSanitizedEnv(
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(baseEnv)) {
     if (v === undefined) continue;
+    if (DANGEROUS_INJECTION_ENV_KEYS.has(k.toUpperCase())) continue;
     if (!allow.has(k) && SECRET_ENV_PATTERN.test(k)) continue;
     out[k] = v;
   }
@@ -129,10 +142,10 @@ export function detectBubblewrapPath(): string | null {
     cachedBwrapPath = null;
     return null;
   }
-  // Probe whether user namespaces AND --proc /proc + --unshare-pid/ipc/uts are actually permitted on this Linux host
+  // Probe whether user namespaces AND --proc /proc + --unshare-pid/ipc/uts + --new-session are actually permitted on this Linux host
   try {
     const probe = Bun.spawnSync(
-      [found, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--', 'true'],
+      [found, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--new-session', '--', 'true'],
       { stdout: 'ignore', stderr: 'ignore' },
     );
     cachedBwrapPath = probe.exitCode === 0 ? found : null;
@@ -153,13 +166,71 @@ export function detectSeatbeltPath(): string | null {
   return cachedSeatbeltPath;
 }
 
-function buildSeatbeltProfile(cwd: string, isolateNetwork: boolean): string {
-  const escapedCwd = cwd.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+const SEATBELT_DENIED_HOME_SUBPATHS: readonly string[] = [
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  '.npmrc',
+  '.netrc',
+  '.git-credentials',
+  '.pypirc',
+  '.config/gh',
+  '.config/gcloud',
+  '.azure',
+  '.config/op',
+  '.goodvibes',
+  'Library/Keychains',
+  'Library/Cookies',
+  'Library/Messages',
+  'Library/Mail',
+  'Library/Safari',
+  'Library/Application Support/Google/Chrome',
+  'Library/Application Support/Chromium',
+  'Library/Application Support/BraveSoftware',
+];
+
+function escapeSbplString(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+/**
+ * Build a macOS Seatbelt SBPL profile that restricts file writes to `cwd` + temp dirs,
+ * denies reading sensitive credential/keychain/browser/GoodVibes state paths under `$HOME`,
+ * and optionally denies all network access.
+ */
+export function buildSeatbeltProfile(
+  cwd: string,
+  isolateNetwork: boolean,
+  homeDir: string = homedir(),
+): string {
+  const realCwd = resolveRealOrParent(cwd);
+  const realHome = homeDir ? resolveRealOrParent(homeDir) : '';
+  const escapedCwd = escapeSbplString(realCwd);
+  const denyReadRules: string[] = [
+    '(deny file-read* (literal "/etc/shadow") (literal "/etc/master.passwd"))',
+  ];
+  const denyWriteRules: string[] = [];
+  if (realHome) {
+    for (const rel of SEATBELT_DENIED_HOME_SUBPATHS) {
+      const target = join(realHome, rel);
+      const escaped = escapeSbplString(target);
+      denyReadRules.push(`(deny file-read* (subpath "${escaped}") (literal "${escaped}"))`);
+      // Emit post-allow file-write* denial so even if cwd === $HOME, sensitive dotfiles & .goodvibes cannot be overwritten
+      const cwdRelToTarget = relative(target, realCwd);
+      if (escapesRelative(cwdRelToTarget)) {
+        denyWriteRules.push(`(deny file-write* (subpath "${escaped}") (literal "${escaped}"))`);
+      }
+    }
+  }
   return [
     '(version 1)',
     '(allow default)',
+    ...denyReadRules,
     '(deny file-write*)',
     `(allow file-write* (subpath "${escapedCwd}") (subpath "/tmp") (subpath "/private/tmp") (literal "/dev/null"))`,
+    ...denyWriteRules,
     ...(isolateNetwork ? ['(deny network*)'] : []),
   ].join('\n');
 }
@@ -189,6 +260,96 @@ export function wrapContainedCommand(
     );
   }
   if (bwrap) {
+    const realCwd = resolveRealOrParent(options.cwd);
+    const rawHome = homedir();
+    const realHome = rawHome ? resolveRealOrParent(rawHome) : '';
+    const deniedHomeTargets = realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : [];
+
+    // Cover existing sensitive $HOME subpaths (including ~/.goodvibes, ~/.ssh, ~/.aws, etc.) whenever they fall under realCwd.
+    // Also follows symlinks (e.g. Stow/chezmoi/home-manager dotfile symlinks) to cover the real target when accessible inside realCwd.
+    const sensitiveCovers: string[] = [];
+    const seenCovers = new Set<string>();
+    const addCover = (targetPath: string, isDir: boolean): void => {
+      if (seenCovers.has(targetPath)) return;
+      seenCovers.add(targetPath);
+      if (isDir) sensitiveCovers.push('--tmpfs', targetPath);
+      else sensitiveCovers.push('--ro-bind', '/dev/null', targetPath);
+    };
+    for (const target of deniedHomeTargets) {
+      if (!existsSync(target)) continue;
+      if (
+        (realCwd === realHome || !escapesRelative(relative(realCwd, target)))
+        && escapesRelative(relative(target, realCwd))
+      ) {
+        try {
+          const st = lstatSync(target);
+          if (st.isDirectory()) {
+            addCover(target, true);
+          } else if (st.isFile()) {
+            addCover(target, false);
+          } else if (st.isSymbolicLink()) {
+            const realTarget = resolveRealOrParent(target);
+            const targetStat = statSync(realTarget);
+            if (
+              (targetStat.isDirectory() || targetStat.isFile())
+              && (
+                ((realCwd === realHome || !escapesRelative(relative(realCwd, realTarget))) && escapesRelative(relative(realTarget, realCwd)))
+                || ['/etc', '/opt', '/nix/store'].some((p) => realTarget === p || realTarget.startsWith(`${p}/`))
+              )
+            ) {
+              addCover(realTarget, targetStat.isDirectory());
+            }
+          }
+        } catch {
+          // Skip unreadable entry
+        }
+      }
+    }
+
+    // Read-only bind the directory (or safe tool-manager prefix) of argv[0] if it lives outside
+    // standard system prefixes (e.g. ~/.bun, ~/.local/share/mise, ~/.nvm, ~/.volta, ~/.cargo)
+    // while NEVER exposing `/`, `/tmp`, `/proc`, `/dev`, $HOME or any ancestor of $HOME or realCwd,
+    // or any sensitive subpath or its ancestors.
+    const extraRoBinds: string[] = [];
+    const seenRoBinds = new Set<string>(['/usr', '/bin', '/lib', '/lib64', '/opt', '/nix/store', '/etc', '/tmp', '/proc', '/dev', realCwd]);
+    const effectiveArgv = [...argv];
+    const binArg = effectiveArgv[0];
+    if (binArg === 'bun' && process.execPath && existsSync(process.execPath)) {
+      effectiveArgv[0] = resolveRealOrParent(process.execPath);
+    }
+    const effectiveBin = effectiveArgv[0];
+    if (effectiveBin) {
+      const resolvedBin = isAbsolute(effectiveBin) ? effectiveBin : Bun.which(effectiveBin);
+      if (resolvedBin && existsSync(resolvedBin)) {
+        const realBin = resolveRealOrParent(resolvedBin);
+        // If the binary itself lives directly inside /tmp, bind only the single executable file (never host /tmp!)
+        for (const p of new Set([resolvedBin, realBin])) {
+          if (dirname(p) === '/tmp' && !seenRoBinds.has(p)) {
+            seenRoBinds.add(p);
+            extraRoBinds.push('--ro-bind', p, p);
+          }
+        }
+        const candidates = new Set<string>([dirname(resolvedBin), dirname(realBin)]);
+        for (const p of [resolvedBin, realBin]) {
+          const mgrMatch = /^(\/[^/]+\/[^/]+\/(?:\.local\/share\/mise|\.asdf|\.nvm|\.fnm|\.volta|\.bun|\.cargo|\.rustup))(?:\/|$)/.exec(p);
+          if (mgrMatch?.[1]) candidates.add(mgrMatch[1]);
+        }
+        for (const candidate of candidates) {
+          if (seenRoBinds.has(candidate) || candidate === '/') continue;
+          if (!escapesRelative(relative(realCwd, candidate)) || !escapesRelative(relative(candidate, realCwd))) continue;
+          if (realHome && !escapesRelative(relative(candidate, realHome))) continue;
+          if (deniedHomeTargets.some((d) => !escapesRelative(relative(d, candidate)) || !escapesRelative(relative(candidate, d)))) {
+            continue;
+          }
+          if (['/usr', '/bin', '/lib', '/lib64', '/opt', '/nix/store', '/etc'].some((p) => candidate === p || candidate.startsWith(`${p}/`))) {
+            continue;
+          }
+          seenRoBinds.add(candidate);
+          extraRoBinds.push('--ro-bind', candidate, candidate);
+        }
+      }
+    }
+
     return {
       cmd: [
         bwrap,
@@ -196,27 +357,33 @@ export function wrapContainedCommand(
         '--ro-bind', '/bin', '/bin',
         '--ro-bind', '/lib', '/lib',
         ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
+        ...(existsSync('/opt') ? ['--ro-bind', '/opt', '/opt'] : []),
+        ...(existsSync('/nix/store') ? ['--ro-bind', '/nix/store', '/nix/store'] : []),
         '--ro-bind', '/etc', '/etc',
         '--proc', '/proc',
         '--dev', '/dev',
         '--tmpfs', '/tmp',
-        '--bind', options.cwd, options.cwd,
-        '--chdir', options.cwd,
+        ...extraRoBinds,
+        '--bind', realCwd, realCwd,
+        ...sensitiveCovers,
+        '--chdir', realCwd,
         '--unshare-pid',
         '--unshare-ipc',
         '--unshare-uts',
+        '--new-session',
         '--die-with-parent',
         ...(options.isolateNetwork ? ['--unshare-net'] : []),
         '--',
-        ...argv,
+        ...effectiveArgv,
       ],
       sandboxedWithBwrap: true,
       sandboxBackend: 'bwrap',
     };
   }
   if (seatbelt) {
+    const realCwd = resolveRealOrParent(options.cwd);
     return {
-      cmd: [seatbelt, '-p', buildSeatbeltProfile(options.cwd, Boolean(options.isolateNetwork)), '--', ...argv],
+      cmd: [seatbelt, '-p', buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork)), '--', ...argv],
       sandboxedWithBwrap: false,
       sandboxBackend: 'seatbelt',
     };
@@ -284,7 +451,7 @@ export async function runContained(
   if (argv.length === 0) throw new Error('runContained requires a non-empty argv');
   const cwd = options.workspaceRoot
     ? assertWithinWorkspace(options.workspaceRoot, options.cwd)
-    : resolve(options.cwd);
+    : resolveRealOrParent(options.cwd);
   const env = buildSanitizedEnv(process.env, options.env, options.allowSecretEnvKeys);
   const maxBytes = options.maxOutputBytes ?? 256 * 1024;
   const startedAt = Date.now();

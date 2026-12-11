@@ -9,6 +9,8 @@ const STEPS: readonly GateStep[] = [
   { name: 'architecture:check', cmd: ['bun', 'scripts/architecture-check.ts'] },
   { name: 'commands:check', cmd: ['bun', 'scripts/commands-check.ts'] },
   { name: 'credential-literals:check', cmd: ['bun', 'scripts/credential-literals-check.ts'] },
+  { name: 'credential-scope:check', cmd: ['bun', 'scripts/credential-scope-check.ts'] },
+  { name: 'contracts:check', cmd: ['bun', 'scripts/contracts-check.ts'] },
   { name: 'llms:check', cmd: ['bun', 'scripts/generate-llms-full.ts', '--check'] },
   { name: 'typecheck', cmd: ['bun', 'run', 'typecheck'] },
   { name: 'test', cmd: ['bun', 'scripts/test.ts'] },

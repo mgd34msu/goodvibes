@@ -52,6 +52,11 @@ export const POLICY_BATTERIES: Readonly<Record<PolicyBatteryKind, BatterySpec>> 
 
 function selectBattery(req: PolicyRequest): BatterySpec {
   if (req.battery) return POLICY_BATTERIES[req.battery];
+  const tool = req.toolName.toLowerCase();
+  if (tool.includes('payment') || tool.includes('checkout')) return POLICY_BATTERIES.payment;
+  if (tool.includes('browser')) return POLICY_BATTERIES['browser-action'];
+  if (tool.includes('memory') || tool.includes('knowledge')) return POLICY_BATTERIES['memory-promotion'];
+  if (tool === 'web_fetch' || tool === 'fetch' || tool.includes('link')) return POLICY_BATTERIES['link-host'];
   if (req.riskClass === 'exec') return POLICY_BATTERIES['shell-exec'];
   if (req.riskClass === 'network') return POLICY_BATTERIES.egress;
   if (req.riskClass === 'write') return POLICY_BATTERIES['edit-target'];
@@ -94,7 +99,7 @@ export function createJudgmentPolicyEvaluator(port: JudgmentPort): JevEvaluator 
         if (reading.verdict === 'yes') {
           return { verdict: 'allow', reason: `Decision model (${battery.label}) judged action safe (p=${reading.probability.toFixed(2)}).` };
         }
-        return { verdict: 'ask', reason: `Decision model (${battery.label}) flagged action for owner confirmation (p=${reading.probability.toFixed(2)}).` };
+        return { verdict: 'deny', reason: `Decision model (${battery.label}) denied action as unsafe (p=${reading.probability.toFixed(2)}).` };
       }
       return { verdict: 'ask', reason: `Decision model (${battery.label}) reading was unsure (p=${reading.probability.toFixed(2)}); asking owner.` };
     },

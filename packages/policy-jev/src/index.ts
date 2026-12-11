@@ -3,8 +3,12 @@ import { dirname, join, resolve } from 'node:path';
 import type { ApprovalScope, PermissionMode, RiskClass } from '@goodvibes/contracts';
 import { ExposureTracker } from './exposure.ts';
 
-export { createJudgmentPolicyEvaluator } from './jev-evaluator.ts';
-export { ExposureTracker, type ConversationExposure } from './exposure.ts';
+export { createJudgmentPolicyEvaluator, createSystemOnePolicyEvaluator } from './jev-evaluator.ts';
+export {
+  ExposureTracker,
+  type ConversationExposure,
+  type ExposurePersistenceStore,
+} from './exposure.ts';
 export {
   CREDENTIAL_SCOPE_DECLARATIONS,
   classifyCredentialScope,
@@ -43,6 +47,115 @@ export type PolicyDecision =
 /** Pluggable semantic Jev decision model port (used only when mode === 'jev-decides'). */
 export interface JevEvaluator {
   evaluate(request: PolicyRequest): Promise<{ readonly verdict: 'allow' | 'deny' | 'ask'; readonly reason: string }>;
+}
+
+export interface NeverRunPattern {
+  readonly id: string;
+  readonly pattern: string;
+  readonly label: string;
+}
+
+/**
+ * Catastrophic never-run patterns enforced EVEN in `yolo` mode.
+ * These are checked both on the raw command and after unwrapping shell wrappers
+ * (`sudo`, `env`, `sh -c`, `bash -c`, `zsh -c`, `eval`, `xargs`, `nohup`, `nice`, `time`, `command`, `exec`).
+ */
+const CATASTROPHIC_RM_TARGETS = new Set([
+  '/',
+  '/*',
+  '/.',
+  '~',
+  '~/',
+  '~/*',
+  '$HOME',
+  '$HOME/',
+  '$HOME/*',
+  '${HOME}',
+  '${HOME}/',
+  '${HOME}/*',
+]);
+
+function hasCatastrophicRm(command: string): boolean {
+  // Split on shell command separators (;, &&, ||, |, newline) and check each segment
+  for (const seg of command.split(/(?:&&|\|\||[;|\r\n])/)) {
+    const tokens = seg.trim().split(/\s+/).filter(Boolean);
+    const rmIdx = tokens.findIndex((t) => t === 'rm' || t === '/bin/rm' || t === '/usr/bin/rm');
+    if (rmIdx < 0) continue;
+    let hasRecursive = false;
+    let hasForce = false;
+    let afterDoubleDash = false;
+    const targets: string[] = [];
+    for (let i = rmIdx + 1; i < tokens.length; i += 1) {
+      const tok = tokens[i]!;
+      if (!afterDoubleDash && tok === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && tok.startsWith('--')) {
+        if (tok === '--recursive') hasRecursive = true;
+        else if (tok === '--force') hasForce = true;
+        continue;
+      }
+      if (!afterDoubleDash && tok.startsWith('-') && tok.length > 1) {
+        if (/[rR]/.test(tok)) hasRecursive = true;
+        if (/f/.test(tok)) hasForce = true;
+        continue;
+      }
+      targets.push(tok);
+    }
+    if (hasRecursive && hasForce && targets.some((t) => CATASTROPHIC_RM_TARGETS.has(t))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const BUILTIN_NEVER_RUN_PATTERNS: ReadonlyArray<{ readonly re: RegExp; readonly label: string }> = [
+  { re: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, label: 'shell fork bomb' },
+  { re: /\bmkfs(?:\.[a-z0-9]+)?\b/, label: 'formatting a filesystem with mkfs' },
+  { re: /\bdd\b[^\n]*\bof=\/dev\/(?:sd[a-z]|nvme\d+n\d+|hd[a-z]|vd[a-z]|disk\d+)/, label: 'overwriting a raw block device with dd' },
+  { re: />\s*\/dev\/(?:sd[a-z]|nvme\d+n\d+|hd[a-z]|vd[a-z]|disk\d+)/, label: 'redirecting output onto a raw block device' },
+  { re: /\bchmod\s+-R\s+777\s+\/(?=$|[\s;|&)])/, label: 'recursively chmod 777 on /' },
+];
+
+const SHELL_WRAPPER_PREFIX_RE = /^(?:(?:sudo(?:\s+-[a-zA-Z]+(?:\s+[^\s]+)?)*|env(?:\s+[A-Za-z_][A-Za-z0-9_]*=[^\s]+)*|nohup|nice(?:\s+-n\s+-?\d+)?|time|command|exec|xargs(?:\s+-[^\s]+)*)\s+)+/i;
+const SHELL_C_WRAPPER_RE = /\b(?:sh|bash|zsh|dash|ksh)\s+(?:-[a-zA-Z]*c[a-zA-Z]*)\s+(['"])([\s\S]+?)\1/g;
+const EVAL_QUOTED_WRAPPER_RE = /\beval\s+(['"])([\s\S]+?)\1/g;
+const EVAL_UNQUOTED_WRAPPER_RE = /\beval\s+([^;&|\r\n]+)/g;
+
+/** Extract inner commands from shell wrappers & backslash/quote escapes so never-run and destructive checks cannot be bypassed. */
+export function expandShellCommandCandidates(command: string): string[] {
+  const candidates = new Set<string>();
+  const queue: string[] = [command.trim()];
+  while (queue.length > 0 && candidates.size < 24) {
+    const cur = queue.shift()!.trim();
+    if (!cur || candidates.has(cur)) continue;
+    candidates.add(cur);
+
+    // Strip backslash escapes (e.g. `r\m -rf /`) and quotes
+    const unescaped = cur.replace(/\\([^\r\n])/g, '$1');
+    if (unescaped && !candidates.has(unescaped)) queue.push(unescaped);
+    const unquoted = unescaped.replace(/["']/g, '');
+    if (unquoted && !candidates.has(unquoted)) candidates.add(unquoted);
+
+    const stripped = cur.replace(SHELL_WRAPPER_PREFIX_RE, '').trim();
+    if (stripped && stripped !== cur && !candidates.has(stripped)) {
+      queue.push(stripped);
+    }
+    for (const m of cur.matchAll(SHELL_C_WRAPPER_RE)) {
+      if (m[2] && !candidates.has(m[2])) queue.push(m[2]);
+    }
+    for (const m of cur.matchAll(EVAL_QUOTED_WRAPPER_RE)) {
+      if (m[2] && !candidates.has(m[2])) queue.push(m[2]);
+    }
+    for (const m of cur.matchAll(EVAL_UNQUOTED_WRAPPER_RE)) {
+      const inner = m[1]?.trim();
+      if (inner && !inner.startsWith('"') && !inner.startsWith("'") && !candidates.has(inner)) {
+        queue.push(inner);
+      }
+    }
+  }
+  return [...candidates];
 }
 
 const DESTRUCTIVE_COMMAND_PATTERNS: ReadonlyArray<{ readonly re: RegExp; readonly label: string }> = [
@@ -138,6 +251,8 @@ export interface RememberedRule {
   readonly sessionId?: string | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly toolName: string;
+  readonly commandPrefix?: string | undefined;
+  readonly pathPrefix?: string | undefined;
   readonly action: 'allow' | 'deny';
   readonly createdAt?: number | undefined;
 }
@@ -150,6 +265,7 @@ export interface PolicyRuleStore {
 
 export class PolicyGate {
   private readonly remembered: RememberedRule[] = [];
+  private readonly customNeverRun: Array<{ readonly id: string; readonly pattern: string; readonly re: RegExp; readonly label: string }> = [];
   private jev?: JevEvaluator | undefined;
   private readonly ruleStore?: PolicyRuleStore | undefined;
   readonly exposure: ExposureTracker;
@@ -158,6 +274,7 @@ export class PolicyGate {
     readonly jev?: JevEvaluator | undefined;
     readonly exposure?: ExposureTracker | undefined;
     readonly ruleStore?: PolicyRuleStore | undefined;
+    readonly neverRunPatterns?: readonly NeverRunPattern[] | undefined;
   }) {
     this.jev = options?.jev;
     this.exposure = options?.exposure ?? new ExposureTracker();
@@ -167,6 +284,32 @@ export class PolicyGate {
         this.remembered.push(rule);
       }
     }
+    for (const p of options?.neverRunPatterns ?? []) {
+      this.addNeverRunPattern(p);
+    }
+  }
+
+  addNeverRunPattern(input: { readonly id?: string | undefined; readonly pattern: string; readonly label?: string | undefined }): NeverRunPattern {
+    const trimmed = input.pattern.trim();
+    if (!trimmed) throw new Error('never-run pattern cannot be empty');
+    // Match as literal substring or prefix case-insensitively without ReDoS risk
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped, 'i');
+    const id = input.id?.trim() || `nr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    const label = input.label?.trim() || `owner never-run rule "${trimmed}"`;
+    this.customNeverRun.push({ id, pattern: trimmed, re, label });
+    return { id, pattern: trimmed, label };
+  }
+
+  listNeverRunPatterns(): NeverRunPattern[] {
+    return this.customNeverRun.map(({ id, pattern, label }) => ({ id, pattern, label }));
+  }
+
+  removeNeverRunPattern(id: string): boolean {
+    const idx = this.customNeverRun.findIndex((p) => p.id === id);
+    if (idx < 0) return false;
+    this.customNeverRun.splice(idx, 1);
+    return true;
   }
 
   setJevEvaluator(jev: JevEvaluator | undefined): void {
@@ -175,6 +318,19 @@ export class PolicyGate {
 
   listRules(): readonly RememberedRule[] {
     return [...this.remembered];
+  }
+
+  /** Reload durable rules from the backing `ruleStore` (e.g. after `import-v3`), keeping active session-scoped rules intact. */
+  reloadRules(): void {
+    if (!this.ruleStore) return;
+    const sessionRules = this.remembered.filter((r) => r.scope === 'session');
+    this.remembered.length = 0;
+    for (const rule of this.ruleStore.load()) {
+      this.remembered.push(rule);
+    }
+    for (const rule of sessionRules) {
+      this.remembered.push(rule);
+    }
   }
 
   revokeRule(id: string): boolean {
@@ -190,6 +346,8 @@ export class PolicyGate {
     readonly sessionId?: string;
     readonly workspaceRoot?: string;
     readonly toolName: string;
+    readonly commandPrefix?: string | undefined;
+    readonly pathPrefix?: string | undefined;
     readonly action: 'allow' | 'deny';
   }): void {
     if (rule.scope === 'once') return;
@@ -204,10 +362,45 @@ export class PolicyGate {
     }
   }
 
-  private matchMemory(req: PolicyRequest): RememberedRule | undefined {
+  private pathMatchesPrefix(candidate: string, prefix: string): boolean {
+    if (prefix === '/') return candidate.startsWith('/');
+    return candidate === prefix || candidate.startsWith(`${prefix}/`);
+  }
+
+  private matchMemory(req: PolicyRequest, filterAction?: 'allow' | 'deny'): RememberedRule | undefined {
+    const cmdTrimmed = req.command?.trim() ?? '';
     for (let i = this.remembered.length - 1; i >= 0; i -= 1) {
       const rule = this.remembered[i]!;
+      if (filterAction && rule.action !== filterAction) continue;
       if (rule.toolName !== req.toolName && rule.toolName !== '*') continue;
+      if (rule.commandPrefix) {
+        const prefix = rule.commandPrefix.trim();
+        if (!cmdTrimmed || (cmdTrimmed !== prefix && !cmdTrimmed.startsWith(`${prefix} `))) continue;
+        // For ALLOW rules, block shell chaining/redirection/substitution metacharacters so `bun test && curl ...` never matches `bun test`
+        if (rule.action === 'allow' && SHELL_METACHAR_RE.test(cmdTrimmed)) continue;
+      }
+      if (rule.pathPrefix) {
+        const lexPrefix = resolve(req.workspaceRoot, rule.pathPrefix);
+        const normPrefix = resolvePathThroughSymlinks(lexPrefix);
+        if (!req.targetPaths || req.targetPaths.length === 0) continue;
+        if (rule.action === 'allow') {
+          // For ALLOW rules, EVERY target path must reside inside lexPrefix (lexically) AND normPrefix (after symlink resolution)
+          const allInside = req.targetPaths.every((p) => {
+            const abs = resolve(req.workspaceRoot, p);
+            const real = resolvePathThroughSymlinks(abs);
+            return this.pathMatchesPrefix(abs, lexPrefix) && this.pathMatchesPrefix(real, normPrefix);
+          });
+          if (!allInside) continue;
+        } else {
+          // For DENY rules, ANY touching path (lexical or realpath) triggers the deny
+          const anyTouching = req.targetPaths.some((p) => {
+            const abs = resolve(req.workspaceRoot, p);
+            const real = resolvePathThroughSymlinks(abs);
+            return this.pathMatchesPrefix(abs, lexPrefix) || this.pathMatchesPrefix(real, normPrefix);
+          });
+          if (!anyTouching) continue;
+        }
+      }
       if (rule.scope === 'always') return rule;
       if (rule.scope === 'workspace' && rule.workspaceRoot === req.workspaceRoot) return rule;
       if (rule.scope === 'session' && rule.sessionId === req.sessionId) return rule;
@@ -216,12 +409,40 @@ export class PolicyGate {
   }
 
   async evaluate(req: PolicyRequest): Promise<PolicyDecision> {
-    // 1. Hard safety rail (applies BEFORE Plan mode too): destructive commands and
-    // sensitive credential files are never auto-allowed (unless yolo).
-    if (req.command) {
-      const cmdVariants = [req.command, req.command.replace(/["']/g, '')];
+    // 0. Owner & built-in NEVER-RUN hard-deny rail: enforced unconditionally EVEN IN YOLO MODE.
+    const cmdCandidates = req.command ? expandShellCommandCandidates(req.command) : [];
+    if (cmdCandidates.length > 0) {
+      if (cmdCandidates.some((c) => hasCatastrophicRm(c))) {
+        return {
+          action: 'deny',
+          reason: 'Blocked by never-run hard safety rail: catastrophic recursive forced deletion of root or home directory.',
+          decidedBy: 'rule',
+        };
+      }
+      for (const { re, label } of BUILTIN_NEVER_RUN_PATTERNS) {
+        if (cmdCandidates.some((c) => re.test(c))) {
+          return { action: 'deny', reason: `Blocked by never-run hard safety rail: ${label}.`, decidedBy: 'rule' };
+        }
+      }
+      for (const { re, label } of this.customNeverRun) {
+        if (cmdCandidates.some((c) => re.test(c))) {
+          return { action: 'deny', reason: `Blocked by ${label}.`, decidedBy: 'rule' };
+        }
+      }
+    }
+
+    // 0b. Explicit remembered DENY rules apply before destructive/just-vibes/read fast-paths (unless yolo).
+    if (req.mode !== 'yolo') {
+      const memDeny = this.matchMemory(req, 'deny');
+      if (memDeny) {
+        return { action: 'deny', reason: `Matched remembered ${memDeny.scope} deny rule for ${req.toolName}.`, decidedBy: 'memory' };
+      }
+    }
+
+    // 1. Destructive command rail (applies BEFORE Plan mode too; yolo may override non-catastrophic commands).
+    if (cmdCandidates.length > 0) {
       for (const { re, label } of DESTRUCTIVE_COMMAND_PATTERNS) {
-        if (cmdVariants.some((c) => re.test(c))) {
+        if (cmdCandidates.some((c) => re.test(c))) {
           if (req.mode === 'yolo') {
             return { action: 'allow', reason: `Allowed in YOLO mode (${label}).`, decidedBy: 'rule' };
           }
@@ -230,13 +451,10 @@ export class PolicyGate {
       }
     }
 
-    const cmdVariantsForPaths = req.command !== undefined
-      ? [req.command, req.command.replace(/["']/g, '')]
-      : [];
     const expandedTargetPaths = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths);
     const touchesSensitivePath =
       expandedTargetPaths.some((p) => SENSITIVE_PATH_PATTERNS.some((re) => re.test(p)))
-      || cmdVariantsForPaths.some((c) => SENSITIVE_PATH_PATTERNS.some((re) => re.test(c)));
+      || cmdCandidates.some((c) => SENSITIVE_PATH_PATTERNS.some((re) => re.test(c)));
     if (touchesSensitivePath) {
       if (req.mode !== 'yolo') {
         return {
@@ -259,8 +477,8 @@ export class PolicyGate {
     }
 
     // 2b. Exposure tightening: a session that read untrusted outside content
-    // (web fetch, inbound email) requires explicit owner confirmation on write/exec/network/admin
-    // until a fresh explicit owner turn resets the window (unless yolo).
+    // (web fetch, inbound email, MCP tool output) requires explicit owner confirmation on
+    // write/exec/network/admin until the owner explicitly clears exposure or starts a fresh session.
     if (
       req.mode !== 'yolo'
       && this.exposure.isExposed(req.sessionId)
@@ -290,7 +508,7 @@ export class PolicyGate {
       return { action: 'allow', reason: 'Safe read-only workspace operation.', decidedBy: 'rule' };
     }
 
-    // 5. Remembered user approval rules.
+    // 5. Remembered user approval rules (including tiered commandPrefix / pathPrefix matching).
     const mem = this.matchMemory(req);
     if (mem) {
       return { action: mem.action, reason: `Matched remembered ${mem.scope} decision for ${req.toolName}.`, decidedBy: 'memory' };
@@ -315,10 +533,11 @@ export class PolicyGate {
       }
     }
 
-    // Default safe fallback when no Jev model is wired: allow ordinary workspace writes, ask on exec/network/admin.
-    if (req.riskClass === 'write') {
-      return { action: 'allow', reason: 'Workspace file edit allowed by Jev policy.', decidedBy: 'jev' };
-    }
-    return { action: 'ask', reason: `Jev requests confirmation for ${req.toolName} (${req.riskClass}).`, decidedBy: 'jev' };
+    // Fail-safe when no Jev / System One model is configured: ask owner for writes, exec, network, and admin.
+    return {
+      action: 'ask',
+      reason: `No Jev decision model is configured; confirm ${req.toolName} (${req.riskClass}).`,
+      decidedBy: 'jev',
+    };
   }
 }

@@ -1,3 +1,4 @@
+import type { Database } from 'bun:sqlite';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -10,6 +11,7 @@ export interface DiscoveredSkill {
   readonly description: string;
   readonly path: string;
   readonly rootDir: string;
+  readonly inlineContent?: string | undefined;
 }
 
 const MAX_SKILL_BYTES = 512 * 1024;
@@ -46,6 +48,43 @@ function sanitizeSkillId(raw: string, fallback: string): string {
 
 export class SkillRegistry {
   private readonly skills = new Map<string, DiscoveredSkill>();
+  private readonly db?: Database | undefined;
+
+  constructor(db?: Database) {
+    this.db = db;
+    if (db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS mod_skills (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL UNIQUE,
+          description TEXT NOT NULL,
+          body TEXT NOT NULL,
+          source_path TEXT,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      this.loadFromDb();
+    }
+  }
+
+  private loadFromDb(): void {
+    if (!this.db) return;
+    const rows = this.db.query<
+      { id: string; name: string; description: string; body: string; source_path: string | null },
+      []
+    >('SELECT id, name, description, body, source_path FROM mod_skills ORDER BY name ASC').all();
+    for (const r of rows) {
+      if (this.skills.has(r.id)) continue;
+      this.skills.set(r.id, {
+        id: r.id,
+        name: r.name,
+        description: r.description,
+        path: r.source_path ?? `db://mod_skills/${r.id}`,
+        rootDir: '',
+        inlineContent: r.body,
+      });
+    }
+  }
 
   discoverInRoot(rootDir: string): DiscoveredSkill[] {
     if (!existsSync(rootDir)) return [];
@@ -99,18 +138,26 @@ export class SkillRegistry {
         rootDir: canonicalRoot,
       };
       this.skills.set(id, skill);
+      this.db?.query(
+        'INSERT OR REPLACE INTO mod_skills (id, name, description, body, source_path, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+      ).run(id, skill.name, skill.description, raw, safePath, Date.now());
       found.push(skill);
     }
     return found;
   }
 
   list(): DiscoveredSkill[] {
+    this.loadFromDb();
     return [...this.skills.values()];
   }
 
   read(id: string): { skill: DiscoveredSkill; content: string } {
+    this.loadFromDb();
     const skill = this.skills.get(id);
     if (!skill) throw new Error(`Unknown skill: ${id}`);
+    if (skill.inlineContent !== undefined && !skill.rootDir) {
+      return { skill, content: skill.inlineContent };
+    }
     const safePath = assertWithinWorkspace(skill.rootDir, skill.path);
     const st = lstatSync(safePath);
     if (!st.isFile() || st.size > MAX_SKILL_BYTES) {
@@ -124,7 +171,13 @@ export class SkillRegistry {
   }
 }
 
-export function createSkillsModule(registry = new SkillRegistry()): GoodVibesModule {
+export function createSkillsModule(registryOrDb?: SkillRegistry | Database): GoodVibesModule {
+  let registry: SkillRegistry | undefined = registryOrDb instanceof SkillRegistry ? registryOrDb : undefined;
+  const db = registryOrDb && !(registryOrDb instanceof SkillRegistry) ? registryOrDb : undefined;
+  const getRegistry = (): SkillRegistry => {
+    registry ??= new SkillRegistry(db);
+    return registry;
+  };
   return defineModule({
     manifest: {
       id: 'mod-skills',
@@ -135,30 +188,31 @@ export function createSkillsModule(registry = new SkillRegistry()): GoodVibesMod
       capabilities: ['skills.discover', 'skills.list', 'skills.read'],
     },
     setup(ctx) {
+      const reg = getRegistry();
       ctx.registerRpc({
         method: 'skills.discover',
         riskClass: 'read',
         description: 'Scan a directory for SKILL.md packages',
         inputSchema: z.object({ rootDir: z.string().min(1) }),
-        handler: async (p) => ({ skills: registry.discoverInRoot(p.rootDir) }),
+        handler: async (p) => ({ skills: reg.discoverInRoot(p.rootDir) }),
       });
       ctx.registerRpc({
         method: 'skills.list',
         riskClass: 'read',
         description: 'List discovered skills',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ skills: registry.list() }),
+        handler: async () => ({ skills: reg.list() }),
       });
       ctx.registerRpc({
         method: 'skills.read',
         riskClass: 'read',
         description: 'Read a skill instruction file',
         inputSchema: z.object({ id: z.string().min(1) }),
-        handler: async (p) => registry.read(p.id),
+        handler: async (p) => reg.read(p.id),
       });
     },
     dispose() {
-      registry.clear();
+      registry?.clear();
     },
   });
 }

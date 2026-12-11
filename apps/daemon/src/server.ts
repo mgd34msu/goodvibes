@@ -157,7 +157,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   sink.recoverInterruptedWork();
 
   const secrets = new EncryptedSecretsStore(dataDir);
-  const exposure = new ExposureTracker();
+  const exposure = new ExposureTracker({
+    loadAll: () => sink.listExposures(),
+    save: (sessionId, entry) => sink.saveExposure(sessionId, entry),
+    deleteSession: (sessionId) => sink.clearSessionExposure(sessionId),
+  });
 
   // Wire System One / Jev decision model evaluator automatically when configured
   let jevEvaluator: ReturnType<typeof createJudgmentPolicyEvaluator> | undefined;
@@ -177,9 +181,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
   }
 
+  const rawSavedNeverRun = sink.getSetting<unknown>('permissions.neverRun', []);
+  const savedNeverRun = Array.isArray(rawSavedNeverRun)
+    ? rawSavedNeverRun.filter(
+        (item): item is { id: string; pattern: string; label: string } =>
+          Boolean(item)
+          && typeof item === 'object'
+          && typeof (item as Record<string, unknown>)['pattern'] === 'string'
+          && ((item as Record<string, unknown>)['pattern'] as string).trim().length > 0
+          && typeof (item as Record<string, unknown>)['id'] === 'string'
+          && typeof (item as Record<string, unknown>)['label'] === 'string',
+      )
+    : [];
   const policy = new PolicyGate({
     exposure,
     jev: jevEvaluator,
+    neverRunPatterns: savedNeverRun,
     ruleStore: {
       load: () => sink.listPermissionRules(),
       save: (rule) => sink.savePermissionRule(rule),
@@ -255,10 +272,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         providerDrivers,
       });
 
-      // Only reset untrusted exposure on explicit fresh owner turns (NEVER on pre-queued follow-ups or delegated subagents)
-      if (ctx.explicitOwnerTurn) {
-        exposure.resetOnOwnerTurn(ctx.session.id, true);
-      }
+      // Conversation-level untrusted exposure stays sticky while untrusted content remains
+      // in transcript (persisted across daemon restarts); owners explicitly clear via `exposure.clear`.
 
       const reasoningEffort = sink.getSetting<ReasoningEffort | undefined>('model.reasoningEffort', undefined);
       let cached = activeDriverSessions.get(ctx.session.id);
@@ -632,13 +647,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ctx.registerRpc({
         method: 'permissions.rules.add',
         riskClass: 'admin',
-        description: 'Add a remembered permission rule',
+        description: 'Add a remembered permission rule (optionally scoped by commandPrefix or pathPrefix)',
         inputSchema: z.object({
           scope: ApprovalScopeSchema,
           toolName: z.string().min(1),
           action: z.enum(['allow', 'deny']),
           sessionId: z.string().optional(),
           workspaceRoot: z.string().optional(),
+          commandPrefix: z.string().min(1).optional(),
+          pathPrefix: z.string().min(1).optional(),
         }),
         handler: async (p) => {
           policy.remember({
@@ -647,6 +664,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             action: p.action,
             ...(p.sessionId ? { sessionId: p.sessionId } : {}),
             ...(p.workspaceRoot ? { workspaceRoot: p.workspaceRoot } : {}),
+            ...(p.commandPrefix ? { commandPrefix: p.commandPrefix } : {}),
+            ...(p.pathPrefix ? { pathPrefix: p.pathPrefix } : {}),
           });
           return { rules: policy.listRules() };
         },
@@ -657,6 +676,49 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'Revoke a stored permission rule by ID',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ revoked: policy.revokeRule(p.id) }),
+      });
+      ctx.registerRpc({
+        method: 'permissions.neverRun.list',
+        riskClass: 'read',
+        description: 'List owner never-run hard-deny shell patterns (enforced even in YOLO mode)',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({ patterns: policy.listNeverRunPatterns() }),
+      });
+      ctx.registerRpc({
+        method: 'permissions.neverRun.add',
+        riskClass: 'admin',
+        description: 'Add an owner never-run hard-deny shell pattern (enforced even in YOLO mode)',
+        inputSchema: z.object({ pattern: z.string().trim().min(1).max(200), label: z.string().trim().max(120).optional() }),
+        handler: async (p) => {
+          const added = policy.addNeverRunPattern({ pattern: p.pattern, ...(p.label ? { label: p.label } : {}) });
+          sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
+          return { pattern: added, patterns: policy.listNeverRunPatterns() };
+        },
+      });
+      ctx.registerRpc({
+        method: 'permissions.neverRun.remove',
+        riskClass: 'admin',
+        description: 'Remove a custom owner never-run pattern by ID',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          const removed = policy.removeNeverRunPattern(p.id);
+          if (removed) sink.setSetting('permissions.neverRun', policy.listNeverRunPatterns());
+          return { removed, patterns: policy.listNeverRunPatterns() };
+        },
+      });
+      ctx.registerRpc({
+        method: 'exposure.list',
+        riskClass: 'read',
+        description: 'List untrusted external-content exposures recorded for a session',
+        inputSchema: z.object({ sessionId: z.string().min(1) }),
+        handler: async (p) => ({ sessionId: p.sessionId, exposures: exposure.get(p.sessionId) }),
+      });
+      ctx.registerRpc({
+        method: 'exposure.clear',
+        riskClass: 'admin',
+        description: 'Explicitly clear untrusted external-content exposure for a session',
+        inputSchema: z.object({ sessionId: z.string().min(1) }),
+        handler: async (p) => ({ cleared: exposure.resetOnOwnerTurn(p.sessionId, true) }),
       });
       ctx.registerRpc({
         method: 'providers.list',
@@ -723,6 +785,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           command: z.array(z.string().min(1)).optional(),
           url: z.string().url().optional(),
           cwd: z.string().optional(),
+          useBubblewrap: z.boolean().optional(),
+          boundary: z.enum(['host-allowed', 'required']).optional(),
+          isolateNetwork: z.boolean().optional(),
           expectedToolsDigest: z.string().optional(),
         }),
         handler: async (p) => {
@@ -730,7 +795,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           const safeCwd = p.cwd ? validateWorkspacePath(p.cwd) : process.cwd();
           const client = p.url || p.transport === 'http'
             ? new McpHttpClient({ id: p.id, transport: 'http', url: p.url, cwd: safeCwd, expectedToolsDigest: p.expectedToolsDigest })
-            : new McpStdioPluginClient({ id: p.id, transport: 'stdio', command: p.command, cwd: safeCwd, expectedToolsDigest: p.expectedToolsDigest });
+            : new McpStdioPluginClient({
+                id: p.id,
+                transport: 'stdio',
+                command: p.command,
+                cwd: safeCwd,
+                useBubblewrap: p.useBubblewrap ?? true,
+                boundary: p.boundary,
+                isolateNetwork: p.isolateNetwork,
+                expectedToolsDigest: p.expectedToolsDigest,
+              });
           try {
             await client.start();
             const discovered = await client.listTools();
@@ -851,6 +925,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             engine.setDefaultDriver(parsed.data);
             return { ok: true };
           }
+          if (p.key === 'permissions.neverRun') {
+            throw new Error('Use permissions.neverRun.add / permissions.neverRun.remove to modify never-run patterns');
+          }
           if (p.key === 'model.reasoningEffort') {
             const parsed = ReasoningEffortSchema.safeParse(p.value);
             if (!parsed.success) throw new Error('model.reasoningEffort must be one of none, low, medium, high, max');
@@ -905,7 +982,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         riskClass: 'write',
         description: 'Run explicit one-way read-only import from GoodVibes v3 (~/.goodvibes)',
         inputSchema: z.object({ sourceDir: z.string().optional() }).optional(),
-        handler: async (p) => importFromV3({ sourceDir: p?.sourceDir, sink }),
+        handler: async (p) => {
+          const report = importFromV3({ sourceDir: p?.sourceDir, sink });
+          policy.reloadRules();
+          return report;
+        },
       });
     },
   });

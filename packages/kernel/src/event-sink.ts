@@ -182,10 +182,31 @@ export class EventSink {
         session_id TEXT,
         workspace_root TEXT,
         tool_name TEXT NOT NULL,
+        command_prefix TEXT,
+        path_prefix TEXT,
         action TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS session_exposure (
+        session_id TEXT NOT NULL,
+        surface TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, surface, origin)
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_exposure_session ON session_exposure(session_id);
     `);
+    // Safe additive migrations for existing SQLite databases created before Milestone 9
+    const permCols = new Set(
+      this.db.query<{ name: string }, []>('PRAGMA table_info(permission_rules)').all().map((c) => c.name),
+    );
+    if (!permCols.has('command_prefix')) {
+      this.db.exec('ALTER TABLE permission_rules ADD COLUMN command_prefix TEXT');
+    }
+    if (!permCols.has('path_prefix')) {
+      this.db.exec('ALTER TABLE permission_rules ADD COLUMN path_prefix TEXT');
+    }
   }
 
   /**
@@ -221,11 +242,23 @@ export class EventSink {
     readonly sessionId?: string | undefined;
     readonly workspaceRoot?: string | undefined;
     readonly toolName: string;
+    readonly commandPrefix?: string | undefined;
+    readonly pathPrefix?: string | undefined;
     readonly action: 'allow' | 'deny';
     readonly createdAt: number;
   }> {
     return this.db.query<
-      { id: string; scope: string; session_id: string | null; workspace_root: string | null; tool_name: string; action: string; created_at: number },
+      {
+        id: string;
+        scope: string;
+        session_id: string | null;
+        workspace_root: string | null;
+        tool_name: string;
+        command_prefix: string | null;
+        path_prefix: string | null;
+        action: string;
+        created_at: number;
+      },
       []
     >('SELECT * FROM permission_rules ORDER BY created_at ASC LIMIT 500').all().map((r) => ({
       id: r.id,
@@ -233,6 +266,8 @@ export class EventSink {
       ...(r.session_id !== null ? { sessionId: r.session_id } : {}),
       ...(r.workspace_root !== null ? { workspaceRoot: r.workspace_root } : {}),
       toolName: r.tool_name,
+      ...(r.command_prefix !== null ? { commandPrefix: r.command_prefix } : {}),
+      ...(r.path_prefix !== null ? { pathPrefix: r.path_prefix } : {}),
       action: r.action as 'allow' | 'deny',
       createdAt: r.created_at,
     }));
@@ -244,18 +279,51 @@ export class EventSink {
     readonly sessionId?: string | undefined;
     readonly workspaceRoot?: string | undefined;
     readonly toolName: string;
+    readonly commandPrefix?: string | undefined;
+    readonly pathPrefix?: string | undefined;
     readonly action: 'allow' | 'deny';
     readonly createdAt?: number | undefined;
   }): void {
     const id = rule.id ?? `rule_${randomUUID().slice(0, 10)}`;
     this.db.query(`
-      INSERT OR REPLACE INTO permission_rules (id, scope, session_id, workspace_root, tool_name, action, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(id, rule.scope, rule.sessionId ?? null, rule.workspaceRoot ?? null, rule.toolName, rule.action, rule.createdAt ?? Date.now());
+      INSERT OR REPLACE INTO permission_rules (id, scope, session_id, workspace_root, tool_name, command_prefix, path_prefix, action, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      id,
+      rule.scope,
+      rule.sessionId ?? null,
+      rule.workspaceRoot ?? null,
+      rule.toolName,
+      rule.commandPrefix ?? null,
+      rule.pathPrefix ?? null,
+      rule.action,
+      rule.createdAt ?? Date.now(),
+    );
   }
 
   revokePermissionRule(id: string): boolean {
     return this.db.query('DELETE FROM permission_rules WHERE id = ?').run(id).changes > 0;
+  }
+
+  listExposures(): Array<{ readonly sessionId: string; readonly surface: string; readonly origin: string; readonly at: number }> {
+    return this.db.query<{ session_id: string; surface: string; origin: string; at: number }, []>(
+      'SELECT session_id, surface, origin, at FROM session_exposure ORDER BY at ASC',
+    ).all().map((r) => ({
+      sessionId: r.session_id,
+      surface: r.surface,
+      origin: r.origin,
+      at: r.at,
+    }));
+  }
+
+  saveExposure(sessionId: string, entry: { readonly surface: string; readonly origin: string; readonly at: number }): void {
+    this.db.query(
+      'INSERT OR IGNORE INTO session_exposure (session_id, surface, origin, at) VALUES (?, ?, ?, ?)',
+    ).run(sessionId, entry.surface, entry.origin, entry.at);
+  }
+
+  clearSessionExposure(sessionId: string): void {
+    this.db.query('DELETE FROM session_exposure WHERE session_id = ?').run(sessionId);
   }
 
   close(): void {
@@ -404,6 +472,7 @@ export class EventSink {
         this.db.query('DELETE FROM approvals WHERE session_id = ?').run(event.sessionId);
         this.db.query('DELETE FROM checkpoints WHERE session_id = ?').run(event.sessionId);
         this.db.query('DELETE FROM fleet_nodes WHERE session_id = ?').run(event.sessionId);
+        this.db.query('DELETE FROM session_exposure WHERE session_id = ?').run(event.sessionId);
         break;
       case 'message.upserted': {
         const m = event.message;

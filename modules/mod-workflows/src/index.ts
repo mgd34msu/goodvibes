@@ -1,3 +1,4 @@
+import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
@@ -73,14 +74,54 @@ const MAX_RETAINED_RUNS = 100;
 export class WorkflowEngine {
   private readonly defs = new Map<string, WorkflowDefinition>();
   private readonly runs: WorkflowRunRecord[] = [];
+  private readonly db?: Database | undefined;
+
+  constructor(db?: Database) {
+    this.db = db;
+    if (db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS mod_workflows (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL,
+          steps_json TEXT NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      this.loadFromDb();
+    }
+  }
+
+  private loadFromDb(): void {
+    if (!this.db) return;
+    const rows = this.db.query<{ id: string; name: string; steps_json: string }, []>(
+      'SELECT id, name, steps_json FROM mod_workflows ORDER BY updated_at DESC',
+    ).all();
+    for (const r of rows) {
+      if (this.defs.has(r.id)) continue;
+      try {
+        const steps = JSON.parse(r.steps_json) as WorkflowStepDef[];
+        if (Array.isArray(steps) && steps.length > 0) {
+          sortWorkflowSteps(steps);
+          this.defs.set(r.id, { id: r.id, name: r.name, steps });
+        }
+      } catch {
+        // Ignore malformed legacy row
+      }
+    }
+  }
 
   define(def: WorkflowDefinition): WorkflowDefinition {
     sortWorkflowSteps(def.steps); // validate DAG upfront
     this.defs.set(def.id, def);
+    this.db?.query(
+      'INSERT OR REPLACE INTO mod_workflows (id, name, description, steps_json, updated_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(def.id, def.name, '', JSON.stringify(def.steps), Date.now());
     return def;
   }
 
   list(): WorkflowDefinition[] {
+    this.loadFromDb();
     return [...this.defs.values()];
   }
 
@@ -94,6 +135,7 @@ export class WorkflowEngine {
   }
 
   async run(workflowId: string, runner: WorkflowStepRunner): Promise<WorkflowRunRecord> {
+    this.loadFromDb();
     const def = this.defs.get(workflowId);
     if (!def) throw new Error(`Unknown workflow: ${workflowId}`);
     const ordered = sortWorkflowSteps(def.steps);
@@ -134,9 +176,15 @@ export class WorkflowEngine {
 }
 
 export function createWorkflowsModule(
-  engine = new WorkflowEngine(),
+  engineOrDb?: WorkflowEngine | Database,
   defaultRunner: WorkflowStepRunner = async (step) => `Completed: ${step.name}`,
 ): GoodVibesModule {
+  let engine: WorkflowEngine | undefined = engineOrDb instanceof WorkflowEngine ? engineOrDb : undefined;
+  const db = engineOrDb && !(engineOrDb instanceof WorkflowEngine) ? engineOrDb : undefined;
+  const getEngine = (): WorkflowEngine => {
+    engine ??= new WorkflowEngine(db);
+    return engine;
+  };
   return defineModule({
     manifest: {
       id: 'mod-workflows',
@@ -147,6 +195,7 @@ export function createWorkflowsModule(
       capabilities: ['workflows.define', 'workflows.list', 'workflows.run', 'workflows.runs'],
     },
     setup(ctx) {
+      const eng = getEngine();
       ctx.registerRpc({
         method: 'workflows.define',
         riskClass: 'write',
@@ -161,32 +210,32 @@ export function createWorkflowsModule(
             dependsOn: z.array(z.string()).optional(),
           })).min(1),
         }),
-        handler: async (p) => engine.define(p),
+        handler: async (p) => eng.define(p),
       });
       ctx.registerRpc({
         method: 'workflows.list',
         riskClass: 'read',
         description: 'List defined workflows',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ workflows: engine.list() }),
+        handler: async () => ({ workflows: eng.list() }),
       });
       ctx.registerRpc({
         method: 'workflows.run',
         riskClass: 'exec',
         description: 'Execute a defined workflow',
         inputSchema: z.object({ workflowId: z.string().min(1) }),
-        handler: async (p) => engine.run(p.workflowId, defaultRunner),
+        handler: async (p) => eng.run(p.workflowId, defaultRunner),
       });
       ctx.registerRpc({
         method: 'workflows.runs',
         riskClass: 'read',
         description: 'List recent workflow run records',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ runs: engine.listRuns() }),
+        handler: async () => ({ runs: eng.listRuns() }),
       });
     },
     dispose() {
-      engine.clear();
+      engine?.clear();
     },
   });
 }

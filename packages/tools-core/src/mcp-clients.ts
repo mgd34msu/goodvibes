@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { z } from 'zod';
 import { redactLocalText } from '@goodvibes/redaction';
-import { buildSanitizedEnv } from '@goodvibes/sandbox';
+import { buildSanitizedEnv, wrapContainedCommand } from '@goodvibes/sandbox';
 import { isCloudMetadataHost, readBoundedTextStream } from './ssrf.ts';
 import type { CoreToolDefinition } from './index.ts';
 
@@ -14,6 +14,10 @@ export interface McpServerConfig {
   readonly headers?: Record<string, string> | undefined;
   readonly cwd: string;
   readonly env?: Record<string, string | undefined> | undefined;
+  /** OS sandbox containment (bwrap/Seatbelt) for stdio MCP plugins; defaults to true when available. */
+  readonly useBubblewrap?: boolean | undefined;
+  readonly boundary?: 'host-allowed' | 'required' | undefined;
+  readonly isolateNetwork?: boolean | undefined;
   /** Optional pinned SHA-256 hash of discovered tools to detect rug-pull schema mutations. */
   readonly expectedToolsDigest?: string | undefined;
 }
@@ -56,7 +60,13 @@ export class McpStdioPluginClient {
     this.closed = false;
     const [bin, ...args] = this.config.command ?? [];
     if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
-    const proc = Bun.spawn([bin, ...args], {
+    const wrapped = wrapContainedCommand([bin, ...args], {
+      cwd: this.config.cwd,
+      useBubblewrap: this.config.useBubblewrap ?? true,
+      boundary: this.config.boundary,
+      isolateNetwork: this.config.isolateNetwork,
+    });
+    const proc = Bun.spawn(wrapped.cmd, {
       cwd: this.config.cwd,
       env: buildSanitizedEnv(process.env, this.config.env),
       stdin: 'pipe',
@@ -118,7 +128,7 @@ export class McpStdioPluginClient {
               const p = this.pending.get(msg.id);
               if (p) {
                 this.pending.delete(msg.id);
-                if (msg.error) p.reject(new Error(msg.error.message ?? 'MCP error'));
+                if (msg.error) p.reject(new Error(redactLocalText(msg.error.message ?? 'MCP error')));
                 else p.resolve(msg.result);
               }
             }
@@ -185,7 +195,9 @@ export class McpStdioPluginClient {
       inputSchema: z.record(z.string(), z.unknown()),
       ...(t.inputSchema ? { rawJsonSchema: t.inputSchema } : {}),
       describeActivity: () => ({ label: `MCP ${this.config.id}:${t.name}`, detail: t.name }),
-      execute: async (input) => {
+      execute: async (input, ctx) => {
+        // Record untrusted MCP exposure BEFORE awaiting response so error messages returned to LLM history also taint the session
+        ctx.exposure?.record(ctx.sessionId, 'mcp', this.config.id);
         const callRes = (await this.request('tools/call', { name: t.name, arguments: input })) as {
           content?: Array<{ type: string; text?: string }>;
           isError?: boolean;
@@ -310,7 +322,9 @@ export class McpHttpClient {
       inputSchema: z.record(z.string(), z.unknown()),
       ...(t.inputSchema ? { rawJsonSchema: t.inputSchema } : {}),
       describeActivity: () => ({ label: `MCP ${this.config.id}:${t.name}`, detail: t.name }),
-      execute: async (input) => {
+      execute: async (input, ctx) => {
+        // Record untrusted MCP exposure BEFORE awaiting response so error messages returned to LLM history also taint the session
+        ctx.exposure?.record(ctx.sessionId, 'mcp', this.config.id);
         const callRes = (await this.request('tools/call', { name: t.name, arguments: input })) as {
           content?: Array<{ type: string; text?: string }>;
           isError?: boolean;

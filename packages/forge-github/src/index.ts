@@ -177,6 +177,44 @@ export class GitHubForgeService {
       detailsUrl: c.details_url,
     }));
   }
+
+  async listIssues(owner: string, repo: string, state: 'open' | 'closed' | 'all' = 'open'): Promise<Array<{ readonly number: number; readonly title: string; readonly state: string; readonly url: string }>> {
+    const resp = await this.fetchImpl(`${this.apiBaseUrl}/repos/${safeSlug(owner, 'owner')}/${safeSlug(repo, 'repo')}/issues?state=${state}&per_page=30`, {
+      headers: this.headers(),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!resp.ok) throw new Error(`GitHub issues list failed: HTTP ${resp.status}`);
+    const list = (await resp.json()) as Array<{ number: number; title: string; state: string; html_url: string; pull_request?: unknown }>;
+    return list.filter((i) => !i.pull_request).map((i) => ({ number: i.number, title: i.title, state: i.state, url: i.html_url }));
+  }
+
+  async createIssue(input: { readonly owner: string; readonly repo: string; readonly title: string; readonly body?: string | undefined; readonly labels?: readonly string[] | undefined }): Promise<{ readonly number: number; readonly title: string; readonly url: string }> {
+    const resp = await this.fetchImpl(`${this.apiBaseUrl}/repos/${safeSlug(input.owner, 'owner')}/${safeSlug(input.repo, 'repo')}/issues`, {
+      method: 'POST',
+      headers: this.headers(),
+      signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({
+        title: input.title,
+        body: input.body ?? '',
+        ...(input.labels && input.labels.length > 0 ? { labels: input.labels } : {}),
+      }),
+    });
+    if (!resp.ok) throw new Error(`GitHub issue creation failed: HTTP ${resp.status}`);
+    const data = (await resp.json()) as { number: number; title: string; html_url: string };
+    return { number: data.number, title: data.title, url: data.html_url };
+  }
+
+  async commentOnPullRequest(input: { readonly owner: string; readonly repo: string; readonly number: number; readonly body: string }): Promise<{ readonly id: number; readonly url: string }> {
+    const resp = await this.fetchImpl(`${this.apiBaseUrl}/repos/${safeSlug(input.owner, 'owner')}/${safeSlug(input.repo, 'repo')}/issues/${Math.floor(input.number)}/comments`, {
+      method: 'POST',
+      headers: this.headers(),
+      signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify({ body: input.body }),
+    });
+    if (!resp.ok) throw new Error(`GitHub PR comment failed: HTTP ${resp.status}`);
+    const data = (await resp.json()) as { id: number; html_url: string };
+    return { id: data.id, url: data.html_url };
+  }
 }
 
 export function createForgeGitHubModule(service = new GitHubForgeService()): GoodVibesModule {
@@ -186,8 +224,8 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
       name: 'GitHub Forge',
       version: '4.0.0-alpha.1',
       kind: 'forge',
-      description: 'Commit, push, open pull requests, and inspect CI checks on GitHub',
-      capabilities: ['github.commit', 'github.pr', 'github.checks'],
+      description: 'Commit, push, open pull requests, comment, manage issues, and inspect CI checks on GitHub',
+      capabilities: ['github.commit', 'github.push', 'github.pr', 'github.issues', 'github.checks'],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -196,6 +234,16 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
         description: 'Stage and commit working tree changes',
         inputSchema: z.object({ cwd: z.string().min(1), message: z.string().min(1), stageAll: z.boolean().optional() }),
         handler: async (p) => service.commit(p.cwd, p.message, p.stageAll ?? true),
+      });
+      ctx.registerRpc({
+        method: 'github.push',
+        riskClass: 'network',
+        description: 'Push a local Git branch to a remote',
+        inputSchema: z.object({ cwd: z.string().min(1), remote: z.string().min(1).optional(), branch: z.string().min(1).optional() }),
+        handler: async (p) => {
+          await service.push(p.cwd, p.remote ?? 'origin', p.branch);
+          return { ok: true };
+        },
       });
       ctx.registerRpc({
         method: 'github.pr.list',
@@ -218,6 +266,38 @@ export function createForgeGitHubModule(service = new GitHubForgeService()): Goo
           draft: z.boolean().optional(),
         }),
         handler: async (p) => service.createPullRequest(p),
+      });
+      ctx.registerRpc({
+        method: 'github.pr.comment',
+        riskClass: 'network',
+        description: 'Post a comment on a GitHub pull request or issue',
+        inputSchema: z.object({
+          owner: z.string().min(1),
+          repo: z.string().min(1),
+          number: z.number().int().positive(),
+          body: z.string().min(1),
+        }),
+        handler: async (p) => service.commentOnPullRequest(p),
+      });
+      ctx.registerRpc({
+        method: 'github.issues.list',
+        riskClass: 'network',
+        description: 'List GitHub issues',
+        inputSchema: z.object({ owner: z.string().min(1), repo: z.string().min(1), state: z.enum(['open', 'closed', 'all']).optional() }),
+        handler: async (p) => ({ issues: await service.listIssues(p.owner, p.repo, p.state ?? 'open') }),
+      });
+      ctx.registerRpc({
+        method: 'github.issues.create',
+        riskClass: 'network',
+        description: 'Create a GitHub issue',
+        inputSchema: z.object({
+          owner: z.string().min(1),
+          repo: z.string().min(1),
+          title: z.string().min(1),
+          body: z.string().optional(),
+          labels: z.array(z.string()).optional(),
+        }),
+        handler: async (p) => service.createIssue(p),
       });
       ctx.registerRpc({
         method: 'github.checks',

@@ -84,13 +84,16 @@ export const BUILTIN_PROVIDERS: readonly BuiltinProviderSpec[] = [
   { id: 'llm7', displayName: 'LLM7', protocol: 'openai', defaultBaseUrl: 'https://api.llm7.io/v1', baseUrlEnv: 'LLM7_BASE_URL', apiKeyEnv: 'LLM7_API_KEY', defaultModels: ['llm7/default'] },
   { id: 'synthetic', displayName: 'Synthetic', protocol: 'openai', defaultBaseUrl: 'https://api.synthetic.new/openai/v1', baseUrlEnv: 'SYNTHETIC_BASE_URL', apiKeyEnv: 'SYNTHETIC_API_KEY', defaultModels: ['synthetic/hf:deepseek-ai/DeepSeek-V3'] },
   { id: 'xiaomi', displayName: 'Xiaomi MiMo', protocol: 'openai', defaultBaseUrl: 'https://api.xiaomimimo.com/v1', baseUrlEnv: 'XIAOMI_BASE_URL', apiKeyEnv: 'XIAOMI_API_KEY', defaultModels: ['xiaomi/mimo-v2'] },
+  { id: 'xiaomi-token-plan', displayName: 'Xiaomi Token Plan', protocol: 'openai', defaultBaseUrl: 'https://api.xiaomimimo.com/v1', baseUrlEnv: 'XIAOMI_TOKEN_PLAN_BASE_URL', apiKeyEnv: 'XIAOMI_TOKEN_PLAN_API_KEY', altApiKeyEnv: 'XIAOMI_API_KEY', defaultModels: ['xiaomi-token-plan/mimo-v2'] },
   { id: 'zenmux', displayName: 'ZenMux', protocol: 'openai', defaultBaseUrl: 'https://zenmux.ai/api/v1', baseUrlEnv: 'ZENMUX_BASE_URL', apiKeyEnv: 'ZENMUX_API_KEY', defaultModels: ['zenmux/auto'] },
   { id: 'zenmux-anthropic', displayName: 'ZenMux Anthropic', protocol: 'anthropic', defaultBaseUrl: 'https://zenmux.ai/api/anthropic', baseUrlEnv: 'ZENMUX_ANTHROPIC_BASE_URL', apiKeyEnv: 'ZENMUX_API_KEY', defaultModels: ['zenmux-anthropic/claude-sonnet-4'] },
 ];
 
-export const BUILTIN_PROVIDER_MAP: ReadonlyMap<string, BuiltinProviderSpec> = new Map(
-  BUILTIN_PROVIDERS.map((p) => [p.id, p]),
-);
+const _providerEntries: Array<[string, BuiltinProviderSpec]> = BUILTIN_PROVIDERS.map((p) => [p.id, p]);
+const _googleSpec = BUILTIN_PROVIDERS.find((p) => p.id === 'google');
+if (_googleSpec) _providerEntries.push(['gemini', _googleSpec]);
+
+export const BUILTIN_PROVIDER_MAP: ReadonlyMap<string, BuiltinProviderSpec> = new Map(_providerEntries);
 
 const PRICING_TABLE: ReadonlyArray<{ readonly match: RegExp; readonly pricing: ModelPricing }> = [
   { match: /claude-opus-4/i, pricing: { inputPerMillionUsd: 15, outputPerMillionUsd: 75, contextWindow: 200_000, maxOutputTokens: 16_384 } },

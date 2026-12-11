@@ -28,6 +28,13 @@ export {
   readBoundedTextStream,
 } from '@goodvibes/sandbox';
 export { McpHttpClient, McpStdioPluginClient, type McpServerConfig } from './mcp-clients.ts';
+export { McpStdioServer, type McpServerPolicyCheck, type McpStdioServerOptions } from './mcp-server.ts';
+
+export interface ReadImage {
+  readonly mimeType: string;
+  readonly dataBase64: string;
+  readonly path?: string | undefined;
+}
 
 export interface ToolExecutionContext {
   readonly sessionId: string;
@@ -40,6 +47,7 @@ export interface ToolExecutionContext {
 export interface ToolRunOutput {
   readonly ok: boolean;
   readonly output: string;
+  readonly images?: readonly ReadImage[] | undefined;
   readonly error?: string | undefined;
   readonly summary?: string | undefined;
 }
@@ -120,11 +128,25 @@ export interface DelegateToolResponse {
   readonly summary?: string | undefined;
 }
 
+export interface DelegateWaitRequest {
+  readonly parentSessionId: string;
+  readonly childSessionId: string;
+  readonly timeoutMs?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+export interface DelegateWaitResponse {
+  readonly sessionId: string;
+  readonly status: string;
+  readonly content: string;
+}
+
 export function createBuiltinCoreTools(options?: {
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
   readonly onDelegate?: ((req: DelegateToolRequest) => Promise<DelegateToolResponse>) | undefined;
+  readonly onDelegateWait?: ((req: DelegateWaitRequest) => Promise<DelegateWaitResponse>) | undefined;
 }): CoreToolDefinition[] {
   const env = options?.env ?? process.env;
   const secretResolver = options?.secretResolver;
@@ -149,13 +171,14 @@ export function createBuiltinCoreTools(options?: {
     '.jpeg': 'image/jpeg',
     '.webp': 'image/webp',
     '.gif': 'image/gif',
+    '.pdf': 'application/pdf',
   };
   const MAX_IMAGE_READ_BYTES = 10 * 1024 * 1024;
 
   const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined }> = {
     name: 'read',
     riskClass: 'read',
-    description: 'Read a text file (with optional 1-based line range) or image file (png/jpg/webp/gif as base64 data URI) inside the workspace.',
+    description: 'Read a text file (with optional 1-based line range), image (png/jpg/webp/gif), or PDF inside the workspace.',
     inputSchema: z.object({
       path: z.string().min(1).describe('Workspace-relative or workspace-contained file path'),
       startLine: z.number().int().positive().optional().describe('1-based starting line number'),
@@ -172,12 +195,14 @@ export function createBuiltinCoreTools(options?: {
       if (mime) {
         const st = lstatSync(full);
         if (st.size > MAX_IMAGE_READ_BYTES) {
-          return { ok: false, output: '', error: `Image exceeds ${MAX_IMAGE_READ_BYTES} byte limit` };
+          return { ok: false, output: '', error: `Media file exceeds ${MAX_IMAGE_READ_BYTES} byte limit` };
         }
         const b64 = readFileSync(full).toString('base64');
+        // Return concise metadata as text and pass binary media out-of-band in `images` so LLM text tokens are never flooded with base64
         return {
           ok: true,
-          output: `data:${mime};base64,${b64}`,
+          output: `Attached ${mime} file "${input.path}" (${st.size} bytes) as structured multimodal input.`,
+          images: [{ mimeType: mime, dataBase64: b64, path: input.path }],
           summary: `${input.path} (${mime}, ${st.size} bytes)`,
         };
       }
@@ -188,7 +213,7 @@ export function createBuiltinCoreTools(options?: {
       const body = lines.slice(start - 1, end).map((l, idx) => `${start + idx}: ${l}`).join('\n');
       return {
         ok: true,
-        output: redactLocalText(body),
+        output: redactLocalText(body, ctx.secretValuesProvider?.()),
         summary: `${input.path} (${end - start + 1} lines)`,
       };
     },
@@ -214,22 +239,86 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
-  const editTool: CoreToolDefinition<{ path: string; target: string; replacement: string; replaceAll?: boolean | undefined }> = {
+  const editTool: CoreToolDefinition<{
+    path: string;
+    target?: string | undefined;
+    replacement: string;
+    replaceAll?: boolean | undefined;
+    cellIndex?: number | undefined;
+  }> = {
     name: 'edit',
     riskClass: 'write',
-    description: 'Replace exact text in an existing workspace file. Refuses ambiguous multi-match targets unless replaceAll=true.',
+    description: 'Replace exact text in an existing workspace file (or edit a cell in a .ipynb Jupyter notebook by cellIndex or target).',
     inputSchema: z.object({
       path: z.string().min(1).describe('File path inside workspace'),
-      target: z.string().min(1).describe('Exact existing text to find'),
+      target: z.string().min(1).optional().describe('Exact existing text to find (optional when cellIndex is provided for .ipynb)'),
       replacement: z.string().describe('Replacement text'),
       replaceAll: z.boolean().optional().describe('Set true to replace all occurrences when target appears multiple times'),
+      cellIndex: z.number().int().nonnegative().optional().describe('0-based cell index for .ipynb Jupyter notebook edits'),
     }),
     describeActivity(input) {
-      return { label: `Editing ${input.path}`, detail: input.path, targetPaths: [input.path] };
+      return { label: `Editing ${input.path}${input.cellIndex !== undefined ? ` [cell ${input.cellIndex}]` : ''}`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
       const full = assertWithinWorkspace(ctx.workspaceRoot, input.path);
       const original = readFileSync(full, 'utf8');
+      if (full.toLowerCase().endsWith('.ipynb')) {
+        try {
+          const nb = JSON.parse(original) as { cells?: Array<{ source?: string | string[] }> };
+          if (Array.isArray(nb.cells)) {
+            if (input.cellIndex !== undefined) {
+              const cell = nb.cells[input.cellIndex];
+              if (!cell) return { ok: false, output: '', error: `Notebook cell ${input.cellIndex} out of range (0..${nb.cells.length - 1})` };
+              const cellSrc = Array.isArray(cell.source) ? cell.source.join('') : (cell.source ?? '');
+              let nextSrc: string;
+              if (input.target) {
+                const segs = cellSrc.split(input.target);
+                if (segs.length === 1) return { ok: false, output: '', error: `Target not found in notebook cell ${input.cellIndex}` };
+                if (segs.length > 2 && !input.replaceAll) return { ok: false, output: '', error: `Ambiguous target in cell ${input.cellIndex}` };
+                nextSrc = input.replaceAll ? segs.join(input.replacement) : cellSrc.replace(input.target, () => input.replacement);
+              } else {
+                nextSrc = input.replacement;
+              }
+              pushUndo(ctx.sessionId, full);
+              cell.source = nextSrc.split(/(?<=\n)/);
+              writeFileSync(full, `${JSON.stringify(nb, null, 1)}\n`, 'utf8');
+              return { ok: true, output: `Updated notebook ${input.path} cell ${input.cellIndex}`, summary: `${input.path}[${input.cellIndex}]` };
+            }
+            if (input.target) {
+              let matchedIdx = -1;
+              let matchCount = 0;
+              for (let idx = 0; idx < nb.cells.length; idx += 1) {
+                const c = nb.cells[idx]!;
+                const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
+                if (src.includes(input.target)) {
+                  matchedIdx = idx;
+                  matchCount += src.split(input.target).length - 1;
+                }
+              }
+              if (matchCount === 1 || (matchCount > 1 && input.replaceAll)) {
+                pushUndo(ctx.sessionId, full);
+                for (const c of nb.cells) {
+                  const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
+                  if (!src.includes(input.target)) continue;
+                  const updatedSrc = input.replaceAll ? src.split(input.target).join(input.replacement) : src.replace(input.target, () => input.replacement);
+                  c.source = updatedSrc.split(/(?<=\n)/);
+                  if (!input.replaceAll) break;
+                }
+                writeFileSync(full, `${JSON.stringify(nb, null, 1)}\n`, 'utf8');
+                return { ok: true, output: `Updated notebook ${input.path} (cell ${matchedIdx}, ${matchCount} replacement${matchCount === 1 ? '' : 's'})`, summary: input.path };
+              }
+              if (matchCount > 1) {
+                return { ok: false, output: '', error: `Ambiguous notebook edit: target matched ${matchCount} times. Pass cellIndex or replaceAll: true.` };
+              }
+            }
+          }
+        } catch {
+          // Fall through to plain text edit if notebook JSON is malformed
+        }
+      }
+      if (!input.target) {
+        return { ok: false, output: '', error: 'target is required for non-notebook edits' };
+      }
       const parts = original.split(input.target);
       const count = parts.length - 1;
       if (count === 0) {
@@ -493,10 +582,13 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
+  const searchCache = new Map<string, { readonly output: string; readonly summary: string; readonly origin: string; readonly expiresAt: number }>();
+  const SEARCH_CACHE_TTL_MS = 5 * 60_000;
+
   const webSearchTool: CoreToolDefinition<{ query: string; maxResults?: number | undefined }> = {
     name: 'web_search',
     riskClass: 'network',
-    description: 'Search the web using configured Brave, Tavily, SearXNG, or DuckDuckGo HTML search (marks session exposed).',
+    description: 'Search the web using configured Brave, Tavily, Exa, Firecrawl, Perplexity, SearXNG, or DuckDuckGo search (cached 5m, marks session exposed).',
     inputSchema: z.object({
       query: z.string().trim().min(1).describe('Search query'),
       maxResults: z.number().int().min(1).max(15).optional(),
@@ -508,7 +600,26 @@ export function createBuiltinCoreTools(options?: {
       const limit = input.maxResults ?? 6;
       const braveKey = lookupSecret('BRAVE_API_KEY') ?? lookupSecret('BRAVE_SEARCH_API_KEY');
       const tavilyKey = lookupSecret('TAVILY_API_KEY');
+      const exaKey = lookupSecret('EXA_API_KEY');
+      const firecrawlKey = lookupSecret('FIRECRAWL_API_KEY');
+      const perplexityKey = lookupSecret('PERPLEXITY_API_KEY');
       const searxngUrl = lookupSecret('SEARXNG_URL');
+      const extraSecrets = ctx.secretValuesProvider?.() ?? [];
+      const activeProvider = braveKey ? 'brave' : tavilyKey ? 'tavily' : exaKey ? 'exa' : firecrawlKey ? 'firecrawl' : perplexityKey ? 'perplexity' : searxngUrl ? `searxng:${searxngUrl}` : 'ddg';
+      const cacheKey = `${activeProvider}::${input.query.toLowerCase()}::${limit}`;
+      const cached = searchCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        ctx.exposure?.record(ctx.sessionId, 'web-search', cached.origin);
+        return { ok: true, output: cached.output, summary: `${cached.summary} (cached)` };
+      }
+      const saveCache = (origin: string, output: string, summary: string): ToolRunOutput => {
+        if (searchCache.size >= 64) {
+          const oldest = searchCache.keys().next().value as string | undefined;
+          if (oldest) searchCache.delete(oldest);
+        }
+        searchCache.set(cacheKey, { origin, output, summary, expiresAt: Date.now() + SEARCH_CACHE_TTL_MS });
+        return { ok: true, output, summary };
+      };
 
       if (braveKey) {
         ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.search.brave.com');
@@ -521,7 +632,7 @@ export function createBuiltinCoreTools(options?: {
         const body = await readBoundedTextStream(resp, 256 * 1024);
         const parsed = JSON.parse(body.text || '{}') as { web?: { results?: Array<{ title?: string; url?: string; description?: string }> } };
         const rows = (parsed.web?.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.description ?? ''}`);
-        return { ok: true, output: redactLocalText(rows.join('\n\n') || '(no results)', [braveKey]), summary: `${rows.length} results` };
+        return saveCache('api.search.brave.com', redactLocalText(rows.join('\n\n') || '(no results)', [braveKey, ...extraSecrets]), `${rows.length} results`);
       }
 
       if (tavilyKey) {
@@ -537,7 +648,60 @@ export function createBuiltinCoreTools(options?: {
         const body = await readBoundedTextStream(resp, 256 * 1024);
         const parsed = JSON.parse(body.text || '{}') as { results?: Array<{ title?: string; url?: string; content?: string }> };
         const rows = (parsed.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
-        return { ok: true, output: redactLocalText(rows.join('\n\n') || '(no results)', [tavilyKey]), summary: `${rows.length} results` };
+        return saveCache('api.tavily.com', redactLocalText(rows.join('\n\n') || '(no results)', [tavilyKey, ...extraSecrets]), `${rows.length} results`);
+      }
+
+      if (exaKey) {
+        ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.exa.ai');
+        const resp = await fetchImpl('https://api.exa.ai/search', {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'content-type': 'application/json', 'x-api-key': exaKey },
+          signal: ctx.signal,
+          body: JSON.stringify({ query: input.query, numResults: limit, contents: { text: { maxCharacters: 400 } } }),
+        });
+        if (!resp.ok) return { ok: false, output: '', error: `Exa Search failed: HTTP ${resp.status}` };
+        const body = await readBoundedTextStream(resp, 256 * 1024);
+        const parsed = JSON.parse(body.text || '{}') as { results?: Array<{ title?: string; url?: string; text?: string }> };
+        const rows = (parsed.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.text ?? ''}`);
+        return saveCache('api.exa.ai', redactLocalText(rows.join('\n\n') || '(no results)', [exaKey, ...extraSecrets]), `${rows.length} results`);
+      }
+
+      if (firecrawlKey) {
+        ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.firecrawl.dev');
+        const resp = await fetchImpl('https://api.firecrawl.dev/v1/search', {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${firecrawlKey}` },
+          signal: ctx.signal,
+          body: JSON.stringify({ query: input.query, limit }),
+        });
+        if (!resp.ok) return { ok: false, output: '', error: `Firecrawl Search failed: HTTP ${resp.status}` };
+        const body = await readBoundedTextStream(resp, 256 * 1024);
+        const parsed = JSON.parse(body.text || '{}') as { data?: Array<{ title?: string; url?: string; description?: string; markdown?: string }> };
+        const rows = (parsed.data ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${(r.description ?? r.markdown ?? '').slice(0, 400)}`);
+        return saveCache('api.firecrawl.dev', redactLocalText(rows.join('\n\n') || '(no results)', [firecrawlKey, ...extraSecrets]), `${rows.length} results`);
+      }
+
+      if (perplexityKey) {
+        ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.perplexity.ai');
+        const resp = await fetchImpl('https://api.perplexity.ai/chat/completions', {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'content-type': 'application/json', authorization: `Bearer ${perplexityKey}` },
+          signal: ctx.signal,
+          body: JSON.stringify({
+            model: 'sonar',
+            messages: [{ role: 'user', content: input.query }],
+          }),
+        });
+        if (!resp.ok) return { ok: false, output: '', error: `Perplexity Search failed: HTTP ${resp.status}` };
+        const body = await readBoundedTextStream(resp, 256 * 1024);
+        const parsed = JSON.parse(body.text || '{}') as { choices?: Array<{ message?: { content?: string } }>; citations?: string[] };
+        const answer = parsed.choices?.[0]?.message?.content ?? '(no answer)';
+        const cites = (parsed.citations ?? []).slice(0, limit).map((u, i) => `[${i + 1}] ${u}`).join('\n');
+        const text = cites ? `${answer}\n\nSources:\n${cites}` : answer;
+        return saveCache('api.perplexity.ai', redactLocalText(text, [perplexityKey, ...extraSecrets]), 'Perplexity answer');
       }
 
       if (searxngUrl) {
@@ -588,7 +752,7 @@ export function createBuiltinCoreTools(options?: {
         const title = stripHtmlTagsLinear(match[2] ?? '');
         hits.push(`${hits.length + 1}. ${title}\n   ${href}`);
       }
-      return { ok: true, output: redactLocalText(hits.join('\n\n') || '(no results)'), summary: `${hits.length} results` };
+      return saveCache('html.duckduckgo.com', redactLocalText(hits.join('\n\n') || '(no results)', extraSecrets), `${hits.length} results`);
     },
   };
 
@@ -810,8 +974,39 @@ export function createBuiltinCoreTools(options?: {
       });
       return {
         ok: true,
-        output: `Spawned child session ${res.sessionId} (${res.status})${res.summary ? `: ${redactLocalText(res.summary)}` : ''}`,
+        output: `Spawned child session ${res.sessionId} (${res.status})${res.summary ? `: ${redactLocalText(res.summary, ctx.secretValuesProvider?.())}` : ''}`,
         summary: res.sessionId,
+      };
+    },
+  };
+
+  const delegateWaitTool: CoreToolDefinition<{ childSessionId: string; timeoutMs?: number | undefined }> = {
+    name: 'delegate_wait',
+    riskClass: 'read',
+    description: 'Wait for a delegated child subagent session to finish and return its final assistant response.',
+    inputSchema: z.object({
+      childSessionId: z.string().trim().min(1).describe('Session ID returned by the delegate tool'),
+      timeoutMs: z.number().int().positive().max(600_000).optional().describe('Max wait time in ms (default 120000)'),
+    }),
+    describeActivity(input) {
+      return { label: `Awaiting subagent ${input.childSessionId.slice(0, 12)}`, detail: input.childSessionId };
+    },
+    async execute(input, ctx) {
+      if (!options?.onDelegateWait) {
+        return { ok: false, output: '', error: 'Subagent result waiting is not wired in this runtime.' };
+      }
+      const res = await options.onDelegateWait({
+        parentSessionId: ctx.sessionId,
+        childSessionId: input.childSessionId,
+        timeoutMs: input.timeoutMs ?? 120_000,
+        signal: ctx.signal,
+      });
+      const safeContent = redactLocalText(res.content || '(empty subagent output)', ctx.secretValuesProvider?.());
+      return {
+        ok: res.status !== 'failed' && res.status !== 'timeout',
+        output: `[subagent ${res.sessionId} status=${res.status}]\n${safeContent}`,
+        summary: `${res.status} (${safeContent.length} chars)`,
+        ...(res.status === 'failed' || res.status === 'timeout' ? { error: `Subagent ${res.status}` } : {}),
       };
     },
   };
@@ -832,6 +1027,7 @@ export function createBuiltinCoreTools(options?: {
     artifactsTool as CoreToolDefinition,
     bgExecTool as CoreToolDefinition,
     delegateTool as CoreToolDefinition,
+    delegateWaitTool as CoreToolDefinition,
   ];
 }
 

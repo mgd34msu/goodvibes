@@ -138,9 +138,16 @@ export class WatcherRegistry {
   }
 }
 
-export function createWatchersModule(registryOrDb?: WatcherRegistry | Database): GoodVibesModule {
+export function createWatchersModule(
+  registryOrDb?: WatcherRegistry | Database,
+  options?: {
+    readonly onChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
+    readonly pollIntervalMs?: number | undefined;
+  },
+): GoodVibesModule {
   let registry: WatcherRegistry | undefined = registryOrDb instanceof WatcherRegistry ? registryOrDb : undefined;
   const db = registryOrDb && !(registryOrDb instanceof WatcherRegistry) ? registryOrDb : undefined;
+  let poller: ReturnType<typeof setInterval> | null = null;
   const getRegistry = (): WatcherRegistry => {
     registry ??= new WatcherRegistry(db);
     return registry;
@@ -151,14 +158,23 @@ export function createWatchersModule(registryOrDb?: WatcherRegistry | Database):
       name: 'Workspace Watchers',
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
-      description: 'Content-hashed workspace file watchers contained strictly within workspace root',
+      description: 'Content-hashed live workspace file watchers contained strictly within workspace root',
       capabilities: ['watchers.register', 'watchers.list', 'watchers.poll', 'watchers.remove'],
     },
     setup(ctx) {
       const reg = getRegistry();
+      if (options?.onChanges && options.pollIntervalMs && options.pollIntervalMs >= 1_000) {
+        poller = setInterval(() => {
+          const changes = reg.poll();
+          if (changes.length > 0) {
+            void Promise.resolve(options.onChanges!(changes)).catch(() => {});
+          }
+        }, options.pollIntervalMs);
+        (poller as unknown as { unref?: () => void }).unref?.();
+      }
       ctx.registerRpc({
         method: 'watchers.register',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Register a workspace file watcher',
         inputSchema: z.object({ workspaceRoot: z.string().min(1), path: z.string().min(1), label: z.string().optional() }),
         handler: async (p) => reg.register(p),
@@ -179,13 +195,14 @@ export function createWatchersModule(registryOrDb?: WatcherRegistry | Database):
       });
       ctx.registerRpc({
         method: 'watchers.remove',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Remove a watcher',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ removed: reg.remove(p.id) }),
       });
     },
     dispose() {
+      if (poller) { clearInterval(poller); poller = null; }
       registry?.clear();
     },
   });

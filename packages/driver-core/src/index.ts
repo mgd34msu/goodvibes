@@ -1,4 +1,4 @@
-import type { AttachmentRecord, DriverId, DriverStatusRecord, ReasoningEffort, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
+import type { AttachmentRecord, DriverId, DriverStatusRecord, PermissionMode, ReasoningEffort, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
 export { redactLocalText } from '@goodvibes/redaction';
 
 export interface DriverApprovalRequest {
@@ -49,6 +49,7 @@ export interface DriverSessionOptions {
   readonly sessionId: string;
   readonly cwd: string;
   readonly model?: string | undefined;
+  readonly permissionMode?: PermissionMode | undefined;
   readonly reasoningEffort?: ReasoningEffort | undefined;
   readonly systemPrompt?: string | undefined;
   readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;

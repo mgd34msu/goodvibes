@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
@@ -23,7 +24,7 @@ import { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver } from '@goodvibes/driver-codex';
 import { DriverRegistry, type AgentDriver, type DriverMcpServerSpec, type DriverSession, type DriverTurnUsage } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
-import { BUILTIN_PROVIDERS, NativeAgentDriver } from '@goodvibes/driver-native';
+import { BUILTIN_PROVIDERS, NativeAgentDriver, startDeviceCodeOAuth } from '@goodvibes/driver-native';
 import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
 import { createFleetModule, FleetCoordinator } from '@goodvibes/fleet';
 import { createForgeGitHubModule, GitHubForgeService } from '@goodvibes/forge-github';
@@ -40,6 +41,7 @@ import { EventSink, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibe
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
 import type { ObserveService } from '@goodvibes/mod-observe';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
+import { intersectModeCeiling, type PeerLinkStore } from '@goodvibes/mod-peer-links';
 import type { PowerManager } from '@goodvibes/mod-power';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
@@ -168,7 +170,9 @@ export interface RunningDaemon {
 
 type AuthPrincipal =
   | { readonly kind: 'owner' }
-  | { readonly kind: 'device'; readonly deviceId: string; readonly scopes: readonly string[] };
+  | { readonly kind: 'device'; readonly deviceId: string; readonly scopes: readonly string[]; readonly peerCeiling?: PermissionMode | undefined };
+
+const requestPrincipalStorage = new AsyncLocalStorage<AuthPrincipal>();
 
 interface WsData {
   principal?: AuthPrincipal | undefined;
@@ -177,6 +181,21 @@ interface WsData {
     readonly onClose: () => void;
   };
 }
+
+const PEER_ALLOWED_WRITE_METHODS = new Set([
+  'session.create',
+  'session.update',
+  'session.fork',
+  'session.rewind',
+  'session.delete',
+  'turn.send',
+  'turn.cancel',
+  'turn.steer',
+  'queue.edit',
+  'queue.delete',
+  'delegate.spawn',
+  'contracts.run',
+]);
 
 function authorizePrincipalRpc(principal: AuthPrincipal, method: string, riskClass: RiskClass): string | null {
   if (principal.kind === 'owner') return null;
@@ -196,6 +215,9 @@ function authorizePrincipalRpc(principal: AuthPrincipal, method: string, riskCla
   if (riskClass === 'read') {
     if (scopes.has('session:read') || scopes.has('*')) return null;
     return `Paired device "${principal.deviceId}" lacks "session:read" scope for "${method}"`;
+  }
+  if (principal.peerCeiling !== undefined && !PEER_ALLOWED_WRITE_METHODS.has(method)) {
+    return `Peer link "${principal.deviceId}" is restricted to session/turn/delegate write RPCs (denied "${method}")`;
   }
   if (scopes.has('session:write') || scopes.has('*')) return null;
   return `Paired device "${principal.deviceId}" lacks "session:write" scope for "${method}"`;
@@ -339,28 +361,36 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   let hooksEngine: HookChainEngine | null = null;
   let observeService: ObserveService | null = null;
   let remoteAccessService: RemoteAccessService | null = null;
+  let peerLinksStore: PeerLinkStore | null = null;
   let triggersEngine: TriggerEngine | null = null;
   let ownerProfileStore: OwnerProfileStore | null = null;
   let powerManager: PowerManager | null = null;
   let activeTurnCount = 0;
 
-  // Wire SessionEngine lifecycle hooks to live `mod-hooks` when enabled
+  const resolveSessionCwd = (sessionId: string): string | undefined => {
+    const sess = sink.getSession(sessionId);
+    if (!sess) return undefined;
+    const proj = sink.listProjects().find((p) => p.id === sess.projectId);
+    return sess.worktreePath ?? proj?.path;
+  };
+
+  // Wire SessionEngine lifecycle hooks to live `mod-hooks` (async pattern, command, HTTP, and prompt runners)
   engine.setLifecycleHooks({
-    onPreTurn: (hctx) => {
+    onPreTurn: async (hctx) => {
       if (!hooksEngine) return { allow: true };
-      const res = hooksEngine.dispatch('pre-turn', 'turn');
+      const res = await hooksEngine.dispatchAsync('pre-turn', 'turn', { cwd: hctx.cwd, sessionId: hctx.sessionId, summary: hctx.prompt.slice(0, 200) });
       return { allow: res.allowed, ...(res.reason ? { reason: res.reason } : {}) };
     },
-    onPostTurn: (hctx) => {
-      hooksEngine?.dispatch('post-turn', hctx.status);
+    onPostTurn: async (hctx) => {
+      await hooksEngine?.dispatchAsync('post-turn', hctx.status, { cwd: resolveSessionCwd(hctx.sessionId), sessionId: hctx.sessionId, summary: hctx.content.slice(0, 200) });
     },
-    onPreTool: (hctx) => {
+    onPreTool: async (hctx) => {
       if (!hooksEngine) return { allow: true };
-      const res = hooksEngine.dispatch('pre-tool', hctx.toolName);
+      const res = await hooksEngine.dispatchAsync('pre-tool', hctx.toolName, { cwd: hctx.workspaceRoot, sessionId: hctx.sessionId, summary: hctx.summary });
       return { allow: res.allowed, ...(res.reason ? { reason: res.reason } : {}) };
     },
-    onPostTool: (hctx) => {
-      hooksEngine?.dispatch('post-tool', hctx.toolName);
+    onPostTool: async (hctx) => {
+      await hooksEngine?.dispatchAsync('post-tool', hctx.toolName, { cwd: resolveSessionCwd(hctx.sessionId), sessionId: hctx.sessionId, summary: hctx.detail });
     },
   });
 
@@ -472,11 +502,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   if (options.customDrivers && options.customDrivers.length > 0) {
     for (const d of options.customDrivers) drivers.register(d);
   } else {
+    const savedFallbacks = sink.getSetting<unknown>('model.fallbackChain', []);
+    const fallbackModels = Array.isArray(savedFallbacks) ? savedFallbacks.filter((m): m is string => typeof m === 'string') : undefined;
     nativeDriver = new NativeAgentDriver({
       tools,
       exposure,
       secretResolver: (k) => secrets.resolveRef(k),
       secretValuesProvider,
+      customProvidersPath: join(dataDir, 'providers.json'),
+      ...(fallbackModels && fallbackModels.length > 0 ? { fallbackModels } : {}),
     });
     drivers.register(nativeDriver);
     drivers.register(new ClaudeCodeAgentDriver());
@@ -504,6 +538,35 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const triggerOriginSessions = new Set<string>();
   const MAX_DELEGATE_DEPTH = 3;
   const MAX_CONCURRENT_SUBAGENTS = 8;
+
+  const narrowSessionCeiling = (
+    sessionId: string,
+    sourceSessionId?: string,
+    extraOverrides?: { readonly reasoningEffort?: ReasoningEffort | undefined; readonly systemPrompt?: string | undefined },
+  ): void => {
+    const caller = requestPrincipalStorage.getStore();
+    const peerCeiling = caller?.kind === 'device' ? caller.peerCeiling : undefined;
+    const existing = engine.getSessionOverrides(sessionId);
+    const sourceOverride = sourceSessionId ? engine.getSessionOverrides(sourceSessionId) : undefined;
+    const hostMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+    const hasCeiling = Boolean(peerCeiling || existing?.permissionMode || sourceOverride?.permissionMode);
+    let narrowedPermission: PermissionMode | undefined;
+    if (hasCeiling) {
+      narrowedPermission = hostMode;
+      if (existing?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, existing.permissionMode);
+      if (sourceOverride?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, sourceOverride.permissionMode);
+      if (peerCeiling) narrowedPermission = intersectModeCeiling(narrowedPermission, peerCeiling);
+    }
+    const mergedReasoning = extraOverrides?.reasoningEffort ?? existing?.reasoningEffort ?? sourceOverride?.reasoningEffort;
+    const mergedPrompt = extraOverrides?.systemPrompt ?? existing?.systemPrompt ?? sourceOverride?.systemPrompt;
+    if (narrowedPermission !== undefined || mergedReasoning !== undefined || mergedPrompt !== undefined) {
+      engine.setSessionOverrides(sessionId, {
+        ...(narrowedPermission !== undefined ? { permissionMode: narrowedPermission } : {}),
+        ...(mergedReasoning !== undefined ? { reasoningEffort: mergedReasoning } : {}),
+        ...(mergedPrompt !== undefined ? { systemPrompt: mergedPrompt } : {}),
+      });
+    }
+  };
 
   // Unified subagent delegation helper shared by the `delegate` tool and `delegate.spawn` RPC
   const spawnDelegatedSession = (req: {
@@ -544,6 +607,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         triggerOriginSessions.add(child.id);
       }
     }
+    narrowSessionCeiling(child.id, req.parentSessionId);
     delegatedChildSessions.add(child.id);
     delegationDepth.set(child.id, parentDepth + 1);
     fleet.upsertNode({
@@ -560,10 +624,69 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     return { sessionId: child.id, turnId: sent.turnId, status: 'running', summary: req.title };
   };
 
-  // Register built-in core tools with live secretResolver + bounded `delegate` subagent spawner
+  // Register built-in core tools with live secretResolver + bounded `delegate` & `delegate_wait` subagent tools
   tools.registerAll(createBuiltinCoreTools({
     secretResolver: (k) => secrets.resolveRef(k),
     onDelegate: async (req) => spawnDelegatedSession(req),
+    onDelegateWait: async (req) => {
+      const child = sink.getSession(req.childSessionId);
+      if (!child) throw new Error(`Unknown child session: ${req.childSessionId}`);
+      // Security invariant: only allow waiting on sessions descended from the calling parent session
+      let isDescendant = false;
+      let cursor: typeof child | undefined = child;
+      for (let depth = 0; depth < 16 && cursor?.parentSessionId; depth += 1) {
+        if (cursor.parentSessionId === req.parentSessionId) {
+          isDescendant = true;
+          break;
+        }
+        cursor = sink.getSession(cursor.parentSessionId);
+      }
+      if (!isDescendant) {
+        throw new Error(`Session "${req.childSessionId}" is not a delegated child of "${req.parentSessionId}"`);
+      }
+      const readLastAssistant = (): string => {
+        exposure.inherit(child.id, req.parentSessionId);
+        const msgs = sink.listMessages(req.childSessionId);
+        return msgs.findLast((m) => m.role === 'assistant')?.content ?? '';
+      };
+      if (child.status === 'idle' && !child.activeTurnId) {
+        return { sessionId: child.id, status: 'completed', content: readLastAssistant() };
+      }
+      if (req.signal?.aborted) {
+        return { sessionId: child.id, status: 'cancelled', content: readLastAssistant() };
+      }
+      const timeoutMs = Math.max(1_000, Math.min(600_000, req.timeoutMs ?? 120_000));
+      return new Promise((resolveWait) => {
+        let settled = false;
+        const finish = (res: { sessionId: string; status: string; content: string }): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          unsub();
+          req.signal?.removeEventListener('abort', onAbort);
+          exposure.inherit(child.id, req.parentSessionId);
+          resolveWait(res);
+        };
+        const onAbort = (): void => {
+          finish({ sessionId: child.id, status: 'cancelled', content: readLastAssistant() });
+        };
+        const timer = setTimeout(() => {
+          finish({ sessionId: child.id, status: 'timeout', content: readLastAssistant() });
+        }, timeoutMs);
+        (timer as unknown as { unref?: () => void }).unref?.();
+        const unsub = sink.subscribe((env) => {
+          if (env.sessionId !== child.id) return;
+          if (env.event.type === 'turn.completed') {
+            finish({ sessionId: child.id, status: 'completed', content: env.event.content });
+          } else if (env.event.type === 'turn.failed') {
+            finish({ sessionId: child.id, status: 'failed', content: env.event.error });
+          } else if (env.event.type === 'turn.cancelled') {
+            finish({ sessionId: child.id, status: 'cancelled', content: env.event.partialContent });
+          }
+        });
+        req.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
   }));
 
   // Register always-on daemon heartbeat as a background service (hidden in Fleet by default!)
@@ -576,7 +699,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     isBackgroundService: true,
   });
 
-  const buildSystemPromptForSession = (): string | undefined => {
+  const buildSystemPromptForSession = (queryHint?: string): string | undefined => {
     const parts: string[] = [];
     const owner = ownerProfileStore?.get();
     if (owner) {
@@ -585,6 +708,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     const profileMd = sink.getSetting<string | null>('owner.profileMarkdown', null);
     if (profileMd && profileMd.trim()) {
       parts.push(profileMd.trim().slice(0, 2000));
+    }
+    // Automatic FTS5 recall from enabled `mod-memory` and `mod-knowledge` stores (never creates tables lazily)
+    if (queryHint && queryHint.trim().length >= 3) {
+      const terms = queryHint.trim().replace(/[^a-zA-Z0-9\s_-]/g, ' ').split(/\s+/).filter((t) => t.length >= 3).slice(0, 5);
+      if (terms.length > 0) {
+        const ftsExpr = terms.map((t) => `"${t}"*`).join(' OR ');
+        if (registry.has('mod-memory')) {
+          try {
+            const memRows = sink.db.query<{ title: string; content: string }, [string]>(
+              'SELECT m.title, m.content FROM mod_memories_fts f JOIN mod_memories m ON m.rowid = f.rowid WHERE mod_memories_fts MATCH ? ORDER BY bm25(mod_memories_fts) LIMIT 3',
+            ).all(ftsExpr);
+            if (memRows.length > 0) {
+              parts.push(`Relevant Memories:\n${memRows.map((m) => `- ${m.title}: ${m.content.slice(0, 280)}`).join('\n')}`);
+            }
+          } catch { /* ignore if FTS table absent */ }
+        }
+        if (registry.has('mod-knowledge')) {
+          try {
+            const knowRows = sink.db.query<{ title: string; body: string }, [string]>(
+              'SELECT k.title, k.body FROM mod_knowledge_fts f JOIN mod_knowledge_nodes k ON k.rowid = f.rowid WHERE mod_knowledge_fts MATCH ? ORDER BY bm25(mod_knowledge_fts) LIMIT 3',
+            ).all(ftsExpr);
+            if (knowRows.length > 0) {
+              parts.push(`Relevant Knowledge:\n${knowRows.map((k) => `- ${k.title}: ${k.body.slice(0, 280)}`).join('\n')}`);
+            }
+          } catch { /* ignore if FTS table absent */ }
+        }
+      }
     }
     return parts.length > 0 ? parts.join('\n\n') : undefined;
   };
@@ -659,13 +809,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           .filter((m) => m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim().length > 0)
           .slice(-40)
           .map((m) => ({ role: m.role, content: m.content }));
-        const baseSystemPrompt = buildSystemPromptForSession();
+        const baseSystemPrompt = buildSystemPromptForSession(ctx.prompt);
         const systemPrompt = [baseSystemPrompt, sessionOv?.systemPrompt].filter((s): s is string => Boolean(s && s.trim())).join('\n\n') || undefined;
+        const effectivePermMode = sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
         const mcpServers = collectDriverMcpSpecs();
         const started = await driver.startSession({
           sessionId: ctx.session.id,
           cwd,
           model: ctx.session.model,
+          permissionMode: effectivePermMode,
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(systemPrompt ? { systemPrompt } : {}),
           ...(mcpServers.length > 0 ? { mcpServers } : {}),
@@ -895,12 +1047,34 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const session = engine.createSession({ projectId: project.id, title: `Schedule: ${sched.name}` });
       engine.sendMessage(session.id, sched.prompt, { explicitOwnerTurn: false });
     },
+    getTimeZone: () => ownerProfileStore?.get()?.timezone,
+    onWatcherChanges: (changes) => {
+      if (!triggersEngine) return;
+      const project = sink.listProjects()[0];
+      if (!project) return;
+      for (const ch of changes) {
+        const matched = triggersEngine.evaluate('watcher.changed', `${ch.path} ${ch.label}`);
+        for (const trig of matched) {
+          const s = engine.createSession({ projectId: project.id, title: `Watcher: ${trig.name}` });
+          triggerOriginSessions.add(s.id);
+          engine.sendMessage(s.id, trig.actionPrompt.replace(/\{\{path\}\}/g, ch.path), { explicitOwnerTurn: false });
+        }
+      }
+    },
+    launchContractAttempt: async (req) => {
+      const spawned = spawnDelegatedSession(req);
+      return { sessionId: spawned.sessionId };
+    },
     workflowStepRunner: runWorkflowStepInDaemon,
     onHooksReady: (eng) => { hooksEngine = eng; },
     onObserveReady: (svc) => { observeService = svc; },
     onRemoteAccessReady: (svc) => {
       remoteAccessService = svc;
       if (!svc) hubRef?.disconnectDevice();
+    },
+    onPeerLinksReady: (st) => {
+      peerLinksStore = st;
+      if (!st) hubRef?.disconnectDevice();
     },
     onDeviceRevoked: (deviceId) => {
       hubRef?.disconnectDevice(deviceId);
@@ -988,12 +1162,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (p.parentSessionId !== undefined) {
             exposure.inherit(p.parentSessionId, created.id);
           }
-          if (p.reasoningEffort !== undefined || p.systemPrompt !== undefined) {
-            engine.setSessionOverrides(created.id, {
-              ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
-              ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
-            });
-          }
+          narrowSessionCeiling(created.id, p.parentSessionId, {
+            ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
+            ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
+          });
           return created;
         },
       });
@@ -1056,7 +1228,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           title: z.string().optional(),
           upToMessageId: z.string().optional(),
         }),
-        handler: async (p) => engine.forkSession(p.sessionId, { title: p.title, upToMessageId: p.upToMessageId }),
+        handler: async (p) => {
+          const forked = engine.forkSession(p.sessionId, { title: p.title, upToMessageId: p.upToMessageId });
+          exposure.inherit(p.sessionId, forked.id);
+          narrowSessionCeiling(forked.id, p.sessionId);
+          return forked;
+        },
       });
       ctx.registerRpc({
         method: 'session.rewind',
@@ -1168,7 +1345,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           content: z.string().min(1),
           attachments: z.array(AttachmentRecordSchema).max(16).optional(),
         }),
-        handler: async (p) => engine.sendMessage(p.sessionId, p.content, { attachments: p.attachments }),
+        handler: async (p) => {
+          const caller = requestPrincipalStorage.getStore();
+          if (caller?.kind === 'device' && caller.peerCeiling) {
+            narrowSessionCeiling(p.sessionId);
+          }
+          return engine.sendMessage(p.sessionId, p.content, {
+            attachments: p.attachments,
+            ...(caller?.kind === 'device' && caller.peerCeiling ? { explicitOwnerTurn: false } : {}),
+          });
+        },
       });
       ctx.registerRpc({
         method: 'turn.cancel',
@@ -1188,6 +1374,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'Interrupt/steer the active turn with a new prompt',
         inputSchema: z.object({ sessionId: z.string().min(1), content: z.string().min(1) }),
         handler: async (p) => {
+          const caller = requestPrincipalStorage.getStore();
+          if (caller?.kind === 'device' && caller.peerCeiling) {
+            narrowSessionCeiling(p.sessionId);
+          }
           const session = sink.getSession(p.sessionId);
           const ds = activeDriverSessions.get(p.sessionId);
           if (session?.status === 'running' && ds?.session.steer) {
@@ -1204,6 +1394,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'Edit a queued follow-up prompt',
         inputSchema: z.object({ sessionId: z.string().min(1), itemId: z.string().min(1), content: z.string().min(1) }),
         handler: async (p) => {
+          const caller = requestPrincipalStorage.getStore();
+          if (caller?.kind === 'device' && caller.peerCeiling) {
+            narrowSessionCeiling(p.sessionId);
+          }
           engine.editQueuedMessage(p.sessionId, p.itemId, p.content);
           return { ok: true };
         },
@@ -1538,6 +1732,27 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         },
       });
       ctx.registerRpc({
+        method: 'providers.discoverModels',
+        riskClass: 'network',
+        description: 'Query live /models endpoint for a provider and return available model IDs',
+        inputSchema: z.object({ providerId: z.string().min(1) }),
+        handler: async (p) => ({
+          providerId: p.providerId,
+          models: nativeDriver ? await nativeDriver.discoverProviderModels(p.providerId) : [],
+        }),
+      });
+      ctx.registerRpc({
+        method: 'auth.deviceFlow.start',
+        riskClass: 'network',
+        description: 'Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub Copilot / OpenAI)',
+        inputSchema: z.object({
+          deviceAuthUrl: z.string().url(),
+          clientId: z.string().min(1),
+          scope: z.string().optional(),
+        }),
+        handler: async (p) => startDeviceCodeOAuth(p),
+      });
+      ctx.registerRpc({
         method: 'drivers.status',
         riskClass: 'read',
         description: 'Probe status of all registered AgentDrivers',
@@ -1700,7 +1915,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       });
       ctx.registerRpc({
         method: 'v3.import',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Run explicit one-way read-only import from GoodVibes v3 (~/.goodvibes)',
         inputSchema: z.object({ sourceDir: z.string().optional() }).optional(),
         handler: async (p) => {
@@ -1792,6 +2007,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const verified = remoteAccessService.verifyAnyDeviceToken(candidate);
       if (verified.valid && verified.deviceId) {
         return { kind: 'device', deviceId: verified.deviceId, scopes: verified.scopes ?? [] };
+      }
+    }
+    if (peerLinksStore && candidate.startsWith('gvpeer_')) {
+      const hostCeiling = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
+      const verified = peerLinksStore.verifyAnyToken(candidate, hostCeiling.success ? hostCeiling.data : 'ask');
+      if (verified.valid && verified.linkId && verified.effectiveCeiling) {
+        const scopes = verified.effectiveCeiling === 'plan'
+          ? ['session:read']
+          : ['session:read', 'session:write'];
+        return { kind: 'device', deviceId: verified.linkId, scopes, peerCeiling: verified.effectiveCeiling };
       }
     }
     return null;
@@ -1921,17 +2146,20 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             return Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'RPC payload must be a JSON object' }, { status: 400 });
           }
           const rec = parsed as Record<string, unknown>;
-          if (typeof rec['method'] !== 'string' || rec['method'].length === 0) {
+          const methodName = rec['method'];
+          if (typeof methodName !== 'string' || methodName.length === 0) {
             return Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'method must be a non-empty string' }, { status: 400 });
           }
           if (rec['idempotencyKey'] !== undefined && typeof rec['idempotencyKey'] !== 'string') {
             return Response.json({ ok: false, code: 'INVALID_PARAMS', message: 'idempotencyKey must be a string' }, { status: 400 });
           }
-          const res = await registry.invoke(
-            rec['method'],
-            rec['params'],
-            rec['idempotencyKey'] as string | undefined,
-            (method, riskClass) => authorizePrincipalRpc(principal, method, riskClass),
+          const res = await requestPrincipalStorage.run(principal, () =>
+            registry.invoke(
+              methodName,
+              rec['params'],
+              rec['idempotencyKey'] as string | undefined,
+              (method, riskClass) => authorizePrincipalRpc(principal, method, riskClass),
+            ),
           );
           return Response.json(res, { status: res.ok ? 200 : res.status });
         });
@@ -1974,7 +2202,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       },
       message(ws, message) {
         const raw = typeof message === 'string' ? message : Buffer.from(message).toString('utf8');
-        void ws.data.handlers?.onMessage(raw);
+        const principal = ws.data.principal ?? { kind: 'owner' as const };
+        void requestPrincipalStorage.run(principal, () => ws.data.handlers?.onMessage(raw));
       },
       close(ws) {
         ws.data.handlers?.onClose();

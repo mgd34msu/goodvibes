@@ -248,7 +248,18 @@ export class ContractEngine {
   }
 }
 
-export function createContractsModule(db: Database): GoodVibesModule {
+export type ContractRunLauncherFn = (input: {
+  readonly projectId: string;
+  readonly title: string;
+  readonly prompt: string;
+  readonly driverId?: string | undefined;
+  readonly model?: string | undefined;
+}) => Promise<{ readonly sessionId: string }>;
+
+export function createContractsModule(
+  db: Database,
+  options?: { readonly launchAttempt?: ContractRunLauncherFn | undefined },
+): GoodVibesModule {
   let engine: ContractEngine | null = null;
   const getEngine = (): ContractEngine => {
     if (!engine) engine = new ContractEngine(db);
@@ -357,6 +368,50 @@ export function createContractsModule(db: Database): GoodVibesModule {
         description: 'Confirm the winning candidate attempt and mark contract completed',
         inputSchema: z.object({ contractId: z.string().min(1), attemptId: z.string().min(1) }),
         handler: async (p) => ({ ok: getEngine().pickWinner(p.contractId, p.attemptId) }),
+      });
+      ctx.registerRpc({
+        method: 'contracts.run',
+        riskClass: 'write',
+        description: 'Autonomously launch a contract goal or parallel Best-of-N candidate attempts across drivers/models',
+        inputSchema: z.object({
+          contractId: z.string().min(1),
+          candidates: z.array(z.object({
+            label: z.string().trim().min(1),
+            driverId: z.string().trim().min(1).optional(),
+            model: z.string().trim().min(1).optional(),
+          })).min(1).max(5).optional(),
+        }),
+        handler: async (p) => {
+          const detail = getEngine().getContractDetail(p.contractId);
+          if (!detail) throw new Error(`Contract not found: ${p.contractId}`);
+          if (!options?.launchAttempt) throw new Error('Contract launcher is not wired in this runtime');
+          getEngine().updateStatus(p.contractId, 'running');
+          const candidates = p.candidates ?? [{ label: 'Primary attempt', driverId: 'native' }];
+          const prompt = [
+            `Work Contract: ${detail.contract.title}`,
+            `Goal: ${detail.contract.goal}`,
+            ...(detail.contract.criteria.length > 0 ? ['Acceptance Criteria:', ...detail.contract.criteria.map((c) => `- ${c}`)] : []),
+          ].join('\n');
+          const launched: Array<{ attemptId: string; sessionId: string; label: string }> = [];
+          for (const cand of candidates) {
+            const spawned = await options.launchAttempt({
+              projectId: detail.contract.projectId,
+              title: `${detail.contract.title} — ${cand.label}`,
+              prompt,
+              driverId: cand.driverId,
+              model: cand.model,
+            });
+            const att = getEngine().addAttempt({
+              contractId: p.contractId,
+              label: cand.label,
+              driverId: cand.driverId ?? 'native',
+              model: cand.model,
+              summary: `Running in session ${spawned.sessionId}`,
+            });
+            launched.push({ attemptId: att.id, sessionId: spawned.sessionId, label: cand.label });
+          }
+          return { ok: true, contractId: p.contractId, launched };
+        },
       });
       ctx.registerTool?.({
         name: 'contract_list',

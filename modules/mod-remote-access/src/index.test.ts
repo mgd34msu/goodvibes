@@ -1,6 +1,7 @@
+import { createECDH, randomBytes } from 'node:crypto';
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { RemoteAccessService } from './index.ts';
+import { encryptWebPushPayload, generatePairingQr, RemoteAccessService, signVapidJwt } from './index.ts';
 
 describe('mod-remote-access', () => {
   test('enforces single-use expiring pairing codes, token revocation, and HTTPS SSRF-safe push dispatch', async () => {
@@ -33,6 +34,21 @@ describe('mod-remote-access', () => {
 
       expect(svc.revokeDevice(device.id)).toBe(true);
       expect(svc.verifyDeviceToken(device.id, bearerToken).valid).toBe(false);
+
+      // Pairing QR, RFC 8291 Web Push encryption, and VAPID ES256 JWT
+      const qr = generatePairingQr('https://box.tailnet.ts.net/#pair=GVP-TEST');
+      expect(qr.svg).toContain('<svg');
+      expect(qr.ascii).toContain('██');
+      const clientEcdh = createECDH('prime256v1');
+      clientEcdh.generateKeys();
+      const enc = encryptWebPushPayload({
+        plaintext: '{"title":"Hello"}',
+        clientPublicKeyBase64Url: clientEcdh.getPublicKey().toString('base64url'),
+        authSecretBase64Url: randomBytes(16).toString('base64url'),
+      });
+      expect(enc.ciphertext.byteLength).toBeGreaterThan(32);
+      const vapid = signVapidJwt({ audience: 'https://fcm.googleapis.com', subject: 'mailto:ops@goodvibes.local' });
+      expect(vapid.jwt.split('.').length).toBe(3);
     } finally {
       db.close();
     }

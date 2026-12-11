@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ExposureTracker } from '@goodvibes/policy-jev';
-import { createBuiltinCoreTools, McpStdioPluginClient, ToolRegistry } from './index.ts';
+import { createBuiltinCoreTools, McpStdioPluginClient, McpStdioServer, ToolRegistry } from './index.ts';
 
 describe('tools-core', () => {
   test('core tools execute with human-readable activity labels and workspace containment', async () => {
@@ -101,6 +101,45 @@ for await (const chunk of Bun.stdin.stream()) {
       } finally {
         await client.stop();
       }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('supports structured multimodal read images, .ipynb cell editing, and McpStdioServer protocol', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gv-tools-m14-'));
+    try {
+      const reg = new ToolRegistry();
+      reg.registerAll(createBuiltinCoreTools());
+
+      // Multimodal image read returns concise text + structured images[] out-of-band (never flooding text with raw base64)
+      const pngBytes = Buffer.from('89504e470d0a1a0a', 'hex');
+      writeFileSync(join(root, 'pixel.png'), pngBytes);
+      const readTool = reg.get('read')!;
+      const imgRes = await readTool.execute({ path: 'pixel.png' }, { sessionId: 's1', workspaceRoot: root, signal: new AbortController().signal });
+      expect(imgRes.ok).toBe(true);
+      expect(imgRes.output).toContain('Attached image/png');
+      expect(imgRes.output).not.toContain(pngBytes.toString('base64'));
+      expect(imgRes.images?.[0]?.mimeType).toBe('image/png');
+      expect(imgRes.images?.[0]?.dataBase64).toBe(pngBytes.toString('base64'));
+
+      // .ipynb Jupyter notebook cell editing
+      writeFileSync(join(root, 'demo.ipynb'), JSON.stringify({ cells: [{ cell_type: 'code', source: ['x = 1\n'] }], metadata: {}, nbformat: 4, nbformat_minor: 5 }));
+      const editTool = reg.get('edit')!;
+      const nbRes = await editTool.execute({ path: 'demo.ipynb', cellIndex: 0, replacement: 'x = 42\n' }, { sessionId: 's1', workspaceRoot: root, signal: new AbortController().signal });
+      expect(nbRes.ok).toBe(true);
+      const parsedNb = JSON.parse(readFileSync(join(root, 'demo.ipynb'), 'utf8')) as { cells: Array<{ source: string[] }> };
+      expect(parsedNb.cells[0]?.source.join('')).toBe('x = 42\n');
+
+      // McpStdioServer initialize + tools/list + tools/call
+      const replies: string[] = [];
+      const mcpSrv = new McpStdioServer({ tools: reg, workspaceRoot: root, writeLine: (l) => replies.push(l) });
+      await mcpSrv.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }));
+      await mcpSrv.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }));
+      await mcpSrv.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'read', arguments: { path: 'pixel.png' } } }));
+      expect(JSON.parse(replies[0]!).result.serverInfo.name).toBe('goodvibes-mcp-server');
+      expect(JSON.parse(replies[1]!).result.tools.some((t: { name: string }) => t.name === 'delegate_wait')).toBe(true);
+      expect(JSON.parse(replies[2]!).result.content.some((c: { type: string }) => c.type === 'image')).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

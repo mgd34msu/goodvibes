@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createECDH, createHash, createHmac, createPublicKey, createSign, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
@@ -213,6 +213,7 @@ export class RemoteAccessService {
     }
     return { sent };
   }
+
   verifyAnyDeviceToken(bearerToken: string): { readonly valid: boolean; readonly deviceId?: string | undefined; readonly scopes?: readonly string[] | undefined } {
     const trimmed = bearerToken.trim();
     if (!trimmed.startsWith('gvdev_')) return { valid: false };
@@ -235,6 +236,317 @@ export class RemoteAccessService {
       devices.map((d) => this.dispatchPush({ deviceId: d.id, title: input.title, body: input.body }).then((r) => r.sent).catch(() => 0)),
     ).then((counts) => counts.reduce((a, b) => a + b, 0));
   }
+}
+
+interface QrVersionSpec {
+  readonly version: number;
+  readonly size: number;
+  readonly totalCodewords: number;
+  readonly ecPerBlock: number;
+  readonly blocks: number;
+  readonly alignments: readonly number[];
+}
+
+// ISO/IEC 18004 EC-Level L tables (versions 1..9, byte mode, up to 230 UTF-8 bytes)
+const QR_EC_L_SPECS: readonly QrVersionSpec[] = [
+  { version: 1, size: 21, totalCodewords: 26, ecPerBlock: 7, blocks: 1, alignments: [] },
+  { version: 2, size: 25, totalCodewords: 44, ecPerBlock: 10, blocks: 1, alignments: [6, 18] },
+  { version: 3, size: 29, totalCodewords: 70, ecPerBlock: 15, blocks: 1, alignments: [6, 22] },
+  { version: 4, size: 33, totalCodewords: 100, ecPerBlock: 20, blocks: 1, alignments: [6, 26] },
+  { version: 5, size: 37, totalCodewords: 134, ecPerBlock: 26, blocks: 1, alignments: [6, 30] },
+  { version: 6, size: 41, totalCodewords: 172, ecPerBlock: 18, blocks: 2, alignments: [6, 34] },
+  { version: 7, size: 45, totalCodewords: 196, ecPerBlock: 20, blocks: 2, alignments: [6, 22, 38] },
+  { version: 8, size: 49, totalCodewords: 242, ecPerBlock: 24, blocks: 2, alignments: [6, 24, 42] },
+  { version: 9, size: 53, totalCodewords: 292, ecPerBlock: 30, blocks: 2, alignments: [6, 26, 46] },
+];
+
+function gfMul(a: number, b: number): number {
+  let x = a;
+  let y = b;
+  let r = 0;
+  for (let i = 0; i < 8; i += 1) {
+    if ((y & 1) !== 0) r ^= x;
+    const hi = (x & 0x80) !== 0;
+    x = (x << 1) & 0xff;
+    if (hi) x ^= 0x1d;
+    y >>= 1;
+  }
+  return r;
+}
+
+function reedSolomonEcc(data: readonly number[], ecLen: number): number[] {
+  let gen = [1];
+  let root = 1;
+  for (let i = 0; i < ecLen; i += 1) {
+    const next = new Array<number>(gen.length + 1).fill(0);
+    for (let j = 0; j < gen.length; j += 1) {
+      next[j] = next[j]! ^ gen[j]!;
+      next[j + 1] = next[j + 1]! ^ gfMul(gen[j]!, root);
+    }
+    gen = next;
+    root = gfMul(root, 2);
+  }
+  const rem = new Array<number>(ecLen).fill(0);
+  for (const byte of data) {
+    const factor = byte ^ rem[0]!;
+    rem.shift();
+    rem.push(0);
+    for (let i = 0; i < ecLen; i += 1) {
+      rem[i] = rem[i]! ^ gfMul(gen[i + 1]!, factor);
+    }
+  }
+  return rem;
+}
+
+function encodeQrMatrix(payload: string): boolean[][] {
+  const bytes = Buffer.from(payload, 'utf8');
+  const spec = QR_EC_L_SPECS.find((s) => (s.totalCodewords - s.ecPerBlock * s.blocks) >= bytes.length + 2);
+  if (!spec) {
+    throw new Error(`QR payload too long (${bytes.length} bytes, max 230 bytes)`);
+  }
+  const dataCapacity = spec.totalCodewords - spec.ecPerBlock * spec.blocks;
+  const bits: number[] = [];
+  const pushBits = (val: number, len: number): void => {
+    for (let i = len - 1; i >= 0; i -= 1) bits.push((val >> i) & 1);
+  };
+  pushBits(0b0100, 4); // Byte mode
+  pushBits(bytes.length, 8);
+  for (const b of bytes) pushBits(b, 8);
+  const maxDataBits = dataCapacity * 8;
+  for (let i = 0; i < 4 && bits.length < maxDataBits; i += 1) bits.push(0);
+  while (bits.length % 8 !== 0) bits.push(0);
+  const dataCodewords: number[] = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let b = 0;
+    for (let j = 0; j < 8; j += 1) b = (b << 1) | bits[i + j]!;
+    dataCodewords.push(b);
+  }
+  let padToggle = 0;
+  while (dataCodewords.length < dataCapacity) {
+    dataCodewords.push(padToggle % 2 === 0 ? 0xec : 0x11);
+    padToggle += 1;
+  }
+
+  // Split into uniform EC blocks and interleave data + ECC codewords
+  const blockLen = dataCapacity / spec.blocks;
+  const dataBlocks: number[][] = [];
+  const eccBlocks: number[][] = [];
+  for (let b = 0; b < spec.blocks; b += 1) {
+    const slice = dataCodewords.slice(b * blockLen, (b + 1) * blockLen);
+    dataBlocks.push(slice);
+    eccBlocks.push(reedSolomonEcc(slice, spec.ecPerBlock));
+  }
+  const finalCodewords: number[] = [];
+  for (let i = 0; i < blockLen; i += 1) {
+    for (const blk of dataBlocks) finalCodewords.push(blk[i]!);
+  }
+  for (let i = 0; i < spec.ecPerBlock; i += 1) {
+    for (const blk of eccBlocks) finalCodewords.push(blk[i]!);
+  }
+  const finalBits: number[] = [];
+  for (const cw of finalCodewords) {
+    for (let i = 7; i >= 0; i -= 1) finalBits.push((cw >> i) & 1);
+  }
+
+  const size = spec.size;
+  const modules: boolean[][] = Array.from({ length: size }, () => Array.from({ length: size }, () => false));
+  const isFunc: boolean[][] = Array.from({ length: size }, () => Array.from({ length: size }, () => false));
+  const setFunc = (r: number, c: number, dark: boolean): void => {
+    if (r < 0 || r >= size || c < 0 || c >= size) return;
+    modules[r]![c] = dark;
+    isFunc[r]![c] = true;
+  };
+
+  // Finder patterns + 1px white separators
+  const drawFinder = (r0: number, c0: number): void => {
+    for (let dr = -1; dr <= 7; dr += 1) {
+      for (let dc = -1; dc <= 7; dc += 1) {
+        const inside = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+        const border = inside && (dr === 0 || dr === 6 || dc === 0 || dc === 6);
+        const core = inside && dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4;
+        setFunc(r0 + dr, c0 + dc, border || core);
+      }
+    }
+  };
+  drawFinder(0, 0);
+  drawFinder(0, size - 7);
+  drawFinder(size - 7, 0);
+
+  // Timing patterns
+  for (let i = 8; i < size - 8; i += 1) {
+    setFunc(6, i, i % 2 === 0);
+    setFunc(i, 6, i % 2 === 0);
+  }
+
+  // Alignment patterns
+  for (const r of spec.alignments) {
+    for (const c of spec.alignments) {
+      if (isFunc[r]![c]) continue;
+      for (let dr = -2; dr <= 2; dr += 1) {
+        for (let dc = -2; dc <= 2; dc += 1) {
+          const d = Math.max(Math.abs(dr), Math.abs(dc));
+          setFunc(r + dr, c + dc, d !== 1);
+        }
+      }
+    }
+  }
+
+  // Reserve format info strips & dark module
+  setFunc(size - 8, 8, true);
+  for (let i = 0; i <= 8; i += 1) {
+    if (i !== 6) {
+      setFunc(8, i, false);
+      setFunc(i, 8, false);
+    }
+  }
+  for (let i = 0; i < 8; i += 1) {
+    setFunc(8, size - 1 - i, false);
+    if (i < 7) setFunc(size - 1 - i, 8, false);
+  }
+
+  // Version info (v >= 7, 18-bit BCH mod 0x1f25)
+  if (spec.version >= 7) {
+    let rem = spec.version << 12;
+    for (let i = 17; i >= 12; i -= 1) {
+      if (((rem >> i) & 1) !== 0) rem ^= 0x1f25 << (i - 12);
+    }
+    const verBits = (spec.version << 12) | rem;
+    for (let i = 0; i < 18; i += 1) {
+      const bit = ((verBits >> i) & 1) === 1;
+      const a = size - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      setFunc(a, b, bit);
+      setFunc(b, a, bit);
+    }
+  }
+
+  // Place data bits in upward/downward 2-column zig-zag with Mask 0 (`(r + c) % 2 === 0`)
+  let bitIdx = 0;
+  let upward = true;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let step = 0; step < size; step += 1) {
+      const r = upward ? size - 1 - step : step;
+      for (let colOff = 0; colOff < 2; colOff += 1) {
+        const c = right - colOff;
+        if (isFunc[r]![c]) continue;
+        const dataBit = bitIdx < finalBits.length ? finalBits[bitIdx]! === 1 : false;
+        bitIdx += 1;
+        const maskBit = (r + c) % 2 === 0;
+        modules[r]![c] = dataBit !== maskBit;
+      }
+    }
+    upward = !upward;
+  }
+
+  // Write 15-bit BCH format info for EC-L (01) + Mask 0 (000) -> XOR 0x5412
+  const fmtData = (0b01 << 3) | 0b000;
+  let fmtRem = fmtData << 10;
+  for (let i = 14; i >= 10; i -= 1) {
+    if (((fmtRem >> i) & 1) !== 0) fmtRem ^= 0x537 << (i - 10);
+  }
+  const fmtBits = ((fmtData << 10) | fmtRem) ^ 0x5412;
+  const fBit = (idx: number): boolean => ((fmtBits >> idx) & 1) === 1;
+  // Around top-left finder
+  for (let i = 0; i <= 5; i += 1) modules[8]![i] = fBit(14 - i);
+  modules[8]![7] = fBit(8);
+  modules[8]![8] = fBit(7);
+  modules[7]![8] = fBit(6);
+  for (let i = 0; i <= 5; i += 1) modules[5 - i]![8] = fBit(5 - i);
+  // Split copy on bottom-left & top-right
+  for (let i = 0; i < 7; i += 1) modules[size - 1 - i]![8] = fBit(14 - i);
+  for (let i = 0; i < 8; i += 1) modules[8]![size - 8 + i] = fBit(7 - i);
+
+  return modules;
+}
+
+/** Generate a standards-compliant ISO/IEC 18004 QR code (SVG + ASCII) for a `#pair=` handoff URL. */
+export function generatePairingQr(payload: string): { readonly url: string; readonly svg: string; readonly ascii: string } {
+  const grid = encodeQrMatrix(payload);
+  const size = grid.length;
+  const quiet = 4;
+  const rects: string[] = [];
+  const asciiLines: string[] = [];
+  for (let r = 0; r < size; r += 1) {
+    let rowStr = '';
+    for (let c = 0; c < size; c += 1) {
+      const on = grid[r]![c]!;
+      rowStr += on ? '██' : '  ';
+      if (on) rects.push(`<rect x="${c + quiet}" y="${r + quiet}" width="1" height="1" fill="#111"/>`);
+    }
+    asciiLines.push(rowStr);
+  }
+  const total = size + quiet * 2;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" width="200" height="200"><rect width="100%" height="100%" fill="#fff"/>${rects.join('')}</svg>`;
+  return { url: payload, svg, ascii: asciiLines.join('\n') };
+}
+
+/** RFC 8291 + RFC 8188 AES-128-GCM Web Push payload encryption using P-256 ECDH & HKDF-SHA256. */
+export function encryptWebPushPayload(input: {
+  readonly plaintext: string;
+  readonly clientPublicKeyBase64Url: string;
+  readonly authSecretBase64Url: string;
+}): { readonly ciphertext: Buffer; readonly serverPublicKeyBase64Url: string; readonly saltBase64Url: string } {
+  const clientPub = Buffer.from(input.clientPublicKeyBase64Url, 'base64url');
+  if (clientPub.length !== 65 || clientPub[0] !== 0x04) {
+    throw new Error('Invalid Web Push clientPublicKeyBase64Url (expected 65-byte uncompressed P-256 point)');
+  }
+  const authSecret = Buffer.from(input.authSecretBase64Url, 'base64url');
+  if (authSecret.length !== 16) {
+    throw new Error('Invalid Web Push authSecretBase64Url (expected 16-byte secret)');
+  }
+  const plaintextBuf = Buffer.from(input.plaintext, 'utf8');
+  if (plaintextBuf.length > 4079) {
+    throw new Error(`Web Push plaintext exceeds single-record RFC 8188 limit (${plaintextBuf.length} > 4079 bytes)`);
+  }
+  const ecdh = createECDH('prime256v1');
+  ecdh.generateKeys();
+  const serverPub = ecdh.getPublicKey();
+  const sharedSecret = ecdh.computeSecret(clientPub);
+  const salt = randomBytes(16);
+
+  const hkdfExtract = (key: Buffer, data: Buffer): Buffer => createHmac('sha256', key).update(data).digest();
+  const hkdfExpand = (prk: Buffer, info: Buffer, len: number): Buffer =>
+    createHmac('sha256', prk).update(Buffer.concat([info, Buffer.from([1])])).digest().subarray(0, len);
+
+  const prkKey = hkdfExtract(authSecret, sharedSecret);
+  const keyInfo = Buffer.concat([Buffer.from('WebPush: info\u0000', 'utf8'), clientPub, serverPub]);
+  const ikm = hkdfExpand(prkKey, keyInfo, 32);
+  const prk = hkdfExtract(salt, ikm);
+  const cek = hkdfExpand(prk, Buffer.from('Content-Encoding: aes128gcm\u0000', 'utf8'), 16);
+  const nonce = hkdfExpand(prk, Buffer.from('Content-Encoding: nonce\u0000', 'utf8'), 12);
+
+  const cipher = createCipheriv('aes-128-gcm', cek, nonce);
+  const padded = Buffer.concat([plaintextBuf, Buffer.from([2])]);
+  const encrypted = Buffer.concat([cipher.update(padded), cipher.final(), cipher.getAuthTag()]);
+  const header = Buffer.concat([salt, Buffer.from([0, 0, 16, 0, serverPub.length]), serverPub]);
+  return {
+    ciphertext: Buffer.concat([header, encrypted]),
+    serverPublicKeyBase64Url: serverPub.toString('base64url'),
+    saltBase64Url: salt.toString('base64url'),
+  };
+}
+
+/** Sign a VAPID ES256 JWT (RFC 8292) for Web Push endpoint authentication. */
+export function signVapidJwt(input: { readonly audience: string; readonly subject: string; readonly privateKeyPem?: string | undefined }): { readonly jwt: string; readonly publicKeyPem: string } {
+  const pair = input.privateKeyPem
+    ? {
+        privateKey: input.privateKeyPem,
+        publicKey: createPublicKey(input.privateKeyPem).export({ type: 'spki', format: 'pem' }).toString(),
+      }
+    : generateKeyPairSync('ec', { namedCurve: 'prime256v1', publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+  const header = Buffer.from(JSON.stringify({ typ: 'JWT', alg: 'ES256' })).toString('base64url');
+  const payload = Buffer.from(JSON.stringify({
+    aud: input.audience,
+    exp: Math.floor(Date.now() / 1000) + 12 * 3600,
+    sub: input.subject,
+  })).toString('base64url');
+  const signingInput = `${header}.${payload}`;
+  const signer = createSign('SHA256');
+  signer.update(signingInput);
+  signer.end();
+  const sig = signer.sign({ key: pair.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url');
+  return { jwt: `${signingInput}.${sig}`, publicKeyPem: pair.publicKey };
 }
 
 export function createRemoteAccessModule(
@@ -267,6 +579,17 @@ export function createRemoteAccessModule(
     },
     setup(ctx) {
       onServiceReady?.(getService());
+      ctx.registerRpc({
+        method: 'remote.pairingQr',
+        riskClass: 'admin',
+        description: 'Mint a single-use pairing code with SVG and terminal ASCII QR matrix for `#pair=` handoff',
+        inputSchema: z.object({ baseUrl: z.string().url().optional(), ttlMs: z.number().int().positive().max(3_600_000).optional() }).optional(),
+        handler: async (p) => {
+          const minted = getService().createPairingCode({ ttlMs: p?.ttlMs ?? 300_000 });
+          const handoffUrl = `${(p?.baseUrl ?? 'http://127.0.0.1:4878').replace(/\/$/, '')}/#pair=${encodeURIComponent(minted.code)}`;
+          return { ...minted, ...generatePairingQr(handoffUrl) };
+        },
+      });
       ctx.registerRpc({
         method: 'remote.createPairingCode',
         riskClass: 'admin',

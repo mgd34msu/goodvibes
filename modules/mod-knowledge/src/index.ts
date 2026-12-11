@@ -227,6 +227,16 @@ export class KnowledgeGraphStore {
       .map((x) => x.n);
   }
 
+  repointEdges(fromNodeId: string, toNodeId: string): void {
+    const tx = this.db.transaction(() => {
+      this.db.query('UPDATE mod_knowledge_edges SET from_id = ? WHERE from_id = ?').run(toNodeId, fromNodeId);
+      this.db.query('UPDATE mod_knowledge_edges SET to_id = ? WHERE to_id = ?').run(toNodeId, fromNodeId);
+      // Drop any self-loops created by consolidation
+      this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = to_id').run();
+    });
+    tx();
+  }
+
   deleteNode(id: string): boolean {
     const tx = this.db.transaction(() => {
       this.db.query('DELETE FROM mod_knowledge_edges WHERE from_id = ? OR to_id = ?').run(id, id);
@@ -286,6 +296,32 @@ export function createKnowledgeModule(db: Database): GoodVibesModule {
         description: 'Search knowledge nodes across spaces',
         inputSchema: z.object({ query: z.string(), space: z.string().optional(), limit: z.number().int().positive().max(100).optional() }),
         handler: async (p) => ({ nodes: getStore().search(p.query, p.space, p.limit ?? 20) }),
+      });
+      ctx.registerRpc({
+        method: 'knowledge.consolidate',
+        riskClass: 'write',
+        description: 'Deduplicate/consolidate duplicate titles within a knowledge space',
+        inputSchema: z.object({ space: z.string().optional() }).optional(),
+        handler: async (p) => {
+          const all = getStore().search('', p?.space, 500);
+          const byKey = new Map<string, KnowledgeNode>();
+          let merged = 0;
+          for (const n of all) {
+            const key = `${n.space}::${n.title.trim().toLowerCase()}`;
+            const prev = byKey.get(key);
+            if (!prev) {
+              byKey.set(key, n);
+            } else {
+              const combinedBody = prev.body.includes(n.body) ? prev.body : `${prev.body}\n\n---\n${n.body}`;
+              const updated = getStore().upsertNode({ space: prev.space, slug: prev.slug, title: prev.title, body: combinedBody, sourceUri: prev.sourceUri });
+              byKey.set(key, updated);
+              getStore().repointEdges(n.id, updated.id);
+              getStore().deleteNode(n.id);
+              merged += 1;
+            }
+          }
+          return { merged };
+        },
       });
       ctx.registerRpc({
         method: 'knowledge.deleteNode',

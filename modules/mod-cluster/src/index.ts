@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, readBoundedJsonStrict } from '@goodvibes/sandbox';
 
 export interface ClusterNodeRecord {
   readonly id: string;
@@ -133,6 +133,35 @@ export class ClusterCoordinator {
     return candidates[0] ?? null;
   }
 
+  /** Dispatch a JSON-RPC job directly to the best online non-draining worker node. */
+  async dispatchJob(input: {
+    readonly method: string;
+    readonly params?: unknown;
+    readonly requiredCapabilities?: readonly string[] | undefined;
+    readonly bearerToken: string;
+    readonly fetchImpl?: typeof fetch | undefined;
+  }): Promise<{ readonly node: ClusterNodeRecord; readonly result: unknown }> {
+    const node = this.routeJob({ requiredCapabilities: input.requiredCapabilities });
+    if (!node) throw new Error('No online non-draining cluster node satisfies requiredCapabilities');
+    const fetchImpl = input.fetchImpl ?? fetch;
+    const safeEndpoint = await assertSafeServiceBaseUrlResolved(node.endpoint, `cluster node "${node.label}" endpoint`, {
+      ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+    });
+    const resp = await fetchImpl(`${safeEndpoint}/api/rpc`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${input.bearerToken}`,
+      },
+      signal: AbortSignal.timeout(20_000),
+      body: JSON.stringify({ method: input.method, params: input.params ?? {} }),
+    });
+    if (!resp.ok) throw new Error(`Cluster dispatch to "${node.label}" failed: HTTP ${resp.status}`);
+    const result = await readBoundedJsonStrict(resp, 1024 * 1024, 'Cluster dispatch response');
+    return { node, result };
+  }
+
   removeNode(id: string): boolean {
     return this.db.query('DELETE FROM mod_cluster_nodes WHERE id = ?').run(id).changes > 0;
   }
@@ -155,6 +184,18 @@ export function createClusterModule(db: Database): GoodVibesModule {
     },
     setup(ctx) {
       getCoordinator();
+      ctx.registerRpc({
+        method: 'cluster.dispatch',
+        riskClass: 'network',
+        description: 'Route and forward a JSON-RPC job to the best online non-draining cluster node',
+        inputSchema: z.object({
+          method: z.string().min(1),
+          params: z.unknown().optional(),
+          requiredCapabilities: z.array(z.string()).optional(),
+          bearerToken: z.string().min(1),
+        }),
+        handler: async (p) => getCoordinator().dispatchJob(p),
+      });
       ctx.registerRpc({
         method: 'cluster.registerNode',
         riskClass: 'admin',

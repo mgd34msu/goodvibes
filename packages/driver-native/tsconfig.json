@@ -10,6 +10,7 @@
     { "path": "../driver-core" },
     { "path": "../policy-jev" },
     { "path": "../redaction" },
+    { "path": "../sandbox" },
     { "path": "../tools-core" }
   ]
 }

@@ -338,7 +338,14 @@ export class AcpAgentDriver implements AgentDriver {
  */
 export interface AcpHostTurnHandler {
   createSession(cwd: string): Promise<string>;
-  runPrompt(sessionId: string, prompt: string, onDelta: (text: string) => void): Promise<void>;
+  loadSession?(sessionId: string): Promise<boolean>;
+  cancelSession?(sessionId: string): Promise<void>;
+  runPrompt(
+    sessionId: string,
+    prompt: string,
+    onDelta: (text: string) => void,
+    onToolUpdate?: (update: { readonly callId: string; readonly title: string; readonly status: 'in_progress' | 'completed' | 'failed' }) => void,
+  ): Promise<void>;
 }
 
 export function createAcpStdioHost(
@@ -375,7 +382,7 @@ export function createAcpStdioHost(
               result: {
                 protocolVersion: 1,
                 agentInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
-                agentCapabilities: { loadSession: false },
+                agentCapabilities: { loadSession: Boolean(handler.loadSession) },
               },
             });
           }
@@ -389,6 +396,24 @@ export function createAcpStdioHost(
           }
           return;
         }
+        if (method === 'session/load') {
+          const sessionId = String(params['sessionId'] ?? '');
+          const loaded = handler.loadSession ? await handler.loadSession(sessionId) : false;
+          if (!loaded) {
+            if (id !== undefined) send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Session not found: ${sessionId}` } });
+            return;
+          }
+          if (id !== undefined) send({ jsonrpc: '2.0', id, result: { sessionId } });
+          return;
+        }
+        if (method === 'session/cancel') {
+          const sessionId = String(params['sessionId'] ?? '');
+          if (sessionId && handler.cancelSession) {
+            await handler.cancelSession(sessionId);
+          }
+          if (id !== undefined) send({ jsonrpc: '2.0', id, result: { cancelled: true } });
+          return;
+        }
         if (method === 'session/prompt') {
           const sessionId = String(params['sessionId'] ?? '');
           const blocks = Array.isArray(params['prompt']) ? params['prompt'] : [];
@@ -396,16 +421,35 @@ export function createAcpStdioHost(
             .map((b) => (b && typeof b === 'object' && typeof (b as { text?: unknown }).text === 'string' ? (b as { text: string }).text : ''))
             .join('\n')
             .trim();
-          await handler.runPrompt(sessionId, prompt, (delta) => {
-            send({
-              jsonrpc: '2.0',
-              method: 'session/update',
-              params: {
-                sessionId,
-                update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: delta } },
-              },
-            });
-          });
+          await handler.runPrompt(
+            sessionId,
+            prompt,
+            (delta) => {
+              send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId,
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: delta } },
+                },
+              });
+            },
+            (tool) => {
+              send({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: 'tool_call_update',
+                    toolCallId: tool.callId,
+                    title: tool.title,
+                    status: tool.status,
+                  },
+                },
+              });
+            },
+          );
           if (id !== undefined) {
             send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
           }

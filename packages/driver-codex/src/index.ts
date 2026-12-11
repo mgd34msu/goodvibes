@@ -265,10 +265,27 @@ export class CodexAgentDriver implements AgentDriver {
       throw err;
     }
 
+    let sentFirstTurn = false;
     return {
       driverId: 'codex',
       sessionId: sessionOpts.sessionId,
       sendTurn: async (prompt: string, callbacks: DriverTurnCallbacks, signal: AbortSignal): Promise<DriverTurnResult> => {
+        const promptParts: string[] = [];
+        if (!sentFirstTurn) {
+          sentFirstTurn = true;
+          if (sessionOpts.systemPrompt) promptParts.push(`[System context]\n${sessionOpts.systemPrompt}`);
+          if (sessionOpts.history && sessionOpts.history.length > 0) {
+            const hist = sessionOpts.history.slice(-20).map((m) => `${m.role}: ${m.content}`).join('\n');
+            promptParts.push(`[Prior conversation]\n${hist}`);
+          }
+        }
+        if (callbacks.attachments && callbacks.attachments.length > 0) {
+          const attList = callbacks.attachments.map((a) => `- ${a.name} (${a.mimeType}${a.path ? `, path=${a.path}` : ''})`).join('\n');
+          promptParts.push(`[Attachments]\n${attList}`);
+        }
+        promptParts.push(prompt);
+        const fullPrompt = promptParts.join('\n\n');
+
         return new Promise<DriverTurnResult>((resolve, reject) => {
           let abortRequested = false;
           const cleanup = (): void => { signal.removeEventListener('abort', onAbort); };
@@ -291,7 +308,7 @@ export class CodexAgentDriver implements AgentDriver {
           signal.addEventListener('abort', onAbort, { once: true });
           void request('turn/start', {
             threadId,
-            input: [{ type: 'text', text: prompt }],
+            input: [{ type: 'text', text: fullPrompt }],
             ...(sessionOpts.reasoningEffort && sessionOpts.reasoningEffort !== 'none'
               ? { effort: sessionOpts.reasoningEffort === 'max' ? 'high' : sessionOpts.reasoningEffort }
               : {}),

@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { z } from 'zod';
 import { defineModule, PermissionModeSchema, type GoodVibesModule, type PermissionMode } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, readBoundedJsonStrict } from '@goodvibes/sandbox';
 
 export interface PeerLinkRecord {
   readonly id: string;
@@ -129,6 +129,61 @@ export class PeerLinkStore {
     return { valid: true, effectiveCeiling, linkOrigin: r.link_origin };
   }
 
+  verifyAnyToken(
+    presentedToken: string,
+    currentHostCeiling: PermissionMode,
+  ): { readonly valid: boolean; readonly linkId?: string | undefined; readonly effectiveCeiling?: PermissionMode | undefined; readonly linkOrigin?: string | undefined } {
+    const trimmed = presentedToken.trim();
+    if (!trimmed.startsWith('gvpeer_')) return { valid: false };
+    const presentedHash = Buffer.from(sha256Hex(trimmed), 'utf8');
+    const rows = this.db.query<
+      { id: string; token_hash: string; mode_ceiling: string; link_origin: string },
+      []
+    >('SELECT id, token_hash, mode_ceiling, link_origin FROM mod_peer_links WHERE enabled = 1 AND revoked_at IS NULL').all();
+    for (const r of rows) {
+      const storedHash = Buffer.from(r.token_hash, 'utf8');
+      if (presentedHash.length === storedHash.length && timingSafeEqual(presentedHash, storedHash)) {
+        return {
+          valid: true,
+          linkId: r.id,
+          effectiveCeiling: intersectModeCeiling(currentHostCeiling, r.mode_ceiling as PermissionMode),
+          linkOrigin: r.link_origin,
+        };
+      }
+    }
+    return { valid: false };
+  }
+
+  /** Forward a JSON-RPC call to an active peer daemon link over HTTP `/api/rpc`. */
+  async forwardRpc(input: {
+    readonly linkId: string;
+    readonly method: string;
+    readonly params?: unknown;
+    readonly bearerToken: string;
+    readonly fetchImpl?: typeof fetch | undefined;
+  }): Promise<unknown> {
+    const link = this.listLinks(500).find((l) => l.id === input.linkId);
+    if (!link || !link.enabled || link.revokedAt !== undefined) {
+      throw new Error(`Active peer link not found: ${input.linkId}`);
+    }
+    const fetchImpl = input.fetchImpl ?? fetch;
+    const base = await assertSafeServiceBaseUrlResolved(link.url, 'peer link URL', {
+      ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+    });
+    const resp = await fetchImpl(`${base}/api/rpc`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${input.bearerToken}`,
+      },
+      signal: AbortSignal.timeout(20_000),
+      body: JSON.stringify({ method: input.method, params: input.params ?? {} }),
+    });
+    if (!resp.ok) throw new Error(`Peer RPC "${input.method}" failed: HTTP ${resp.status}`);
+    return readBoundedJsonStrict(resp, 1024 * 1024, 'Peer RPC response');
+  }
+
   revokeLink(linkId: string): boolean {
     return this.db.query('UPDATE mod_peer_links SET enabled = 0, revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
       .run(Date.now(), linkId).changes > 0;
@@ -138,6 +193,8 @@ export class PeerLinkStore {
 export function createPeerLinksModule(
   db: Database,
   getHostCeiling: () => PermissionMode = () => 'ask',
+  onStoreReady?: (store: PeerLinkStore | null) => void,
+  onLinkRevoked?: (linkId: string) => void,
 ): GoodVibesModule {
   let store: PeerLinkStore | null = null;
   const getStore = (): PeerLinkStore => {
@@ -150,11 +207,23 @@ export function createPeerLinksModule(
       name: 'Peer Daemon Links',
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
-      description: 'Authenticated peer daemon links with linkOrigin tracking and narrowed permission mode ceilings',
-      capabilities: ['peers.createLink', 'peers.listLinks', 'peers.verifyToken', 'peers.revokeLink'],
+      description: 'Authenticated peer daemon links with linkOrigin tracking, narrowed permission ceilings, and outbound RPC forwarding',
+      capabilities: ['peers.createLink', 'peers.listLinks', 'peers.verifyToken', 'peers.rpc', 'peers.revokeLink'],
     },
     setup(ctx) {
-      getStore();
+      onStoreReady?.(getStore());
+      ctx.registerRpc({
+        method: 'peers.rpc',
+        riskClass: 'network',
+        description: 'Forward a JSON-RPC request to an active linked peer daemon',
+        inputSchema: z.object({
+          linkId: z.string().min(1),
+          method: z.string().min(1),
+          params: z.unknown().optional(),
+          bearerToken: z.string().min(1),
+        }),
+        handler: async (p) => getStore().forwardRpc(p),
+      });
       ctx.registerRpc({
         method: 'peers.createLink',
         riskClass: 'admin',
@@ -209,8 +278,16 @@ export function createPeerLinksModule(
         riskClass: 'admin',
         description: 'Revoke a peer daemon link',
         inputSchema: z.object({ linkId: z.string().min(1) }),
-        handler: async (p) => ({ revoked: getStore().revokeLink(p.linkId) }),
+        handler: async (p) => {
+          const revoked = getStore().revokeLink(p.linkId);
+          if (revoked) onLinkRevoked?.(p.linkId);
+          return { revoked };
+        },
       });
+    },
+    dispose() {
+      onStoreReady?.(null);
+      store = null;
     },
   });
 }

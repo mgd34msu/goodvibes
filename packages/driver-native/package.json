@@ -11,6 +11,7 @@
     "@goodvibes/driver-core": "workspace:*",
     "@goodvibes/policy-jev": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
+    "@goodvibes/sandbox": "workspace:*",
     "@goodvibes/tools-core": "workspace:*"
   }
 }

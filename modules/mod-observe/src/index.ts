@@ -131,6 +131,34 @@ export class ObserveService {
       secretValues: this.getExtraSecrets?.() ?? [],
     }) as Record<string, unknown>;
   }
+
+  /** Export an OpenTelemetry OTLP/JSON metrics payload (telemetry-tier safe — metadata & numeric counters only). */
+  exportOtlpPayload(windowHours = 24): Record<string, unknown> {
+    const s = this.summary(windowHours);
+    const nowNano = `${Date.now()}000000`;
+    return {
+      resourceMetrics: [
+        {
+          resource: {
+            attributes: [
+              { key: 'service.name', value: { stringValue: 'goodvibes-daemon' } },
+              { key: 'service.version', value: { stringValue: '4.0.0-alpha.1' } },
+            ],
+          },
+          scopeMetrics: [
+            {
+              scope: { name: 'goodvibes.observe' },
+              metrics: [
+                { name: 'goodvibes.tokens.input', sum: { dataPoints: [{ timeUnixNano: nowNano, asInt: s.totalInputTokens }] } },
+                { name: 'goodvibes.tokens.output', sum: { dataPoints: [{ timeUnixNano: nowNano, asInt: s.totalOutputTokens }] } },
+                { name: 'goodvibes.cost.usd', gauge: { dataPoints: [{ timeUnixNano: nowNano, asDouble: s.totalCostUsd }] } },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+  }
 }
 
 export function createObserveModule(
@@ -175,6 +203,13 @@ export function createObserveModule(
         description: 'Summarize token and USD spend over a rolling time window',
         inputSchema: z.object({ windowHours: z.number().int().min(1).max(8760).optional() }).optional(),
         handler: async (p) => getSvc().summary(p?.windowHours ?? 24),
+      });
+      ctx.registerRpc({
+        method: 'observe.exportOtlp',
+        riskClass: 'read',
+        description: 'Generate an OpenTelemetry OTLP/JSON usage metrics payload',
+        inputSchema: z.object({ windowHours: z.number().int().min(1).max(8760).optional() }).optional(),
+        handler: async (p) => getSvc().exportOtlpPayload(p?.windowHours ?? 24),
       });
       ctx.registerRpc({
         method: 'support.bundle',

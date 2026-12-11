@@ -206,6 +206,7 @@ export class ClaudeCodeAgentDriver implements AgentDriver {
       }
       const args = buildClaudeCodeArgs({
         model: activeModel,
+        permissionMode: sessionOpts.permissionMode === 'plan' ? 'plan' : 'default',
         resumeSessionId: claudeSessionId,
         reasoningEffort: sessionOpts.reasoningEffort,
         mcpConfigPath,

@@ -14,8 +14,11 @@ describe('driver-native', () => {
       tools.registerAll(createBuiltinCoreTools());
 
       let callNum = 0;
-      const fakeFetch: FetchLike = async () => {
+      const seenModels: unknown[] = [];
+      const fakeFetch: FetchLike = async (_url, init) => {
         callNum += 1;
+        const parsed = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        seenModels.push(parsed['model']);
         const encoder = new TextEncoder();
         if (callNum === 1) {
           const sse = [
@@ -62,6 +65,7 @@ describe('driver-native', () => {
         new AbortController().signal,
       );
 
+      expect(seenModels).toEqual(['gpt-4.1', 'gpt-4.1']);
       expect(deltas.join('')).toBe('Read world-from-file!');
       expect(res.content).toBe('Read world-from-file!');
       expect(toolLabels).toEqual(['Reading hello.txt']);

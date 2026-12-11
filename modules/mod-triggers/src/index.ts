@@ -117,7 +117,7 @@ export function createTriggersModule(
       onEngineReady?.(getEngine());
       ctx.registerRpc({
         method: 'triggers.create',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Create an event trigger rule',
         inputSchema: z.object({
           name: z.string().trim().min(1),
@@ -144,7 +144,7 @@ export function createTriggersModule(
       });
       ctx.registerRpc({
         method: 'triggers.delete',
-        riskClass: 'write',
+        riskClass: 'admin',
         description: 'Delete a trigger rule',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getEngine().delete(p.id) }),

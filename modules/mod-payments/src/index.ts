@@ -29,6 +29,33 @@ function assertNoRawCardOrCvv(value: string, field: string): void {
  * - Strictly refuses to store raw PANs (13-19 digit card numbers) or CVV/CVC codes in SQLite.
  * - Stores ONLY tokenized last4, brand, expiry, and operator spend cap.
  */
+export interface PurchaseLedgerEntry {
+  readonly id: string;
+  readonly profileId: string;
+  readonly merchant: string;
+  readonly amountUsd: number;
+  readonly note?: string | undefined;
+  readonly createdAt: number;
+}
+
+export interface ShippingAddressRecord {
+  readonly id: string;
+  readonly label: string;
+  readonly recipient: string;
+  readonly street: string;
+  readonly city: string;
+  readonly region: string;
+  readonly postalCode: string;
+  readonly country: string;
+}
+
+export interface StandingMerchantRule {
+  readonly id: string;
+  readonly merchantPattern: string;
+  readonly maxAmountUsd: number;
+  readonly profileId: string;
+}
+
 export class PaymentVaultStore {
   constructor(private readonly db: Database) {
     this.db.exec(`
@@ -41,6 +68,31 @@ export class PaymentVaultStore {
         exp_year INTEGER NOT NULL,
         spend_limit_usd REAL NOT NULL,
         created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_payment_ledger (
+        id TEXT PRIMARY KEY,
+        profile_id TEXT NOT NULL,
+        merchant TEXT NOT NULL,
+        amount_usd REAL NOT NULL,
+        note TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_payment_ledger_profile ON mod_payment_ledger(profile_id, created_at DESC);
+      CREATE TABLE IF NOT EXISTS mod_shipping_addresses (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        street TEXT NOT NULL,
+        city TEXT NOT NULL,
+        region TEXT NOT NULL,
+        postal_code TEXT NOT NULL,
+        country TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_standing_merchants (
+        id TEXT PRIMARY KEY,
+        merchant_pattern TEXT NOT NULL,
+        max_amount_usd REAL NOT NULL,
+        profile_id TEXT NOT NULL
       );
     `);
   }
@@ -122,7 +174,109 @@ export class PaymentVaultStore {
     if (amountUsd > profile.spendLimitUsd) {
       return { allowed: false, reason: `Amount $${amountUsd.toFixed(2)} exceeds profile spend cap $${profile.spendLimitUsd.toFixed(2)}` };
     }
+    const budget = this.budgetStatus(profileId, now);
+    if (budget.dailySpentUsd + amountUsd > profile.spendLimitUsd) {
+      return {
+        allowed: false,
+        reason: `Cumulative daily spend ($${(budget.dailySpentUsd + amountUsd).toFixed(2)}) exceeds profile cap $${profile.spendLimitUsd.toFixed(2)}`,
+      };
+    }
     return { allowed: true, reason: `Within spend cap ($${profile.spendLimitUsd.toFixed(2)}) for card ending in ${profile.last4}` };
+  }
+
+  recordPurchase(input: { readonly profileId: string; readonly merchant: string; readonly amountUsd: number; readonly note?: string | undefined; readonly now?: Date | undefined }): PurchaseLedgerEntry {
+    const check = this.checkSpendCap(input.profileId, input.amountUsd, input.now);
+    if (!check.allowed) throw new Error(check.reason);
+    assertNoRawCardOrCvv(input.merchant, 'merchant');
+    if (input.note) assertNoRawCardOrCvv(input.note, 'note');
+    const id = `pur_${randomUUID().slice(0, 10)}`;
+    const merchant = redactLocalText(input.merchant.trim());
+    const note = input.note ? redactLocalText(input.note.trim()) : undefined;
+    const createdAt = (input.now ?? new Date()).getTime();
+    this.db.query('INSERT INTO mod_payment_ledger (id, profile_id, merchant, amount_usd, note, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, input.profileId, merchant, input.amountUsd, note ?? null, createdAt);
+    return { id, profileId: input.profileId, merchant, amountUsd: input.amountUsd, ...(note ? { note } : {}), createdAt };
+  }
+
+  budgetStatus(profileId: string, now = new Date()): { readonly dailySpentUsd: number; readonly monthlySpentUsd: number; readonly recent: PurchaseLedgerEntry[] } {
+    const dayStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1);
+    const daily = this.db.query<{ total: number | null }, [string, number]>(
+      'SELECT SUM(amount_usd) AS total FROM mod_payment_ledger WHERE profile_id = ? AND created_at >= ?',
+    ).get(profileId, dayStart)?.total ?? 0;
+    const monthly = this.db.query<{ total: number | null }, [string, number]>(
+      'SELECT SUM(amount_usd) AS total FROM mod_payment_ledger WHERE profile_id = ? AND created_at >= ?',
+    ).get(profileId, monthStart)?.total ?? 0;
+    const recent = this.db.query<
+      { id: string; profile_id: string; merchant: string; amount_usd: number; note: string | null; created_at: number },
+      [string]
+    >('SELECT * FROM mod_payment_ledger WHERE profile_id = ? ORDER BY created_at DESC LIMIT 25').all(profileId).map((r) => ({
+      id: r.id,
+      profileId: r.profile_id,
+      merchant: r.merchant,
+      amountUsd: r.amount_usd,
+      ...(r.note ? { note: r.note } : {}),
+      createdAt: r.created_at,
+    }));
+    return {
+      dailySpentUsd: Math.round(daily * 100) / 100,
+      monthlySpentUsd: Math.round(monthly * 100) / 100,
+      recent,
+    };
+  }
+
+  addAddress(addr: Omit<ShippingAddressRecord, 'id'>): ShippingAddressRecord {
+    const cleanField = (val: string, fieldName: string): string => {
+      assertNoRawCardOrCvv(val, `shipping address ${fieldName}`);
+      return redactLocalText(val.trim());
+    };
+    const record: ShippingAddressRecord = {
+      id: `addr_${randomUUID().slice(0, 10)}`,
+      label: cleanField(addr.label, 'label'),
+      recipient: cleanField(addr.recipient, 'recipient'),
+      street: cleanField(addr.street, 'street'),
+      city: cleanField(addr.city, 'city'),
+      region: cleanField(addr.region, 'region'),
+      postalCode: cleanField(addr.postalCode, 'postalCode'),
+      country: cleanField(addr.country, 'country'),
+    };
+    this.db.query(
+      'INSERT INTO mod_shipping_addresses (id, label, recipient, street, city, region, postal_code, country) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(record.id, record.label, record.recipient, record.street, record.city, record.region, record.postalCode, record.country);
+    return record;
+  }
+
+  listAddresses(): ShippingAddressRecord[] {
+    return this.db.query<
+      { id: string; label: string; recipient: string; street: string; city: string; region: string; postal_code: string; country: string },
+      []
+    >('SELECT * FROM mod_shipping_addresses').all().map((r) => ({
+      id: r.id, label: r.label, recipient: r.recipient, street: r.street,
+      city: r.city, region: r.region, postalCode: r.postal_code, country: r.country,
+    }));
+  }
+
+  addStandingRule(rule: Omit<StandingMerchantRule, 'id'>): StandingMerchantRule {
+    const exists = this.db.query<{ id: string }, [string]>('SELECT id FROM mod_payment_profiles WHERE id = ?').get(rule.profileId);
+    if (!exists) {
+      throw new Error(`Unknown payment profile: ${rule.profileId}`);
+    }
+    assertNoRawCardOrCvv(rule.merchantPattern, 'standing rule merchantPattern');
+    const merchantPattern = redactLocalText(rule.merchantPattern.trim());
+    if (!merchantPattern) throw new Error('Standing rule merchantPattern cannot be empty');
+    const id = `mrule_${randomUUID().slice(0, 10)}`;
+    this.db.query('INSERT INTO mod_standing_merchants (id, merchant_pattern, max_amount_usd, profile_id) VALUES (?, ?, ?, ?)')
+      .run(id, merchantPattern, rule.maxAmountUsd, rule.profileId);
+    return { id, merchantPattern, maxAmountUsd: rule.maxAmountUsd, profileId: rule.profileId };
+  }
+
+  listStandingRules(): StandingMerchantRule[] {
+    return this.db.query<
+      { id: string; merchant_pattern: string; max_amount_usd: number; profile_id: string },
+      []
+    >('SELECT * FROM mod_standing_merchants').all().map((r) => ({
+      id: r.id, merchantPattern: r.merchant_pattern, maxAmountUsd: r.max_amount_usd, profileId: r.profile_id,
+    }));
   }
 
   deleteProfile(id: string): boolean {
@@ -174,6 +328,56 @@ export function createPaymentsModule(db: Database): GoodVibesModule {
         description: 'Verify whether a purchase amount is within a profile spend cap',
         inputSchema: z.object({ profileId: z.string().min(1), amountUsd: z.number().positive() }),
         handler: async (p) => getStore().checkSpendCap(p.profileId, p.amountUsd),
+      });
+      ctx.registerRpc({
+        method: 'payments.recordPurchase',
+        riskClass: 'write',
+        description: 'Record a verified purchase against the cumulative daily/monthly budget ledger',
+        inputSchema: z.object({
+          profileId: z.string().min(1),
+          merchant: z.string().trim().min(1),
+          amountUsd: z.number().positive(),
+          note: z.string().optional(),
+        }),
+        handler: async (p) => getStore().recordPurchase(p),
+      });
+      ctx.registerRpc({
+        method: 'payments.budgetStatus',
+        riskClass: 'read',
+        description: 'Get cumulative daily/monthly spend and recent purchases for a tokenized profile',
+        inputSchema: z.object({ profileId: z.string().min(1) }),
+        handler: async (p) => getStore().budgetStatus(p.profileId),
+      });
+      ctx.registerRpc({
+        method: 'payments.addresses.add',
+        riskClass: 'admin',
+        description: 'Add a shipping address',
+        inputSchema: z.object({
+          label: z.string().min(1), recipient: z.string().min(1), street: z.string().min(1),
+          city: z.string().min(1), region: z.string().min(1), postalCode: z.string().min(1), country: z.string().min(1),
+        }),
+        handler: async (p) => getStore().addAddress(p),
+      });
+      ctx.registerRpc({
+        method: 'payments.addresses.list',
+        riskClass: 'read',
+        description: 'List saved shipping addresses',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({ addresses: getStore().listAddresses() }),
+      });
+      ctx.registerRpc({
+        method: 'payments.standing.add',
+        riskClass: 'admin',
+        description: 'Add a standing merchant spend rule',
+        inputSchema: z.object({ merchantPattern: z.string().min(1), maxAmountUsd: z.number().positive(), profileId: z.string().min(1) }),
+        handler: async (p) => getStore().addStandingRule(p),
+      });
+      ctx.registerRpc({
+        method: 'payments.standing.list',
+        riskClass: 'read',
+        description: 'List standing merchant spend rules',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({ rules: getStore().listStandingRules() }),
       });
       ctx.registerRpc({
         method: 'payments.deleteProfile',

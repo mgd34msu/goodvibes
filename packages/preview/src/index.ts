@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule, type PreviewTargetRecord, type SessionEvent } from '@goodvibes/contracts';
+import { runContained } from '@goodvibes/sandbox';
 
 /**
  * Parse Linux `/proc/net/tcp` (and `/proc/net/tcp6`) LISTEN sockets on loopback
@@ -31,6 +32,20 @@ export function parseProcNetTcpListeners(content: string): number[] {
     }
     const port = Number.parseInt(portHex, 16);
     if (port >= 1024 && port <= 65535) ports.add(port);
+  }
+  return [...ports].sort((a, b) => a - b);
+}
+
+/** Parse macOS/BSD `lsof -iTCP -sTCP:LISTEN -P -n` or Windows `netstat -ano` output for local LISTEN ports. */
+export function parseCrossPlatformListeners(output: string): number[] {
+  const ports = new Set<number>();
+  for (const line of output.split(/\r?\n/)) {
+    if (!/\bLISTEN(?:ING)?\b/i.test(line)) continue;
+    const matches = line.matchAll(/(?:127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]|\*|localhost):(\d{4,5})\b/g);
+    for (const m of matches) {
+      const port = Number.parseInt(m[1]!, 10);
+      if (port >= 1024 && port <= 65535) ports.add(port);
+    }
   }
   return [...ports].sort((a, b) => a - b);
 }
@@ -71,19 +86,7 @@ export class PreviewRegistry {
     return [...this.targets.values()];
   }
 
-  scanLocalDevPorts(excludePorts: readonly number[] = [], projectId = 'default'): PreviewTargetRecord[] {
-    const exclude = new Set(excludePorts);
-    const detectedPorts = new Set<number>();
-    for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
-      if (!existsSync(file)) continue;
-      try {
-        for (const p of parseProcNetTcpListeners(readFileSync(file, 'utf8'))) {
-          if (!exclude.has(p) && COMMON_DEV_PORTS.has(p)) detectedPorts.add(p);
-        }
-      } catch {
-        // ignore unreadable procfs
-      }
-    }
+  private applyDetectedPorts(detectedPorts: Set<number>, projectId: string): PreviewTargetRecord[] {
     // Remove stale auto-detected ports that stopped listening
     for (const [id, target] of this.targets.entries()) {
       if (id.startsWith('prev_port_') && !detectedPorts.has(target.port)) {
@@ -108,6 +111,44 @@ export class PreviewRegistry {
     const list = this.list();
     this.emitEvent?.({ type: 'preview.updated', targets: list });
     return list;
+  }
+
+  scanLocalDevPorts(excludePorts: readonly number[] = [], projectId = 'default'): PreviewTargetRecord[] {
+    const exclude = new Set(excludePorts);
+    const detectedPorts = new Set<number>();
+    for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+      if (!existsSync(file)) continue;
+      try {
+        for (const p of parseProcNetTcpListeners(readFileSync(file, 'utf8'))) {
+          if (!exclude.has(p) && COMMON_DEV_PORTS.has(p)) detectedPorts.add(p);
+        }
+      } catch {
+        // ignore unreadable procfs
+      }
+    }
+    return this.applyDetectedPorts(detectedPorts, projectId);
+  }
+
+  async scanLocalDevPortsAsync(excludePorts: readonly number[] = [], projectId = 'default'): Promise<PreviewTargetRecord[]> {
+    if (process.platform === 'linux' && existsSync('/proc/net/tcp')) {
+      return this.scanLocalDevPorts(excludePorts, projectId);
+    }
+    const exclude = new Set(excludePorts);
+    const detectedPorts = new Set<number>();
+    try {
+      const cmd = process.platform === 'win32'
+        ? ['netstat', '-ano']
+        : ['lsof', '-iTCP', '-sTCP:LISTEN', '-P', '-n'];
+      const res = await runContained(cmd, { cwd: process.cwd(), timeoutMs: 4_000, maxOutputBytes: 128 * 1024 });
+      if (res.exitCode === 0) {
+        for (const p of parseCrossPlatformListeners(res.stdout)) {
+          if (!exclude.has(p) && COMMON_DEV_PORTS.has(p)) detectedPorts.add(p);
+        }
+      }
+    } catch {
+      // Best-effort cross-platform scan
+    }
+    return this.applyDetectedPorts(detectedPorts, projectId);
   }
 }
 
@@ -134,7 +175,7 @@ export function createPreviewModule(registry: PreviewRegistry): GoodVibesModule 
         riskClass: 'read',
         description: 'Scan local loopback ports for dev servers',
         inputSchema: z.object({ excludePorts: z.array(z.number().int()).optional(), projectId: z.string().optional() }).optional(),
-        handler: async (p) => ({ targets: registry.scanLocalDevPorts(p?.excludePorts ?? [], p?.projectId) }),
+        handler: async (p) => ({ targets: await registry.scanLocalDevPortsAsync(p?.excludePorts ?? [], p?.projectId) }),
       });
       ctx.registerRpc({
         method: 'preview.register',

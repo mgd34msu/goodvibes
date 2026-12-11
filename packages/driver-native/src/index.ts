@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import type { AttachmentRecord, DriverStatusRecord, ReasoningEffort } from '@goodvibes/contracts';
 import {
   inferProviderFamily,
@@ -11,12 +12,14 @@ import {
 } from '@goodvibes/driver-core';
 import type { ExposureTracker } from '@goodvibes/policy-jev';
 import { redactLocalText } from '@goodvibes/redaction';
+import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, readBoundedJsonStrict } from '@goodvibes/sandbox';
 import {
   assertSafePublicHttpUrl,
   assertSafePublicHttpUrlResolved,
   getToolJsonSchema,
   jsonSchemaToGeminiSchema,
   type CoreToolDefinition,
+  type ReadImage,
   type ToolRegistry,
 } from '@goodvibes/tools-core';
 import {
@@ -66,6 +69,8 @@ export interface NativeDriverOptions {
   readonly maxContextChars?: number | undefined;
   readonly maxRetries?: number | undefined;
   readonly retryBaseDelayMs?: number | undefined;
+  readonly fallbackModels?: readonly string[] | undefined;
+  readonly customProvidersPath?: string | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
 }
 
@@ -77,6 +82,7 @@ interface ConversationMessage {
   toolName?: string | undefined;
   toolCalls?: Array<{ id: string; name: string; arguments: string }> | undefined;
   attachments?: readonly AttachmentRecord[] | undefined;
+  images?: readonly ReadImage[] | undefined;
 }
 
 interface ParsedLlmResponse {
@@ -280,12 +286,31 @@ async function callOpenAiCompatible(
     ...(endpoint.headers ?? {}),
   };
   if (endpoint.apiKey) headers['authorization'] = `Bearer ${endpoint.apiKey}`;
-  const wireMessages = messages.map((m) => {
-    if (m.role === 'tool') {
-      return { role: 'tool', tool_call_id: m.toolCallId ?? 'call', content: m.content };
+  const wireMessages: Array<Record<string, unknown>> = [];
+  let pendingToolVisionParts: Array<Record<string, unknown>> = [];
+  const flushToolVision = (): void => {
+    if (pendingToolVisionParts.length > 0) {
+      wireMessages.push({ role: 'user', content: pendingToolVisionParts });
+      pendingToolVisionParts = [];
     }
+  };
+  for (const m of messages) {
+    if (m.role === 'tool') {
+      wireMessages.push({ role: 'tool', tool_call_id: m.toolCallId ?? 'call', content: m.content });
+      if (m.images && m.images.length > 0) {
+        const imgs = m.images.filter((img) => img.mimeType.startsWith('image/'));
+        if (imgs.length > 0) {
+          pendingToolVisionParts.push({ type: 'text', text: `[Visual content from ${m.toolName ?? 'tool'}]` });
+          for (const img of imgs) {
+            pendingToolVisionParts.push({ type: 'image_url', image_url: { url: `data:${img.mimeType};base64,${img.dataBase64}` } });
+          }
+        }
+      }
+      continue;
+    }
+    flushToolVision();
     if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
-      return {
+      wireMessages.push({
         role: 'assistant',
         content: m.content || null,
         tool_calls: m.toolCalls.map((tc) => ({
@@ -293,19 +318,24 @@ async function callOpenAiCompatible(
           type: 'function',
           function: { name: tc.name, arguments: tc.arguments },
         })),
-      };
+      });
+      continue;
     }
     if (m.role === 'user' && m.attachments && m.attachments.length > 0) {
       const parts: Array<Record<string, unknown>> = [{ type: 'text', text: m.content }];
       for (const att of m.attachments) {
         if (att.mimeType.startsWith('image/') && att.dataBase64) {
           parts.push({ type: 'image_url', image_url: { url: `data:${att.mimeType};base64,${att.dataBase64}` } });
+        } else if (att.path) {
+          parts.push({ type: 'text', text: `[Attached file: ${att.name} (${att.mimeType}) at ${att.path}]` });
         }
       }
-      return { role: 'user', content: parts };
+      wireMessages.push({ role: 'user', content: parts });
+      continue;
     }
-    return { role: m.role, content: m.content };
-  });
+    wireMessages.push({ role: m.role, content: m.content });
+  }
+  flushToolVision();
 
   const bodyObj: Record<string, unknown> = {
     model: stripProviderPrefix(model),
@@ -435,7 +465,18 @@ async function callAnthropic(
   for (const m of messages) {
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
-      const block = { type: 'tool_result', tool_use_id: m.toolCallId ?? 'call', content: m.content };
+      const toolContent: string | Array<Record<string, unknown>> =
+        m.images && m.images.length > 0
+          ? [
+              { type: 'text', text: m.content },
+              ...m.images.map((img) =>
+                img.mimeType === 'application/pdf'
+                  ? { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: img.dataBase64 } }
+                  : { type: 'image', source: { type: 'base64', media_type: img.mimeType, data: img.dataBase64 } },
+              ),
+            ]
+          : m.content;
+      const block = { type: 'tool_result', tool_use_id: m.toolCallId ?? 'call', content: toolContent };
       const prev = wireMessages[wireMessages.length - 1];
       if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
         prev.content.push(block);
@@ -473,6 +514,11 @@ async function callAnthropic(
           userBlocks.push({
             type: 'image',
             source: { type: 'base64', media_type: att.mimeType, data: att.dataBase64 },
+          });
+        } else if (att.mimeType === 'application/pdf' && att.dataBase64) {
+          userBlocks.push({
+            type: 'document',
+            source: { type: 'base64', media_type: 'application/pdf', data: att.dataBase64 },
           });
         }
       }
@@ -672,11 +718,30 @@ async function callOpenAiResponses(
   if (endpoint.apiKey) headers['authorization'] = `Bearer ${endpoint.apiKey}`;
   const instructions = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
   const inputItems: Array<Record<string, unknown>> = [];
+  let pendingRespVision: Array<Record<string, unknown>> = [];
+  const flushRespVision = (): void => {
+    if (pendingRespVision.length > 0) {
+      inputItems.push({ role: 'user', content: pendingRespVision });
+      pendingRespVision = [];
+    }
+  };
   for (const m of messages) {
     if (m.role === 'system') continue;
     if (m.role === 'tool') {
       inputItems.push({ type: 'function_call_output', call_id: m.toolCallId ?? 'call', output: m.content });
-    } else if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
+      if (m.images && m.images.length > 0) {
+        const imgs = m.images.filter((img) => img.mimeType.startsWith('image/'));
+        if (imgs.length > 0) {
+          pendingRespVision.push({ type: 'input_text', text: `[Visual content from ${m.toolName ?? 'tool'}]` });
+          for (const img of imgs) {
+            pendingRespVision.push({ type: 'input_image', image_url: `data:${img.mimeType};base64,${img.dataBase64}` });
+          }
+        }
+      }
+      continue;
+    }
+    flushRespVision();
+    if (m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0) {
       if (m.content) inputItems.push({ role: 'assistant', content: m.content });
       for (const tc of m.toolCalls) {
         inputItems.push({ type: 'function_call', call_id: tc.id, name: tc.name, arguments: tc.arguments });
@@ -693,6 +758,7 @@ async function callOpenAiResponses(
       inputItems.push({ role: m.role, content: m.content });
     }
   }
+  flushRespVision();
   const bodyObj: Record<string, unknown> = {
     model: stripProviderPrefix(model),
     ...(instructions ? { instructions } : {}),
@@ -892,23 +958,30 @@ async function callGemini(
       if (parts.length === 0) parts.push({ text: '' });
       contents.push({ role: 'model', parts });
     } else if (m.role === 'tool') {
-      const part = {
+      const toolParts: Array<Record<string, unknown>> = [{
         functionResponse: {
           name: m.toolName ?? 'tool',
           response: { content: m.content },
         },
-      };
+      }];
+      for (const img of m.images ?? []) {
+        if (img.mimeType.startsWith('image/') || img.mimeType === 'application/pdf') {
+          toolParts.push({ inlineData: { mimeType: img.mimeType, data: img.dataBase64 } });
+        }
+      }
       const prev = contents[contents.length - 1];
       if (prev && prev.role === 'user' && prev.parts.some((p) => 'functionResponse' in p)) {
-        prev.parts.push(part);
+        prev.parts.push(...toolParts);
       } else {
-        contents.push({ role: 'user', parts: [part] });
+        contents.push({ role: 'user', parts: toolParts });
       }
     } else {
       const parts: Array<Record<string, unknown>> = [{ text: m.content }];
       for (const att of m.attachments ?? []) {
-        if (att.mimeType.startsWith('image/') && att.dataBase64) {
+        if ((att.mimeType.startsWith('image/') || att.mimeType === 'application/pdf') && att.dataBase64) {
           parts.push({ inlineData: { mimeType: att.mimeType, data: att.dataBase64 } });
+        } else if (att.path) {
+          parts.push({ text: `[Attached file: ${att.name} (${att.mimeType}) at ${att.path}]` });
         }
       }
       // Merge consecutive `user` turns to satisfy Gemini's alternating-role constraint
@@ -1017,10 +1090,137 @@ export class NativeAgentDriver implements AgentDriver {
 
   constructor(private readonly options: NativeDriverOptions) {}
 
-  /** Return all 50 built-in providers with live configured status (secret store + env). */
+  private copilotSessionCache?: { readonly githubToken: string; readonly sessionToken: string; readonly expiresAt: number } | undefined;
+
+  /** Load optional user-defined custom providers from `~/.goodvibes/next/providers.json`. */
+  private loadCustomProviders(): BuiltinProviderSpec[] {
+    const path = this.options.customProvidersPath;
+    if (!path || !existsSync(path)) return [];
+    try {
+      const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { providers?: unknown }).providers)
+          ? (parsed as { providers: unknown[] }).providers
+          : []);
+      const out: BuiltinProviderSpec[] = [];
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const r = item as Record<string, unknown>;
+        const id = typeof r['id'] === 'string' ? r['id'].trim().toLowerCase() : '';
+        const baseUrl = typeof r['defaultBaseUrl'] === 'string' ? r['defaultBaseUrl'].trim() : typeof r['baseUrl'] === 'string' ? r['baseUrl'].trim() : '';
+        if (!id || !baseUrl) continue;
+        let safeBase: string;
+        try {
+          safeBase = assertSafeServiceBaseUrl(baseUrl, `Custom provider "${id}" baseUrl`);
+        } catch {
+          continue;
+        }
+        out.push({
+          id,
+          displayName: typeof r['displayName'] === 'string' ? r['displayName'] : id,
+          protocol: r['protocol'] === 'anthropic' ? 'anthropic' : (r['protocol'] === 'gemini' || r['protocol'] === 'google') ? 'gemini' : 'openai',
+          defaultBaseUrl: safeBase,
+          apiKeyEnv: typeof r['apiKeyEnv'] === 'string' ? r['apiKeyEnv'] : undefined,
+          defaultModels: Array.isArray(r['defaultModels']) ? r['defaultModels'].filter((m): m is string => typeof m === 'string') : [`${id}/default`],
+          localOnly: r['localOnly'] === true,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  /** Live `/models` discovery for an OpenAI-compatible provider endpoint. */
+  async discoverProviderModels(providerId: string): Promise<string[]> {
+    const env = this.options.env ?? process.env;
+    const spec = BUILTIN_PROVIDER_MAP.get(providerId.toLowerCase())
+      ?? this.loadCustomProviders().find((p) => p.id === providerId.toLowerCase());
+    if (!spec) return [];
+    const rawBaseUrl = (spec.baseUrlEnv ? env[spec.baseUrlEnv]?.trim() : undefined) || spec.defaultBaseUrl;
+    const apiKey = lookupCredential(spec.apiKeyEnv, env, this.options.secretResolver)
+      ?? lookupCredential(spec.altApiKeyEnv, env, this.options.secretResolver);
+    const fetchImpl = this.options.fetchImpl ?? fetch;
+    try {
+      const safeBase = await assertSafeServiceBaseUrlResolved(rawBaseUrl, `Provider "${spec.id}" baseUrl`, {
+        ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+      });
+      const resp = await fetchImpl(`${safeBase}/models`, {
+        redirect: 'error',
+        headers: { accept: 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!resp.ok) return [...spec.defaultModels];
+      const data = (await readBoundedJsonStrict(resp, 512 * 1024, 'Provider models')) as { data?: Array<{ id?: string }> };
+      const ids = (data.data ?? [])
+        .map((m) => (typeof m.id === 'string' ? m.id.trim() : ''))
+        .filter(Boolean)
+        .slice(0, 100)
+        .map((id) => (id.includes('/') ? id : `${spec.id}/${id}`));
+      return ids.length > 0 ? ids : [...spec.defaultModels];
+    } catch {
+      return [...spec.defaultModels];
+    }
+  }
+
+  /** Resolve a live endpoint for `model`, transparently exchanging GitHub Copilot OAuth tokens when needed. */
+  private async resolveLiveEndpoint(
+    model: string,
+    env: Readonly<Record<string, string | undefined>>,
+    fetchImpl: FetchLike,
+  ): Promise<NativeProviderEndpoint | undefined> {
+    let ep: NativeProviderEndpoint | undefined = this.options.resolveEndpoint?.(model);
+    if (!ep) {
+      const slash = model.indexOf('/');
+      const prefix = slash > 0 ? model.slice(0, slash).toLowerCase() : '';
+      const custom = prefix && !BUILTIN_PROVIDER_MAP.has(prefix)
+        ? this.loadCustomProviders().find((p) => p.id === prefix)
+        : undefined;
+      if (custom) {
+        const apiKey = lookupCredential(custom.apiKeyEnv, env, this.options.secretResolver) ?? (custom.localOnly ? 'local' : undefined);
+        if (apiKey) {
+          ep = {
+            kind: custom.protocol === 'anthropic' ? 'anthropic' : custom.protocol === 'gemini' ? 'google' : 'openai',
+            baseUrl: custom.defaultBaseUrl,
+            apiKey,
+          };
+        }
+      }
+    }
+    if (!ep) {
+      ep = defaultResolveEndpoint(model, env, this.options.secretResolver);
+    }
+    if (ep) {
+      const safeBase = await assertSafeServiceBaseUrlResolved(ep.baseUrl, `Provider endpoint for "${model}"`, {
+        ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+      });
+      ep = { ...ep, baseUrl: safeBase };
+    }
+    if (ep && model.toLowerCase().startsWith('github-copilot/') && ep.apiKey && !ep.apiKey.startsWith('tid=')) {
+      const now = Date.now();
+      if (
+        this.copilotSessionCache
+        && this.copilotSessionCache.githubToken === ep.apiKey
+        && this.copilotSessionCache.expiresAt - 60_000 > now
+      ) {
+        return { ...ep, apiKey: this.copilotSessionCache.sessionToken };
+      }
+      const exchanged = await exchangeCopilotToken(ep.apiKey, fetchImpl);
+      this.copilotSessionCache = {
+        githubToken: ep.apiKey,
+        sessionToken: exchanged.token,
+        expiresAt: exchanged.expiresAt,
+      };
+      return { ...ep, apiKey: exchanged.token };
+    }
+    return ep;
+  }
+
+  /** Return all built-in + custom providers with live configured status (secret store + env). */
   listProviders(): Array<BuiltinProviderSpec & { readonly configured: boolean }> {
     const env = this.options.env ?? process.env;
-    return BUILTIN_PROVIDERS.map((p) => {
+    return [...BUILTIN_PROVIDERS, ...this.loadCustomProviders()].map((p) => {
       const hasKey = Boolean(
         lookupCredential(p.apiKeyEnv, env, this.options.secretResolver)
         || lookupCredential(p.altApiKeyEnv, env, this.options.secretResolver)
@@ -1081,8 +1281,25 @@ export class NativeAgentDriver implements AgentDriver {
           ...(callbacks.attachments && callbacks.attachments.length > 0 ? { attachments: callbacks.attachments } : {}),
         });
 
-        const endpoint = this.options.resolveEndpoint?.(activeModel)
-          ?? defaultResolveEndpoint(activeModel, env, this.options.secretResolver);
+        const candidateModels = [activeModel, ...(this.options.fallbackModels ?? []).filter((m) => m !== activeModel)];
+        let resolvedModel = activeModel;
+        let endpoint: NativeProviderEndpoint | undefined;
+        let firstUnauthenticated: { ep: NativeProviderEndpoint; model: string } | undefined;
+        for (const cand of candidateModels) {
+          const ep = await this.resolveLiveEndpoint(cand, env, fetchImpl).catch(() => undefined);
+          if (!ep) continue;
+          const isReady = Boolean(ep.apiKey) || Boolean(this.options.resolveEndpoint) || ep.kind === 'ollama';
+          if (isReady) {
+            endpoint = ep;
+            resolvedModel = cand;
+            break;
+          }
+          if (!firstUnauthenticated) firstUnauthenticated = { ep, model: cand };
+        }
+        if (!endpoint && firstUnauthenticated) {
+          endpoint = firstUnauthenticated.ep;
+          resolvedModel = firstUnauthenticated.model;
+        }
         if (!endpoint) {
           throw new Error(`No provider endpoint configured for model "${activeModel}"`);
         }
@@ -1107,7 +1324,7 @@ export class NativeAgentDriver implements AgentDriver {
                   inputTokens: totalInput,
                   outputTokens: totalOutput,
                   cacheReadTokens: totalCacheRead,
-                  costUsd: estimateCostUsd(activeModel, totalInput, totalOutput, totalCacheRead),
+                  costUsd: estimateCostUsd(resolvedModel, totalInput, totalOutput, totalCacheRead),
                 },
               };
             }
@@ -1119,14 +1336,37 @@ export class NativeAgentDriver implements AgentDriver {
             const compacted = compactConversationHistory(history, maxChars);
             const tools = this.options.tools.list();
             const llmCallbacks = { onDelta: callbacks.onDelta, onThinkingDelta: callbacks.onThinkingDelta };
-            const res =
-              endpoint.kind === 'anthropic'
-                ? await callAnthropic(endpoint, activeModel, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts)
-                : endpoint.kind === 'google'
-                  ? await callGemini(endpoint, activeModel, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts)
-                  : endpoint.kind === 'openai-responses'
-                    ? await callOpenAiResponses(endpoint, activeModel, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts)
-                    : await callOpenAiCompatible(endpoint, activeModel, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts);
+            const invokeEndpoint = async (ep: NativeProviderEndpoint, mdl: string): Promise<ParsedLlmResponse> =>
+              ep.kind === 'anthropic'
+                ? callAnthropic(ep, mdl, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts)
+                : ep.kind === 'google'
+                  ? callGemini(ep, mdl, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts)
+                  : ep.kind === 'openai-responses'
+                    ? callOpenAiResponses(ep, mdl, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts)
+                    : callOpenAiCompatible(ep, mdl, compacted, tools, llmCallbacks, localAbort.signal, fetchImpl, reasoningEffort, retryOpts);
+
+            let res: ParsedLlmResponse;
+            try {
+              res = await invokeEndpoint(endpoint, resolvedModel);
+            } catch (primaryErr) {
+              const remainingFallbacks = candidateModels.slice(candidateModels.indexOf(resolvedModel) + 1);
+              let recovered: ParsedLlmResponse | undefined;
+              for (const fbModel of remainingFallbacks) {
+                if (localAbort.signal.aborted) break;
+                const fbEp = await this.resolveLiveEndpoint(fbModel, env, fetchImpl).catch(() => undefined);
+                if (!fbEp) continue;
+                try {
+                  recovered = await invokeEndpoint(fbEp, fbModel);
+                  endpoint = fbEp;
+                  resolvedModel = fbModel;
+                  break;
+                } catch {
+                  // Try next configured fallback target
+                }
+              }
+              if (!recovered) throw primaryErr;
+              res = recovered;
+            }
 
             if (res.text) fullText += res.text;
             if (res.usage) {
@@ -1137,7 +1377,7 @@ export class NativeAgentDriver implements AgentDriver {
                 inputTokens: totalInput,
                 outputTokens: totalOutput,
                 cacheReadTokens: totalCacheRead,
-                costUsd: estimateCostUsd(activeModel, totalInput, totalOutput, totalCacheRead),
+                costUsd: estimateCostUsd(resolvedModel, totalInput, totalOutput, totalCacheRead),
               });
             }
 
@@ -1224,6 +1464,7 @@ export class NativeAgentDriver implements AgentDriver {
                   toolCallId: call.id,
                   toolName: tool.name,
                   content: redactLocalText(rawToolContent, extraSecrets),
+                  ...(toolOut.images && toolOut.images.length > 0 ? { images: toolOut.images } : {}),
                 });
               } catch (err) {
                 const rawMsg = err instanceof Error ? err.message : String(err);
@@ -1242,7 +1483,7 @@ export class NativeAgentDriver implements AgentDriver {
               inputTokens: totalInput,
               outputTokens: totalOutput,
               cacheReadTokens: totalCacheRead,
-              costUsd: estimateCostUsd(activeModel, totalInput, totalOutput, totalCacheRead),
+              costUsd: estimateCostUsd(resolvedModel, totalInput, totalOutput, totalCacheRead),
             },
           };
         } finally {

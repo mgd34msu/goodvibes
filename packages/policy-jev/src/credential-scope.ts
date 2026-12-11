@@ -74,6 +74,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'LLM7_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes LLM7.' },
   { key: 'SYNTHETIC_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Synthetic.' },
   { key: 'XIAOMI_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Xiaomi MiMo.' },
+  { key: 'XIAOMI_TOKEN_PLAN_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Xiaomi Token Plan.' },
   { key: 'ZENMUX_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes ZenMux.' },
   { key: 'TYPESAFE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon Jev / System One decision evaluator.' },
   { key: 'GOODVIBES_DECISION_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon System One decision evaluator.' },
@@ -82,6 +83,8 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'BRAVE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Brave Search.' },
   { key: 'TAVILY_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Tavily.' },
   { key: 'EXA_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Exa.' },
+  { key: 'FIRECRAWL_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Firecrawl.' },
+  { key: 'PERPLEXITY_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Perplexity.' },
   { key: 'ELEVENLABS_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice invokes ElevenLabs TTS.' },
   { key: 'DEEPGRAM_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice invokes Deepgram STT.' },
 
@@ -101,6 +104,10 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'WHATSAPP_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter sends WhatsApp messages.' },
   { key: 'SMTP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email sends outbound email.' },
   { key: 'IMAP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email reads inbound email.' },
+  { key: 'GMAIL_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email accesses Gmail API.' },
+  { key: 'CALDAV_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs CalDAV calendars.' },
+  { key: 'GOOGLE_CALENDAR_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs Google Calendar.' },
+  { key: 'VAPID_PRIVATE_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-remote-access signs Web Push VAPID JWTs.' },
   { key: 'HOME_ASSISTANT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
   { key: 'HA_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
 

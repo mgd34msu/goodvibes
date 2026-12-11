@@ -42,7 +42,9 @@
         "@goodvibes/driver-native": "workspace:*",
         "@goodvibes/driver-opencode": "workspace:*",
         "@goodvibes/fleet": "workspace:*",
+        "@goodvibes/forge-forgejo": "workspace:*",
         "@goodvibes/forge-github": "workspace:*",
+        "@goodvibes/forge-gitlab": "workspace:*",
         "@goodvibes/import-v3": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/mod-bookmarks": "workspace:*",
@@ -51,6 +53,8 @@
         "@goodvibes/mod-channels": "workspace:*",
         "@goodvibes/mod-checkins": "workspace:*",
         "@goodvibes/mod-ci-watch": "workspace:*",
+        "@goodvibes/mod-cloudflare": "workspace:*",
+        "@goodvibes/mod-cluster": "workspace:*",
         "@goodvibes/mod-email": "workspace:*",
         "@goodvibes/mod-homeassistant": "workspace:*",
         "@goodvibes/mod-hooks": "workspace:*",
@@ -59,8 +63,12 @@
         "@goodvibes/mod-occasions": "workspace:*",
         "@goodvibes/mod-owner-profile": "workspace:*",
         "@goodvibes/mod-payments": "workspace:*",
+        "@goodvibes/mod-peer-links": "workspace:*",
+        "@goodvibes/mod-remote-access": "workspace:*",
         "@goodvibes/mod-schedules": "workspace:*",
         "@goodvibes/mod-skills": "workspace:*",
+        "@goodvibes/mod-ssh": "workspace:*",
+        "@goodvibes/mod-tailscale": "workspace:*",
         "@goodvibes/mod-templates": "workspace:*",
         "@goodvibes/mod-triggers": "workspace:*",
         "@goodvibes/mod-voice": "workspace:*",
@@ -70,7 +78,10 @@
         "@goodvibes/preview": "workspace:*",
         "@goodvibes/pty": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/secrets-1password": "workspace:*",
         "@goodvibes/tools-core": "workspace:*",
+        "@goodvibes/tracker-jira": "workspace:*",
+        "@goodvibes/tracker-linear": "workspace:*",
         "@goodvibes/vcs-git": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -96,6 +107,24 @@
         "@types/react-dom": "^19.2.3",
         "@vitejs/plugin-react": "^6.0.2",
         "vite": "^8.3.3",
+      },
+    },
+    "modules/forge-forgejo": {
+      "name": "@goodvibes/forge-forgejo",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/forge-gitlab": {
+      "name": "@goodvibes/forge-gitlab",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
       },
     },
     "modules/mod-bookmarks": {
@@ -151,6 +180,24 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/forge-github": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-cloudflare": {
+      "name": "@goodvibes/mod-cloudflare",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-cluster": {
+      "name": "@goodvibes/mod-cluster",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -226,6 +273,24 @@
         "zod": "^3.24.2",
       },
     },
+    "modules/mod-peer-links": {
+      "name": "@goodvibes/mod-peer-links",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-remote-access": {
+      "name": "@goodvibes/mod-remote-access",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
     "modules/mod-schedules": {
       "name": "@goodvibes/mod-schedules",
       "version": "4.0.0-alpha.1",
@@ -239,6 +304,26 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-ssh": {
+      "name": "@goodvibes/mod-ssh",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-tailscale": {
+      "name": "@goodvibes/mod-tailscale",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "zod": "^3.24.2",
       },
@@ -283,6 +368,34 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/secrets-1password": {
+      "name": "@goodvibes/secrets-1password",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/tracker-jira": {
+      "name": "@goodvibes/tracker-jira",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/tracker-linear": {
+      "name": "@goodvibes/tracker-linear",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -496,7 +609,11 @@
 
     "@goodvibes/fleet": ["@goodvibes/fleet@workspace:packages/fleet"],
 
+    "@goodvibes/forge-forgejo": ["@goodvibes/forge-forgejo@workspace:modules/forge-forgejo"],
+
     "@goodvibes/forge-github": ["@goodvibes/forge-github@workspace:packages/forge-github"],
+
+    "@goodvibes/forge-gitlab": ["@goodvibes/forge-gitlab@workspace:modules/forge-gitlab"],
 
     "@goodvibes/import-v3": ["@goodvibes/import-v3@workspace:packages/import-v3"],
 
@@ -516,6 +633,10 @@
 
     "@goodvibes/mod-ci-watch": ["@goodvibes/mod-ci-watch@workspace:modules/mod-ci-watch"],
 
+    "@goodvibes/mod-cloudflare": ["@goodvibes/mod-cloudflare@workspace:modules/mod-cloudflare"],
+
+    "@goodvibes/mod-cluster": ["@goodvibes/mod-cluster@workspace:modules/mod-cluster"],
+
     "@goodvibes/mod-email": ["@goodvibes/mod-email@workspace:modules/mod-email"],
 
     "@goodvibes/mod-homeassistant": ["@goodvibes/mod-homeassistant@workspace:modules/mod-homeassistant"],
@@ -532,9 +653,17 @@
 
     "@goodvibes/mod-payments": ["@goodvibes/mod-payments@workspace:modules/mod-payments"],
 
+    "@goodvibes/mod-peer-links": ["@goodvibes/mod-peer-links@workspace:modules/mod-peer-links"],
+
+    "@goodvibes/mod-remote-access": ["@goodvibes/mod-remote-access@workspace:modules/mod-remote-access"],
+
     "@goodvibes/mod-schedules": ["@goodvibes/mod-schedules@workspace:modules/mod-schedules"],
 
     "@goodvibes/mod-skills": ["@goodvibes/mod-skills@workspace:modules/mod-skills"],
+
+    "@goodvibes/mod-ssh": ["@goodvibes/mod-ssh@workspace:modules/mod-ssh"],
+
+    "@goodvibes/mod-tailscale": ["@goodvibes/mod-tailscale@workspace:modules/mod-tailscale"],
 
     "@goodvibes/mod-templates": ["@goodvibes/mod-templates@workspace:modules/mod-templates"],
 
@@ -556,7 +685,13 @@
 
     "@goodvibes/sandbox": ["@goodvibes/sandbox@workspace:packages/sandbox"],
 
+    "@goodvibes/secrets-1password": ["@goodvibes/secrets-1password@workspace:modules/secrets-1password"],
+
     "@goodvibes/tools-core": ["@goodvibes/tools-core@workspace:packages/tools-core"],
+
+    "@goodvibes/tracker-jira": ["@goodvibes/tracker-jira@workspace:modules/tracker-jira"],
+
+    "@goodvibes/tracker-linear": ["@goodvibes/tracker-linear@workspace:modules/tracker-linear"],
 
     "@goodvibes/vcs-git": ["@goodvibes/vcs-git@workspace:packages/vcs-git"],
 

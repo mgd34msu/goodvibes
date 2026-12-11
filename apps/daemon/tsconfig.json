@@ -46,6 +46,17 @@
     { "path": "../../modules/mod-checkins" },
     { "path": "../../modules/mod-occasions" },
     { "path": "../../modules/mod-channels" },
-    { "path": "../../modules/mod-owner-profile" }
+    { "path": "../../modules/mod-owner-profile" },
+    { "path": "../../modules/mod-tailscale" },
+    { "path": "../../modules/mod-cloudflare" },
+    { "path": "../../modules/mod-ssh" },
+    { "path": "../../modules/mod-peer-links" },
+    { "path": "../../modules/mod-cluster" },
+    { "path": "../../modules/mod-remote-access" },
+    { "path": "../../modules/forge-gitlab" },
+    { "path": "../../modules/forge-forgejo" },
+    { "path": "../../modules/tracker-linear" },
+    { "path": "../../modules/tracker-jira" },
+    { "path": "../../modules/secrets-1password" }
   ]
 }

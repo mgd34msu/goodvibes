@@ -217,7 +217,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
   // Opt-in module catalog (built-in Milestone 2–4 opt-in modules + any caller-supplied modules)
   const optInMap = new Map<string, OptInModuleEntry>();
-  for (const entry of createDefaultOptInCatalog({ db: sink.db, exposure })) {
+  for (const entry of createDefaultOptInCatalog({
+    db: sink.db,
+    exposure,
+    getHostCeiling: () => {
+      const parsed = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
+      return parsed.success ? parsed.data : 'ask';
+    },
+  })) {
     optInMap.set(entry.manifest.id, entry);
   }
   for (const entry of options.optInCatalog ?? []) {

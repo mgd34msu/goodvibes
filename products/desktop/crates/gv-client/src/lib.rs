@@ -236,13 +236,86 @@ impl DaemonClient {
         &self,
         domains: &[&str],
         last_event_id: Option<&str>,
-        mut on_frame: F,
+        on_frame: F,
     ) -> Result<(), DaemonClientError>
     where
         F: FnMut(SseFrame) -> bool,
     {
         let query = format!("/api/control-plane/events?domains={}", domains.join(","));
         let url = self.base_url.join(&query)?;
+        self.stream_sse_url(
+            url,
+            "GET /api/control-plane/events",
+            last_event_id,
+            || {},
+            on_frame,
+        )
+        .await
+    }
+
+    /// Open a session-scoped Companion Chat SSE stream on
+    /// `GET /api/companion/chat/sessions/{sessionId}/events`.
+    /// This stream delivers `companion-chat.turn.delta`, `companion-chat.turn.tool_call`,
+    /// `companion-chat.turn.tool_result`, `companion-chat.turn.started`,
+    /// `companion-chat.turn.completed`, `companion-chat.turn.cancelled`,
+    /// `companion-chat.turn.error`, and `companion-chat.transcript.changed`.
+    pub async fn stream_session_events<C, F>(
+        &self,
+        session_id: &str,
+        last_event_id: Option<&str>,
+        on_connected: C,
+        on_frame: F,
+    ) -> Result<(), DaemonClientError>
+    where
+        C: FnOnce(),
+        F: FnMut(SseFrame) -> bool,
+    {
+        if session_id.is_empty()
+            || matches!(session_id, "." | "..")
+            || session_id.contains('/')
+            || session_id.contains('\\')
+        {
+            return Err(DaemonClientError::Http {
+                method: "GET /api/companion/chat/sessions/:id/events".into(),
+                status: 400,
+                body: "Invalid session_id for session event stream".into(),
+            });
+        }
+        let mut url = self.base_url.clone();
+        url.set_query(None);
+        url.set_fragment(None);
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.clear();
+            segments.extend(["api", "companion", "chat", "sessions", session_id, "events"]);
+        } else {
+            return Err(DaemonClientError::Http {
+                method: "GET /api/companion/chat/sessions/:id/events".into(),
+                status: 400,
+                body: "Daemon base URL cannot carry path segments".into(),
+            });
+        }
+        self.stream_sse_url(
+            url,
+            "GET /api/companion/chat/sessions/:id/events",
+            last_event_id,
+            on_connected,
+            on_frame,
+        )
+        .await
+    }
+
+    async fn stream_sse_url<C, F>(
+        &self,
+        url: Url,
+        method_label: &str,
+        last_event_id: Option<&str>,
+        on_connected: C,
+        mut on_frame: F,
+    ) -> Result<(), DaemonClientError>
+    where
+        C: FnOnce(),
+        F: FnMut(SseFrame) -> bool,
+    {
         let mut headers = self.build_headers(false, false);
         headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
         if let Some(id) = last_event_id
@@ -256,11 +329,13 @@ impl DaemonClient {
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
             return Err(DaemonClientError::Http {
-                method: "GET /api/control-plane/events".into(),
+                method: method_label.into(),
                 status: status.as_u16(),
                 body,
             });
         }
+
+        on_connected();
 
         let mut parser = SseStreamParser::default();
         let mut bytes_stream = resp.bytes_stream();

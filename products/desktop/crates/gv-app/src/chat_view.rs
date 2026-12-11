@@ -691,8 +691,12 @@ impl GoodVibesDesktop {
                                                             session_id: sid,
                                                         },
                                                     );
+                                                    this.state.status_notice =
+                                                        Some("Stopping turn…".into());
+                                                } else {
+                                                    this.state.is_turn_in_flight = false;
+                                                    this.state.active_turn_id = None;
                                                 }
-                                                this.state.is_turn_in_flight = false;
                                                 cx.notify();
                                             }))
                                             .child(icon(Icon::Square, 10.0, t.text_2))
@@ -714,7 +718,8 @@ impl GoodVibesDesktop {
             let mut q_rows = div().flex().flex_col().gap_1();
             for (qidx, item) in self.state.queued_messages.iter().enumerate() {
                 let qid = item.id.clone();
-                let sid_del = sid_opt.clone();
+                let is_optimistic = qid.starts_with("local-queued-");
+                let sid_del = if is_optimistic { None } else { sid_opt.clone() };
                 let preview = if item.body.trim().is_empty() {
                     "Queued follow-up".to_string()
                 } else {
@@ -736,8 +741,16 @@ impl GoodVibesDesktop {
                                 .min_w(px(0.0))
                                 .text_size(px(12.5))
                                 .text_color(c(t.text_2))
-                                .child(truncate_chars(&preview, 80)),
+                                .child(truncate_chars(&preview, 110)),
                         )
+                        .when(is_optimistic, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(c(t.text_3))
+                                    .child("Queuing…"),
+                            )
+                        })
                         .when_some(sid_del, |el, sid| {
                             let qid_edit = qid.clone();
                             let edit_body = preview.clone();
@@ -1247,10 +1260,26 @@ impl GoodVibesDesktop {
                             .gap_4()
                             .children(error_bar)
                             .child(msg_list)
-                            .children(queued_strip)
                             .children(inline_ask),
                     ),
             )
+            .when_some(queued_strip, |el, strip| {
+                el.child(
+                    div()
+                        .w_full()
+                        .flex_none()
+                        .px_6()
+                        .pb_2()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(layout::READING_COLUMN_MAX_WIDTH_PX))
+                                .child(strip),
+                        ),
+                )
+            })
             .child(
                 div()
                     .w_full()

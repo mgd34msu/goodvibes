@@ -640,8 +640,146 @@ impl GoodVibesDesktop {
                     self.state.session_search_hits = hits;
                 }
             }
-            DaemonUpdate::QueuedMessagesLoaded(items) => {
-                self.state.queued_messages = items;
+            DaemonUpdate::QueuedMessagesLoaded { session_id, items } => {
+                // Only apply to the explicitly matching active session; never dump a
+                // prior session's queue into an unassigned draft chat.
+                if self.state.active_session_id.as_deref() == Some(session_id.as_str()) {
+                    // Keep only optimistic items whose send is still in flight (tracked by
+                    // `pending_queued_ids`); settled items have already been removed from
+                    // `pending_queued_ids`, so duplicate follow-up bodies ("continue") are
+                    // preserved accurately without guesswork.
+                    let pending_optimistic: Vec<gv_protocol::QueuedMessageItem> = self
+                        .state
+                        .queued_messages
+                        .iter()
+                        .filter(|existing| {
+                            self.state
+                                .pending_queued_ids
+                                .iter()
+                                .any(|pid| pid == &existing.id)
+                        })
+                        .cloned()
+                        .collect();
+                    let mut merged = items;
+                    merged.extend(pending_optimistic);
+                    self.state.queued_messages = merged;
+                }
+            }
+            DaemonUpdate::QueuedSendSettled {
+                session_id,
+                temp_id,
+                prompt,
+                created_message_id,
+                list_refreshed,
+                error,
+            } => {
+                let was_pending = self
+                    .state
+                    .pending_queued_ids
+                    .iter()
+                    .any(|id| id == &temp_id);
+                self.state.pending_queued_ids.retain(|id| id != &temp_id);
+                let adopted_draft = was_pending
+                    && self.state.active_session_id.is_none()
+                    && self.state.is_turn_in_flight
+                    && session_id.is_some();
+                if adopted_draft
+                    && let Some(sid) = session_id.clone()
+                {
+                    self.state.active_session_id = Some(sid);
+                }
+                let matches_session = adopted_draft
+                    || (was_pending
+                        && session_id.is_none()
+                        && self.state.active_session_id.is_none())
+                    || (session_id.is_some()
+                        && self.state.active_session_id.as_deref() == session_id.as_deref());
+                if !matches_session {
+                    // User switched to another chat while this queued send settled;
+                    // never overwrite another session's composer, queue, or session ID.
+                } else if let Some(err) = error {
+                    self.state.queued_messages.retain(|item| item.id != temp_id);
+                    if self.composer_buf.value.is_empty() {
+                        self.composer_buf.set(prompt);
+                    }
+                    self.state.status_notice = Some(err);
+                } else if !list_refreshed {
+                    // `chat_queued_messages_list` failed transiently after POST succeeded:
+                    // upgrade `temp_id` to the real server `messageId` (so Edit/Remove work
+                    // immediately) or drop it so `"Queuing…"` never gets stuck.
+                    if let Some(real_id) = created_message_id {
+                        if let Some(item) = self
+                            .state
+                            .queued_messages
+                            .iter_mut()
+                            .find(|q| q.id == temp_id)
+                        {
+                            item.id = real_id;
+                        }
+                    } else {
+                        self.state.queued_messages.retain(|item| item.id != temp_id);
+                    }
+                }
+            }
+            DaemonUpdate::TurnStarted {
+                session_id,
+                turn_id,
+                user_message_id,
+                user_body,
+            } => {
+                if self.matches_active_session(session_id.as_deref()) {
+                    self.state.is_turn_in_flight = true;
+                    self.state.active_turn_id = turn_id;
+                    self.state.streaming_assistant = Some(String::new());
+                    self.state.live_tool_activities.clear();
+                    let before_len = self.state.queued_messages.len();
+                    if let Some(uid) = user_message_id.as_deref() {
+                        self.state.queued_messages.retain(|q| q.id != uid);
+                    }
+                    if let Some(body) = user_body.as_deref() {
+                        let trimmed_body = body.trim();
+                        if !trimmed_body.is_empty() {
+                            // Only fall back to body matching when ID removal did not match
+                            // (e.g., optimistic `local-queued-*` item), preventing double-removal
+                            // of identical queued follow-ups.
+                            if self.state.queued_messages.len() == before_len
+                                && let Some(pos) = self
+                                    .state
+                                    .queued_messages
+                                    .iter()
+                                    .position(|q| {
+                                        q.id.starts_with("local-queued-")
+                                            && q.body.trim() == trimmed_body
+                                    })
+                                    .or_else(|| {
+                                        self.state
+                                            .queued_messages
+                                            .iter()
+                                            .position(|q| q.body.trim() == trimmed_body)
+                                    })
+                            {
+                                self.state.queued_messages.remove(pos);
+                            }
+                            let already_shown = user_message_id.as_deref().is_some_and(|uid| {
+                                self.state.messages.iter().any(|m| m.id == uid)
+                            }) || self.state.messages.last().is_some_and(|m| {
+                                m.role == ChatRole::User && m.content.trim() == trimmed_body
+                            });
+                            if !already_shown {
+                                self.state.messages.push(ChatMessage {
+                                    id: user_message_id.unwrap_or_else(|| {
+                                        format!("user-{}", self.state.messages.len() + 1)
+                                    }),
+                                    role: ChatRole::User,
+                                    content: body.to_string(),
+                                    harness: Some(self.state.session_harness),
+                                    tool_summary: None,
+                                });
+                            }
+                        }
+                    }
+                    self.chat_scroll.scroll_to_bottom();
+                }
             }
             DaemonUpdate::ToolActivity {
                 session_id,
@@ -650,29 +788,38 @@ impl GoodVibesDesktop {
                 let matches_session = self.matches_active_session(session_id.as_deref());
                 if matches_session {
                     let is_completion = activity.status != "running";
-                    let updated = if is_completion {
+                    if !is_completion {
+                        self.state.is_turn_in_flight = true;
+                    }
+                    let existing_match = if let Some(cid) = activity.call_id.as_deref() {
                         self.state
                             .live_tool_activities
                             .iter_mut()
                             .rev()
-                            .find(|a| {
-                                a.status == "running"
-                                    && match (&a.call_id, &activity.call_id) {
-                                        (Some(x), Some(y)) => x == y,
-                                        _ => a.tool_name == activity.tool_name,
-                                    }
-                            })
-                            .map(|existing| {
-                                existing.status = activity.status.clone();
-                                if activity.detail.is_some() {
-                                    existing.detail = activity.detail.clone();
-                                }
-                            })
-                            .is_some()
+                            .find(|a| a.call_id.as_deref() == Some(cid))
+                    } else if is_completion {
+                        self.state
+                            .live_tool_activities
+                            .iter_mut()
+                            .rev()
+                            .find(|a| a.status == "running" && a.tool_name == activity.tool_name)
                     } else {
-                        false
+                        None
                     };
-                    if !updated {
+                    if let Some(existing) = existing_match {
+                        // Never downgrade a finished call back to running if an out-of-order
+                        // TOOL_EXECUTING frame arrives after turn.tool_result.
+                        if is_completion || existing.status == "running" {
+                            existing.status = activity.status.clone();
+                        }
+                        // Preserve rich tool arguments/activity detail (command, path, etc.);
+                        // only replace when missing or when an explicit error detail arrives.
+                        if activity.detail.is_some()
+                            && (existing.detail.is_none() || activity.status == "error")
+                        {
+                            existing.detail = activity.detail.clone();
+                        }
+                    } else {
                         self.state.live_tool_activities.push(activity);
                         if self.state.live_tool_activities.len() > 8 {
                             self.state.live_tool_activities.remove(0);
@@ -685,9 +832,15 @@ impl GoodVibesDesktop {
                 session_id,
                 harness,
             } => {
-                let is_different =
-                    self.state.active_session_id.as_deref() != Some(session_id.as_str());
-                if is_different {
+                // Only clear ephemeral state when switching away from an existing session;
+                // transitioning a draft chat (`None -> Some(S1)`) during an active send must
+                // preserve `streaming_assistant`, `queued_messages`, and `pending_queued_ids`.
+                let switching_from_existing = self
+                    .state
+                    .active_session_id
+                    .as_deref()
+                    .is_some_and(|cur| cur != session_id.as_str());
+                if switching_from_existing {
                     self.state.clear_session_ephemeral_state();
                     self.deny_reason_buf.clear();
                     if self.active_input == ActiveInput::DenyReason {
@@ -703,6 +856,7 @@ impl GoodVibesDesktop {
             }
             DaemonUpdate::SendFailedRestorePrompt { prompt, error } => {
                 self.state.is_turn_in_flight = false;
+                self.state.active_turn_id = None;
                 self.state.streaming_assistant = None;
                 self.state.live_tool_activities.clear();
                 // Pop the optimistic user message and restore the prompt so the user's text is never lost.
@@ -722,6 +876,7 @@ impl GoodVibesDesktop {
             DaemonUpdate::SessionLoaded {
                 session_id,
                 messages,
+                queued_messages,
                 harness,
             } => {
                 let switching =
@@ -732,18 +887,77 @@ impl GoodVibesDesktop {
                     if self.active_input == ActiveInput::DenyReason {
                         self.active_input = ActiveInput::Composer;
                     }
+                    self.state.is_turn_in_flight = false;
+                    self.state.messages = messages;
+                    self.state.queued_messages = queued_messages;
+                } else if self.state.is_turn_in_flight {
+                    // A background reload arrived while a turn is actively streaming:
+                    // preserve live stream/tool rows, pending optimistic queued sends,
+                    // and the trailing active user prompt (whether optimistic or dequeued
+                    // via TurnStarted, even if its text repeats an earlier turn like "yes").
+                    let trailing_user = self
+                        .state
+                        .messages
+                        .last()
+                        .filter(|m| {
+                            if m.role != ChatRole::User {
+                                return false;
+                            }
+                            let already_at_tail = (!m.id.starts_with("local-user-")
+                                && messages.iter().any(|srv| srv.id == m.id))
+                                || messages.last().is_some_and(|srv| {
+                                    srv.role == ChatRole::User
+                                        && srv.content.trim() == m.content.trim()
+                                });
+                            !already_at_tail
+                        })
+                        .cloned();
+                    let pending_optimistic: Vec<gv_protocol::QueuedMessageItem> = self
+                        .state
+                        .queued_messages
+                        .iter()
+                        .filter(|existing| {
+                            self.state
+                                .pending_queued_ids
+                                .iter()
+                                .any(|pid| pid == &existing.id)
+                        })
+                        .cloned()
+                        .collect();
+                    let mut merged_queued = queued_messages;
+                    merged_queued.extend(pending_optimistic);
+                    self.state.queued_messages = merged_queued;
+                    self.state.messages = messages;
+                    if let Some(user_msg) = trailing_user {
+                        self.state.messages.push(user_msg);
+                    }
                 } else {
+                    let pending_optimistic: Vec<gv_protocol::QueuedMessageItem> = self
+                        .state
+                        .queued_messages
+                        .iter()
+                        .filter(|existing| {
+                            self.state
+                                .pending_queued_ids
+                                .iter()
+                                .any(|pid| pid == &existing.id)
+                        })
+                        .cloned()
+                        .collect();
+                    let mut merged_queued = queued_messages;
+                    merged_queued.extend(pending_optimistic);
                     self.state.streaming_assistant = None;
+                    self.state.active_turn_id = None;
                     self.state.live_tool_activities.clear();
                     self.state.pending_rewind_plan = None;
+                    self.state.messages = messages;
+                    self.state.queued_messages = merged_queued;
                 }
                 self.state.active_session_id = Some(session_id);
-                self.state.messages = messages;
                 self.state.session_harness = harness
                     .filter(|h| !h.is_paused())
                     .unwrap_or(self.state.default_harness);
                 self.state.draft_harness_pinned = false;
-                self.state.is_turn_in_flight = false;
                 self.chat_scroll.scroll_to_bottom();
             }
             DaemonUpdate::SessionDeleted(deleted_id) => {
@@ -807,11 +1021,28 @@ impl GoodVibesDesktop {
                     }
                 }
             }
-            DaemonUpdate::TurnFinished { session_id, error } => {
+            DaemonUpdate::TurnFinished {
+                session_id,
+                turn_id,
+                error,
+                final_content,
+            } => {
                 if self.matches_active_session(session_id.as_deref()) {
-                    if let Some(streamed) = self.state.streaming_assistant.take()
-                        && !streamed.trim().is_empty()
+                    // Ignore a stale TurnFinished from an earlier turn once a newer turn
+                    // has already started (e.g., Turn 1 finishing/cancelling after Turn 2 began).
+                    if let (Some(active_tid), Some(finished_tid)) =
+                        (self.state.active_turn_id.as_deref(), turn_id.as_deref())
+                        && active_tid != finished_tid
                     {
+                        return;
+                    }
+                    let committed = self
+                        .state
+                        .streaming_assistant
+                        .take()
+                        .filter(|s| !s.trim().is_empty())
+                        .or(final_content.filter(|s| !s.trim().is_empty()));
+                    if let Some(streamed) = committed {
                         self.state.messages.push(ChatMessage {
                             id: format!("assistant-{}", self.state.messages.len() + 1),
                             role: ChatRole::Assistant,
@@ -821,6 +1052,7 @@ impl GoodVibesDesktop {
                         });
                     }
                     self.state.is_turn_in_flight = false;
+                    self.state.active_turn_id = None;
                     if !self.state.live_tool_activities.is_empty() {
                         self.state.completed_tool_activities =
                             std::mem::take(&mut self.state.live_tool_activities);
@@ -950,8 +1182,11 @@ impl GoodVibesDesktop {
     fn matches_active_session(&self, event_session_id: Option<&str>) -> bool {
         match (self.state.active_session_id.as_deref(), event_session_id) {
             (Some(active), Some(ev)) => active == ev,
-            (Some(_), None) => self.state.is_turn_in_flight,
-            (None, _) => self.state.is_turn_in_flight,
+            // Never let a named prior session's events hijack an unassigned draft chat:
+            // `daemon_worker` always sends `SessionCreated` before any turn/queue events
+            // for a newly created session.
+            (None, Some(_)) => false,
+            (Some(_), None) | (None, None) => self.state.is_turn_in_flight,
         }
     }
 
@@ -1178,6 +1413,15 @@ impl GoodVibesDesktop {
         };
 
         if self.state.is_turn_in_flight {
+            self.state.next_queued_seq = self.state.next_queued_seq.wrapping_add(1);
+            let temp_id = format!("local-queued-{}", self.state.next_queued_seq);
+            self.state
+                .queued_messages
+                .push(gv_protocol::QueuedMessageItem {
+                    id: temp_id.clone(),
+                    body: content_to_send.clone(),
+                });
+            self.state.pending_queued_ids.push(temp_id.clone());
             self.state.status_notice = Some("Follow-up queued behind active turn".into());
             let draft_harness = if self.state.active_session_id.is_none()
                 && self.state.draft_harness_pinned
@@ -1192,6 +1436,7 @@ impl GoodVibesDesktop {
                 harness: draft_harness,
                 content: content_to_send,
                 attachment_ids,
+                temp_queued_id: Some(temp_id),
             });
             cx.notify();
             return;
@@ -1205,6 +1450,7 @@ impl GoodVibesDesktop {
             tool_summary: None,
         });
         self.state.is_turn_in_flight = true;
+        self.state.active_turn_id = None;
         self.state.live_tool_activities.clear();
         self.state.completed_tool_activities.clear();
         self.state.streaming_assistant = Some(String::new());
@@ -1222,6 +1468,7 @@ impl GoodVibesDesktop {
             harness: draft_harness,
             content: content_to_send,
             attachment_ids,
+            temp_queued_id: None,
         });
         cx.notify();
     }
@@ -2174,8 +2421,11 @@ impl GoodVibesDesktop {
                         let _ = self
                             .cmd_tx
                             .send(DaemonCommand::CancelTurn { session_id: sid });
+                        self.state.status_notice = Some("Stopping turn…".into());
+                    } else {
+                        self.state.is_turn_in_flight = false;
+                        self.state.active_turn_id = None;
                     }
-                    self.state.is_turn_in_flight = false;
                 }
                 cx.notify();
             }

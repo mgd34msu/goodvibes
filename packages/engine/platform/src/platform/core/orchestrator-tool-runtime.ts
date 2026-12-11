@@ -44,6 +44,8 @@ import { extractPathArgs } from '../runtime/permissions/rules/path-scope.js';
 import { summarizeError } from '../utils/error-display.js';
 import { DEFAULT_CEILING_TOKENS, capToolText } from '../runtime/tools/output-policy.js';
 import { redactDiagnosticText } from '../utils/redaction.js';
+import { withheldFieldKind } from '../utils/field-kind-reading.js';
+import { isProtectedJudgmentKey } from '../gate/judgment-input.js';
 import { withCostOriginAsync, mcpServerOfToolName } from '../runtime/cost/cost-origin.js';
 import { AdmittedLanes, DEFAULT_MAX_PARALLEL_TOOL_CALLS, planToolBatch, runBounded, toolCallLane, type ToolCallLane } from './tool-batch.js';
 import { applyPostToolHookResult } from '../hooks/dispatch-helpers.js';
@@ -53,17 +55,237 @@ function redactedErrorResult<T extends { readonly error?: string | undefined }>(
   return { ...result, error: redactDiagnosticText(result.error ?? '') };
 }
 
+const PREVIEW_MAX_JSON_BYTES = 256 * 1024;
+const PREVIEW_MAX_NESTED_JSON_BYTES = 64 * 1024;
+const PREVIEW_MAX_OBJECT_KEYS_SCAN = 1024;
+const PREVIEW_TEXT_WINDOW = 512;
+
+const CARD_PARENT_SEGMENTS: ReadonlySet<string> = new Set([
+  'card', 'cards', 'paymentcard', 'paymentcards', 'creditcard', 'creditcards',
+  'debitcard', 'debitcards', 'cardmaterial',
+]);
+const CARD_LEAF_SEGMENTS: ReadonlySet<string> = new Set([
+  'number', 'pan', 'expiry', 'expirymonth', 'expiryyear', 'expmonth', 'expyear',
+  'cvv', 'cvc', 'csc', 'securitycode', 'cardholdername', 'ccname',
+]);
+const SIBLING_KEY_NAMES: ReadonlySet<string> = new Set([
+  'key', 'name', 'field', 'header', 'env', 'var', 'setting',
+  'configkey', 'secretkey', 'credentialkey',
+]);
+const SIBLING_VALUE_NAMES: ReadonlySet<string> = new Set([
+  'value', 'val', 'data', 'raw', 'text', 'content',
+  'newvalue', 'oldvalue', 'previousvalue', 'rawvalue',
+]);
+const PREVIEW_MAX_PATH_CONTEXTS = 8;
+
+function normalizeKeyToken(segment: string): string {
+  return segment.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function splitPreviewKeySegments(key: string): string[] {
+  return key.split(/[.\[\]\/:]+/).filter(Boolean);
+}
+
+function protectedPreviewKeyKindForPrefix(key: string, pathPrefix: readonly string[]): 'secret' | 'owner_profile' | undefined {
+  const keySegments = splitPreviewKeySegments(key);
+  const rawSegments = [...pathPrefix, ...keySegments];
+  const normalizedSegments = rawSegments.map(normalizeKeyToken).filter(Boolean);
+  // Check card parent + leaf path semantics matching utils/redaction.ts.
+  const leaf = normalizedSegments.at(-1);
+  if (leaf !== undefined && CARD_LEAF_SEGMENTS.has(leaf)) {
+    for (let i = 0; i < normalizedSegments.length - 1; i += 1) {
+      if (CARD_PARENT_SEGMENTS.has(normalizedSegments[i]!)) return 'secret';
+    }
+  }
+  const candidates = new Set<string>([key, normalizeKeyToken(key)]);
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const tailDot = rawSegments.slice(i).join('.');
+    const tailFlat = rawSegments.slice(i).map(normalizeKeyToken).join('');
+    candidates.add(rawSegments[i]!);
+    candidates.add(tailDot);
+    candidates.add(tailFlat);
+  }
+  let profileMatch = false;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const kind = withheldFieldKind(candidate);
+    if (kind === 'secret') return 'secret';
+    if (isProtectedJudgmentKey(candidate)) return 'secret';
+    if (kind === 'owner_profile') profileMatch = true;
+  }
+  return profileMatch ? 'owner_profile' : undefined;
+}
+
+function protectedPreviewKeyKind(key: string, pathContexts: readonly (readonly string[])[]): 'secret' | 'owner_profile' | undefined {
+  let profileMatch = false;
+  for (const prefix of pathContexts) {
+    const kind = protectedPreviewKeyKindForPrefix(key, prefix);
+    if (kind === 'secret') return 'secret';
+    if (kind === 'owner_profile') profileMatch = true;
+  }
+  return profileMatch ? 'owner_profile' : undefined;
+}
+
+/**
+ * Redact a bounded string window safely: when truncating past PREVIEW_TEXT_WINDOW,
+ * cut cleanly at the last whitespace boundary so a credential straddling the
+ * 512-char edge cannot be chopped below its minimum matcher length and survive.
+ * If there is no whitespace within the window of an overlong string, redact up
+ * to 2x the window and fail closed if the token still crosses that boundary.
+ */
+function redactBoundedPreviewText(text: string): string {
+  if (text.length <= PREVIEW_TEXT_WINDOW) return redactDiagnosticText(text);
+  const head = text.slice(0, PREVIEW_TEXT_WINDOW);
+  let lastSpace = -1;
+  for (let i = head.length - 1; i >= 0; i -= 1) {
+    if (/\s/.test(head[i]!)) { lastSpace = i; break; }
+  }
+  if (lastSpace > 0) {
+    return redactDiagnosticText(head.slice(0, lastSpace));
+  }
+  if (text.length <= PREVIEW_TEXT_WINDOW * 2) {
+    return redactDiagnosticText(text);
+  }
+  // Single unbroken >1024-char token: fail closed rather than slicing mid-secret.
+  return '[REDACTED]';
+}
+
+function redactPreviewJsonValue(
+  value: unknown,
+  depth = 0,
+  pathContexts: readonly (readonly string[])[] = [[]],
+): unknown {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      if (depth >= 4) return '[...]';
+      if (value.length > PREVIEW_MAX_NESTED_JSON_BYTES) return '[REDACTED]';
+      try {
+        const nested: unknown = JSON.parse(trimmed);
+        const redactedNested = redactPreviewJsonValue(nested, depth + 1, pathContexts);
+        const serialized = JSON.stringify(redactedNested);
+        if (typeof serialized === 'string') return serialized;
+      } catch {
+        // Not valid JSON; fall through to bounded diagnostic redaction.
+      }
+    }
+    return redactBoundedPreviewText(value);
+  }
+  if (value === null || typeof value === 'boolean' || typeof value === 'number') return value;
+  if (depth >= 4) return '[...]';
+  if (Array.isArray(value)) return value.slice(0, 8).map((entry) => redactPreviewJsonValue(entry, depth + 1, pathContexts));
+  if (typeof value !== 'object') return '[REDACTED]';
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length > PREVIEW_MAX_OBJECT_KEYS_SCAN) return '[REDACTED]';
+
+  let siblingProtected: 'secret' | 'owner_profile' | undefined;
+  const siblingExtraPrefixes: string[][] = [];
+  for (const k of keys) {
+    const v = record[k];
+    const normK = normalizeKeyToken(k);
+    if (normK === 'secret' && v === true) {
+      siblingProtected = 'secret';
+      break;
+    }
+    if (typeof v === 'string' && SIBLING_KEY_NAMES.has(normK)) {
+      const kind = protectedPreviewKeyKind(v, pathContexts);
+      if (kind === 'secret') {
+        siblingProtected = 'secret';
+        break;
+      }
+      if (kind === 'owner_profile') {
+        siblingProtected = 'owner_profile';
+      }
+      const vSegments = splitPreviewKeySegments(v);
+      if (vSegments.length > 0 && siblingExtraPrefixes.length < PREVIEW_MAX_PATH_CONTEXTS) {
+        siblingExtraPrefixes.push(vSegments);
+      }
+    }
+  }
+
+  const out = Object.create(null) as Record<string, unknown>;
+  let count = 0;
+  let collisionCounter = 0;
+  for (const k of keys) {
+    if (count++ >= 16) break;
+    const v = record[k];
+    const safeKeyBase = redactBoundedPreviewText(k);
+    const keyWasRedacted = safeKeyBase !== k;
+    let outputKey = safeKeyBase;
+    while (Object.prototype.hasOwnProperty.call(out, outputKey)) {
+      outputKey = `${safeKeyBase}#${++collisionCounter}`;
+    }
+    const normK = normalizeKeyToken(k);
+    const isSiblingValue = SIBLING_VALUE_NAMES.has(normK);
+    const keyKind = protectedPreviewKeyKind(k, pathContexts)
+      ?? (siblingProtected && isSiblingValue ? siblingProtected : undefined);
+    let safeVal: unknown;
+    if (keyWasRedacted || keyKind === 'secret') {
+      safeVal = '[REDACTED]';
+    } else if (keyKind === 'owner_profile') {
+      safeVal = '[REDACTED_PROFILE]';
+    } else {
+      const kSegments = splitPreviewKeySegments(k);
+      const nextContexts: string[][] = [];
+      if (isSiblingValue && siblingExtraPrefixes.length > 0) {
+        // Omit the wrapper key (e.g. `value`) so child keys resolve directly
+        // under the sibling key path (e.g. `surfaces.ntfy` + `topic`).
+        for (const extra of siblingExtraPrefixes) {
+          for (const ctx of pathContexts) {
+            if (nextContexts.length < PREVIEW_MAX_PATH_CONTEXTS) {
+              nextContexts.push([...ctx, ...extra]);
+            }
+          }
+        }
+      }
+      for (const ctx of pathContexts) {
+        if (nextContexts.length < PREVIEW_MAX_PATH_CONTEXTS) {
+          nextContexts.push([...ctx, ...kSegments]);
+        }
+      }
+      safeVal = redactPreviewJsonValue(v, depth + 1, nextContexts);
+    }
+    Object.defineProperty(out, outputKey, {
+      value: safeVal,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return out;
+}
+
 /**
  * Event previews leave the process and tool output or errors can echo a token:
- * redact a window wider than the 100-character preview first, so a secret cut
- * by the preview boundary is still recognised, then truncate.
+ * for bounded JSON tool outputs (including JSON error bodies), redact
+ * structurally before truncating so slicing at 512 chars does not break an
+ * outer JSON quote into a spurious `[REDACTED]`; fail closed on oversized JSON
+ * containers rather than falling back to non-structural text redaction.
  */
 function redactedToolResultSummary(
   result: Parameters<typeof toToolResultSummary>[0],
 ): ReturnType<typeof toToolResultSummary> {
   const summary = toToolResultSummary(result);
   const source = result.success ? (result.output ?? '') : (result.error ?? 'unknown error');
-  return { ...summary, preview: redactDiagnosticText(source.slice(0, 512)).slice(0, 100) };
+  const trimmed = source.trim();
+  const looksJson = summary.kind === 'json' || trimmed.startsWith('{') || trimmed.startsWith('[');
+  if (looksJson) {
+    if (source.length > PREVIEW_MAX_JSON_BYTES) {
+      return { ...summary, preview: '[REDACTED]' };
+    }
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      const redacted = redactPreviewJsonValue(parsed);
+      const serialized = JSON.stringify(redacted);
+      if (typeof serialized === 'string') {
+        return { ...summary, preview: serialized.slice(0, 100) };
+      }
+    } catch {
+      // Not valid JSON; fall through to plain-text diagnostic redaction.
+    }
+  }
+  return { ...summary, preview: redactBoundedPreviewText(source).slice(0, 100) };
 }
 
 type HookDispatcherLike = {

@@ -496,6 +496,8 @@ pub struct CompanionChatMessageRecord {
     pub content: Value,
     #[serde(default)]
     pub created_at: Option<u64>,
+    #[serde(default)]
+    pub delivery_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

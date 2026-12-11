@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gv_client::{DaemonClient, lookup_config_path};
@@ -25,7 +26,7 @@ use gv_state::{
     LiveToolActivity, PendingHunkRevert, SseLaneStatus, canonicalize_harness_provider_id,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 #[derive(Debug)]
 pub struct CoreSnapshotData {
@@ -142,7 +143,24 @@ pub enum DaemonUpdate {
     EmailBodyLoaded(EmailReadResponse),
     KnowledgeResult(String),
     ChatSearchResults(Vec<ChatSearchHit>),
-    QueuedMessagesLoaded(Vec<QueuedMessageItem>),
+    QueuedMessagesLoaded {
+        session_id: String,
+        items: Vec<QueuedMessageItem>,
+    },
+    QueuedSendSettled {
+        session_id: Option<String>,
+        temp_id: String,
+        prompt: String,
+        created_message_id: Option<String>,
+        list_refreshed: bool,
+        error: Option<String>,
+    },
+    TurnStarted {
+        session_id: Option<String>,
+        turn_id: Option<String>,
+        user_message_id: Option<String>,
+        user_body: Option<String>,
+    },
     ToolActivity {
         session_id: Option<String>,
         activity: LiveToolActivity,
@@ -158,6 +176,7 @@ pub enum DaemonUpdate {
     SessionLoaded {
         session_id: String,
         messages: Vec<ChatMessage>,
+        queued_messages: Vec<QueuedMessageItem>,
         harness: Option<HarnessSelectionId>,
     },
     SessionDeleted(String),
@@ -176,7 +195,9 @@ pub enum DaemonUpdate {
     },
     TurnFinished {
         session_id: Option<String>,
+        turn_id: Option<String>,
         error: Option<String>,
+        final_content: Option<String>,
     },
     Unreachable(String),
     Notice(String),
@@ -209,6 +230,7 @@ pub enum DaemonCommand {
         harness: Option<HarnessSelectionId>,
         content: String,
         attachment_ids: Vec<String>,
+        temp_queued_id: Option<String>,
     },
     CreateAttachment {
         name: String,
@@ -513,10 +535,13 @@ pub fn spawn_daemon_worker(
                 .expect("failed to build Tokio runtime for daemon client");
 
             rt.block_on(async move {
-                // Live SSE lane with valid runtime domains, Last-Event-ID resume, and bounded backoff.
+                // Live global SSE lane for control-plane domains (fleet, approvals, agents, contracts, sessions).
+                // Per-session companion chat turns (`turn.delta`, `turn.tool_call`, `turn.tool_result`,
+                // `turn.started`, `turn.completed`, etc.) stream over the dedicated session SSE task below.
                 let sse_client = Arc::clone(&client);
                 let sse_tx = update_tx.clone();
                 let (sse_refresh_tx, mut sse_refresh_rx) = mpsc::unbounded_channel::<bool>();
+                let global_refresh_tx = sse_refresh_tx.clone();
                 tokio::spawn(async move {
                     let mut backoff_secs = 1u64;
                     let mut last_id: Option<String> = None;
@@ -527,8 +552,6 @@ pub fn spawn_daemon_worker(
                         "fleet",
                         "gate",
                         "session",
-                        "tools",
-                        "turn",
                     ];
                     loop {
                         let _ = sse_tx.send(DaemonUpdate::SseStatus(SseLaneStatus::Connecting));
@@ -552,7 +575,13 @@ pub fn spawn_daemon_worker(
                                 if let Some(id) = frame.id {
                                     last_id = Some(id);
                                 }
-                                handle_sse_frame(&frame.event, &frame.data, &sse_tx, &sse_refresh_tx);
+                                handle_sse_frame(
+                                    &frame.event,
+                                    &frame.data,
+                                    false,
+                                    &sse_tx,
+                                    &global_refresh_tx,
+                                );
                                 true
                             })
                             .await;
@@ -571,8 +600,133 @@ pub fn spawn_daemon_worker(
                     }
                 });
 
+                // Dedicated session-scoped Companion Chat SSE lane (`GET /api/companion/chat/sessions/:id/events`)
+                // for real-time token streaming (`turn.delta`), live tool calls (`turn.tool_call`), and turn lifecycle.
+                // Each target carries a monotonic generation epoch so A -> B -> A switches, disconnects, and
+                // same-session reopens can never mistake a stale connection for an active one.
+                let (session_sse_tx, mut session_sse_rx) =
+                    watch::channel::<(u64, Option<String>)>((0, None));
+                let (session_sse_connected_tx, mut session_sse_connected_rx) =
+                    watch::channel::<(u64, Option<String>)>((0, None));
+                let session_sse_client = Arc::clone(&client);
+                let session_sse_update_tx = update_tx.clone();
+                let session_sse_refresh_tx = sse_refresh_tx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let (epoch, target_sid) = session_sse_rx.borrow_and_update().clone();
+                        let _ = session_sse_connected_tx.send((epoch, None));
+                        let Some(sid) = target_sid else {
+                            if session_sse_rx.changed().await.is_err() {
+                                break;
+                            }
+                            continue;
+                        };
+                        let mut backoff_secs = 1u64;
+                        let mut last_id: Option<String> = None;
+                        let mut had_connected_before = false;
+                        loop {
+                            if *session_sse_rx.borrow() != (epoch, Some(sid.clone())) {
+                                break;
+                            }
+                            let _ = session_sse_connected_tx.send((epoch, None));
+                            let connected_at = Instant::now();
+                            let connected_this_attempt = Arc::new(AtomicBool::new(false));
+                            let connected_flag = Arc::clone(&connected_this_attempt);
+                            let mut saw_any = false;
+                            let mut server_closed = false;
+                            let resume_id = last_id.clone();
+                            let connected_tx = session_sse_connected_tx.clone();
+                            let connected_sid = sid.clone();
+                            let reconnect_refresh = if had_connected_before {
+                                Some(session_sse_refresh_tx.clone())
+                            } else {
+                                None
+                            };
+                            let stream_fut = session_sse_client.stream_session_events(
+                                &sid,
+                                resume_id.as_deref(),
+                                move || {
+                                    connected_flag.store(true, Ordering::Relaxed);
+                                    let _ = connected_tx.send((epoch, Some(connected_sid)));
+                                    if let Some(ref rtx) = reconnect_refresh {
+                                        let _ = rtx.send(true);
+                                    }
+                                },
+                                |frame| {
+                                    saw_any = true;
+                                    if frame.event == "closed" {
+                                        server_closed = true;
+                                        return false;
+                                    }
+                                    if let Some(id) = frame.id {
+                                        last_id = Some(id);
+                                    }
+                                    handle_sse_frame(
+                                        &frame.event,
+                                        &frame.data,
+                                        true,
+                                        &session_sse_update_tx,
+                                        &session_sse_refresh_tx,
+                                    );
+                                    true
+                                },
+                            );
+                            let stream_res = tokio::select! {
+                                res = stream_fut => Some(res),
+                                changed = session_sse_rx.changed() => {
+                                    let _ = session_sse_connected_tx.send((epoch, None));
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    None
+                                }
+                            };
+                            let _ = session_sse_connected_tx.send((epoch, None));
+                            if stream_res.is_none()
+                                || *session_sse_rx.borrow() != (epoch, Some(sid.clone()))
+                            {
+                                break;
+                            }
+                            let was_connected =
+                                connected_this_attempt.load(Ordering::Relaxed) || saw_any;
+                            if was_connected {
+                                had_connected_before = true;
+                            }
+                            if server_closed
+                                || matches!(
+                                    stream_res,
+                                    Some(Err(gv_client::DaemonClientError::Http {
+                                        status: 404 | 410,
+                                        ..
+                                    }))
+                                )
+                            {
+                                if session_sse_rx.changed().await.is_err() {
+                                    return;
+                                }
+                                break;
+                            }
+                            if was_connected && connected_at.elapsed() >= Duration::from_secs(10) {
+                                backoff_secs = 1;
+                            }
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                                changed = session_sse_rx.changed() => {
+                                    if changed.is_err() {
+                                        return;
+                                    }
+                                    break;
+                                }
+                            }
+                            backoff_secs = (backoff_secs * 2).min(15);
+                        }
+                    }
+                });
+
                 let mut tracked_project = initial_project;
                 let mut tracked_session: Option<String> = None;
+                let mut draft_created_session: Option<String> = None;
+                let mut session_sse_gen: u64 = 0;
                 let mut rpc_client = client
                     .as_ref()
                     .clone()
@@ -631,6 +785,10 @@ pub fn spawn_daemon_worker(
                                 &mut rpc_client,
                                 &mut tracked_project,
                                 &mut tracked_session,
+                                &mut draft_created_session,
+                                &mut session_sse_gen,
+                                &session_sse_tx,
+                                &mut session_sse_connected_rx,
                                 &mut harness_tracker,
                                 &update_tx,
                             ).await;
@@ -819,11 +977,57 @@ impl HarnessPollTracker {
     }
 }
 
+fn set_tracked_session(
+    tracked_session: &mut Option<String>,
+    session_sse_gen: &mut u64,
+    session_sse_tx: &watch::Sender<(u64, Option<String>)>,
+    next: Option<String>,
+    force_reconnect: bool,
+) {
+    if *tracked_session != next || force_reconnect {
+        *tracked_session = next.clone();
+        *session_sse_gen = session_sse_gen.wrapping_add(1);
+        let _ = session_sse_tx.send((*session_sse_gen, next));
+    }
+}
+
+async fn wait_for_session_sse(
+    expected_gen: u64,
+    session_id: &str,
+    connected_rx: &mut watch::Receiver<(u64, Option<String>)>,
+) {
+    {
+        let current = connected_rx.borrow();
+        if current.0 == expected_gen && current.1.as_deref() == Some(session_id) {
+            return;
+        }
+    }
+    let _ = tokio::time::timeout(Duration::from_millis(350), async {
+        loop {
+            {
+                let current = connected_rx.borrow_and_update();
+                if current.0 == expected_gen && current.1.as_deref() == Some(session_id) {
+                    break;
+                }
+            }
+            if connected_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_command(
     cmd: DaemonCommand,
     rpc_client: &mut DaemonClient,
     tracked_project: &mut Option<String>,
     tracked_session: &mut Option<String>,
+    draft_created_session: &mut Option<String>,
+    session_sse_gen: &mut u64,
+    session_sse_tx: &watch::Sender<(u64, Option<String>)>,
+    session_sse_connected_rx: &mut watch::Receiver<(u64, Option<String>)>,
     harness_tracker: &mut HarnessPollTracker,
     update_tx: &mpsc::UnboundedSender<DaemonUpdate>,
 ) {
@@ -837,7 +1041,14 @@ async fn handle_command(
                 rpc_client.set_project(tracked_project.clone());
             }
             if active_session_id.is_some() {
-                *tracked_session = active_session_id;
+                *draft_created_session = None;
+                set_tracked_session(
+                    tracked_session,
+                    session_sse_gen,
+                    session_sse_tx,
+                    active_session_id,
+                    false,
+                );
             }
             poll_core(
                 rpc_client,
@@ -852,6 +1063,7 @@ async fn handle_command(
             poll_extended(rpc_client, harness_tracker, update_tx).await;
         }
         DaemonCommand::NewChat { project, harness } => {
+            *draft_created_session = None;
             if project.is_some() {
                 *tracked_project = project.clone();
                 rpc_client.set_project(tracked_project.clone());
@@ -875,10 +1087,17 @@ async fn handle_command(
                     } else {
                         None
                     };
-                    *tracked_session = Some(session.id.clone());
+                    set_tracked_session(
+                        tracked_session,
+                        session_sse_gen,
+                        session_sse_tx,
+                        Some(session.id.clone()),
+                        false,
+                    );
                     let _ = update_tx.send(DaemonUpdate::SessionLoaded {
                         session_id: session.id,
                         messages: Vec::new(),
+                        queued_messages: Vec::new(),
                         harness: applied_harness,
                     });
                     poll_core(
@@ -897,9 +1116,20 @@ async fn handle_command(
             }
         }
         DaemonCommand::SelectSession { session_id } => {
+            *draft_created_session = None;
+            let previous_session = tracked_session.clone();
+            // Switch the session SSE lane BEFORE fetching the transcript so live
+            // events emitted during the HTTP load are never missed (and wake any
+            // stream previously parked after 404/410 on reopen).
+            set_tracked_session(
+                tracked_session,
+                session_sse_gen,
+                session_sse_tx,
+                Some(session_id.clone()),
+                true,
+            );
             match load_session_messages(rpc_client, &session_id, update_tx).await {
                 Ok(()) => {
-                    *tracked_session = Some(session_id);
                     poll_core(
                         rpc_client,
                         tracked_project.as_deref(),
@@ -909,6 +1139,13 @@ async fn handle_command(
                     .await;
                 }
                 Err(err) => {
+                    set_tracked_session(
+                        tracked_session,
+                        session_sse_gen,
+                        session_sse_tx,
+                        previous_session,
+                        false,
+                    );
                     let _ = update_tx.send(DaemonUpdate::Notice(format!(
                         "Could not load session: {err}"
                     )));
@@ -937,8 +1174,17 @@ async fn handle_command(
             let _ = rpc_client.chat_sessions_close(&session_id).await;
             match rpc_client.chat_sessions_delete(&session_id).await {
                 Ok(_) => {
+                    if draft_created_session.as_deref() == Some(session_id.as_str()) {
+                        *draft_created_session = None;
+                    }
                     if tracked_session.as_deref() == Some(session_id.as_str()) {
-                        *tracked_session = None;
+                        set_tracked_session(
+                            tracked_session,
+                            session_sse_gen,
+                            session_sse_tx,
+                            None,
+                            false,
+                        );
                     }
                     let _ = update_tx.send(DaemonUpdate::SessionDeleted(session_id));
                     poll_core(
@@ -960,14 +1206,56 @@ async fn handle_command(
             harness,
             content,
             attachment_ids,
+            temp_queued_id,
         } => {
             if project.is_some() {
                 *tracked_project = project.clone();
                 rpc_client.set_project(tracked_project.clone());
             }
             let active_id = match session_id {
-                Some(id) => Some(id),
+                Some(id) => {
+                    *draft_created_session = None;
+                    // Force reconnect if our session SSE lane is not currently connected
+                    // to `id` (e.g., if it was parked after 410 and then reopened).
+                    let is_connected = {
+                        let cur = session_sse_connected_rx.borrow();
+                        cur.0 == *session_sse_gen && cur.1.as_deref() == Some(id.as_str())
+                    };
+                    set_tracked_session(
+                        tracked_session,
+                        session_sse_gen,
+                        session_sse_tx,
+                        Some(id.clone()),
+                        !is_connected,
+                    );
+                    Some(id)
+                }
+                None if temp_queued_id.is_some() => {
+                    // A follow-up was queued on a draft chat before the first send's
+                    // `SessionCreated` reached the UI: ONLY reuse the session created by
+                    // that immediately preceding draft send (never an unrelated prior
+                    // `tracked_session`).
+                    if let Some(existing_id) = draft_created_session.clone() {
+                        Some(existing_id)
+                    } else {
+                        if let Some(temp_id) = temp_queued_id {
+                            let _ = update_tx.send(DaemonUpdate::QueuedSendSettled {
+                                session_id: None,
+                                temp_id,
+                                prompt: content,
+                                created_message_id: None,
+                                list_refreshed: false,
+                                error: Some(
+                                    "Could not queue follow-up: initial chat session was not created."
+                                        .into(),
+                                ),
+                            });
+                        }
+                        return;
+                    }
+                }
                 None => {
+                    *draft_created_session = None;
                     match rpc_client
                         .chat_sessions_create(Some(&summarize_title(&content)), project.as_deref())
                         .await
@@ -983,17 +1271,35 @@ async fn handle_command(
                                         );
                                         let _ = rpc_client.chat_sessions_close(&created.id).await;
                                         let _ = rpc_client.chat_sessions_delete(&created.id).await;
-                                        let _ = update_tx.send(DaemonUpdate::SendFailedRestorePrompt {
-                                            prompt: content,
-                                            error: msg,
-                                        });
+                                        if let Some(temp_id) = temp_queued_id {
+                                            let _ = update_tx.send(DaemonUpdate::QueuedSendSettled {
+                                                session_id: None,
+                                                temp_id,
+                                                prompt: content,
+                                                created_message_id: None,
+                                                list_refreshed: false,
+                                                error: Some(msg),
+                                            });
+                                        } else {
+                                            let _ = update_tx.send(DaemonUpdate::SendFailedRestorePrompt {
+                                                prompt: content,
+                                                error: msg,
+                                            });
+                                        }
                                         return;
                                     }
                                 }
                             } else {
                                 None
                             };
-                            *tracked_session = Some(created.id.clone());
+                            *draft_created_session = Some(created.id.clone());
+                            set_tracked_session(
+                                tracked_session,
+                                session_sse_gen,
+                                session_sse_tx,
+                                Some(created.id.clone()),
+                                false,
+                            );
                             let _ = update_tx.send(DaemonUpdate::SessionCreated {
                                 session_id: created.id.clone(),
                                 harness: applied_harness,
@@ -1001,23 +1307,57 @@ async fn handle_command(
                             Some(created.id)
                         }
                         Err(err) => {
-                            let _ = update_tx.send(DaemonUpdate::TurnFinished {
-                                session_id: None,
-                                error: Some(format!("Could not create chat session: {err}")),
-                            });
-                            None
+                            let msg = format!("Could not create chat session: {err}");
+                            if let Some(temp_id) = temp_queued_id {
+                                let _ = update_tx.send(DaemonUpdate::QueuedSendSettled {
+                                    session_id: None,
+                                    temp_id,
+                                    prompt: content,
+                                    created_message_id: None,
+                                    list_refreshed: false,
+                                    error: Some(msg),
+                                });
+                            } else {
+                                let _ = update_tx.send(DaemonUpdate::SendFailedRestorePrompt {
+                                    prompt: content,
+                                    error: msg,
+                                });
+                            }
+                            return;
                         }
                     }
                 }
             };
             if let Some(sid) = active_id {
+                // Ensure the session-scoped SSE lane is open before posting so the
+                // earliest `turn.started` and `turn.delta` frames are never missed.
+                wait_for_session_sse(*session_sse_gen, &sid, session_sse_connected_rx).await;
                 match rpc_client
                     .chat_messages_create_with_attachments(&sid, &content, &attachment_ids)
                     .await
                 {
-                    Ok(_) => {
-                        if let Ok(queued) = rpc_client.chat_queued_messages_list(&sid).await {
-                            let _ = update_tx.send(DaemonUpdate::QueuedMessagesLoaded(queued.items));
+                    Ok(resp_val) => {
+                        let created_message_id = resp_val
+                            .get("messageId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let queued_list = rpc_client.chat_queued_messages_list(&sid).await.ok();
+                        let list_refreshed = queued_list.is_some();
+                        if let Some(temp_id) = temp_queued_id {
+                            let _ = update_tx.send(DaemonUpdate::QueuedSendSettled {
+                                session_id: Some(sid.clone()),
+                                temp_id,
+                                prompt: content,
+                                created_message_id,
+                                list_refreshed,
+                                error: None,
+                            });
+                        }
+                        if let Some(queued) = queued_list {
+                            let _ = update_tx.send(DaemonUpdate::QueuedMessagesLoaded {
+                                session_id: sid.clone(),
+                                items: queued.items,
+                            });
                         }
                         poll_core(
                             rpc_client,
@@ -1028,10 +1368,24 @@ async fn handle_command(
                         .await;
                     }
                     Err(err) => {
-                        let _ = update_tx.send(DaemonUpdate::TurnFinished {
-                            session_id: Some(sid),
-                            error: Some(format!("Send failed: {err}")),
-                        });
+                        let msg = format!("Send failed: {err}");
+                        if let Some(temp_id) = temp_queued_id {
+                            let _ = update_tx.send(DaemonUpdate::QueuedSendSettled {
+                                session_id: Some(sid),
+                                temp_id,
+                                prompt: content,
+                                created_message_id: None,
+                                list_refreshed: false,
+                                error: Some(msg),
+                            });
+                        } else {
+                            let _ = update_tx.send(DaemonUpdate::TurnFinished {
+                                session_id: Some(sid),
+                                turn_id: None,
+                                error: Some(msg),
+                                final_content: None,
+                            });
+                        }
                     }
                 }
             }
@@ -1077,7 +1431,10 @@ async fn handle_command(
                 Ok(_) => {
                     let _ = update_tx.send(DaemonUpdate::Notice("Updated queued message".into()));
                     if let Ok(queued) = rpc_client.chat_queued_messages_list(&session_id).await {
-                        let _ = update_tx.send(DaemonUpdate::QueuedMessagesLoaded(queued.items));
+                        let _ = update_tx.send(DaemonUpdate::QueuedMessagesLoaded {
+                            session_id: session_id.clone(),
+                            items: queued.items,
+                        });
                     }
                 }
                 Err(err) => {
@@ -1094,7 +1451,10 @@ async fn handle_command(
             Ok(_) => {
                 let _ = update_tx.send(DaemonUpdate::Notice("Removed queued message".into()));
                 if let Ok(queued) = rpc_client.chat_queued_messages_list(&session_id).await {
-                    let _ = update_tx.send(DaemonUpdate::QueuedMessagesLoaded(queued.items));
+                    let _ = update_tx.send(DaemonUpdate::QueuedMessagesLoaded {
+                        session_id: session_id.clone(),
+                        items: queued.items,
+                    });
                 }
             }
             Err(err) => {
@@ -1136,12 +1496,56 @@ async fn handle_command(
         },
         DaemonCommand::CancelTurn { session_id } => {
             match rpc_client.chat_turns_cancel(&session_id).await {
-                Ok(_) => {
-                    let _ = update_tx.send(DaemonUpdate::TurnFinished {
-                        session_id: Some(session_id),
-                        error: None,
-                    });
+                Ok(val) => {
+                    let stopped_before_start = val
+                        .get("stoppedBeforeStart")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let cancelled_turn_id = val
+                        .get("turnId")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let sse_connected = {
+                        let cur = session_sse_connected_rx.borrow();
+                        cur.0 == *session_sse_gen && cur.1.as_deref() == Some(session_id.as_str())
+                    };
+                    // When the session SSE stream is live for an active turn, let the
+                    // authoritative `companion-chat.turn.cancelled` event settle Turn 1
+                    // so a synthetic `TurnFinished` cannot race with a queued Turn 2 starting.
+                    if stopped_before_start || !sse_connected {
+                        let _ = update_tx.send(DaemonUpdate::TurnFinished {
+                            session_id: Some(session_id.clone()),
+                            turn_id: cancelled_turn_id,
+                            error: None,
+                            final_content: None,
+                        });
+                        if tracked_session.as_deref() == Some(session_id.as_str()) {
+                            let _ = load_session_messages(rpc_client, &session_id, update_tx).await;
+                        }
+                    }
                     let _ = update_tx.send(DaemonUpdate::Notice("Stopped active turn.".into()));
+                }
+                Err(gv_client::DaemonClientError::Http { status: 404, .. }) => {
+                    // Benign race (`NO_ACTIVE_TURN`): the turn already settled before Stop
+                    // reached the daemon, or the terminal SSE frame was missed. Settle the
+                    // UI cleanly so `is_turn_in_flight` cannot stay wedged.
+                    let _ = update_tx.send(DaemonUpdate::TurnFinished {
+                        session_id: Some(session_id.clone()),
+                        turn_id: None,
+                        error: None,
+                        final_content: None,
+                    });
+                    if tracked_session.as_deref() == Some(session_id.as_str()) {
+                        let _ = load_session_messages(rpc_client, &session_id, update_tx).await;
+                    }
+                    let _ = update_tx.send(DaemonUpdate::Notice("Turn already finished.".into()));
+                }
+                Err(gv_client::DaemonClientError::Http {
+                    status: 409,
+                    ref body,
+                    ..
+                }) if body.contains("TURN_STOPPING") => {
+                    let _ = update_tx.send(DaemonUpdate::Notice("Turn is still stopping…".into()));
                 }
                 Err(err) => {
                     let _ = update_tx.send(DaemonUpdate::Notice(format!("Cancel failed: {err}")));
@@ -1160,7 +1564,13 @@ async fn handle_command(
                 return;
             }
             if let Some(sid) = session_id {
-                *tracked_session = Some(sid.clone());
+                set_tracked_session(
+                    tracked_session,
+                    session_sse_gen,
+                    session_sse_tx,
+                    Some(sid.clone()),
+                    false,
+                );
                 match rpc_client.harnesses_select(&sid, harness).await {
                     Ok(_) => {
                         let _ = update_tx.send(DaemonUpdate::SessionHarnessSynced(harness));
@@ -1535,7 +1945,9 @@ async fn handle_command(
                     if !started {
                         let _ = update_tx.send(DaemonUpdate::TurnFinished {
                             session_id: Some(session_id.clone()),
+                            turn_id: None,
                             error: None,
+                            final_content: None,
                         });
                         let _ = load_session_messages(rpc_client, &session_id, update_tx).await;
                     }
@@ -1544,7 +1956,9 @@ async fn handle_command(
                     let msg = format!("Retry failed: {err}");
                     let _ = update_tx.send(DaemonUpdate::TurnFinished {
                         session_id: Some(session_id),
+                        turn_id: None,
                         error: Some(msg),
+                        final_content: None,
                     });
                 }
             }
@@ -3148,9 +3562,114 @@ fn summarize_title(content: &str) -> String {
     }
 }
 
+fn collapse_single_line(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn first_nonempty_str(val: &Value, keys: &[&str]) -> Option<String> {
+    let obj = val.as_object()?;
+    for key in keys {
+        if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+            let trimmed = collapse_single_line(s);
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+/// Extract a concise, human-readable description of what a tool call is doing
+/// from its `activity` label and/or an explicit allowlist of non-sensitive
+/// `toolInput`/`args` fields. Never scans arbitrary unknown keys, so secret,
+/// card, or sibling `value` fields cannot leak into the live tool strip.
+fn summarize_tool_call_detail(args: Option<&Value>, activity: Option<&Value>) -> Option<String> {
+    if let Some(act) = activity {
+        if let Some(s) = act.as_str() {
+            let clean = collapse_single_line(s);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+        if let Some(s) = first_nonempty_str(act, &["doing", "done", "label", "summary"]) {
+            return Some(s);
+        }
+    }
+    let args = args?;
+    let obj = args.as_object()?;
+    if let Some(s) = first_nonempty_str(
+        args,
+        &[
+            "command",
+            "cmd",
+            "path",
+            "filePath",
+            "file_path",
+            "file",
+            "target",
+            "pattern",
+            "query",
+            "glob",
+            "url",
+            "summary",
+            "description",
+            "title",
+            "task",
+            "action",
+            "mode",
+            "operation",
+            "method",
+        ],
+    ) {
+        return Some(s);
+    }
+    for array_key in ["files", "edits", "paths", "commands", "targets"] {
+        if let Some(arr) = obj.get(array_key).and_then(Value::as_array) {
+            let mut labels: Vec<String> = Vec::new();
+            for item in arr.iter().take(2) {
+                if let Some(s) = item.as_str() {
+                    let clean = collapse_single_line(s);
+                    if !clean.is_empty() {
+                        labels.push(clean);
+                    }
+                } else if let Some(s) =
+                    first_nonempty_str(item, &["path", "filePath", "file", "command", "cmd"])
+                {
+                    labels.push(s);
+                }
+            }
+            if !labels.is_empty() {
+                let suffix = if arr.len() > labels.len() {
+                    format!(" (+{} more)", arr.len() - labels.len())
+                } else {
+                    String::new()
+                };
+                return Some(format!("{}{suffix}", labels.join(", ")));
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_preview_detail(raw: Option<&str>) -> Option<String> {
+    let s = raw?;
+    let trimmed = collapse_single_line(s);
+    if trimmed.is_empty()
+        || trimmed == "[REDACTED]"
+        || trimmed == "[REDACTED_TEXT]"
+        || trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+    {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
 fn handle_sse_frame(
     event_name: &str,
     data: &str,
+    is_companion_session_stream: bool,
     tx: &mpsc::UnboundedSender<DaemonUpdate>,
     refresh_tx: &mpsc::UnboundedSender<bool>,
 ) {
@@ -3173,8 +3692,43 @@ fn handle_sse_frame(
         .or_else(|| payload.get("sessionId"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let turn_id = payload
+        .get("turnId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
 
     match event_type {
+        "turn.started" | "companion-chat.turn.started" => {
+            let envelope = payload.get("envelope");
+            let user_message_id = envelope
+                .and_then(|e| e.get("messageId"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let user_body = envelope
+                .and_then(|e| e.get("body"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let _ = tx.send(DaemonUpdate::TurnStarted {
+                session_id,
+                turn_id,
+                user_message_id,
+                user_body,
+            });
+            let _ = refresh_tx.send(false);
+        }
+        "turn.delta" | "companion-chat.turn.delta" => {
+            if let Some(delta) = payload
+                .get("delta")
+                .or_else(|| payload.get("content"))
+                .and_then(Value::as_str)
+                && !delta.is_empty()
+            {
+                let _ = tx.send(DaemonUpdate::StreamDelta {
+                    session_id,
+                    delta: delta.to_string(),
+                });
+            }
+        }
         "STREAM_DELTA" => {
             if let Some(acc) = payload.get("accumulated").and_then(Value::as_str) {
                 let _ = tx.send(DaemonUpdate::StreamReset {
@@ -3198,6 +3752,103 @@ fn handle_sse_frame(
                 accumulated: None,
             });
         }
+        "turn.tool_call" | "companion-chat.turn.tool_call" => {
+            let call_id = payload
+                .get("toolCallId")
+                .or_else(|| payload.get("callId"))
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let tool_name = payload
+                .get("toolName")
+                .or_else(|| payload.get("tool"))
+                .or_else(|| payload.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let detail = summarize_tool_call_detail(
+                payload.get("toolInput").or_else(|| payload.get("args")),
+                payload.get("activity"),
+            );
+            let _ = tx.send(DaemonUpdate::ToolActivity {
+                session_id,
+                activity: LiveToolActivity {
+                    call_id,
+                    tool_name,
+                    status: "running".into(),
+                    detail,
+                },
+            });
+        }
+        "turn.tool_result" | "companion-chat.turn.tool_result" => {
+            let call_id = payload
+                .get("toolCallId")
+                .or_else(|| payload.get("callId"))
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let tool_name = payload
+                .get("toolName")
+                .or_else(|| payload.get("tool"))
+                .or_else(|| payload.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let is_error = payload
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let detail = payload
+                .get("ownerLine")
+                .and_then(Value::as_str)
+                .map(collapse_single_line)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    if is_error {
+                        sanitize_preview_detail(
+                            payload
+                                .get("error")
+                                .or_else(|| payload.get("result"))
+                                .and_then(Value::as_str),
+                        )
+                    } else {
+                        None
+                    }
+                });
+            let _ = tx.send(DaemonUpdate::ToolActivity {
+                session_id,
+                activity: LiveToolActivity {
+                    call_id,
+                    tool_name,
+                    status: if is_error { "error".into() } else { "done".into() },
+                    detail,
+                },
+            });
+        }
+        "TOOL_RECEIVED" => {
+            let call_id = payload
+                .get("callId")
+                .or_else(|| payload.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let tool_name = payload
+                .get("tool")
+                .or_else(|| payload.get("toolName"))
+                .or_else(|| payload.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let detail = summarize_tool_call_detail(payload.get("args"), payload.get("activity"));
+            let _ = tx.send(DaemonUpdate::ToolActivity {
+                session_id,
+                activity: LiveToolActivity {
+                    call_id,
+                    tool_name,
+                    status: "running".into(),
+                    detail,
+                },
+            });
+        }
         "TOOL_STARTED" | "TOOL_CALL_STARTED" | "TOOL_EXECUTING" | "tool.started" => {
             let call_id = payload
                 .get("callId")
@@ -3211,12 +3862,19 @@ fn handle_sse_frame(
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_string();
-            let detail = payload
-                .get("summary")
-                .or_else(|| payload.get("command"))
-                .or_else(|| payload.get("path"))
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            let detail = summarize_tool_call_detail(
+                payload.get("args").or_else(|| payload.get("toolInput")),
+                payload.get("activity"),
+            )
+            .or_else(|| {
+                payload
+                    .get("summary")
+                    .or_else(|| payload.get("command"))
+                    .or_else(|| payload.get("path"))
+                    .and_then(Value::as_str)
+                    .map(collapse_single_line)
+                    .filter(|s| !s.is_empty())
+            });
             let _ = tx.send(DaemonUpdate::ToolActivity {
                 session_id,
                 activity: LiveToolActivity {
@@ -3242,12 +3900,17 @@ fn handle_sse_frame(
                 .unwrap_or("tool")
                 .to_string();
             let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(true);
-            let detail = payload
-                .get("result")
-                .and_then(|r| r.get("preview").and_then(Value::as_str))
-                .or_else(|| payload.get("summary").and_then(Value::as_str))
-                .or_else(|| payload.get("error").and_then(Value::as_str))
-                .map(str::to_string);
+            let detail = sanitize_preview_detail(
+                payload
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .or_else(|| payload.get("error").and_then(Value::as_str))
+                    .or_else(|| {
+                        payload
+                            .get("result")
+                            .and_then(|r| r.get("preview").and_then(Value::as_str))
+                    }),
+            );
             let _ = tx.send(DaemonUpdate::ToolActivity {
                 session_id,
                 activity: LiveToolActivity {
@@ -3275,7 +3938,8 @@ fn handle_sse_frame(
                 .get("error")
                 .or_else(|| payload.get("reason"))
                 .and_then(Value::as_str)
-                .map(str::to_string);
+                .map(collapse_single_line)
+                .filter(|s| !s.is_empty());
             let _ = tx.send(DaemonUpdate::ToolActivity {
                 session_id,
                 activity: LiveToolActivity {
@@ -3286,14 +3950,37 @@ fn handle_sse_frame(
                 },
             });
         }
-        "TURN_COMPLETED" | "TURN_CANCEL" => {
+        "turn.completed" | "companion-chat.turn.completed" => {
+            let final_content = payload
+                .get("envelope")
+                .and_then(|e| e.get("body"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty());
             let _ = tx.send(DaemonUpdate::TurnFinished {
                 session_id,
+                turn_id,
                 error: None,
+                final_content,
             });
             let _ = refresh_tx.send(true);
         }
-        "TURN_ERROR" | "PREFLIGHT_FAIL" => {
+        "turn.cancelled" | "companion-chat.turn.cancelled" => {
+            let final_content = payload
+                .get("envelope")
+                .and_then(|e| e.get("body"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty());
+            let _ = tx.send(DaemonUpdate::TurnFinished {
+                session_id,
+                turn_id,
+                error: None,
+                final_content,
+            });
+            let _ = refresh_tx.send(true);
+        }
+        "turn.error" | "companion-chat.turn.error" => {
             let err = payload
                 .get("error")
                 .or_else(|| payload.get("reason"))
@@ -3302,9 +3989,45 @@ fn handle_sse_frame(
                 .to_string();
             let _ = tx.send(DaemonUpdate::TurnFinished {
                 session_id,
+                turn_id,
                 error: Some(err),
+                final_content: None,
             });
-            let _ = refresh_tx.send(false);
+            let _ = refresh_tx.send(true);
+        }
+        "TURN_COMPLETED" | "TURN_CANCEL" => {
+            // On a companion-chat session stream, `companion-chat.turn.*` is authoritative;
+            // the runtime bus also emits `TURN_COMPLETED` right after `turn.completed`, so
+            // ignoring it here prevents duplicate `TurnFinished` / transcript reloads.
+            if !is_companion_session_stream {
+                let _ = tx.send(DaemonUpdate::TurnFinished {
+                    session_id,
+                    turn_id,
+                    error: None,
+                    final_content: None,
+                });
+                let _ = refresh_tx.send(true);
+            }
+        }
+        "TURN_ERROR" | "PREFLIGHT_FAIL" => {
+            if !is_companion_session_stream {
+                let err = payload
+                    .get("error")
+                    .or_else(|| payload.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Turn failed")
+                    .to_string();
+                let _ = tx.send(DaemonUpdate::TurnFinished {
+                    session_id,
+                    turn_id,
+                    error: Some(err),
+                    final_content: None,
+                });
+                let _ = refresh_tx.send(true);
+            }
+        }
+        "transcript.changed" | "companion-chat.transcript.changed" => {
+            let _ = refresh_tx.send(true);
         }
         _ => {
             if matches!(
@@ -3330,6 +4053,15 @@ async fn load_session_messages(
         .messages
         .into_iter()
         .filter_map(|m| {
+            // Queued user follow-ups render in the dedicated queued bar until
+            // their turn starts, matching WebUI's ChatView.tsx.
+            if m.role == "user"
+                && m.delivery_state
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("queued"))
+            {
+                return None;
+            }
             let role = match m.role.as_str() {
                 "user" => ChatRole::User,
                 "assistant" => ChatRole::Assistant,
@@ -3350,9 +4082,11 @@ async fn load_session_messages(
         })
         .collect();
     let harnesses = client.harnesses_list(Some(session_id)).await.ok();
-    if let Ok(queued) = client.chat_queued_messages_list(session_id).await {
-        let _ = tx.send(DaemonUpdate::QueuedMessagesLoaded(queued.items));
-    }
+    let queued_messages = client
+        .chat_queued_messages_list(session_id)
+        .await
+        .map(|q| q.items)
+        .unwrap_or_default();
     if let Ok(ctx_val) = client.sessions_context_usage_get(session_id).await {
         let pct = ctx_val
             .get("contextUsagePct")
@@ -3376,6 +4110,7 @@ async fn load_session_messages(
     let _ = tx.send(DaemonUpdate::SessionLoaded {
         session_id: session_id.to_string(),
         messages,
+        queued_messages,
         harness: harnesses.map(|h| h.active_harness),
     });
     Ok(())
@@ -3509,6 +4244,15 @@ async fn poll_core(
                 checkpoints: checkpoints_res.ok().map(|c| c.checkpoints),
                 ci_watches: ci_watches_res.ok().map(|c| c.watches),
             })));
+
+            if let Some(sid) = active_session
+                && let Ok(queued) = client.chat_queued_messages_list(sid).await
+            {
+                let _ = tx.send(DaemonUpdate::QueuedMessagesLoaded {
+                    session_id: sid.to_string(),
+                    items: queued.items,
+                });
+            }
 
             if let Some(dir) = project_for_git {
                 refresh_local_git(&dir, tx).await;
@@ -3767,4 +4511,178 @@ fn parse_provider_harnesses_value(
         }
     }
     map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn companion_chat_sse_frames_drive_streaming_and_tool_details() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel();
+
+        // 1. turn.started carries dequeued user prompt info and turn_id
+        handle_sse_frame(
+            "companion-chat.turn.started",
+            r#"{"type":"turn.started","sessionId":"s1","turnId":"t1","envelope":{"sessionId":"s1","messageId":"m2","body":"follow up prompt"}}"#,
+            true,
+            &tx,
+            &refresh_tx,
+        );
+        match rx.try_recv().expect("TurnStarted") {
+            DaemonUpdate::TurnStarted {
+                session_id,
+                turn_id,
+                user_message_id,
+                user_body,
+            } => {
+                assert_eq!(session_id.as_deref(), Some("s1"));
+                assert_eq!(turn_id.as_deref(), Some("t1"));
+                assert_eq!(user_message_id.as_deref(), Some("m2"));
+                assert_eq!(user_body.as_deref(), Some("follow up prompt"));
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+        assert_eq!(refresh_rx.try_recv().ok(), Some(false));
+
+        // 2. turn.delta streams tokens immediately
+        handle_sse_frame(
+            "companion-chat.turn.delta",
+            r#"{"type":"turn.delta","sessionId":"s1","turnId":"t1","delta":"Hello "}"#,
+            true,
+            &tx,
+            &refresh_tx,
+        );
+        match rx.try_recv().expect("StreamDelta") {
+            DaemonUpdate::StreamDelta { session_id, delta } => {
+                assert_eq!(session_id.as_deref(), Some("s1"));
+                assert_eq!(delta, "Hello ");
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+
+        // 3. turn.tool_call extracts human-readable command/path (never [REDACTED])
+        handle_sse_frame(
+            "companion-chat.turn.tool_call",
+            r#"{"type":"turn.tool_call","sessionId":"s1","turnId":"t1","toolCallId":"c1","toolName":"exec","toolInput":{"command":"git status -s"}}"#,
+            true,
+            &tx,
+            &refresh_tx,
+        );
+        match rx.try_recv().expect("ToolActivity running") {
+            DaemonUpdate::ToolActivity {
+                session_id,
+                activity,
+            } => {
+                assert_eq!(session_id.as_deref(), Some("s1"));
+                assert_eq!(activity.call_id.as_deref(), Some("c1"));
+                assert_eq!(activity.tool_name, "exec");
+                assert_eq!(activity.status, "running");
+                assert_eq!(activity.detail.as_deref(), Some("git status -s"));
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+
+        // 4. turn.tool_result with isError reads payload.result when ownerLine is absent
+        handle_sse_frame(
+            "companion-chat.turn.tool_result",
+            r#"{"type":"turn.tool_result","sessionId":"s1","turnId":"t1","toolCallId":"c1","toolName":"exec","isError":true,"result":"Permission denied"}"#,
+            true,
+            &tx,
+            &refresh_tx,
+        );
+        match rx.try_recv().expect("ToolActivity error") {
+            DaemonUpdate::ToolActivity { activity, .. } => {
+                assert_eq!(activity.status, "error");
+                assert_eq!(activity.detail.as_deref(), Some("Permission denied"));
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+
+        // 5. TOOL_SUCCEEDED with [REDACTED] preview must NOT propagate "[REDACTED]"
+        handle_sse_frame(
+            "tools",
+            r#"{"type":"TOOL_SUCCEEDED","sessionId":"s1","payload":{"type":"TOOL_SUCCEEDED","callId":"c1","tool":"exec","result":{"preview":"[REDACTED]"}}}"#,
+            true,
+            &tx,
+            &refresh_tx,
+        );
+        match rx.try_recv().expect("ToolActivity done") {
+            DaemonUpdate::ToolActivity { activity, .. } => {
+                assert_eq!(activity.status, "done");
+                assert_eq!(activity.detail, None);
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+
+        // 6. turn.completed delivers final envelope body and triggers transcript sync
+        handle_sse_frame(
+            "companion-chat.turn.completed",
+            r#"{"type":"turn.completed","sessionId":"s1","turnId":"t1","assistantMessageId":"a1","envelope":{"body":"Hello world"}}"#,
+            true,
+            &tx,
+            &refresh_tx,
+        );
+        match rx.try_recv().expect("TurnFinished") {
+            DaemonUpdate::TurnFinished {
+                session_id,
+                turn_id,
+                error,
+                final_content,
+            } => {
+                assert_eq!(session_id.as_deref(), Some("s1"));
+                assert_eq!(turn_id.as_deref(), Some("t1"));
+                assert_eq!(error, None);
+                assert_eq!(final_content.as_deref(), Some("Hello world"));
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+        assert_eq!(refresh_rx.try_recv().ok(), Some(true));
+
+        // 7. Raw TURN_COMPLETED on the companion session stream is suppressed as a duplicate
+        handle_sse_frame(
+            "turn",
+            r#"{"type":"TURN_COMPLETED","sessionId":"s1","payload":{"type":"TURN_COMPLETED","turnId":"t1"}}"#,
+            true,
+            &tx,
+            &refresh_tx,
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(refresh_rx.try_recv().is_err());
+
+        // 8. turn.cancelled preserves partial envelope body
+        handle_sse_frame(
+            "companion-chat.turn.cancelled",
+            r#"{"type":"turn.cancelled","sessionId":"s1","turnId":"t2","envelope":{"body":"Partial reply"}}"#,
+            true,
+            &tx,
+            &refresh_tx,
+        );
+        match rx.try_recv().expect("TurnFinished cancelled") {
+            DaemonUpdate::TurnFinished {
+                turn_id,
+                final_content,
+                ..
+            } => {
+                assert_eq!(turn_id.as_deref(), Some("t2"));
+                assert_eq!(final_content.as_deref(), Some("Partial reply"));
+            }
+            other => panic!("unexpected update: {other:?}"),
+        }
+        assert_eq!(refresh_rx.try_recv().ok(), Some(true));
+    }
+
+    #[test]
+    fn summarize_tool_call_detail_never_leaks_secrets_or_sibling_values() {
+        let read_args = json!({ "files": [{ "path": "src/main.rs" }, { "path": "src/lib.rs" }, { "path": "Cargo.toml" }] });
+        assert_eq!(
+            summarize_tool_call_detail(Some(&read_args), None).as_deref(),
+            Some("src/main.rs, src/lib.rs (+1 more)")
+        );
+        let secret_sibling = json!({ "secretKey": "stripe.live", "value": "sk_live_REAL_SECRET" });
+        assert_eq!(summarize_tool_call_detail(Some(&secret_sibling), None), None);
+        let hyphen_and_card = json!({ "api-key": "k1", "passphrase": "p", "pan": "4111", "cvv": "123" });
+        assert_eq!(summarize_tool_call_detail(Some(&hyphen_and_card), None), None);
+    }
 }

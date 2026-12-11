@@ -410,8 +410,11 @@ pub struct DesktopState {
     pub messages: Vec<ChatMessage>,
     pub streaming_assistant: Option<String>,
     pub is_turn_in_flight: bool,
+    pub active_turn_id: Option<String>,
     pub live_tool_activities: Vec<LiveToolActivity>,
     pub queued_messages: Vec<QueuedMessageItem>,
+    pub pending_queued_ids: Vec<String>,
+    pub next_queued_seq: u64,
     pub session_search_hits: Vec<ChatSearchHit>,
     pub copied_feedback_id: Option<String>,
 
@@ -596,8 +599,11 @@ impl Default for DesktopState {
             messages: Vec::new(),
             streaming_assistant: None,
             is_turn_in_flight: false,
+            active_turn_id: None,
             live_tool_activities: Vec::new(),
             queued_messages: Vec::new(),
+            pending_queued_ids: Vec::new(),
+            next_queued_seq: 0,
             session_search_hits: Vec::new(),
             copied_feedback_id: None,
             harnesses: default_harness_catalog(),
@@ -816,10 +822,12 @@ impl DesktopState {
         self.editing_queued_id = None;
         self.pending_attachments.clear();
         self.queued_messages.clear();
+        self.pending_queued_ids.clear();
         self.live_tool_activities.clear();
         self.completed_tool_activities.clear();
         self.tool_activity_expanded = false;
         self.streaming_assistant = None;
+        self.active_turn_id = None;
         self.context_usage_pct = None;
         self.context_usage_label = None;
         self.rewind_undo_snapshot_id = None;

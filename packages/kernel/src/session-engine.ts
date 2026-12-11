@@ -136,22 +136,31 @@ export class SessionEngine {
     patch: {
       readonly title?: string | undefined;
       readonly driverId?: DriverId | undefined;
-      readonly model?: string | undefined;
+      readonly model?: string | null | undefined;
       readonly worktreePath?: string | undefined;
       readonly branchName?: string | undefined;
     },
   ): SessionRecord {
     const existing = this.sink.getSession(sessionId);
     if (!existing) throw new Error(`Session not found: ${sessionId}`);
-    const updated: SessionRecord = {
+    const base: SessionRecord = {
       ...existing,
       ...(patch.title !== undefined ? { title: patch.title } : {}),
       ...(patch.driverId !== undefined ? { driverId: patch.driverId } : {}),
-      ...(patch.model !== undefined ? { model: patch.model } : {}),
       ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
       ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
       updatedAt: Date.now(),
     };
+    const updated: SessionRecord = (() => {
+      if (patch.model === null) {
+        const { model: _dropped, ...rest } = base;
+        return rest;
+      }
+      if (patch.model !== undefined) {
+        return { ...base, model: patch.model };
+      }
+      return base;
+    })();
     this.sink.commit([{ event: { type: 'session.updated', session: updated }, sessionId }]);
     return updated;
   }

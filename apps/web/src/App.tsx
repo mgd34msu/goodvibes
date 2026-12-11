@@ -1,76 +1,162 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  Briefcase,
+  Globe,
+  MessageSquare,
+  PanelLeft,
+  PanelRight,
+  Pencil,
+  Plus,
+  Search,
+  Settings,
+  SquarePlus,
+  Trash2,
+  User,
+} from 'lucide-react';
 import {
   GoodVibesClient,
   createInitialClientState,
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
 import {
-  DRIVER_IDS,
   PERMISSION_MODES,
-  type DriverId,
   type PermissionMode,
+  type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { ChatView } from './components/ChatView.tsx';
 import { InspectorPanels, type InspectorTab } from './components/InspectorPanels.tsx';
+import { LibraryView } from './components/LibraryView.tsx';
+import {
+  CommandPalette,
+  ConnectionGate,
+  ErrorBoundary,
+  ShortcutsModal,
+  ToastStack,
+  type PaletteAction,
+  type ToastItem,
+} from './components/Overlays.tsx';
+import { PersonalView } from './components/PersonalView.tsx';
+import { PlacesView } from './components/PlacesView.tsx';
+import { SettingsModal, type UiDensity, type UiTheme } from './components/SettingsModal.tsx';
+import { WorkView } from './components/WorkView.tsx';
+import {
+  isTauriDesktop,
+  openNewDesktopWindow,
+  resolveDaemonConnection,
+  sendDesktopNotification,
+} from './lib/desktop-bridge.ts';
+import { errMsg } from './lib/rpc-helpers.ts';
 
-declare global {
-  interface Window {
-    __TAURI_INTERNALS__?: {
-      invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
-    };
-  }
-}
+type Destination = 'chat' | 'work' | 'library' | 'personal' | 'places';
 
-async function resolveConnectionConfig(): Promise<{ wsUrl: string; token?: string | undefined }> {
-  const params = new URLSearchParams(window.location.search);
-  const queryWs = params.get('ws');
-  const queryToken = params.get('token') ?? undefined;
-  if (queryWs) return { wsUrl: queryWs, token: queryToken };
-
-  // When running inside the thin Tauri desktop shell, ask Rust for daemon discovery info
-  if (window.__TAURI_INTERNALS__?.invoke) {
-    try {
-      const info = (await window.__TAURI_INTERNALS__.invoke('discover_daemon')) as {
-        wsUrl?: string;
-        token?: string;
-      };
-      if (info?.wsUrl) return { wsUrl: info.wsUrl, token: info.token };
-    } catch {
-      // fall through to browser default
-    }
-  }
-  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return { wsUrl: `${proto}//${window.location.host}/ws`, token: queryToken };
+function readHashDestination(): Destination {
+  const hash = window.location.hash.replace(/^#\/?/, '').split('?')[0];
+  if (hash === 'work' || hash === 'library' || hash === 'personal' || hash === 'places') return hash;
+  return 'chat';
 }
 
 export function App() {
   const clientRef = useRef<GoodVibesClient | null>(null);
+  const clientUnsubRef = useRef<(() => void) | null>(null);
+  const prevApprovalsRef = useRef<number>(0);
+
   const [state, setState] = useState<ClientRuntimeState>(createInitialClientState);
+  const [destination, setDestination] = useState<Destination>(readHashDestination);
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('fleet');
-  const [composer, setComposer] = useState('');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [newProjectPath, setNewProjectPath] = useState('');
   const [filterText, setFilterText] = useState('');
-  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
-  const [editingQueueText, setEditingQueueText] = useState('');
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState('');
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  // Persisted UI preferences
+  const [theme, setTheme] = useState<UiTheme>(() => (window.localStorage.getItem('gv_theme') as UiTheme) || 'dark');
+  const [density, setDensity] = useState<UiDensity>(() => (window.localStorage.getItem('gv_density') as UiDensity) || 'comfortable');
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() => window.localStorage.getItem('gv_reduced_motion') === '1');
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>('medium');
+
+  const notify = useCallback((message: string, tone: 'info' | 'success' | 'error' = 'info') => {
+    const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3500);
+  }, []);
+
+  // Apply theme, density, and reduced-motion attributes on document root
+  useEffect(() => {
+    const resolvedTheme =
+      theme === 'auto'
+        ? (window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+        : theme;
+    document.documentElement.setAttribute('data-theme', resolvedTheme);
+    document.documentElement.setAttribute('data-density', density);
+    document.documentElement.setAttribute('data-reduced-motion', reducedMotion ? 'true' : 'false');
+    window.localStorage.setItem('gv_theme', theme);
+    window.localStorage.setItem('gv_density', density);
+    window.localStorage.setItem('gv_reduced_motion', reducedMotion ? '1' : '0');
+  }, [theme, density, reducedMotion]);
+
+  // Sync destination with URL hash
+  const navigate = useCallback((dest: Destination) => {
+    setDestination(dest);
+    const targetHash = `#/${dest}`;
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(null, '', targetHash);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onHash = (): void => setDestination(readHashDestination());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
+  const connectClient = useCallback((wsUrl: string, token?: string) => {
+    clientUnsubRef.current?.();
+    clientUnsubRef.current = null;
+    clientRef.current?.disconnect();
+    const client = new GoodVibesClient({ wsUrl, token, reconnect: true });
+    clientRef.current = client;
+    clientUnsubRef.current = client.subscribeState((next) => {
+      if (clientRef.current === client) setState(next);
+    });
+    void client.connect().catch(() => {});
+  }, []);
 
   useEffect(() => {
     let active = true;
-    void resolveConnectionConfig().then((cfg) => {
+    void resolveDaemonConnection().then((cfg) => {
       if (!active) return;
-      const client = new GoodVibesClient({ wsUrl: cfg.wsUrl, token: cfg.token, reconnect: true });
-      clientRef.current = client;
-      client.subscribeState((next) => setState(next));
-      void client.connect();
+      connectClient(cfg.wsUrl, cfg.token);
     });
     return () => {
       active = false;
+      clientUnsubRef.current?.();
+      clientUnsubRef.current = null;
       clientRef.current?.disconnect();
+      clientRef.current = null;
     };
-  }, []);
+  }, [connectClient]);
+
+  // Trigger desktop notification when a new approval arrives
+  useEffect(() => {
+    if (state.approvals.length > prevApprovalsRef.current) {
+      const latest = state.approvals[0];
+      if (latest) {
+        void sendDesktopNotification('GoodVibes Approval Required', latest.summary);
+      }
+    }
+    prevApprovalsRef.current = state.approvals.length;
+  }, [state.approvals]);
 
   useEffect(() => {
     if (!activeSessionId && state.sessions.length > 0) {
@@ -92,396 +178,466 @@ export function App() {
     () => state.projects.find((p) => p.id === activeSession?.projectId) ?? state.projects[0],
     [state.projects, activeSession],
   );
-  const messages = activeSessionId ? (state.messagesBySession[activeSessionId] ?? []) : [];
-  const queued = activeSessionId ? (state.queuedBySession[activeSessionId] ?? []) : [];
-  const filteredSessions = state.sessions.filter((s) =>
-    !filterText.trim() || s.title.toLowerCase().includes(filterText.trim().toLowerCase()),
-  );
-  const isTurnActive = activeSession?.status === 'running' || activeSession?.status === 'waiting_approval';
-  const activeFleetCount = state.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
+  const activeCwd = activeSession?.worktreePath ?? activeProject?.path ?? '.';
 
-  const ensureSession = async (): Promise<string | undefined> => {
+  const ensureSession = useCallback(async (): Promise<string | undefined> => {
     const client = clientRef.current;
     if (!client) return undefined;
     if (activeSessionId) return activeSessionId;
-    let projectId = state.projects[0]?.id;
-    if (!projectId) {
-      const p = await client.call<{ id: string }>('project.upsert', {
-        name: 'Workspace',
-        path: newProjectPath.trim() || '.',
+    try {
+      let projectId = state.projects[0]?.id;
+      if (!projectId) {
+        const p = await client.call<{ id: string }>('project.upsert', { name: 'Workspace', path: newProjectPath.trim() || '.' });
+        projectId = p.id;
+      }
+      const created = await client.call<SessionRecord>('session.create', {
+        projectId,
+        title: 'New chat',
+        driverId: state.defaultDriver,
       });
-      projectId = p.id;
+      setActiveSessionId(created.id);
+      return created.id;
+    } catch (err) {
+      notify(errMsg(err), 'error');
+      return undefined;
     }
-    const created = await client.call<SessionRecord>('session.create', {
-      projectId,
-      title: 'New chat',
-      driverId: state.defaultDriver,
-    });
-    setActiveSessionId(created.id);
-    return created.id;
-  };
+  }, [activeSessionId, newProjectPath, notify, state.defaultDriver, state.projects]);
 
-  const handleSend = async (): Promise<void> => {
-    const text = composer.trim();
-    const client = clientRef.current;
-    if (!text || !client) return;
-    const sid = await ensureSession();
-    if (!sid) return;
-    setComposer('');
-    await client.call('turn.send', { sessionId: sid, content: text });
-  };
-
-  const handleNewChat = async (): Promise<void> => {
+  const handleNewChat = useCallback(async (): Promise<void> => {
     const client = clientRef.current;
     if (!client) return;
-    let projectId = activeProject?.id;
-    if (!projectId) {
-      const p = await client.call<{ id: string }>('project.upsert', { name: 'Workspace', path: '.' });
-      projectId = p.id;
+    try {
+      let projectId = activeProject?.id;
+      if (!projectId) {
+        const p = await client.call<{ id: string }>('project.upsert', { name: 'Workspace', path: '.' });
+        projectId = p.id;
+      }
+      const created = await client.call<SessionRecord>('session.create', {
+        projectId,
+        title: 'New chat',
+        driverId: state.defaultDriver,
+      });
+      setActiveSessionId(created.id);
+      navigate('chat');
+    } catch (err) {
+      notify(errMsg(err), 'error');
     }
-    const created = await client.call<SessionRecord>('session.create', {
-      projectId,
-      title: 'New chat',
-      driverId: state.defaultDriver,
-    });
-    setActiveSessionId(created.id);
-  };
+  }, [activeProject?.id, navigate, notify, state.defaultDriver]);
+
+  const handleSlashCommand = useCallback(async (raw: string): Promise<boolean> => {
+    const [cmd, ...rest] = raw.trim().split(/\s+/);
+    const arg = rest.join(' ').trim();
+    const client = clientRef.current;
+    if (cmd === '/new') { await handleNewChat(); return true; }
+    if (cmd === '/work') { navigate('work'); return true; }
+    if (cmd === '/library') { navigate('library'); return true; }
+    if (cmd === '/personal') { navigate('personal'); return true; }
+    if (cmd === '/places') { navigate('places'); return true; }
+    if (cmd === '/settings') { setSettingsOpen(true); return true; }
+    if (cmd === '/diff' || cmd === '/git') { setInspectorTab('git'); setInspectorOpen(true); return true; }
+    if (cmd === '/terminal') { setInspectorTab('terminal'); setInspectorOpen(true); return true; }
+    if (cmd === '/preview') { setInspectorTab('preview'); setInspectorOpen(true); return true; }
+    if (cmd === '/fleet') { setInspectorTab('fleet'); setInspectorOpen(true); return true; }
+    if (cmd === '/mode' && arg && client) {
+      await client.call('permissions.setMode', { mode: arg as PermissionMode });
+      notify(`Permission mode set to ${arg}`, 'success');
+      return true;
+    }
+    if (cmd === '/model' && arg && client && activeSessionId) {
+      await client.call('session.update', { sessionId: activeSessionId, model: arg });
+      notify(`Session model set to ${arg}`, 'success');
+      return true;
+    }
+    if (cmd === '/fork' && client && activeSessionId) {
+      const forked = await client.call<SessionRecord>('session.fork', { sessionId: activeSessionId });
+      setActiveSessionId(forked.id);
+      notify('Forked active session', 'success');
+      return true;
+    }
+    return false;
+  }, [activeSessionId, handleNewChat, navigate, notify]);
+
+  // Global keyboard shortcuts (Ctrl/Cmd+K, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent): void => {
+      const target = e.target as HTMLElement | null;
+      const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setSidebarOpen((v) => !v);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
+        return;
+      }
+      if (e.key === '?' && !inInput) {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (paletteOpen) { setPaletteOpen(false); return; }
+        if (settingsOpen) { setSettingsOpen(false); return; }
+        if (shortcutsOpen) { setShortcutsOpen(false); return; }
+        if (renamingSessionId !== null || inInput) return;
+        if (activeSession?.status === 'running' && activeSessionId) {
+          void clientRef.current?.call('turn.cancel', { sessionId: activeSessionId }).catch((err) => notify(errMsg(err), 'error'));
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeSession?.status, activeSessionId, notify, paletteOpen, renamingSessionId, settingsOpen, shortcutsOpen]);
+
+  const paletteActions: PaletteAction[] = useMemo(() => [
+    { id: 'new-chat', label: 'New Chat', group: 'Chat', run: () => void handleNewChat() },
+    { id: 'go-chat', label: 'Go to Chat', group: 'Navigate', run: () => navigate('chat') },
+    { id: 'go-work', label: 'Go to Work & Contracts', group: 'Navigate', run: () => navigate('work') },
+    { id: 'go-library', label: 'Go to Library (Memory, Knowledge, Skills)', group: 'Navigate', run: () => navigate('library') },
+    { id: 'go-personal', label: 'Go to Personal Ops', group: 'Navigate', run: () => navigate('personal') },
+    { id: 'go-places', label: 'Go to Places & MCP/Secrets', group: 'Navigate', run: () => navigate('places') },
+    { id: 'open-diff', label: 'Open Diff & Git Multibuffer', group: 'Cockpit', run: () => { setInspectorTab('git'); setInspectorOpen(true); } },
+    { id: 'open-term', label: 'Open Integrated Terminal (PTY)', group: 'Cockpit', run: () => { setInspectorTab('terminal'); setInspectorOpen(true); } },
+    { id: 'open-preview', label: 'Open Live Preview', group: 'Cockpit', run: () => { setInspectorTab('preview'); setInspectorOpen(true); } },
+    { id: 'open-fleet', label: 'Open Agent Fleet', group: 'Cockpit', run: () => { setInspectorTab('fleet'); setInspectorOpen(true); } },
+    { id: 'open-settings', label: 'Open Settings', group: 'App', shortcut: 'Ctrl+,', run: () => setSettingsOpen(true) },
+    { id: 'open-shortcuts', label: 'Show Keyboard Shortcuts', group: 'App', shortcut: '?', run: () => setShortcutsOpen(true) },
+  ], [handleNewChat, navigate]);
+
+  const filteredSessions = state.sessions.filter((s) =>
+    !filterText.trim() || s.title.toLowerCase().includes(filterText.trim().toLowerCase()),
+  );
+  const activeFleetCount = state.fleet.filter((n) => !n.isBackgroundService && n.status === 'running').length;
 
   return (
-    <div className="gv-shell">
-      <aside className="gv-sidebar">
-        <div className="gv-brand">
-          <span>
-            <span className="gv-brand-dot">◆</span>GoodVibes
-          </span>
-          <span className="gv-pill">{state.connection}</span>
-        </div>
+    <ErrorBoundary>
+      <div className={`gv-shell ${sidebarOpen ? '' : 'sidebar-collapsed'}`}>
+        {sidebarOpen && (
+          <aside className="gv-sidebar" aria-label="Primary Navigation">
+            <div className="gv-brand">
+              <span><span className="gv-brand-dot">◆</span>GoodVibes</span>
+              <span className={`gv-pill ${state.connection === 'connected' ? 'gv-pill-ok' : ''}`}>{state.connection}</span>
+            </div>
 
-        <button type="button" className="gv-btn gv-btn-accent" onClick={() => void handleNewChat()}>
-          + New Chat
-        </button>
+            <div className="gv-row">
+              <button type="button" className="gv-btn gv-btn-accent" style={{ flex: 1 }} onClick={() => void handleNewChat()}>
+                <Plus size={14} /> New Chat
+              </button>
+              <button type="button" className="gv-icon-btn" title="Search / Command Palette (Ctrl+K)" onClick={() => setPaletteOpen(true)}>
+                <Search size={15} />
+              </button>
+            </div>
 
-        <div className="gv-section-label">Workspace</div>
-        <div style={{ display: 'flex', gap: 6 }}>
-          <input
-            className="gv-input"
-            style={{ flex: 1, minWidth: 0 }}
-            placeholder="/path/to/repo"
-            value={newProjectPath}
-            onChange={(e) => setNewProjectPath(e.target.value)}
-          />
-          <button
-            type="button"
-            className="gv-btn"
-            onClick={async () => {
-              if (!newProjectPath.trim() || !clientRef.current) return;
-              const segs = newProjectPath.trim().split('/').filter(Boolean);
-              await clientRef.current.call('project.upsert', {
-                name: segs[segs.length - 1] ?? 'Repo',
-                path: newProjectPath.trim(),
-              });
-              setNewProjectPath('');
-            }}
-          >
-            Add
-          </button>
-        </div>
-
-        <div className="gv-section-label">Cockpit</div>
-        {(['fleet', 'git', 'terminal', 'preview', 'settings'] as const).map((tab) => (
-          <button
-            key={tab}
-            type="button"
-            className={`gv-nav-item ${inspectorOpen && inspectorTab === tab ? 'active' : ''}`}
-            onClick={() => {
-              setInspectorTab(tab);
-              setInspectorOpen(true);
-            }}
-          >
-            <span>
-              {tab === 'fleet'
-                ? 'Agent Fleet'
-                : tab === 'git'
-                  ? 'Worktrees & Diff'
-                  : tab === 'terminal'
-                    ? 'Integrated Terminal'
-                    : tab === 'preview'
-                      ? 'Live Preview'
-                      : 'Modules & Harnesses'}
-            </span>
-            {tab === 'fleet' && activeFleetCount > 0 && <span className="gv-pill">{activeFleetCount}</span>}
-          </button>
-        ))}
-
-        <div className="gv-section-label">Recent Chats ({filteredSessions.length})</div>
-        <input
-          className="gv-input"
-          placeholder="Filter chats..."
-          value={filterText}
-          onChange={(e) => setFilterText(e.target.value)}
-        />
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          {filteredSessions.map((s) => (
-            <button
-              key={s.id}
-              type="button"
-              className={`gv-nav-item ${s.id === activeSessionId ? 'active' : ''}`}
-              onClick={() => setActiveSessionId(s.id)}
-            >
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.title}</span>
-              <span style={{ fontSize: 11, color: s.status === 'running' ? 'var(--accent)' : 'var(--text-muted)' }}>
-                {s.status === 'running' ? '●' : s.driverId}
-              </span>
-            </button>
-          ))}
-        </div>
-      </aside>
-
-      <main className="gv-main">
-        <header className="gv-topbar">
-          <div className="gv-topbar-group">
-            <strong>{activeSession?.title ?? 'GoodVibes'}</strong>
-            {activeProject && <span className="gv-pill">{activeProject.name}</span>}
-            {activeSession?.branchName && <span className="gv-pill">{activeSession.branchName}</span>}
-          </div>
-          <div className="gv-topbar-group">
-            <select
-              aria-label="Permission mode"
-              className="gv-select"
-              value={state.permissionMode}
-              onChange={(e) => void clientRef.current?.call('permissions.setMode', { mode: e.target.value as PermissionMode })}
-            >
-              {PERMISSION_MODES.map((m) => (
-                <option key={m} value={m}>Permissions: {m}</option>
+            <nav className="gv-dest-nav">
+              {([
+                ['chat', 'Chat', MessageSquare],
+                ['work', 'Work', Briefcase],
+                ['library', 'Library', BookOpen],
+                ['personal', 'Personal', User],
+                ['places', 'Places', Globe],
+              ] as const).map(([id, label, Icon]) => (
+                <button
+                  key={id}
+                  type="button"
+                  className={`gv-nav-item ${destination === id ? 'active' : ''}`}
+                  onClick={() => navigate(id)}
+                >
+                  <span className="gv-row"><Icon size={15} /> {label}</span>
+                  {id === 'work' && state.approvals.length > 0 && <span className="gv-pill gv-pill-warn">{state.approvals.length}</span>}
+                </button>
               ))}
-            </select>
-            <button
-              type="button"
-              className="gv-btn"
-              onClick={() => setInspectorOpen((v) => !v)}
-            >
-              {inspectorOpen ? 'Hide Inspector' : 'Show Inspector'}
-            </button>
-          </div>
-        </header>
+            </nav>
 
-        <section className="gv-chat-scroll">
-          {state.approvals.map((app) => (
-            <div key={app.id} className="gv-approval-card">
-              <div>
-                <strong>Approval Required ({app.riskClass})</strong> — {app.summary}
-              </div>
-              {app.detail && <div className="gv-code">{app.detail}</div>}
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  onClick={() => void clientRef.current?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'once' })}
-                >
-                  Approve Once
-                </button>
-                <button
-                  type="button"
-                  className="gv-btn"
-                  onClick={() => void clientRef.current?.call('approval.resolve', { approvalId: app.id, approved: true, scope: 'session' })}
-                >
-                  Approve Session
-                </button>
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-danger"
-                  onClick={() => void clientRef.current?.call('approval.resolve', { approvalId: app.id, approved: false })}
-                >
-                  Deny
-                </button>
-              </div>
+            <div className="gv-section-label">Workspace</div>
+            <div className="gv-row">
+              <input
+                className="gv-input"
+                style={{ flex: 1, minWidth: 0 }}
+                placeholder="/path/to/repo"
+                value={newProjectPath}
+                onChange={(e) => setNewProjectPath(e.target.value)}
+              />
+              <button
+                type="button"
+                className="gv-btn"
+                onClick={async () => {
+                  if (!newProjectPath.trim() || !clientRef.current) return;
+                  const segs = newProjectPath.trim().split('/').filter(Boolean);
+                  try {
+                    await clientRef.current.call('project.upsert', {
+                      name: segs[segs.length - 1] ?? 'Repo',
+                      path: newProjectPath.trim(),
+                    });
+                    setNewProjectPath('');
+                    notify('Added workspace project', 'success');
+                  } catch (err) {
+                    notify(err instanceof Error ? err.message : String(err), 'error');
+                  }
+                }}
+              >
+                Add
+              </button>
             </div>
-          ))}
 
-          {messages.length === 0 ? (
-            <div className="gv-empty-hero">
-              <h2 style={{ margin: 0 }}>How can GoodVibes help?</h2>
-              <p style={{ margin: 0, color: 'var(--text-secondary)' }}>
-                Stream responses live, switch CLI harnesses mid-thread, isolate tasks in Git worktrees, and supervise active agent fleets.
-              </p>
-            </div>
-          ) : (
-            messages.map((m) => (
-              <article key={m.id} className={`gv-message ${m.role}`}>
-                <div className="gv-message-meta">
-                  <span>{m.role === 'user' ? 'You' : `GoodVibes (${m.driverId ?? 'native'})`}</span>
-                  <span>{m.deliveryState}</span>
-                </div>
-                {m.tools && m.tools.length > 0 && (
-                  <div>
-                    {m.tools.map((t) => (
-                      <div key={t.callId} className={`gv-tool-card ${t.status}`}>
-                        <span>
-                          {t.status === 'done' ? '✓' : t.status === 'error' ? '✕' : '◌'} {t.label}
-                        </span>
-                        <span style={{ color: 'var(--text-muted)' }}>{t.detail ?? t.status}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <div>
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
-                  {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
-                </div>
-              </article>
-            ))
-          )}
-        </section>
-
-        <div className="gv-composer-wrap">
-          {queued.length > 0 && activeSessionId && (
-            <div className="gv-queued-tray">
-              <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--accent)' }}>
-                Queued Follow-Ups ({queued.length}) — sent automatically when active turn completes
-              </div>
-              {queued.map((q) => (
-                <div key={q.id} className="gv-queued-item">
-                  {editingQueueId === q.id ? (
+            <div className="gv-section-label">Recent Chats ({filteredSessions.length})</div>
+            <input
+              className="gv-input"
+              placeholder="Filter chats..."
+              value={filterText}
+              onChange={(e) => setFilterText(e.target.value)}
+            />
+            <div className="gv-session-list">
+              {filteredSessions.map((s) => (
+                <div key={s.id} className={`gv-session-row ${s.id === activeSessionId && destination === 'chat' ? 'active' : ''}`}>
+                  {renamingSessionId === s.id ? (
                     <input
+                      autoFocus
                       className="gv-input"
-                      style={{ flex: 1 }}
-                      value={editingQueueText}
-                      onChange={(e) => setEditingQueueText(e.target.value)}
+                      style={{ flex: 1, padding: '3px 6px' }}
+                      value={renameText}
+                      onChange={(e) => setRenameText(e.target.value)}
+                      onKeyDown={async (e) => {
+                        if (e.key === 'Enter' && renameText.trim()) {
+                          e.stopPropagation();
+                          try {
+                            await clientRef.current?.call('session.update', { sessionId: s.id, title: renameText.trim() });
+                          } catch (err) {
+                            notify(errMsg(err), 'error');
+                          }
+                          setRenamingSessionId(null);
+                        } else if (e.key === 'Escape') {
+                          e.stopPropagation();
+                          setRenamingSessionId(null);
+                        }
+                      }}
+                      onBlur={() => setRenamingSessionId(null)}
                     />
                   ) : (
-                    <span style={{ flex: 1 }}>{q.content}</span>
-                  )}
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    {editingQueueId === q.id ? (
+                    <>
                       <button
                         type="button"
-                        className="gv-btn gv-btn-accent"
-                        onClick={async () => {
-                          await clientRef.current?.call('queue.edit', {
-                            sessionId: activeSessionId,
-                            itemId: q.id,
-                            content: editingQueueText,
-                          });
-                          setEditingQueueId(null);
-                        }}
-                      >
-                        Save
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="gv-btn"
+                        className="gv-session-select"
                         onClick={() => {
-                          setEditingQueueId(q.id);
-                          setEditingQueueText(q.content);
+                          setActiveSessionId(s.id);
+                          navigate('chat');
                         }}
                       >
-                        Edit
+                        <span className="gv-truncate">{s.title}</span>
+                        <span className="gv-session-meta">{s.status === 'running' ? '●' : s.driverId}</span>
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      onClick={async () => {
-                        await clientRef.current?.call('turn.steer', { sessionId: activeSessionId, content: q.content });
-                        await clientRef.current?.call('queue.delete', { sessionId: activeSessionId, itemId: q.id });
-                      }}
-                    >
-                      Steer
-                    </button>
-                    <button
-                      type="button"
-                      className="gv-btn gv-btn-danger"
-                      onClick={() => void clientRef.current?.call('queue.delete', { sessionId: activeSessionId, itemId: q.id })}
-                    >
-                      Remove
-                    </button>
-                  </div>
+                      <div className="gv-session-hover-actions">
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          title="Rename chat"
+                          onClick={() => {
+                            setRenamingSessionId(s.id);
+                            setRenameText(s.title);
+                          }}
+                        >
+                          <Pencil size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          className="gv-icon-btn"
+                          title="Delete chat"
+                          onClick={async () => {
+                            try {
+                              await clientRef.current?.call('session.delete', { sessionId: s.id });
+                              if (activeSessionId === s.id) setActiveSessionId(undefined);
+                            } catch (err) {
+                              notify(errMsg(err), 'error');
+                            }
+                          }}
+                        >
+                          <Trash2 size={11} />
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               ))}
             </div>
+
+            <div className="gv-sidebar-footer">
+              <button type="button" className="gv-nav-item" onClick={() => setSettingsOpen(true)}>
+                <span className="gv-row"><Settings size={15} /> Settings &amp; Harnesses</span>
+                <kbd className="gv-kbd">Ctrl+,</kbd>
+              </button>
+            </div>
+          </aside>
+        )}
+
+        <main className="gv-main">
+          <header className="gv-topbar">
+            <div className="gv-topbar-group">
+              <button type="button" className="gv-icon-btn" title="Toggle sidebar (Ctrl+B)" onClick={() => setSidebarOpen((v) => !v)}>
+                <PanelLeft size={16} />
+              </button>
+              <strong className="gv-truncate">{destination === 'chat' ? (activeSession?.title ?? 'GoodVibes') : destination[0]!.toUpperCase() + destination.slice(1)}</strong>
+              {activeProject && <span className="gv-pill">{activeProject.name}</span>}
+              {activeSession?.branchName && <span className="gv-pill">{activeSession.branchName}</span>}
+            </div>
+
+            <div className="gv-topbar-group">
+              <button type="button" className="gv-btn" onClick={() => setPaletteOpen(true)} title="Command Palette (Ctrl+K)">
+                <Search size={13} /> Search <kbd className="gv-kbd">Ctrl+K</kbd>
+              </button>
+              <select
+                aria-label="Permission mode"
+                className="gv-select"
+                value={state.permissionMode}
+                onChange={(e) => void clientRef.current?.call('permissions.setMode', { mode: e.target.value as PermissionMode }).catch((err) => notify(errMsg(err), 'error'))}
+              >
+                {PERMISSION_MODES.map((m) => (
+                  <option key={m} value={m}>Permissions: {m}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="gv-btn"
+                onClick={() => {
+                  setInspectorTab('fleet');
+                  setInspectorOpen(true);
+                }}
+              >
+                Fleet {activeFleetCount > 0 ? `· ${activeFleetCount}` : ''}
+              </button>
+              {isTauriDesktop() && (
+                <button type="button" className="gv-icon-btn" title="Open new window" onClick={() => void openNewDesktopWindow(`#/${destination}`)}>
+                  <SquarePlus size={15} />
+                </button>
+              )}
+              <button type="button" className="gv-icon-btn" title="Toggle Developer Cockpit" onClick={() => setInspectorOpen((v) => !v)}>
+                <PanelRight size={16} />
+              </button>
+            </div>
+          </header>
+
+          <ConnectionGate
+            connection={state.connection}
+            lastError={state.lastError}
+            onReconnect={(wsUrl, token) => {
+              window.sessionStorage.setItem('gv_ws_url', wsUrl);
+              if (token) window.sessionStorage.setItem('gv_ws_token', token);
+              else window.sessionStorage.removeItem('gv_ws_token');
+              connectClient(wsUrl, token || undefined);
+            }}
+          />
+
+          {destination === 'chat' && (
+            <ChatView
+              client={clientRef.current}
+              state={state}
+              activeSession={activeSession}
+              activeProjectName={activeProject?.name}
+              activeCwd={activeCwd}
+              reasoningEffort={reasoningEffort}
+              onChangeReasoningEffort={(eff) => {
+                setReasoningEffort(eff);
+                void clientRef.current?.call('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => notify(errMsg(err), 'error'));
+              }}
+              onSlashCommand={handleSlashCommand}
+              onNotify={notify}
+              onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+              onEnsureSession={ensureSession}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenInspectorTab={(tab) => { setInspectorTab(tab); setInspectorOpen(true); }}
+            />
           )}
 
-          <div className="gv-composer">
-            <textarea
-              placeholder={isTurnActive ? 'Queue a follow-up prompt (visible immediately)...' : 'Message GoodVibes...'}
-              value={composer}
-              onChange={(e) => setComposer(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSend();
-                }
+          {destination === 'work' && (
+            <WorkView
+              client={clientRef.current}
+              state={state}
+              activeProjectId={activeProject?.id}
+              onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+              onNotify={notify}
+            />
+          )}
+
+          {destination === 'library' && (
+            <LibraryView
+              client={clientRef.current}
+              state={state}
+              activeCwd={activeCwd}
+              onNotify={notify}
+              onInsertPrompt={(text) => {
+                navigate('chat');
+                void ensureSession().then((sid) => {
+                  if (sid) void clientRef.current?.call('turn.send', { sessionId: sid, content: text }).catch((err) => notify(errMsg(err), 'error'));
+                });
               }}
             />
-            <div className="gv-composer-bar">
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <select
-                  aria-label="Session driver"
-                  className="gv-select"
-                  value={activeSession?.driverId ?? state.defaultDriver}
-                  onChange={(e) => {
-                    const nextDriver = e.target.value as DriverId;
-                    if (activeSessionId) {
-                      void clientRef.current?.call('session.update', { sessionId: activeSessionId, driverId: nextDriver });
-                    } else {
-                      void clientRef.current?.call('drivers.setDefault', { driverId: nextDriver });
-                    }
-                  }}
-                >
-                  {DRIVER_IDS.map((id) => (
-                    <option key={id} value={id}>
-                      {id === 'native' ? 'GoodVibes Native' : id}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  aria-label="Model"
-                  className="gv-input"
-                  style={{ width: 200 }}
-                  placeholder="openai/gpt-4.1"
-                  value={activeSession?.model ?? ''}
-                  onChange={(e) => {
-                    if (activeSessionId) {
-                      void clientRef.current?.call('session.update', { sessionId: activeSessionId, model: e.target.value });
-                    }
-                  }}
-                />
-              </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                {isTurnActive && activeSessionId && (
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-danger"
-                    onClick={() => void clientRef.current?.call('turn.cancel', { sessionId: activeSessionId })}
-                  >
-                    Stop
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-accent"
-                  disabled={!composer.trim() || state.connection !== 'connected'}
-                  onClick={() => void handleSend()}
-                >
-                  {isTurnActive ? 'Queue' : 'Send'}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </main>
+          )}
 
-      {inspectorOpen && clientRef.current && (
-        <InspectorPanels
-          client={clientRef.current}
-          state={state}
-          activeTab={inspectorTab}
-          onSelectTab={setInspectorTab}
-          activeCwd={activeProject?.path ?? ''}
-          activeSessionId={activeSessionId}
-        />
-      )}
-    </div>
+          {destination === 'personal' && (
+            <PersonalView client={clientRef.current} state={state} onNotify={notify} />
+          )}
+
+          {destination === 'places' && (
+            <PlacesView client={clientRef.current} state={state} onNotify={notify} />
+          )}
+        </main>
+
+        {inspectorOpen && clientRef.current && (
+          <InspectorPanels
+            client={clientRef.current}
+            state={state}
+            activeTab={inspectorTab}
+            onSelectTab={setInspectorTab}
+            activeCwd={activeCwd}
+            activeProjectId={activeProject?.id}
+            activeSessionId={activeSessionId}
+            onClose={() => setInspectorOpen(false)}
+            onNotify={notify}
+            onSendToChat={(text) => {
+              navigate('chat');
+              void ensureSession().then((sid) => {
+                if (sid) void clientRef.current?.call('turn.send', { sessionId: sid, content: text }).catch((err) => notify(errMsg(err), 'error'));
+              });
+            }}
+          />
+        )}
+      </div>
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        client={clientRef.current}
+        state={state}
+        theme={theme}
+        density={density}
+        reducedMotion={reducedMotion}
+        reasoningEffort={reasoningEffort}
+        onChangeTheme={setTheme}
+        onChangeDensity={setDensity}
+        onChangeReducedMotion={setReducedMotion}
+        onChangeReasoningEffort={(eff) => {
+          setReasoningEffort(eff);
+          void clientRef.current?.call('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => notify(errMsg(err), 'error'));
+        }}
+        onNotify={notify}
+      />
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        client={clientRef.current}
+        actions={paletteActions}
+        onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+      />
+
+      <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      <ToastStack toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))} />
+    </ErrorBoundary>
   );
 }

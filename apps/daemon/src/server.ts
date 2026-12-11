@@ -433,7 +433,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           sessionId: z.string().min(1),
           title: z.string().optional(),
           driverId: DriverIdSchema.optional(),
-          model: z.string().optional(),
+          model: z.string().nullable().optional(),
           worktreePath: z.string().optional(),
           branchName: z.string().optional(),
         }),

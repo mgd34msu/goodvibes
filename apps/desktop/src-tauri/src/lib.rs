@@ -1,6 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+static NEXT_WINDOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -11,6 +16,25 @@ pub struct DaemonDiscovery {
     pub url: String,
     pub ws_url: String,
     pub token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowState {
+    pub width: u32,
+    pub height: u32,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub maximized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopInfo {
+    pub version: String,
+    pub platform: String,
+    pub state_dir: String,
+    pub is_desktop: bool,
 }
 
 /// Resolve the isolated GoodVibes v4 state directory (`GOODVIBES_HOME` or `~/.goodvibes/next`).
@@ -26,64 +50,354 @@ pub fn resolve_v4_home() -> PathBuf {
     PathBuf::from(home).join(".goodvibes").join("next")
 }
 
-/// Read daemon discovery metadata from `<data_dir>/daemon.json`.
+/// Returns true iff `host` is a strict local loopback address.
+pub fn is_loopback_host(host: &str) -> bool {
+    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
+    normalized.eq_ignore_ascii_case("localhost")
+        || normalized == "127.0.0.1"
+        || normalized == "::1"
+}
+
+/// Returns true iff `url` uses one of `allowed_schemes` and targets a strict loopback `host:port`
+/// with zero userinfo (`@`), control chars, or whitespace.
+pub fn is_valid_loopback_url(url: &str, allowed_schemes: &[&str]) -> bool {
+    let trimmed = url.trim();
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let Some(rest) = allowed_schemes
+        .iter()
+        .find_map(|scheme| trimmed.strip_prefix(scheme))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((h, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        let Some(p) = tail.strip_prefix(':') else {
+            return false;
+        };
+        (h, p)
+    } else {
+        let Some((h, p)) = authority.rsplit_once(':') else {
+            return false;
+        };
+        (h, p)
+    };
+    if !is_loopback_host(host) {
+        return false;
+    }
+    matches!(port_str.parse::<u16>(), Ok(p) if p > 0)
+}
+
+/// Read daemon discovery metadata from `<data_dir>/daemon.json`, verifying loopback binding.
 pub fn read_daemon_discovery_from(data_dir: &Path) -> Result<DaemonDiscovery, String> {
     let path = data_dir.join("daemon.json");
     let raw = fs::read_to_string(&path)
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
-    serde_json::from_str::<DaemonDiscovery>(&raw)
-        .map_err(|e| format!("Invalid daemon.json: {e}"))
+    let parsed = serde_json::from_str::<DaemonDiscovery>(&raw)
+        .map_err(|e| format!("Invalid daemon.json: {e}"))?;
+    if !is_loopback_host(&parsed.host) {
+        return Err(format!(
+            "Refusing non-loopback daemon discovery host: {}",
+            parsed.host
+        ));
+    }
+    if !is_valid_loopback_url(&parsed.ws_url, &["ws://"]) {
+        return Err("Refusing non-loopback daemon WebSocket URL in daemon.json".to_string());
+    }
+    if !is_valid_loopback_url(&parsed.url, &["http://"]) {
+        return Err("Refusing non-loopback daemon HTTP URL in daemon.json".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Resolve daemon discovery checking `GOODVIBES_DAEMON_URL` override before `daemon.json`.
+pub fn resolve_daemon_discovery(data_dir: &Path) -> Result<DaemonDiscovery, String> {
+    if let Ok(raw_url) = std::env::var("GOODVIBES_DAEMON_URL") {
+        let trimmed = raw_url.trim();
+        if !trimmed.is_empty() {
+            let safe = validate_external_url(trimmed)?;
+            let ws_url = if let Some(rest) = safe.strip_prefix("https://") {
+                format!("wss://{}/ws", rest.trim_end_matches('/'))
+            } else if let Some(rest) = safe.strip_prefix("http://") {
+                format!("ws://{}/ws", rest.trim_end_matches('/'))
+            } else {
+                return Err("GOODVIBES_DAEMON_URL must start with http:// or https://".to_string());
+            };
+            let token = std::env::var("GOODVIBES_DAEMON_TOKEN").unwrap_or_default();
+            return Ok(DaemonDiscovery {
+                pid: 0,
+                host: "127.0.0.1".to_string(),
+                port: 0,
+                url: safe,
+                ws_url,
+                token,
+            });
+        }
+    }
+    read_daemon_discovery_from(data_dir)
 }
 
 /// Strict allowlist validator for opening external URLs from the desktop shell.
+/// Permits standard query strings (`&`, `%`, `=`, `?`, `#`) while rejecting non-HTTP(S) schemes,
+/// empty hosts, control characters, whitespace, and shell metacharacters.
 pub fn validate_external_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("Only http:// and https:// URLs may be opened externally".to_string());
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or_else(|| "Only http:// and https:// URLs may be opened externally".to_string())?;
+    let host_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host_part.is_empty() || host_part.starts_with('.') {
+        return Err("URL must include a valid host".to_string());
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '$' | ';' | '|' | '&' | '<' | '>' | '^' | '%'))
-    {
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '"' | '\'' | '`' | '$' | ';' | '|' | '<' | '>' | '^' | '\\')
+    }) {
         return Err("URL contains unsafe characters".to_string());
     }
     Ok(trimmed.to_string())
 }
 
+/// Clamp saved window geometry to sane desktop display bounds.
+pub fn clamp_window_state(state: WindowState) -> WindowState {
+    WindowState {
+        width: state.width.clamp(800, 7680),
+        height: state.height.clamp(560, 4320),
+        x: state.x.map(|v| v.clamp(-4096, 15360)),
+        y: state.y.map(|v| v.clamp(-2160, 8640)),
+        maximized: state.maximized,
+    }
+}
+
+pub fn load_window_state_from(data_dir: &Path) -> Option<WindowState> {
+    let path = data_dir.join("window-state.json");
+    let raw = fs::read_to_string(path).ok()?;
+    let parsed = serde_json::from_str::<WindowState>(&raw).ok()?;
+    Some(clamp_window_state(parsed))
+}
+
+pub fn save_window_state_to(data_dir: &Path, state: WindowState) -> Result<(), String> {
+    fs::create_dir_all(data_dir).map_err(|e| format!("Failed creating state dir: {e}"))?;
+    let clamped = clamp_window_state(state);
+    let path = data_dir.join("window-state.json");
+    let serialized = serde_json::to_string_pretty(&clamped)
+        .map_err(|e| format!("Failed serializing window state: {e}"))?;
+    fs::write(path, serialized).map_err(|e| format!("Failed writing window state: {e}"))
+}
+
+fn spawn_and_reap(mut cmd: Command) -> Result<(), String> {
+    let mut child = cmd.spawn().map_err(|e| format!("Spawn failed: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn sanitize_notification_text(raw: &str, max_len: usize) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(max_len)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 #[tauri::command]
 fn discover_daemon() -> Result<DaemonDiscovery, String> {
-    read_daemon_discovery_from(&resolve_v4_home())
+    resolve_daemon_discovery(&resolve_v4_home())
+}
+
+#[tauri::command]
+fn get_desktop_info() -> DesktopInfo {
+    DesktopInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        platform: std::env::consts::OS.to_string(),
+        state_dir: resolve_v4_home().display().to_string(),
+        is_desktop: true,
+    }
 }
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let safe = validate_external_url(&url)?;
     #[cfg(target_os = "linux")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
+    let cmd = {
+        let mut c = Command::new("xdg-open");
         c.arg(&safe);
         c
     };
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
+    let cmd = {
+        let mut c = Command::new("open");
         c.arg(&safe);
         c
     };
     #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("rundll32");
+    let cmd = {
+        let mut c = Command::new("rundll32");
         c.args(["url.dll,FileProtocolHandler", &safe]);
         c
     };
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|e| format!("Failed to open URL: {e}"))
+    spawn_and_reap(cmd).map_err(|e| format!("Failed to open URL: {e}"))
+}
+
+#[tauri::command]
+fn send_notification(title: String, body: String) -> Result<(), String> {
+    let safe_title = sanitize_notification_text(&title, 120);
+    let safe_body = sanitize_notification_text(&body, 300);
+    if safe_title.is_empty() && safe_body.is_empty() {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new("notify-send");
+        cmd.args([
+            "--app-name=GoodVibes",
+            "--",
+            if safe_title.is_empty() {
+                "GoodVibes"
+            } else {
+                &safe_title
+            },
+            &safe_body,
+        ]);
+        let _ = spawn_and_reap(cmd);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Escape AppleScript double quotes and backslashes cleanly
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}\"",
+            esc(&safe_body),
+            esc(if safe_title.is_empty() {
+                "GoodVibes"
+            } else {
+                &safe_title
+            })
+        );
+        let mut cmd = Command::new("osascript");
+        cmd.args(["-e", &script]);
+        let _ = spawn_and_reap(cmd);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn load_window_state() -> Option<WindowState> {
+    load_window_state_from(&resolve_v4_home())
+}
+
+#[tauri::command]
+fn save_window_state(state: WindowState) -> Result<(), String> {
+    save_window_state_to(&resolve_v4_home(), state)
+}
+
+/// Validate an allowlisted internal destination route for opening a secondary GoodVibes window.
+pub fn validate_window_route(route: Option<&str>) -> Result<&'static str, String> {
+    match route.map(str::trim).unwrap_or("") {
+        "" | "#/chat" | "/chat" | "index.html" => Ok("index.html#/chat"),
+        "#/work" | "/work" => Ok("index.html#/work"),
+        "#/library" | "/library" => Ok("index.html#/library"),
+        "#/personal" | "/personal" => Ok("index.html#/personal"),
+        "#/places" | "/places" => Ok("index.html#/places"),
+        _ => Err("Unsupported desktop window route".to_string()),
+    }
+}
+
+#[tauri::command]
+fn open_new_window(app: tauri::AppHandle, route: Option<String>) -> Result<String, String> {
+    let safe_route = validate_window_route(route.as_deref())?;
+    let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
+    let label = format!("goodvibes-win-{seq}");
+    let url = WebviewUrl::App(PathBuf::from(safe_route));
+    WebviewWindowBuilder::new(&app, &label, url)
+        .title("GoodVibes")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(860.0, 580.0)
+        .build()
+        .map_err(|e| format!("Failed to open new window: {e}"))?;
+    Ok(label)
+}
+
+#[tauri::command]
+fn start_local_daemon() -> Result<String, String> {
+    // Prefer dedicated `goodvibes-daemon` binary; fall back to `goodvibes daemon`
+    for bin in ["goodvibes-daemon", "goodvibes"] {
+        let mut cmd = Command::new(bin);
+        if bin == "goodvibes" {
+            cmd.arg("daemon");
+        }
+        if let Ok(mut child) = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            let pid = child.id();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(format!("Started {bin} (pid {pid})"));
+        }
+    }
+    Err("Could not find `goodvibes-daemon` or `goodvibes` in PATH".to_string())
 }
 
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![discover_daemon, open_external_url])
+        .setup(|app| {
+            if let Some(win) = app.get_webview_window("main") {
+                if let Some(saved) = load_window_state_from(&resolve_v4_home()) {
+                    let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                        saved.width as f64,
+                        saved.height as f64,
+                    )));
+                    if saved.maximized {
+                        let _ = win.maximize();
+                    }
+                }
+                let win_clone = win.clone();
+                win.on_window_event(move |ev| {
+                    if let tauri::WindowEvent::CloseRequested { .. } = ev {
+                        if let Ok(size) = win_clone.inner_size() {
+                            let scale = win_clone.scale_factor().unwrap_or(1.0);
+                            let maximized = win_clone.is_maximized().unwrap_or(false);
+                            let _ = save_window_state_to(
+                                &resolve_v4_home(),
+                                WindowState {
+                                    width: ((size.width as f64) / scale).round() as u32,
+                                    height: ((size.height as f64) / scale).round() as u32,
+                                    x: None,
+                                    y: None,
+                                    maximized,
+                                },
+                            );
+                        }
+                    }
+                });
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            discover_daemon,
+            get_desktop_info,
+            open_external_url,
+            send_notification,
+            load_window_state,
+            save_window_state,
+            open_new_window,
+            start_local_daemon,
+        ])
         .run(tauri::generate_context!())
         .expect("error while running GoodVibes desktop");
 }
@@ -95,14 +409,24 @@ mod tests {
     #[test]
     fn validates_external_urls_strictly() {
         assert!(validate_external_url("https://github.com/goodvibes").is_ok());
+        assert!(validate_external_url("https://example.com/search?q=hello%20world&tab=issues#top").is_ok());
         assert!(validate_external_url("http://127.0.0.1:4878").is_ok());
         assert!(validate_external_url("file:///etc/passwd").is_err());
         assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("https://").is_err());
         assert!(validate_external_url("https://example.com/\nfoo").is_err());
+        assert!(validate_external_url("https://example.com/$(whoami)").is_err());
+        assert!(validate_external_url("https://example.com/;rm").is_err());
     }
 
     #[test]
-    fn reads_daemon_discovery_file() {
+    fn validates_loopback_and_reads_discovery() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("::1"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("192.168.1.10"));
+
         let dir = std::env::temp_dir().join(format!("gv-tauri-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let payload = DaemonDiscovery {
@@ -121,6 +445,57 @@ mod tests {
 
         let loaded = read_daemon_discovery_from(&dir).expect("read");
         assert_eq!(loaded, payload);
+
+        // Reject non-loopback host in daemon.json
+        let bad = DaemonDiscovery {
+            host: "10.0.0.5".to_string(),
+            ..payload.clone()
+        };
+        fs::write(
+            dir.join("daemon.json"),
+            serde_json::to_string(&bad).expect("serialize"),
+        )
+        .expect("write");
+        assert!(read_daemon_discovery_from(&dir).is_err());
+
+        // Reject userinfo (@) bypass in ws_url
+        let bad_ws = DaemonDiscovery {
+            ws_url: "ws://127.0.0.1:4878@attacker.example/ws".to_string(),
+            ..payload
+        };
+        fs::write(
+            dir.join("daemon.json"),
+            serde_json::to_string(&bad_ws).expect("serialize"),
+        )
+        .expect("write");
+        assert!(read_daemon_discovery_from(&dir).is_err());
+
+        assert!(validate_window_route(Some("#/work")).is_ok());
+        assert!(validate_window_route(Some("/../../etc/passwd")).is_err());
+        assert!(validate_window_route(Some("/index.html?ws=ws://evil")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persists_and_clamps_window_state() {
+        let dir = std::env::temp_dir().join(format!("gv-tauri-win-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        save_window_state_to(
+            &dir,
+            WindowState {
+                width: 200,
+                height: 99999,
+                x: Some(100),
+                y: Some(50),
+                maximized: true,
+            },
+        )
+        .expect("save");
+        let loaded = load_window_state_from(&dir).expect("load");
+        assert_eq!(loaded.width, 800);
+        assert_eq!(loaded.height, 4320);
+        assert!(loaded.maximized);
         let _ = fs::remove_dir_all(&dir);
     }
 }

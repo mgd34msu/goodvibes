@@ -1,24 +1,35 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  GitCommitHorizontal,
+  GitPullRequest,
+  History,
+  Monitor,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Smartphone,
+  Tablet,
+  Terminal as TerminalIcon,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
+import { openExternalUrl } from '../lib/desktop-bridge.ts';
+import { parseUnifiedDiff } from '../lib/diff-parser.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
 
-export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview' | 'settings';
-
-interface ModuleEntry {
-  readonly id: string;
-  readonly name: string;
-  readonly description: string;
-  readonly kind: string;
-  readonly enabled: boolean;
-  readonly builtIn: boolean;
-}
+export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview';
 
 interface GitStatusView {
   readonly branch: string;
   readonly dirty: boolean;
   readonly totalAdditions: number;
   readonly totalDeletions: number;
-  readonly files: ReadonlyArray<{ readonly path: string; readonly additions: number; readonly deletions: number }>;
+  readonly files: ReadonlyArray<{ readonly path: string; readonly additions: number; readonly deletions: number; readonly status?: string }>;
 }
 
 interface WorktreeView {
@@ -27,63 +38,171 @@ interface WorktreeView {
   readonly isMain: boolean;
 }
 
+interface PullRequestView {
+  readonly number: number;
+  readonly title: string;
+  readonly state: string;
+  readonly url: string;
+  readonly headBranch?: string;
+}
+
+interface PtyTabEntry {
+  readonly ptyId: string;
+  readonly label: string;
+  readonly isNativePty: boolean;
+}
+
 export function InspectorPanels(props: {
   readonly client: GoodVibesClient;
   readonly state: ClientRuntimeState;
   readonly activeTab: InspectorTab;
   readonly onSelectTab: (tab: InspectorTab) => void;
   readonly activeCwd: string;
+  readonly activeProjectId?: string | undefined;
   readonly activeSessionId?: string | undefined;
+  readonly onClose: () => void;
+  readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  readonly onSendToChat?: (text: string) => void;
 }) {
-  const { client, state, activeTab, onSelectTab, activeCwd, activeSessionId } = props;
+  const {
+    client,
+    state,
+    activeTab,
+    onSelectTab,
+    activeCwd,
+    activeProjectId,
+    activeSessionId,
+    onClose,
+    onNotify,
+    onSendToChat,
+  } = props;
+
+  // Fleet state
   const [showBgServices, setShowBgServices] = useState(false);
+  const [delegateTitle, setDelegateTitle] = useState('');
+  const [delegatePrompt, setDelegatePrompt] = useState('');
+  const [delegateDriver, setDelegateDriver] = useState<DriverId>('native');
+
+  // Git / Diff / Worktree / PR state
   const [gitStatus, setGitStatus] = useState<GitStatusView | null>(null);
   const [gitDiff, setGitDiff] = useState('');
   const [worktrees, setWorktrees] = useState<WorktreeView[]>([]);
+  const [pullRequests, setPullRequests] = useState<PullRequestView[]>([]);
+  const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
   const [newBranch, setNewBranch] = useState('');
-  const [ptyId, setPtyId] = useState<string | null>(null);
+  const [commitMessage, setCommitMessage] = useState('');
+  const [ghRepo, setGhRepo] = useState('');
+
+  // Multi-tab PTY terminal state
+  const [ptyTabs, setPtyTabs] = useState<PtyTabEntry[]>([]);
+  const [activePtyId, setActivePtyId] = useState<string | null>(null);
   const [ptyInput, setPtyInput] = useState('');
-  const [modules, setModules] = useState<ModuleEntry[]>([]);
-  const [statusMsg, setStatusMsg] = useState('');
+  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
+  const [historyIdx, setHistoryIdx] = useState(-1);
+  const [ptyCols, setPtyCols] = useState(110);
+  const [ptyRows, setPtyRows] = useState(28);
+
+  // Live Preview state
+  const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
+  const [previewNonce, setPreviewNonce] = useState(0);
+  const [viewportMode, setViewportMode] = useState<'desktop' | 'tablet' | 'mobile'>('desktop');
+
+  const refreshGit = async (): Promise<void> => {
+    if (!activeCwd) return;
+    try {
+      const [s, d, wt] = await Promise.all([
+        client.call<GitStatusView>('git.status', { cwd: activeCwd }),
+        client.call<{ diff: string }>('git.diff', { cwd: activeCwd }),
+        client.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: activeCwd }),
+      ]);
+      setGitStatus(s);
+      setGitDiff(d.diff);
+      setWorktrees(wt.worktrees);
+    } catch {
+      setGitStatus(null);
+      setGitDiff('');
+      setWorktrees([]);
+    }
+  };
 
   useEffect(() => {
     if (state.connection !== 'connected') return;
-    if (activeTab === 'git' && activeCwd) {
-      void client.call<GitStatusView>('git.status', { cwd: activeCwd }).then(setGitStatus).catch(() => {});
-      void client.call<{ diff: string }>('git.diff', { cwd: activeCwd }).then((r) => setGitDiff(r.diff)).catch(() => {});
-      void client.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: activeCwd }).then((r) => setWorktrees(r.worktrees)).catch(() => {});
+    if (activeTab === 'git') void refreshGit();
+    if (activeTab === 'terminal') {
+      void client.call<{ sessions: Array<{ ptyId: string; shell: string; isNativePty: boolean }> }>('pty.list', {})
+        .then((res) => {
+          const mapped = res.sessions.map((s, i) => ({
+            ptyId: s.ptyId,
+            label: `Shell ${i + 1}`,
+            isNativePty: s.isNativePty,
+          }));
+          setPtyTabs(mapped);
+          if (!activePtyId && mapped[0]) setActivePtyId(mapped[0].ptyId);
+        })
+        .catch(() => {});
     }
-    if (activeTab === 'settings') {
-      void client.call<{ modules: ModuleEntry[] }>('modules.list', {}).then((r) => setModules(r.modules)).catch(() => {});
-    }
-  }, [activeTab, activeCwd, state.connection, client]);
+  }, [activeTab, activeCwd, state.connection]);
 
+  const parsedDiffFiles = useMemo(() => parseUnifiedDiff(gitDiff), [gitDiff]);
   const visibleFleet = showBgServices ? state.fleet : state.fleet.filter((n) => !n.isBackgroundService);
   const checkpoints = activeSessionId ? (state.checkpointsBySession[activeSessionId] ?? []) : [];
+  const safePreviews = state.previews.filter((p) => /^https?:\/\//i.test(p.url));
+  const currentPreview = safePreviews.find((p) => p.url === selectedPreviewUrl) ?? safePreviews[0];
+
+  const createPtyTab = async (): Promise<void> => {
+    try {
+      const res = await client.call<{ ptyId: string; isNativePty: boolean }>('pty.create', {
+        cwd: activeCwd || '.',
+        cols: ptyCols,
+        rows: ptyRows,
+      });
+      const next: PtyTabEntry = {
+        ptyId: res.ptyId,
+        label: `Shell ${ptyTabs.length + 1}`,
+        isNativePty: res.isNativePty,
+      };
+      setPtyTabs((prev) => [...prev, next]);
+      setActivePtyId(res.ptyId);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const killPtyTab = async (id: string): Promise<void> => {
+    await client.call('pty.kill', { ptyId: id }).catch(() => {});
+    setPtyTabs((prev) => {
+      const remaining = prev.filter((t) => t.ptyId !== id);
+      if (activePtyId === id) setActivePtyId(remaining[0]?.ptyId ?? null);
+      return remaining;
+    });
+  };
 
   return (
-    <aside className="gv-inspector">
-      <div className="gv-tabs">
-        {(['fleet', 'git', 'terminal', 'preview', 'settings'] as const).map((tab) => (
-          <button
-            key={tab}
-            type="button"
-            className={`gv-tab ${activeTab === tab ? 'active' : ''}`}
-            onClick={() => onSelectTab(tab)}
-          >
-            {tab === 'fleet' ? 'Fleet' : tab === 'git' ? 'Git / PR' : tab === 'terminal' ? 'Terminal' : tab === 'preview' ? 'Preview' : 'Modules'}
-          </button>
-        ))}
+    <aside className="gv-inspector" aria-label="Developer Cockpit">
+      <div className="gv-tabs-bar">
+        <div className="gv-tabs">
+          {(['fleet', 'git', 'terminal', 'preview'] as const).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              className={`gv-tab ${activeTab === tab ? 'active' : ''}`}
+              onClick={() => onSelectTab(tab)}
+            >
+              {tab === 'fleet' ? 'Fleet' : tab === 'git' ? 'Diff / Git' : tab === 'terminal' ? 'Terminal' : 'Preview'}
+            </button>
+          ))}
+        </div>
+        <button type="button" className="gv-icon-btn" title="Close inspector" onClick={onClose}>
+          <X size={15} />
+        </button>
       </div>
 
       <div className="gv-inspector-body">
-        {statusMsg && <div className="gv-pill">{statusMsg}</div>}
-
         {activeTab === 'fleet' && (
           <>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="gv-row-between">
               <strong>Agent &amp; Harness Fleet</strong>
-              <label style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', gap: 6, alignItems: 'center' }}>
+              <label className="gv-check-label">
                 <input
                   type="checkbox"
                   checked={showBgServices}
@@ -92,25 +211,26 @@ export function InspectorPanels(props: {
                 Background services
               </label>
             </div>
+
             {visibleFleet.length === 0 ? (
-              <div className="gv-card" style={{ color: 'var(--text-secondary)' }}>
-                No active subagents or external harnesses running. Background platform services are hidden by default.
+              <div className="gv-card gv-muted">
+                No active subagents or open external harnesses. Always-on background services are hidden by default.
               </div>
             ) : (
               visibleFleet.map((node) => (
                 <div key={node.id} className="gv-card">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div className="gv-row-between">
                     <strong>{node.label}</strong>
                     <span className="gv-pill">{node.status}</span>
                   </div>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {node.kind} {node.driverId ? `· ${node.driverId}` : ''}
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    {node.kind}{node.driverId ? ` · ${node.driverId}` : ''}
                   </div>
                   {node.status === 'running' && (
                     <button
                       type="button"
                       className="gv-btn gv-btn-danger"
-                      onClick={() => void client.call('fleet.stop', { nodeId: node.id })}
+                      onClick={() => void client.call('fleet.stop', { nodeId: node.id }).catch((e) => onNotify(errMsg(e), 'error'))}
                     >
                       Stop
                     </button>
@@ -118,58 +238,219 @@ export function InspectorPanels(props: {
                 </div>
               ))
             )}
+
+            <div className="gv-card">
+              <strong>Spawn Parallel Subagent</strong>
+              <input
+                className="gv-input"
+                placeholder="Subagent task title..."
+                value={delegateTitle}
+                onChange={(e) => setDelegateTitle(e.target.value)}
+              />
+              <textarea
+                className="gv-input"
+                rows={3}
+                placeholder="Prompt for child subagent..."
+                value={delegatePrompt}
+                onChange={(e) => setDelegatePrompt(e.target.value)}
+              />
+              <div className="gv-row-between">
+                <select
+                  className="gv-select"
+                  value={delegateDriver}
+                  onChange={(e) => setDelegateDriver(e.target.value as DriverId)}
+                >
+                  {DRIVER_IDS.map((id) => <option key={id} value={id}>{id}</option>)}
+                </select>
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  disabled={!activeProjectId || !delegateTitle.trim() || !delegatePrompt.trim()}
+                  onClick={async () => {
+                    if (!activeProjectId) return;
+                    try {
+                      await client.call('delegate.spawn', {
+                        projectId: activeProjectId,
+                        parentSessionId: activeSessionId,
+                        title: delegateTitle.trim(),
+                        prompt: delegatePrompt.trim(),
+                        driverId: delegateDriver,
+                      });
+                      setDelegateTitle('');
+                      setDelegatePrompt('');
+                      onNotify('Subagent spawned in Fleet', 'success');
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : String(err), 'error');
+                    }
+                  }}
+                >
+                  Spawn Subagent
+                </button>
+              </div>
+            </div>
           </>
         )}
 
         {activeTab === 'git' && (
           <>
             <div className="gv-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div className="gv-row-between">
                 <strong>Branch: {gitStatus?.branch ?? '—'}</strong>
-                <span style={{ fontSize: 12, color: 'var(--accent)' }}>
-                  +{gitStatus?.totalAdditions ?? 0} / -{gitStatus?.totalDeletions ?? 0}
+                <span style={{ fontSize: 12 }}>
+                  <span className="gv-text-success">+{gitStatus?.totalAdditions ?? 0}</span>{' '}
+                  <span className="gv-text-danger">-{gitStatus?.totalDeletions ?? 0}</span>
                 </span>
               </div>
-              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              <div className="gv-row-wrap">
                 <button
                   type="button"
                   className="gv-btn"
                   onClick={async () => {
                     if (!activeSessionId || !activeCwd) return;
-                    await client.call('git.checkpoint.create', {
-                      cwd: activeCwd,
-                      sessionId: activeSessionId,
-                      turnNumber: checkpoints.length + 1,
-                    });
-                    setStatusMsg('Hidden checkpoint saved');
+                    try {
+                      await client.call('git.checkpoint.create', {
+                        cwd: activeCwd,
+                        sessionId: activeSessionId,
+                        turnNumber: checkpoints.length + 1,
+                      });
+                      onNotify('Hidden Git checkpoint saved', 'success');
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : String(err), 'error');
+                    }
                   }}
                 >
-                  Save Checkpoint
+                  <History size={13} /> Save Checkpoint
                 </button>
+                <button type="button" className="gv-btn" onClick={() => void refreshGit()}>
+                  <RefreshCw size={13} /> Refresh
+                </button>
+              </div>
+              <div className="gv-row">
+                <input
+                  className="gv-input"
+                  style={{ flex: 1 }}
+                  placeholder="Commit message..."
+                  value={commitMessage}
+                  onChange={(e) => setCommitMessage(e.target.value)}
+                />
                 <button
                   type="button"
-                  className="gv-btn"
+                  className="gv-btn gv-btn-accent"
+                  disabled={!commitMessage.trim() || !activeCwd}
                   onClick={async () => {
-                    if (!activeCwd) return;
-                    const s = await client.call<GitStatusView>('git.status', { cwd: activeCwd });
-                    setGitStatus(s);
-                    const d = await client.call<{ diff: string }>('git.diff', { cwd: activeCwd });
-                    setGitDiff(d.diff);
+                    try {
+                      await client.call('git.stage', { cwd: activeCwd, paths: ['.'] });
+                      await client.call('git.commit', { cwd: activeCwd, message: commitMessage.trim() });
+                      setCommitMessage('');
+                      await refreshGit();
+                      onNotify('Committed staged changes', 'success');
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : String(err), 'error');
+                    }
                   }}
                 >
-                  Refresh
+                  <GitCommitHorizontal size={13} /> Commit
                 </button>
               </div>
             </div>
 
+            {/* Parsed Diff Multibuffer */}
+            <div className="gv-card">
+              <strong>Diff Multibuffer ({parsedDiffFiles.length} files)</strong>
+              {parsedDiffFiles.length === 0 ? (
+                <div className="gv-muted" style={{ fontSize: 12 }}>Working tree clean.</div>
+              ) : (
+                parsedDiffFiles.map((file) => {
+                  const collapsed = Boolean(collapsedFiles[file.path]);
+                  return (
+                    <div key={file.path} className="gv-diff-file">
+                      <div className="gv-diff-file-head">
+                        <button
+                          type="button"
+                          className="gv-diff-file-toggle"
+                          onClick={() => setCollapsedFiles((p) => ({ ...p, [file.path]: !p[file.path] }))}
+                        >
+                          {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                          <span className="gv-mono">{file.path}</span>
+                        </button>
+                        <div className="gv-row">
+                          <span className="gv-text-success" style={{ fontSize: 11 }}>+{file.additions}</span>
+                          <span className="gv-text-danger" style={{ fontSize: 11 }}>-{file.deletions}</span>
+                          <button
+                            type="button"
+                            className="gv-icon-btn"
+                            title="Stage file"
+                            onClick={async () => {
+                              try {
+                                await client.call('git.stage', { cwd: activeCwd, paths: [file.path] });
+                                onNotify(`Staged ${file.path}`, 'info');
+                              } catch (err) {
+                                onNotify(errMsg(err), 'error');
+                              }
+                            }}
+                          >
+                            +
+                          </button>
+                          <button
+                            type="button"
+                            className="gv-icon-btn"
+                            title="Revert file"
+                            onClick={async () => {
+                              try {
+                                await client.call('git.revertFile', { cwd: activeCwd, filePath: file.path });
+                                await refreshGit();
+                                onNotify(`Reverted ${file.path}`, 'info');
+                              } catch (err) {
+                                onNotify(errMsg(err), 'error');
+                              }
+                            }}
+                          >
+                            <RotateCcw size={11} />
+                          </button>
+                        </div>
+                      </div>
+                      {!collapsed && (
+                        <div className="gv-diff-body">
+                          {file.lines.map((line, i) => (
+                            <div key={i} className={`gv-diff-line ${line.kind}`}>{line.text || ' '}</div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Worktrees */}
             <div className="gv-card">
               <strong>Worktrees ({worktrees.length})</strong>
               {worktrees.map((wt) => (
-                <div key={wt.path} style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                  {wt.branch} {wt.isMain ? '(main)' : ''} — <code>{wt.path}</code>
+                <div key={wt.path} className="gv-row-between" style={{ fontSize: 12 }}>
+                  <span className="gv-truncate">
+                    <strong>{wt.branch}</strong> {wt.isMain ? '(main)' : ''} · <code>{wt.path}</code>
+                  </span>
+                  {!wt.isMain && (
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      title="Remove worktree"
+                      onClick={async () => {
+                        try {
+                          await client.call('git.worktree.remove', { repoRoot: activeCwd, worktreePath: wt.path });
+                          await refreshGit();
+                          onNotify(`Removed worktree ${wt.branch}`, 'info');
+                        } catch (err) {
+                          onNotify(errMsg(err), 'error');
+                        }
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
                 </div>
               ))}
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div className="gv-row">
                 <input
                   className="gv-input"
                   style={{ flex: 1 }}
@@ -183,83 +464,202 @@ export function InspectorPanels(props: {
                   onClick={async () => {
                     if (!newBranch.trim() || !activeCwd) return;
                     const safe = newBranch.trim().replace(/[^a-zA-Z0-9._/-]/g, '-');
-                    await client.call('git.worktree.create', {
-                      repoRoot: activeCwd,
-                      branchName: safe,
-                      worktreePath: `${activeCwd}/../wt-${safe.replace(/\//g, '-')}`,
-                    });
-                    setNewBranch('');
-                    const list = await client.call<{ worktrees: WorktreeView[] }>('git.worktree.list', { cwd: activeCwd });
-                    setWorktrees(list.worktrees);
+                    try {
+                      await client.call('git.worktree.create', {
+                        repoRoot: activeCwd,
+                        branchName: safe,
+                        worktreePath: `${activeCwd}/../wt-${safe.replace(/\//g, '-')}`,
+                      });
+                      setNewBranch('');
+                      await refreshGit();
+                      onNotify(`Created worktree ${safe}`, 'success');
+                    } catch (err) {
+                      onNotify(errMsg(err), 'error');
+                    }
                   }}
                 >
-                  Add
+                  <Plus size={13} /> Add
                 </button>
               </div>
             </div>
 
+            {/* Hidden Checkpoints */}
             {checkpoints.length > 0 && (
               <div className="gv-card">
                 <strong>Hidden Checkpoints ({checkpoints.length})</strong>
                 {checkpoints.map((cp) => (
-                  <div key={cp.id} style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                    {cp.label} · <code>{cp.commitSha.slice(0, 8)}</code>
+                  <div key={cp.id} className="gv-row-between" style={{ fontSize: 12 }}>
+                    <span>{cp.label} · <code>{cp.commitSha.slice(0, 8)}</code></span>
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={async () => {
+                        try {
+                          await client.call('git.checkpoint.restore', { cwd: activeCwd, checkpoint: cp });
+                          await refreshGit();
+                          onNotify(`Restored checkpoint ${cp.commitSha.slice(0, 8)}`, 'success');
+                        } catch (err) {
+                          onNotify(errMsg(err), 'error');
+                        }
+                      }}
+                    >
+                      Restore
+                    </button>
                   </div>
                 ))}
               </div>
             )}
 
-            <div className="gv-code">{gitDiff || 'Working tree clean.'}</div>
+            {/* GitHub PRs */}
+            <div className="gv-card">
+              <div className="gv-row-between">
+                <strong><GitPullRequest size={13} /> GitHub PRs</strong>
+                <div className="gv-row">
+                  <input
+                    className="gv-input"
+                    style={{ width: 145 }}
+                    placeholder="owner/repo"
+                    value={ghRepo}
+                    onChange={(e) => setGhRepo(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={async () => {
+                      const [owner, repo] = ghRepo.trim().split('/');
+                      if (!owner || !repo) return;
+                      try {
+                        const res = await client.call<{ pullRequests: PullRequestView[] }>('github.pr.list', { owner, repo });
+                        setPullRequests(res.pullRequests ?? []);
+                      } catch (err) {
+                        onNotify(errMsg(err), 'error');
+                      }
+                    }}
+                  >
+                    Load
+                  </button>
+                </div>
+              </div>
+              {pullRequests.map((pr) => (
+                <div key={pr.number} className="gv-row-between" style={{ fontSize: 12 }}>
+                  <span>#{pr.number} {pr.title}</span>
+                  <button type="button" className="gv-icon-btn" onClick={() => void openExternalUrl(pr.url)}>
+                    <ExternalLink size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
           </>
         )}
 
         {activeTab === 'terminal' && (
           <>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                type="button"
-                className="gv-btn gv-btn-accent"
-                onClick={async () => {
-                  const res = await client.call<{ ptyId: string }>('pty.create', { cwd: activeCwd || '.' });
-                  setPtyId(res.ptyId);
-                }}
-              >
-                New Terminal
+            <div className="gv-row-wrap">
+              <button type="button" className="gv-btn gv-btn-accent" onClick={() => void createPtyTab()}>
+                <TerminalIcon size={13} /> New Tab
               </button>
-              {ptyId && (
-                <button
-                  type="button"
-                  className="gv-btn gv-btn-danger"
-                  onClick={async () => {
-                    await client.call('pty.kill', { ptyId });
-                    setPtyId(null);
-                  }}
-                >
-                  Kill
-                </button>
+              {activePtyId && (
+                <>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    title="Send Ctrl+C"
+                    onClick={() => void client.call('pty.write', { ptyId: activePtyId, data: '\u0003' }).catch((e) => onNotify(errMsg(e), 'error'))}
+                  >
+                    Ctrl+C
+                  </button>
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    title="Resize PTY"
+                    onClick={() => {
+                      const nextCols = ptyCols === 110 ? 140 : 110;
+                      setPtyCols(nextCols);
+                      setPtyRows(28);
+                      void client.call('pty.resize', { ptyId: activePtyId, cols: nextCols, rows: 28 }).catch((e) => onNotify(errMsg(e), 'error'));
+                    }}
+                  >
+                    {ptyCols}×{ptyRows}
+                  </button>
+                  {onSendToChat && (
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={() => {
+                        const out = (state.ptyOutputById[activePtyId] ?? '').slice(-2000);
+                        if (out) onSendToChat(`Terminal output:\n\`\`\`\n${out}\n\`\`\``);
+                      }}
+                    >
+                      Send to Chat
+                    </button>
+                  )}
+                  <button type="button" className="gv-btn gv-btn-danger" onClick={() => void killPtyTab(activePtyId)}>
+                    Kill
+                  </button>
+                </>
               )}
             </div>
-            <div className="gv-code" style={{ minHeight: 260, flex: 1 }}>
-              {ptyId ? (state.ptyOutputById[ptyId] ?? 'Shell started...') : 'Click "New Terminal" to open an integrated PTY.'}
-            </div>
-            {ptyId && (
+
+            {ptyTabs.length > 0 && (
+              <div className="gv-row-wrap">
+                {ptyTabs.map((t) => (
+                  <button
+                    key={t.ptyId}
+                    type="button"
+                    className={`gv-pill ${t.ptyId === activePtyId ? 'active' : ''}`}
+                    onClick={() => setActivePtyId(t.ptyId)}
+                  >
+                    {t.label} {t.isNativePty ? '(PTY)' : ''}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <pre className="gv-code gv-terminal-out">
+              {activePtyId
+                ? (state.ptyOutputById[activePtyId] ?? 'Shell started — type a command below...')
+                : 'Click "New Tab" to open a real kernel PTY terminal.'}
+            </pre>
+
+            {activePtyId && (
               <form
-                style={{ display: 'flex', gap: 6 }}
+                className="gv-row"
                 onSubmit={async (e) => {
                   e.preventDefault();
-                  if (!ptyInput) return;
-                  await client.call('pty.write', { ptyId, data: `${ptyInput}\n` });
-                  setPtyInput('');
+                  const cmd = ptyInput;
+                  try {
+                    await client.call('pty.write', { ptyId: activePtyId, data: `${cmd}\n` });
+                    if (cmd.trim()) {
+                      setCmdHistory((prev) => [cmd, ...prev.slice(0, 49)]);
+                      setHistoryIdx(-1);
+                    }
+                    setPtyInput('');
+                  } catch (err) {
+                    onNotify(errMsg(err), 'error');
+                  }
                 }}
               >
                 <input
-                  className="gv-input"
+                  className="gv-input gv-mono"
                   style={{ flex: 1 }}
-                  placeholder="Run shell command..."
+                  placeholder="$ command (Up/Down history)..."
                   value={ptyInput}
                   onChange={(e) => setPtyInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowUp' && cmdHistory.length > 0) {
+                      e.preventDefault();
+                      const next = Math.min(cmdHistory.length - 1, historyIdx + 1);
+                      setHistoryIdx(next);
+                      setPtyInput(cmdHistory[next] ?? '');
+                    } else if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      const next = historyIdx - 1;
+                      setHistoryIdx(next);
+                      setPtyInput(next >= 0 ? (cmdHistory[next] ?? '') : '');
+                    }
+                  }}
                 />
-                <button type="submit" className="gv-btn">Send</button>
+                <button type="submit" className="gv-btn">Run</button>
               </form>
             )}
           </>
@@ -267,101 +667,77 @@ export function InspectorPanels(props: {
 
         {activeTab === 'preview' && (
           <>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <div className="gv-row-between">
               <strong>Live Preview</strong>
-              <button
-                type="button"
-                className="gv-btn gv-btn-accent"
-                onClick={() => void client.call('preview.scan', {})}
-              >
-                Scan Dev Ports
-              </button>
+              <div className="gv-row">
+                <button type="button" className="gv-icon-btn" title="Desktop viewport" onClick={() => setViewportMode('desktop')}>
+                  <Monitor size={14} />
+                </button>
+                <button type="button" className="gv-icon-btn" title="Tablet viewport" onClick={() => setViewportMode('tablet')}>
+                  <Tablet size={14} />
+                </button>
+                <button type="button" className="gv-icon-btn" title="Mobile viewport" onClick={() => setViewportMode('mobile')}>
+                  <Smartphone size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="gv-btn gv-btn-accent"
+                  onClick={() => void client.call('preview.scan', {}).catch((e) => onNotify(errMsg(e), 'error'))}
+                >
+                  Scan Ports
+                </button>
+              </div>
             </div>
-            {state.previews.length === 0 ? (
-              <div className="gv-card" style={{ color: 'var(--text-secondary)' }}>
-                No local dev servers detected yet. Start Vite/Next/Bun dev server and click Scan.
+
+            {safePreviews.length === 0 ? (
+              <div className="gv-card gv-muted">
+                No local dev servers detected yet. Start Vite/Next/Bun dev server and click Scan Ports.
               </div>
             ) : (
-              state.previews.filter((p) => /^https?:\/\//i.test(p.url)).map((p) => (
-                <div key={p.id} className="gv-card">
-                  <strong>{p.title}</strong>
-                  <div style={{ fontSize: 12, color: 'var(--accent)' }}>{p.url}</div>
-                  <iframe
-                    title={p.title}
-                    src={p.url}
-                    sandbox="allow-scripts allow-forms"
-                    style={{ width: '100%', height: 280, border: '1px solid var(--border)', borderRadius: 8, background: '#fff' }}
-                  />
-                </div>
-              ))
-            )}
-          </>
-        )}
-
-        {activeTab === 'settings' && (
-          <>
-            <div className="gv-card">
-              <strong>Concurrent Per-Provider CLI Harnesses</strong>
-              <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                Unmapped providers always stay on GoodVibes Native. Run OpenAI, Claude, Meta, and Gemini subscriptions side by side.
-              </div>
-              {(['openai', 'anthropic', 'meta', 'google'] as const).map((prov) => (
-                <div key={prov} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <span style={{ textTransform: 'capitalize' }}>{prov}</span>
+              <>
+                <div className="gv-row">
                   <select
                     className="gv-select"
-                    value={state.providerDrivers[prov] ?? 'native'}
-                    onChange={(e) => void client.call('drivers.setProvider', { provider: prov, driverId: e.target.value as DriverId })}
+                    style={{ flex: 1 }}
+                    value={currentPreview?.url ?? ''}
+                    onChange={(e) => setSelectedPreviewUrl(e.target.value)}
                   >
-                    {DRIVER_IDS.map((id) => (
-                      <option key={id} value={id}>{id}</option>
+                    {safePreviews.map((p) => (
+                      <option key={p.id} value={p.url}>{p.title} ({p.url})</option>
                     ))}
                   </select>
+                  <button
+                    type="button"
+                    className="gv-icon-btn"
+                    title="Reload preview"
+                    onClick={() => setPreviewNonce((n) => n + 1)}
+                  >
+                    <RefreshCw size={14} />
+                  </button>
+                  {currentPreview && (
+                    <button
+                      type="button"
+                      className="gv-icon-btn"
+                      title="Open in external browser"
+                      onClick={() => void openExternalUrl(currentPreview.url)}
+                    >
+                      <ExternalLink size={14} />
+                    </button>
+                  )}
                 </div>
-              ))}
-              <div className="gv-banner-warn">
-                Antigravity (agy) is implemented behind AgentDriver, but live/E2E testing is paused until Google clarifies its ToS/AUP.
-              </div>
-            </div>
-
-            <div className="gv-card">
-              <strong>Modules ({modules.length})</strong>
-              {modules.map((m) => (
-                <div key={m.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 13 }}>{m.name}</div>
-                    <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{m.description}</div>
+                {currentPreview && (
+                  <div className={`gv-preview-frame-wrap ${viewportMode}`}>
+                    <iframe
+                      key={`${currentPreview.url}-${previewNonce}`}
+                      title={currentPreview.title}
+                      src={currentPreview.url}
+                      sandbox="allow-scripts allow-forms"
+                      className="gv-preview-iframe"
+                    />
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={m.enabled}
-                    disabled={m.builtIn}
-                    onChange={async (e) => {
-                      await client.call('modules.setEnabled', { moduleId: m.id, enabled: e.target.checked });
-                      const refreshed = await client.call<{ modules: ModuleEntry[] }>('modules.list', {});
-                      setModules(refreshed.modules);
-                    }}
-                  />
-                </div>
-              ))}
-            </div>
-
-            <div className="gv-card">
-              <strong>Migrate from GoodVibes v3</strong>
-              <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                Read-only one-way import from <code>~/.goodvibes</code> into isolated v4 storage.
-              </div>
-              <button
-                type="button"
-                className="gv-btn"
-                onClick={async () => {
-                  const rep = await client.call<{ sessionsImported: number; projectsImported: number }>('v3.import', {});
-                  setStatusMsg(`Imported ${rep.projectsImported} projects, ${rep.sessionsImported} sessions`);
-                }}
-              >
-                Import v3 Data
-              </button>
-            </div>
+                )}
+              </>
+            )}
           </>
         )}
       </div>

@@ -1,0 +1,69 @@
+import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { runContained } from '@goodvibes/sandbox';
+import {
+  createHiddenCheckpoint,
+  createWorktree,
+  getGitDiff,
+  getGitStatus,
+  listWorktrees,
+  removeWorktree,
+  restoreHiddenCheckpoint,
+} from './index.ts';
+
+describe('vcs-git', () => {
+  test('supports status, diff, per-thread worktrees, and hidden-ref checkpoints with synchronized rollback', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-git-'));
+    try {
+      await runContained(['git', 'init', '-b', 'main'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.email', 'test@goodvibes.local'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'config', 'user.name', 'GoodVibes Test'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'file.txt'), 'v1\n', 'utf8');
+      await runContained(['git', 'add', '-A'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'init'], { cwd: dir, workspaceRoot: dir });
+
+      // Hidden checkpoint at v1 + dirty change
+      writeFileSync(join(dir, 'file.txt'), 'v2\n', 'utf8');
+      const status = await getGitStatus(dir);
+      expect(status.branch).toBe('main');
+      expect(status.dirty).toBe(true);
+      expect(await getGitDiff(dir)).toContain('+v2');
+
+      const cp = await createHiddenCheckpoint({ cwd: dir, sessionId: 'sess-1', turnNumber: 1 });
+      expect(cp.refName).toStartWith('refs/goodvibes/checkpoints/sess-1/');
+
+      // Mutate file further, then test refusal when driver cannot roll back
+      writeFileSync(join(dir, 'file.txt'), 'v3\n', 'utf8');
+      await expect(
+        restoreHiddenCheckpoint({
+          cwd: dir,
+          checkpoint: cp,
+          rollbackDriver: async () => false,
+        }),
+      ).rejects.toThrow(/Driver refused/);
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v3\n');
+
+      // Synchronized rollback succeeds when driver agrees
+      const res = await restoreHiddenCheckpoint({
+        cwd: dir,
+        checkpoint: cp,
+        rollbackDriver: async () => true,
+      });
+      expect(res.driverRolledBack).toBe(true);
+      expect(readFileSync(join(dir, 'file.txt'), 'utf8')).toBe('v2\n');
+
+      // Per-thread worktree create/list/remove
+      const wtPath = join(dir, '.wt-feature');
+      const wt = await createWorktree({ repoRoot: dir, branchName: 'feat/test', worktreePath: wtPath });
+      expect(wt.branch).toBe('feat/test');
+      const all = await listWorktrees(dir);
+      expect(all.length).toBe(2);
+      await removeWorktree(dir, wtPath, true);
+      expect((await listWorktrees(dir)).length).toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

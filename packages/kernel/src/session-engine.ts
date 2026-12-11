@@ -1,0 +1,621 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  ApprovalRecord,
+  ApprovalScope,
+  CheckpointRecord,
+  DriverId,
+  FleetNodeRecord,
+  MessageRecord,
+  PermissionMode,
+  ProjectRecord,
+  QueuedMessageRecord,
+  RiskClass,
+  SessionRecord,
+  ToolActivitySummary,
+} from '@goodvibes/contracts';
+import { PolicyGate } from '@goodvibes/policy-jev';
+import { redactLocalText } from '@goodvibes/redaction';
+import type { EventSink, OutboxRow } from './event-sink.ts';
+
+export interface TurnExecutionContext {
+  readonly session: SessionRecord;
+  readonly turnId: string;
+  readonly userMessageId: string;
+  readonly assistantMessageId: string;
+  readonly prompt: string;
+  readonly signal: AbortSignal;
+}
+
+export type TurnExecutor = (ctx: TurnExecutionContext) => Promise<void>;
+
+export class SessionEngine {
+  readonly sink: EventSink;
+  readonly policy: PolicyGate;
+  private readonly activeAbortControllers = new Map<string, AbortController>();
+  private readonly pendingApprovals = new Map<
+    string,
+    { resolve: (approved: boolean) => void; sessionId: string; toolName: string; workspaceRoot: string }
+  >();
+  private turnExecutor?: TurnExecutor | undefined;
+  private drainingOutbox = false;
+
+  constructor(sink: EventSink, policy?: PolicyGate) {
+    this.sink = sink;
+    this.policy = policy ?? new PolicyGate();
+  }
+
+  setTurnExecutor(executor: TurnExecutor): void {
+    this.turnExecutor = executor;
+  }
+
+  // -------------------------------------------------------------------------
+  // Projects & Settings
+  // -------------------------------------------------------------------------
+
+  upsertProject(input: { readonly id?: string; readonly name: string; readonly path: string; readonly defaultBranch?: string }): ProjectRecord {
+    const existing = this.sink.listProjects().find((p) => p.path === input.path || (input.id && p.id === input.id));
+    const now = Date.now();
+    const project: ProjectRecord = {
+      id: existing?.id ?? input.id ?? randomUUID(),
+      name: input.name,
+      path: input.path,
+      ...(input.defaultBranch ? { defaultBranch: input.defaultBranch } : {}),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.sink.commit([{ event: { type: 'project.upserted', project } }]);
+    return project;
+  }
+
+  private emitSettingsUpdated(): void {
+    this.sink.commit([{
+      event: {
+        type: 'settings.updated',
+        permissionMode: this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+        defaultDriver: this.sink.getSetting<DriverId>('drivers.default', 'native'),
+        providerDrivers: this.sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+      },
+    }]);
+  }
+
+  setPermissionMode(mode: PermissionMode): PermissionMode {
+    this.sink.setSetting('permissions.mode', mode);
+    this.emitSettingsUpdated();
+    return mode;
+  }
+
+  setDefaultDriver(driverId: DriverId): DriverId {
+    this.sink.setSetting('drivers.default', driverId);
+    this.emitSettingsUpdated();
+    return driverId;
+  }
+
+  setProviderDriver(provider: string, driverId: DriverId): Record<string, DriverId> {
+    const current = this.sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
+    const updated = { ...current, [provider.toLowerCase()]: driverId };
+    this.sink.setSetting('drivers.providers', updated);
+    this.emitSettingsUpdated();
+    return updated;
+  }
+
+  // -------------------------------------------------------------------------
+  // Sessions
+  // -------------------------------------------------------------------------
+
+  createSession(input: {
+    readonly projectId: string;
+    readonly title?: string | undefined;
+    readonly driverId?: DriverId | undefined;
+    readonly model?: string | undefined;
+    readonly worktreePath?: string | undefined;
+    readonly branchName?: string | undefined;
+  }): SessionRecord {
+    const now = Date.now();
+    const driverId = input.driverId ?? this.sink.getSetting<DriverId>('drivers.default', 'native');
+    const session: SessionRecord = {
+      id: randomUUID(),
+      projectId: input.projectId,
+      title: input.title?.trim() || 'New chat',
+      driverId,
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.worktreePath ? { worktreePath: input.worktreePath } : {}),
+      ...(input.branchName ? { branchName: input.branchName } : {}),
+      status: 'idle',
+      activeTurnId: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.sink.commit([{ event: { type: 'session.created', session }, sessionId: session.id }]);
+    return session;
+  }
+
+  updateSession(
+    sessionId: string,
+    patch: {
+      readonly title?: string | undefined;
+      readonly driverId?: DriverId | undefined;
+      readonly model?: string | undefined;
+      readonly worktreePath?: string | undefined;
+      readonly branchName?: string | undefined;
+    },
+  ): SessionRecord {
+    const existing = this.sink.getSession(sessionId);
+    if (!existing) throw new Error(`Session not found: ${sessionId}`);
+    const updated: SessionRecord = {
+      ...existing,
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.driverId !== undefined ? { driverId: patch.driverId } : {}),
+      ...(patch.model !== undefined ? { model: patch.model } : {}),
+      ...(patch.worktreePath !== undefined ? { worktreePath: patch.worktreePath } : {}),
+      ...(patch.branchName !== undefined ? { branchName: patch.branchName } : {}),
+      updatedAt: Date.now(),
+    };
+    this.sink.commit([{ event: { type: 'session.updated', session: updated }, sessionId }]);
+    return updated;
+  }
+
+  deleteSession(sessionId: string): void {
+    this.activeAbortControllers.get(sessionId)?.abort();
+    this.activeAbortControllers.delete(sessionId);
+    this.sink.commit([{ event: { type: 'session.deleted', sessionId }, sessionId }]);
+  }
+
+  // -------------------------------------------------------------------------
+  // Sending, Queuing & Steering (Server-Owned Turn Settlement)
+  // -------------------------------------------------------------------------
+
+  sendMessage(sessionId: string, content: string): {
+    readonly queued: boolean;
+    readonly messageId: string;
+    readonly turnId?: string;
+  } {
+    const session = this.sink.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    const trimmed = content.trim();
+    if (!trimmed) throw new Error('Message content cannot be empty');
+
+    // If a turn is currently running, atomically enqueue — visible to EVERY client immediately.
+    if (session.status === 'running' || session.status === 'waiting_approval') {
+      const existingQueue = this.sink.listQueued(sessionId);
+      const item: QueuedMessageRecord = {
+        id: randomUUID(),
+        sessionId,
+        content: trimmed,
+        position: existingQueue.length > 0 ? existingQueue.at(-1)!.position + 1 : 0,
+        createdAt: Date.now(),
+      };
+      this.sink.commit([{ event: { type: 'queue.enqueued', item }, sessionId }]);
+      return { queued: true, messageId: item.id };
+    }
+
+    const { userMessageId, turnId } = this.startTurnInternal(session, trimmed);
+    return { queued: false, messageId: userMessageId, turnId };
+  }
+
+  steerMessage(sessionId: string, content: string): { readonly messageId: string; readonly steered: boolean } {
+    const session = this.sink.getSession(sessionId);
+    if (!session) throw new Error(`Session not found: ${sessionId}`);
+    const trimmed = content.trim();
+    if (!trimmed) throw new Error('Steer content cannot be empty');
+
+    if (session.status === 'idle') {
+      const { userMessageId } = this.startTurnInternal(session, trimmed);
+      return { messageId: userMessageId, steered: false };
+    }
+
+    const existingQueue = this.sink.listQueued(sessionId);
+    if (existingQueue.length > 0 && existingQueue[0]!.position === 0) {
+      this.sink.db.query('UPDATE queued_messages SET position = position + 1 WHERE session_id = ?').run(sessionId);
+    }
+    const item: QueuedMessageRecord = {
+      id: randomUUID(),
+      sessionId,
+      content: trimmed,
+      position: 0,
+      createdAt: Date.now(),
+    };
+    this.sink.commit([{ event: { type: 'queue.enqueued', item }, sessionId }]);
+    this.cancelTurn(sessionId);
+    return { messageId: item.id, steered: true };
+  }
+
+  editQueuedMessage(sessionId: string, itemId: string, content: string): boolean {
+    const exists = this.sink.listQueued(sessionId).some((q) => q.id === itemId);
+    if (!exists) return false;
+    this.sink.commit([{ event: { type: 'queue.edited', sessionId, itemId, content: content.trim() }, sessionId }]);
+    return true;
+  }
+
+  deleteQueuedMessage(sessionId: string, itemId: string): boolean {
+    const exists = this.sink.listQueued(sessionId).some((q) => q.id === itemId);
+    if (!exists) return false;
+    this.sink.commit([{ event: { type: 'queue.deleted', sessionId, itemId }, sessionId }]);
+    return true;
+  }
+
+  cancelTurn(sessionId: string): boolean {
+    const session = this.sink.getSession(sessionId);
+    if (!session || !session.activeTurnId) return false;
+    const controller = this.activeAbortControllers.get(sessionId);
+    if (controller) {
+      controller.abort();
+      return true;
+    }
+    // If no live controller exists (e.g. recovered orphan turn), settle immediately.
+    const msgs = this.sink.listMessages(sessionId);
+    const assistant = msgs.findLast((m) => m.turnId === session.activeTurnId && m.role === 'assistant');
+    this.settleTurnCancelled(sessionId, session.activeTurnId, assistant?.id ?? randomUUID(), assistant?.content ?? '');
+    return true;
+  }
+
+  private startTurnInternal(session: SessionRecord, content: string, dequeuedItemId?: string): {
+    readonly userMessageId: string;
+    readonly assistantMessageId: string;
+    readonly turnId: string;
+  } {
+    const now = Date.now();
+    const turnId = randomUUID();
+    const userMessageId = dequeuedItemId ?? randomUUID();
+    const assistantMessageId = randomUUID();
+    const userMessage: MessageRecord = {
+      id: userMessageId,
+      sessionId: session.id,
+      turnId,
+      role: 'user',
+      content,
+      driverId: session.driverId,
+      deliveryState: 'sent',
+      createdAt: now,
+      updatedAt: now,
+    };
+    const events: Array<{ readonly event: Parameters<EventSink['commit']>[0][number]['event']; readonly sessionId: string }> = [];
+    if (dequeuedItemId) {
+      events.push({ event: { type: 'queue.dequeued', sessionId: session.id, itemId: dequeuedItemId, turnId }, sessionId: session.id });
+    }
+    events.push(
+      { event: { type: 'message.upserted', message: userMessage }, sessionId: session.id },
+      {
+        event: {
+          type: 'turn.started',
+          sessionId: session.id,
+          turnId,
+          userMessageId,
+          assistantMessageId,
+          driverId: session.driverId,
+        },
+        sessionId: session.id,
+      },
+      {
+        event: {
+          type: 'fleet.upserted',
+          node: {
+            id: `session:${session.id}`,
+            sessionId: session.id,
+            kind: 'session',
+            driverId: session.driverId,
+            label: session.title,
+            status: 'running',
+            isBackgroundService: false,
+            updatedAt: now,
+          },
+        },
+        sessionId: session.id,
+      },
+    );
+
+    this.sink.commit(events, [
+      {
+        kind: 'run_turn',
+        payload: { sessionId: session.id, turnId, userMessageId, assistantMessageId, prompt: content },
+      },
+    ]);
+    void this.drainOutbox();
+    return { userMessageId, assistantMessageId, turnId };
+  }
+
+  // -------------------------------------------------------------------------
+  // Live Turn Telemetry & Settlement
+  // -------------------------------------------------------------------------
+
+  emitDelta(sessionId: string, turnId: string, assistantMessageId: string, delta: string): void {
+    if (!delta) return;
+    this.sink.commit([
+      { event: { type: 'turn.delta', sessionId, turnId, assistantMessageId, delta }, sessionId },
+    ]);
+  }
+
+  emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
+    const safeTool: ToolActivitySummary = {
+      ...tool,
+      label: redactLocalText(tool.label),
+      ...(tool.detail !== undefined ? { detail: redactLocalText(tool.detail) } : {}),
+      ...(tool.error !== undefined ? { error: redactLocalText(tool.error) } : {}),
+    };
+    this.sink.commit([{ event: { type: 'turn.tool_call', sessionId, turnId, tool: safeTool }, sessionId }]);
+  }
+
+  emitToolResult(
+    sessionId: string,
+    turnId: string,
+    callId: string,
+    status: 'done' | 'error' | 'cancelled',
+    detail?: string,
+    error?: string,
+  ): void {
+    this.sink.commit([
+      {
+        event: {
+          type: 'turn.tool_result',
+          sessionId,
+          turnId,
+          callId,
+          status,
+          ...(detail !== undefined ? { detail: redactLocalText(detail) } : {}),
+          ...(error !== undefined ? { error: redactLocalText(error) } : {}),
+          finishedAt: Date.now(),
+        },
+        sessionId,
+      },
+    ]);
+  }
+
+  settleTurnCompleted(sessionId: string, turnId: string, assistantMessageId: string, content: string): void {
+    this.activeAbortControllers.delete(sessionId);
+    this.sink.commit([
+      { event: { type: 'turn.completed', sessionId, turnId, assistantMessageId, content }, sessionId },
+      {
+        event: {
+          type: 'fleet.upserted',
+          node: {
+            id: `session:${sessionId}`,
+            sessionId,
+            kind: 'session',
+            label: this.sink.getSession(sessionId)?.title ?? sessionId,
+            status: 'idle',
+            isBackgroundService: false,
+            updatedAt: Date.now(),
+          },
+        },
+        sessionId,
+      },
+    ]);
+    this.drainNextQueuedTurn(sessionId);
+  }
+
+  settleTurnCancelled(sessionId: string, turnId: string, assistantMessageId: string, partialContent: string): void {
+    this.activeAbortControllers.delete(sessionId);
+    this.sink.commit([
+      { event: { type: 'turn.cancelled', sessionId, turnId, assistantMessageId, partialContent }, sessionId },
+      {
+        event: {
+          type: 'fleet.upserted',
+          node: {
+            id: `session:${sessionId}`,
+            sessionId,
+            kind: 'session',
+            label: this.sink.getSession(sessionId)?.title ?? sessionId,
+            status: 'idle',
+            isBackgroundService: false,
+            updatedAt: Date.now(),
+          },
+        },
+        sessionId,
+      },
+    ]);
+    this.drainNextQueuedTurn(sessionId);
+  }
+
+  settleTurnFailed(sessionId: string, turnId: string, assistantMessageId: string, error: string): void {
+    this.activeAbortControllers.delete(sessionId);
+    this.sink.commit([
+      { event: { type: 'turn.failed', sessionId, turnId, assistantMessageId, error }, sessionId },
+      {
+        event: {
+          type: 'fleet.upserted',
+          node: {
+            id: `session:${sessionId}`,
+            sessionId,
+            kind: 'session',
+            label: this.sink.getSession(sessionId)?.title ?? sessionId,
+            status: 'error',
+            isBackgroundService: false,
+            updatedAt: Date.now(),
+          },
+        },
+        sessionId,
+      },
+    ]);
+    this.drainNextQueuedTurn(sessionId);
+  }
+
+  private drainNextQueuedTurn(sessionId: string): void {
+    const session = this.sink.getSession(sessionId);
+    if (!session || session.status !== 'idle') return;
+    const next = this.sink.listQueued(sessionId)[0];
+    if (!next) return;
+    this.startTurnInternal(session, next.content, next.id);
+  }
+
+  // -------------------------------------------------------------------------
+  // Approvals & Policy
+  // -------------------------------------------------------------------------
+
+  async gateToolAction(input: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly callId: string;
+    readonly workspaceRoot: string;
+    readonly toolName: string;
+    readonly riskClass: RiskClass;
+    readonly summary: string;
+    readonly command?: string | undefined;
+    readonly targetPaths?: readonly string[] | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<{ readonly allowed: boolean; readonly reason: string }> {
+    const mode = this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+    const decision = await this.policy.evaluate({
+      sessionId: input.sessionId,
+      workspaceRoot: input.workspaceRoot,
+      toolName: input.toolName,
+      riskClass: input.riskClass,
+      summary: input.summary,
+      command: input.command,
+      targetPaths: input.targetPaths,
+      mode,
+    });
+    if (decision.action === 'allow') return { allowed: true, reason: decision.reason };
+    if (decision.action === 'deny') return { allowed: false, reason: decision.reason };
+
+    const approval: ApprovalRecord = {
+      id: randomUUID(),
+      sessionId: input.sessionId,
+      turnId: input.turnId,
+      callId: input.callId,
+      toolName: input.toolName,
+      riskClass: input.riskClass,
+      summary: redactLocalText(input.summary),
+      ...(input.command ? { detail: redactLocalText(input.command) } : {}),
+      status: 'pending',
+      createdAt: Date.now(),
+    };
+    this.sink.commit([{ event: { type: 'approval.requested', approval }, sessionId: input.sessionId }]);
+
+    const approved = await new Promise<boolean>((resolve) => {
+      const onAbort = (): void => {
+        if (!this.pendingApprovals.has(approval.id)) return;
+        this.pendingApprovals.delete(approval.id);
+        this.sink.commit([{
+          event: {
+            type: 'approval.resolved',
+            approval: {
+              ...approval,
+              status: 'denied',
+              decisionReason: 'Turn cancelled before approval',
+              resolvedAt: Date.now(),
+            },
+          },
+          sessionId: input.sessionId,
+        }]);
+        resolve(false);
+      };
+      this.pendingApprovals.set(approval.id, {
+        resolve: (val) => {
+          input.signal?.removeEventListener('abort', onAbort);
+          resolve(val);
+        },
+        sessionId: input.sessionId,
+        toolName: input.toolName,
+        workspaceRoot: input.workspaceRoot,
+      });
+      if (input.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      input.signal?.addEventListener('abort', onAbort, { once: true });
+    });
+
+    return { allowed: approved, reason: approved ? 'Approved by owner.' : 'Denied by owner.' };
+  }
+
+  resolveApproval(
+    approvalId: string,
+    approved: boolean,
+    options?: { readonly scope?: ApprovalScope; readonly reason?: string },
+  ): ApprovalRecord | undefined {
+    const existing = this.sink.listApprovals(false).find((a) => a.id === approvalId);
+    if (!existing) return undefined;
+    const pending = this.pendingApprovals.get(approvalId);
+    if (pending && options?.scope && options.scope !== 'once') {
+      this.policy.remember({
+        scope: options.scope,
+        sessionId: pending.sessionId,
+        workspaceRoot: pending.workspaceRoot,
+        toolName: pending.toolName,
+        action: approved ? 'allow' : 'deny',
+      });
+    }
+    const resolved: ApprovalRecord = {
+      ...existing,
+      status: approved ? 'approved' : 'denied',
+      ...(options?.reason ? { decisionReason: options.reason } : {}),
+      resolvedAt: Date.now(),
+    };
+    this.sink.commit([{ event: { type: 'approval.resolved', approval: resolved }, sessionId: existing.sessionId }]);
+    pending?.resolve(approved);
+    this.pendingApprovals.delete(approvalId);
+    return resolved;
+  }
+
+  recordCheckpoint(checkpoint: CheckpointRecord): void {
+    this.sink.commit([{ event: { type: 'checkpoint.created', checkpoint }, sessionId: checkpoint.sessionId }]);
+  }
+
+  upsertFleetNode(node: FleetNodeRecord): void {
+    this.sink.commit([{ event: { type: 'fleet.upserted', node }, sessionId: node.sessionId }]);
+  }
+
+  removeFleetNode(nodeId: string): void {
+    this.sink.commit([{ event: { type: 'fleet.removed', nodeId } }]);
+  }
+
+  // -------------------------------------------------------------------------
+  // Outbox EffectWorker
+  // -------------------------------------------------------------------------
+
+  async drainOutbox(): Promise<void> {
+    if (this.drainingOutbox || !this.turnExecutor) return;
+    this.drainingOutbox = true;
+    try {
+      while (true) {
+        const rows = this.sink.claimPendingOutbox(8);
+        if (rows.length === 0) break;
+        for (const row of rows) {
+          void this.runEffectRow(row);
+        }
+      }
+    } finally {
+      this.drainingOutbox = false;
+    }
+  }
+
+  private async runEffectRow(row: OutboxRow): Promise<void> {
+    if (row.kind !== 'run_turn' || !this.turnExecutor) {
+      this.sink.markOutboxDone(row.id);
+      return;
+    }
+    const sessionId = String(row.payload['sessionId'] ?? '');
+    const turnId = String(row.payload['turnId'] ?? '');
+    const userMessageId = String(row.payload['userMessageId'] ?? '');
+    const assistantMessageId = String(row.payload['assistantMessageId'] ?? '');
+    const prompt = String(row.payload['prompt'] ?? '');
+    const session = this.sink.getSession(sessionId);
+    if (!session) {
+      this.sink.markOutboxDone(row.id);
+      return;
+    }
+    const controller = new AbortController();
+    this.activeAbortControllers.set(sessionId, controller);
+    try {
+      await this.turnExecutor({
+        session,
+        turnId,
+        userMessageId,
+        assistantMessageId,
+        prompt,
+        signal: controller.signal,
+      });
+      this.sink.markOutboxDone(row.id);
+    } catch (error) {
+      this.sink.markOutboxFailed(row.id);
+      const current = this.sink.getSession(sessionId);
+      if (current?.activeTurnId === turnId) {
+        this.settleTurnFailed(
+          sessionId,
+          turnId,
+          assistantMessageId,
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+    }
+  }
+}

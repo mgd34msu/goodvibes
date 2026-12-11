@@ -1,0 +1,30 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    { "path": "../../packages/client-runtime" },
+    { "path": "../../packages/contracts" },
+    { "path": "../../packages/redaction" },
+    { "path": "../../packages/policy-jev" },
+    { "path": "../../packages/kernel" },
+    { "path": "../../packages/driver-core" },
+    { "path": "../../packages/tools-core" },
+    { "path": "../../packages/driver-native" },
+    { "path": "../../packages/driver-acp" },
+    { "path": "../../packages/driver-antigravity" },
+    { "path": "../../packages/driver-claude-code" },
+    { "path": "../../packages/driver-codex" },
+    { "path": "../../packages/driver-opencode" },
+    { "path": "../../packages/driver-muse" },
+    { "path": "../../packages/vcs-git" },
+    { "path": "../../packages/forge-github" },
+    { "path": "../../packages/pty" },
+    { "path": "../../packages/preview" },
+    { "path": "../../packages/fleet" },
+    { "path": "../../packages/import-v3" }
+  ]
+}

@@ -1,0 +1,406 @@
+import { z } from 'zod';
+
+// ---------------------------------------------------------------------------
+// Result & Typed Errors
+// ---------------------------------------------------------------------------
+
+export type Result<T, E = GoodVibesError> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly error: E };
+
+export function ok<T>(value: T): Result<T, never> {
+  return { ok: true, value };
+}
+
+export function err<E>(error: E): Result<never, E> {
+  return { ok: false, error };
+}
+
+export interface GoodVibesError {
+  readonly code: string;
+  readonly message: string;
+  readonly status?: number | undefined;
+  readonly retryable?: boolean | undefined;
+  readonly details?: Record<string, unknown> | undefined;
+}
+
+export function gvError(
+  code: string,
+  message: string,
+  options?: { readonly status?: number; readonly retryable?: boolean; readonly details?: Record<string, unknown> },
+): GoodVibesError {
+  return {
+    code,
+    message,
+    ...(options?.status !== undefined ? { status: options.status } : {}),
+    ...(options?.retryable !== undefined ? { retryable: options.retryable } : {}),
+    ...(options?.details !== undefined ? { details: options.details } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Core Enumerations
+// ---------------------------------------------------------------------------
+
+export const DRIVER_IDS = [
+  'native',
+  'claude-code',
+  'codex',
+  'opencode',
+  'muse',
+  'acp',
+  'antigravity',
+] as const;
+
+export const DriverIdSchema = z.enum(DRIVER_IDS);
+export type DriverId = z.infer<typeof DriverIdSchema>;
+
+export const PERMISSION_MODES = ['ask', 'jev-decides', 'plan', 'just-vibes', 'yolo'] as const;
+export const PermissionModeSchema = z.enum(PERMISSION_MODES);
+export type PermissionMode = z.infer<typeof PermissionModeSchema>;
+
+export const RISK_CLASSES = ['read', 'write', 'exec', 'network', 'admin'] as const;
+export const RiskClassSchema = z.enum(RISK_CLASSES);
+export type RiskClass = z.infer<typeof RiskClassSchema>;
+
+export const MESSAGE_DELIVERY_STATES = ['sent', 'queued', 'streaming', 'cancelled', 'failed'] as const;
+export const MessageDeliveryStateSchema = z.enum(MESSAGE_DELIVERY_STATES);
+export type MessageDeliveryState = z.infer<typeof MessageDeliveryStateSchema>;
+
+export const APPROVAL_SCOPES = ['once', 'session', 'workspace', 'always'] as const;
+export const ApprovalScopeSchema = z.enum(APPROVAL_SCOPES);
+export type ApprovalScope = z.infer<typeof ApprovalScopeSchema>;
+
+// ---------------------------------------------------------------------------
+// Domain Records (Materialized Projections)
+// ---------------------------------------------------------------------------
+
+export const ProjectRecordSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  path: z.string().min(1),
+  defaultBranch: z.string().optional(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type ProjectRecord = z.infer<typeof ProjectRecordSchema>;
+
+export const SessionRecordSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  title: z.string().min(1),
+  driverId: DriverIdSchema,
+  model: z.string().optional(),
+  worktreePath: z.string().optional(),
+  branchName: z.string().optional(),
+  status: z.enum(['idle', 'running', 'waiting_approval', 'closed']),
+  activeTurnId: z.string().nullable(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type SessionRecord = z.infer<typeof SessionRecordSchema>;
+
+export const ToolActivitySummarySchema = z.object({
+  callId: z.string().min(1),
+  toolName: z.string().min(1),
+  status: z.enum(['running', 'done', 'error', 'cancelled']),
+  label: z.string(),
+  detail: z.string().optional(),
+  error: z.string().optional(),
+  startedAt: z.number().int(),
+  finishedAt: z.number().int().optional(),
+});
+export type ToolActivitySummary = z.infer<typeof ToolActivitySummarySchema>;
+
+export const MessageRecordSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnId: z.string().optional(),
+  role: z.enum(['user', 'assistant', 'system']),
+  content: z.string(),
+  driverId: DriverIdSchema.optional(),
+  deliveryState: MessageDeliveryStateSchema,
+  tools: z.array(ToolActivitySummarySchema).optional(),
+  createdAt: z.number().int(),
+  updatedAt: z.number().int(),
+});
+export type MessageRecord = z.infer<typeof MessageRecordSchema>;
+
+export const QueuedMessageRecordSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  content: z.string().min(1),
+  position: z.number().int().nonnegative(),
+  createdAt: z.number().int(),
+});
+export type QueuedMessageRecord = z.infer<typeof QueuedMessageRecordSchema>;
+
+export const ApprovalRecordSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnId: z.string().min(1),
+  callId: z.string().min(1),
+  toolName: z.string().min(1),
+  riskClass: RiskClassSchema,
+  summary: z.string().min(1),
+  detail: z.string().optional(),
+  status: z.enum(['pending', 'approved', 'denied']),
+  decisionReason: z.string().optional(),
+  createdAt: z.number().int(),
+  resolvedAt: z.number().int().optional(),
+});
+export type ApprovalRecord = z.infer<typeof ApprovalRecordSchema>;
+
+export const CheckpointRecordSchema = z.object({
+  id: z.string().min(1),
+  sessionId: z.string().min(1),
+  turnId: z.string().optional(),
+  refName: z.string().min(1),
+  commitSha: z.string().min(1),
+  label: z.string(),
+  createdAt: z.number().int(),
+});
+export type CheckpointRecord = z.infer<typeof CheckpointRecordSchema>;
+
+export const FleetNodeRecordSchema = z.object({
+  id: z.string().min(1),
+  parentId: z.string().optional(),
+  sessionId: z.string().optional(),
+  kind: z.enum(['session', 'subagent', 'external-harness', 'background-service']),
+  driverId: DriverIdSchema.optional(),
+  label: z.string().min(1),
+  status: z.enum(['running', 'idle', 'waiting', 'done', 'error']),
+  isBackgroundService: z.boolean(),
+  updatedAt: z.number().int(),
+});
+export type FleetNodeRecord = z.infer<typeof FleetNodeRecordSchema>;
+
+export const PreviewTargetRecordSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string().min(1),
+  port: z.number().int().positive(),
+  url: z.string().url(),
+  title: z.string(),
+  alive: z.boolean(),
+  detectedAt: z.number().int(),
+});
+export type PreviewTargetRecord = z.infer<typeof PreviewTargetRecordSchema>;
+
+export const DriverStatusRecordSchema = z.object({
+  id: DriverIdSchema,
+  displayName: z.string(),
+  installed: z.boolean(),
+  authenticated: z.boolean(),
+  version: z.string().optional(),
+  binaryPath: z.string().optional(),
+  e2eTestingPaused: z.boolean().optional(),
+  testingNote: z.string().optional(),
+  models: z.array(z.string()),
+  capabilities: z.object({
+    streaming: z.boolean(),
+    tools: z.boolean(),
+    steer: z.boolean(),
+    rollback: z.boolean(),
+    usageProbe: z.boolean(),
+  }),
+});
+export type DriverStatusRecord = z.infer<typeof DriverStatusRecordSchema>;
+
+// ---------------------------------------------------------------------------
+// Single Canonical Event Protocol (Cursor-Resumable Delta Stream)
+// ---------------------------------------------------------------------------
+
+export const SessionEventSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('project.upserted'), project: ProjectRecordSchema }),
+  z.object({ type: z.literal('project.deleted'), projectId: z.string() }),
+  z.object({ type: z.literal('session.created'), session: SessionRecordSchema }),
+  z.object({ type: z.literal('session.updated'), session: SessionRecordSchema }),
+  z.object({ type: z.literal('session.deleted'), sessionId: z.string() }),
+  z.object({ type: z.literal('message.upserted'), message: MessageRecordSchema }),
+  z.object({ type: z.literal('queue.enqueued'), item: QueuedMessageRecordSchema }),
+  z.object({ type: z.literal('queue.edited'), sessionId: z.string(), itemId: z.string(), content: z.string() }),
+  z.object({ type: z.literal('queue.deleted'), sessionId: z.string(), itemId: z.string() }),
+  z.object({ type: z.literal('queue.dequeued'), sessionId: z.string(), itemId: z.string(), turnId: z.string() }),
+  z.object({
+    type: z.literal('turn.started'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    userMessageId: z.string(),
+    assistantMessageId: z.string(),
+    driverId: DriverIdSchema,
+  }),
+  z.object({
+    type: z.literal('turn.delta'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    assistantMessageId: z.string(),
+    delta: z.string(),
+  }),
+  z.object({
+    type: z.literal('turn.tool_call'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    tool: ToolActivitySummarySchema,
+  }),
+  z.object({
+    type: z.literal('turn.tool_result'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    callId: z.string(),
+    status: z.enum(['done', 'error', 'cancelled']),
+    detail: z.string().optional(),
+    error: z.string().optional(),
+    finishedAt: z.number().int(),
+  }),
+  z.object({
+    type: z.literal('turn.completed'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    assistantMessageId: z.string(),
+    content: z.string(),
+  }),
+  z.object({
+    type: z.literal('turn.cancelled'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    assistantMessageId: z.string(),
+    partialContent: z.string(),
+  }),
+  z.object({
+    type: z.literal('turn.failed'),
+    sessionId: z.string(),
+    turnId: z.string(),
+    assistantMessageId: z.string(),
+    error: z.string(),
+  }),
+  z.object({ type: z.literal('approval.requested'), approval: ApprovalRecordSchema }),
+  z.object({ type: z.literal('approval.resolved'), approval: ApprovalRecordSchema }),
+  z.object({ type: z.literal('checkpoint.created'), checkpoint: CheckpointRecordSchema }),
+  z.object({ type: z.literal('fleet.upserted'), node: FleetNodeRecordSchema }),
+  z.object({ type: z.literal('fleet.removed'), nodeId: z.string() }),
+  z.object({ type: z.literal('preview.updated'), targets: z.array(PreviewTargetRecordSchema) }),
+  z.object({ type: z.literal('pty.output'), ptyId: z.string(), chunk: z.string() }),
+  z.object({ type: z.literal('pty.exited'), ptyId: z.string(), exitCode: z.number().int() }),
+  z.object({
+    type: z.literal('settings.updated'),
+    permissionMode: PermissionModeSchema,
+    defaultDriver: DriverIdSchema,
+    providerDrivers: z.record(z.string(), DriverIdSchema),
+  }),
+]);
+export type SessionEvent = z.infer<typeof SessionEventSchema>;
+
+export const EventEnvelopeSchema = z.object({
+  seq: z.number().int().nonnegative(),
+  eventId: z.string().min(1),
+  ts: z.number().int(),
+  sessionId: z.string().optional(),
+  event: SessionEventSchema,
+});
+export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>;
+
+// ---------------------------------------------------------------------------
+// Shell Snapshot & WebSocket Wire Frames
+// ---------------------------------------------------------------------------
+
+export const ShellSnapshotSchema = z.object({
+  cursor: z.number().int().nonnegative(),
+  permissionMode: PermissionModeSchema,
+  defaultDriver: DriverIdSchema,
+  providerDrivers: z.record(z.string(), DriverIdSchema),
+  drivers: z.array(DriverStatusRecordSchema),
+  projects: z.array(ProjectRecordSchema),
+  sessions: z.array(SessionRecordSchema),
+  approvals: z.array(ApprovalRecordSchema),
+  fleet: z.array(FleetNodeRecordSchema),
+  previews: z.array(PreviewTargetRecordSchema),
+});
+export type ShellSnapshot = z.infer<typeof ShellSnapshotSchema>;
+
+export const SessionDetailSnapshotSchema = z.object({
+  cursor: z.number().int().nonnegative(),
+  session: SessionRecordSchema,
+  messages: z.array(MessageRecordSchema),
+  queued: z.array(QueuedMessageRecordSchema),
+  checkpoints: z.array(CheckpointRecordSchema),
+});
+export type SessionDetailSnapshot = z.infer<typeof SessionDetailSnapshotSchema>;
+
+export const WsClientFrameSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('rpc.request'),
+    requestId: z.string().min(1),
+    method: z.string().min(1),
+    params: z.unknown().optional(),
+    idempotencyKey: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal('subscribe'),
+    sinceSeq: z.number().int().nonnegative().optional(),
+    sessionId: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal('unsubscribe'),
+    sessionId: z.string().optional(),
+  }),
+  z.object({ kind: z.literal('ping'), ts: z.number().int() }),
+]);
+export type WsClientFrame = z.infer<typeof WsClientFrameSchema>;
+
+export const WsServerFrameSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('rpc.response'),
+    requestId: z.string().min(1),
+    ok: z.boolean(),
+    result: z.unknown().optional(),
+    error: z
+      .object({
+        code: z.string(),
+        message: z.string(),
+        status: z.number().int().optional(),
+        retryable: z.boolean().optional(),
+      })
+      .optional(),
+  }),
+  z.object({ kind: z.literal('event'), envelope: EventEnvelopeSchema }),
+  z.object({ kind: z.literal('snapshot'), snapshot: ShellSnapshotSchema }),
+  z.object({ kind: z.literal('gap'), expectedSeq: z.number().int(), currentSeq: z.number().int() }),
+  z.object({ kind: z.literal('pong'), ts: z.number().int() }),
+]);
+export type WsServerFrame = z.infer<typeof WsServerFrameSchema>;
+
+// ---------------------------------------------------------------------------
+// Declarative Module Registry Contract (`defineModule`)
+// ---------------------------------------------------------------------------
+
+export interface RpcMethodRegistration<TInput = unknown, TOutput = unknown> {
+  readonly method: string;
+  readonly riskClass: RiskClass;
+  readonly description: string;
+  readonly inputSchema: z.ZodType<TInput>;
+  readonly handler: (input: TInput) => Promise<TOutput> | TOutput;
+}
+
+export interface ModuleManifest {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly kind: 'core' | 'driver' | 'tool-pack' | 'vcs' | 'forge' | 'channel' | 'plugin';
+  readonly description: string;
+  readonly capabilities: readonly string[];
+}
+
+export interface ModuleContext {
+  readonly registerRpc: <TInput, TOutput>(reg: RpcMethodRegistration<TInput, TOutput>) => void;
+  readonly publishEvent: (event: SessionEvent, sessionId?: string) => EventEnvelope;
+}
+
+export interface GoodVibesModule {
+  readonly manifest: ModuleManifest;
+  readonly setup: (ctx: ModuleContext) => Promise<void> | void;
+  readonly dispose?: () => Promise<void> | void;
+}
+
+export function defineModule(mod: GoodVibesModule): GoodVibesModule {
+  return Object.freeze(mod);
+}

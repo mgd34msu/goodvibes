@@ -1,0 +1,10 @@
+{
+  "name": "@goodvibes/desktop",
+  "version": "4.0.0-alpha.1",
+  "private": true,
+  "scripts": {
+    "build": "cd src-tauri && cargo build",
+    "test": "cd src-tauri && cargo test",
+    "clippy": "cd src-tauri && cargo clippy --all-targets -- -D warnings"
+  }
+}

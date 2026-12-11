@@ -1,6 +1,0 @@
-[test]
-# Preload provides globalThis.fetch and other test environment globals so that
-# `bun test src/test` works out-of-the-box for contributors without the custom
-# runner. The official runner (packages/engine/scripts/test.ts) also picks this
-# up automatically.
-preload = ["./src/test/helpers/preload.ts"]

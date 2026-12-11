@@ -1,0 +1,11 @@
+{
+  "name": "@goodvibes/sandbox",
+  "version": "4.0.0-alpha.1",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  }
+}

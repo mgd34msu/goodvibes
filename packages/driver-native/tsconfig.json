@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    { "path": "../contracts" },
+    { "path": "../driver-core" },
+    { "path": "../policy-jev" },
+    { "path": "../redaction" },
+    { "path": "../tools-core" }
+  ]
+}

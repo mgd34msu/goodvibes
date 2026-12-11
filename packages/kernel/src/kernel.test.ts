@@ -1,0 +1,127 @@
+import { describe, expect, test } from 'bun:test';
+import { z } from 'zod';
+import { defineModule, type WsServerFrame } from '@goodvibes/contracts';
+import { EventSink, KernelWsHub, ModuleRegistry, SessionEngine } from './index.ts';
+
+describe('@goodvibes/kernel event-sourced engine', () => {
+  test('streams deltas, queues follow-ups visibly while running, and drains queue automatically on completion', async () => {
+    const sink = new EventSink(':memory:');
+    const engine = new SessionEngine(sink);
+    const project = engine.upsertProject({ name: 'demo', path: '/tmp/demo' });
+    const session = engine.createSession({ projectId: project.id, title: 'Test Chat', driverId: 'native' });
+
+    const activeResolvers = new Map<string, () => void>();
+    const executedPrompts: string[] = [];
+
+    engine.setTurnExecutor(async (ctx) => {
+      executedPrompts.push(ctx.prompt);
+      engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `Reply to: ${ctx.prompt}`);
+      await new Promise<void>((resolve) => {
+        if (ctx.signal.aborted) {
+          resolve();
+          return;
+        }
+        ctx.signal.addEventListener('abort', () => resolve(), { once: true });
+        activeResolvers.set(ctx.turnId, resolve);
+      });
+      if (ctx.signal.aborted) {
+        engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, 'partial');
+      } else {
+        engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, `Reply to: ${ctx.prompt}`);
+      }
+    });
+
+    const first = engine.sendMessage(session.id, 'First prompt');
+    expect(first.queued).toBe(false);
+    expect(first.turnId).toBeDefined();
+
+    // Send follow-up while Turn 1 is still running — must be IMMEDIATELY visible in queued list!
+    const second = engine.sendMessage(session.id, 'Second queued prompt');
+    expect(second.queued).toBe(true);
+    expect(sink.listQueued(session.id).map((q) => q.content)).toEqual(['Second queued prompt']);
+
+    // Complete Turn 1 — Turn 2 must automatically dequeue and start!
+    activeResolvers.get(first.turnId!)?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(sink.listQueued(session.id)).toHaveLength(0);
+    const turn2Id = sink.getSession(session.id)?.activeTurnId;
+    expect(turn2Id).toBeTruthy();
+    expect(turn2Id).not.toBe(first.turnId);
+
+    activeResolvers.get(turn2Id!)?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(executedPrompts).toEqual(['First prompt', 'Second queued prompt']);
+    expect(sink.getSession(session.id)?.status).toBe('idle');
+    const detail = sink.getSessionDetail(session.id)!;
+    expect(detail.messages.map((m) => `${m.role}:${m.content}`)).toEqual([
+      'user:First prompt',
+      'assistant:Reply to: First prompt',
+      'user:Second queued prompt',
+      'assistant:Reply to: Second queued prompt',
+    ]);
+    sink.close();
+  });
+
+  test('KernelWsHub delivers snapshot, cursor replay, and idempotent module RPC responses', async () => {
+    const sink = new EventSink(':memory:');
+    const registry = new ModuleRegistry(sink);
+    let calls = 0;
+
+    await registry.register(defineModule({
+      manifest: {
+        id: 'mod-echo',
+        name: 'Echo',
+        version: '1.0.0',
+        kind: 'plugin',
+        description: 'Test module',
+        capabilities: ['echo'],
+      },
+      setup(ctx) {
+        ctx.registerRpc({
+          method: 'test.echo',
+          riskClass: 'read',
+          description: 'Echo input',
+          inputSchema: z.object({ text: z.string() }),
+          handler({ text }) {
+            calls += 1;
+            return { echoed: text, count: calls };
+          },
+        });
+      },
+    }));
+
+    const hub = new KernelWsHub(sink, registry);
+    const frames: WsServerFrame[] = [];
+    const conn = hub.attach({ send: (f) => frames.push(f) });
+
+    await conn.onMessage(JSON.stringify({ kind: 'subscribe' }));
+    expect(frames[0]?.kind).toBe('snapshot');
+
+    await conn.onMessage(JSON.stringify({
+      kind: 'rpc.request',
+      requestId: 'r1',
+      method: 'test.echo',
+      params: { text: 'hi' },
+      idempotencyKey: 'idem-1',
+    }));
+    await conn.onMessage(JSON.stringify({
+      kind: 'rpc.request',
+      requestId: 'r2',
+      method: 'test.echo',
+      params: { text: 'hi' },
+      idempotencyKey: 'idem-1',
+    }));
+
+    expect(calls).toBe(1);
+    const r2 = frames.find((f) => f.kind === 'rpc.response' && f.requestId === 'r2');
+    expect(r2?.kind === 'rpc.response' && r2.ok).toBe(true);
+
+    conn.onClose();
+    hub.dispose();
+    sink.close();
+  });
+});

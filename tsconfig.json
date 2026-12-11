@@ -1,10 +1,30 @@
 {
   "files": [],
   "references": [
+    { "path": "packages/contracts" },
+    { "path": "packages/redaction" },
     { "path": "packages/judgment" },
-    { "path": "packages/judgment/tsconfig.tests.json" },
-    { "path": "packages/engine" },
-    { "path": "packages/engine/tsconfig.tests.json" },
-    { "path": "packages/engine/tsconfig.type-tests.json" }
+    { "path": "packages/policy-jev" },
+    { "path": "packages/sandbox" },
+    { "path": "packages/kernel" },
+    { "path": "packages/driver-core" },
+    { "path": "packages/tools-core" },
+    { "path": "packages/driver-native" },
+    { "path": "packages/driver-acp" },
+    { "path": "packages/driver-antigravity" },
+    { "path": "packages/driver-claude-code" },
+    { "path": "packages/driver-codex" },
+    { "path": "packages/driver-opencode" },
+    { "path": "packages/driver-muse" },
+    { "path": "packages/vcs-git" },
+    { "path": "packages/forge-github" },
+    { "path": "packages/pty" },
+    { "path": "packages/preview" },
+    { "path": "packages/fleet" },
+    { "path": "packages/import-v3" },
+    { "path": "packages/client-runtime" },
+    { "path": "apps/daemon" },
+    { "path": "apps/web" },
+    { "path": "apps/cli" }
   ]
 }

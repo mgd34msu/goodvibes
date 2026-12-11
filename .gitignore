@@ -3,58 +3,20 @@ dist/
 coverage/
 *.tsbuildinfo
 .goodvibes/
-
-# Engine development artifacts.
 *.log
 .DS_Store
-# Script scratch: the release stage at the repo root, everything else in the engine.
 /.tmp/
-packages/engine/.tmp/
-
-# Local release and test scratch directories
 /.test-tmp/
-packages/engine/.test-tmp/
-packages/engine/test/.test-tmp/
-# The hoisted providers-favorites fixture owns this exact local scratch root.
-/packages/engine/test/__favorites_tmp__/
-
-# api-extractor transient output (temp/ is gitignored; only etc/ baseline is committed)
-temp/
-**/temp/
-
-# wrangler dev --local cache, created inside test/workers-wrangler/ on first run
-packages/engine/test/workers-wrangler/.wrangler/
-
-# Defensive guard against accidental SQLite `:memory:` sentinel file leaks
 :memory:
-
-# Python bytecode cache from the bundled contracts artifact client; the
-# interpreter drops __pycache__/ next to the .py source.
 __pycache__/
 *.py[cod]
-
-# Review artifacts (transient)
-*-review.md
-*-review-*.md
-*-verification.md
-.claude/scheduled_tasks.lock
-.claude/worktrees/
-
-# Local Plat workspace, specs, and generated indexes
 .plat/
 
-# Local platform development plans, reviews and working documentation
-/.goodvibes/dev/
+# Tauri desktop build artifacts
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/
+apps/web/dist/
 
-# Rust desktop (`products/desktop/`) build artifacts and temporary files
+# Legacy v3 Rust desktop build artifacts kept ignored across branch switches
 products/desktop/target/
 products/desktop/**/target/
-products/desktop/**/*.rs.bk
-products/desktop/**/*.pdb
-products/desktop/**/*.profraw
-products/desktop/**/*.profdata
-products/desktop/.tmp/
-products/desktop/.test-tmp/
-products/desktop/.cargo-cache/
-products/desktop/result
-products/desktop/result-*

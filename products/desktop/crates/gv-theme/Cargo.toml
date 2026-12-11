@@ -1,8 +1,0 @@
-[package]
-name = "gv-theme"
-version.workspace = true
-edition.workspace = true
-license.workspace = true
-
-[dependencies]
-serde.workspace = true

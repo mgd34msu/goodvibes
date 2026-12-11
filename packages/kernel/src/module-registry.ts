@@ -1,0 +1,231 @@
+import type {
+  GoodVibesModule,
+  ModuleManifest,
+  RpcMethodRegistration,
+  WsClientFrame,
+  WsServerFrame,
+} from '@goodvibes/contracts';
+import { WsClientFrameSchema } from '@goodvibes/contracts';
+import type { EventSink } from './event-sink.ts';
+
+export class ModuleRegistry {
+  private readonly modules = new Map<string, GoodVibesModule>();
+  private readonly moduleRpcNames = new Map<string, string[]>();
+  private readonly rpcMethods = new Map<string, RpcMethodRegistration>();
+  private readonly sink: EventSink;
+
+  constructor(sink: EventSink) {
+    this.sink = sink;
+  }
+
+  has(moduleId: string): boolean {
+    return this.modules.has(moduleId);
+  }
+
+  async register(mod: GoodVibesModule): Promise<void> {
+    if (this.modules.has(mod.manifest.id)) {
+      throw new Error(`Duplicate module id: ${mod.manifest.id}`);
+    }
+    const ownedMethods: string[] = [];
+    await mod.setup({
+      registerRpc: (reg) => {
+        if (this.rpcMethods.has(reg.method)) {
+          throw new Error(`Duplicate RPC method: ${reg.method}`);
+        }
+        this.rpcMethods.set(reg.method, reg as RpcMethodRegistration);
+        ownedMethods.push(reg.method);
+      },
+      publishEvent: (event, sessionId) => this.sink.commit([{ event, sessionId }])[0]!,
+    });
+    this.modules.set(mod.manifest.id, mod);
+    this.moduleRpcNames.set(mod.manifest.id, ownedMethods);
+  }
+
+  async unregister(moduleId: string): Promise<boolean> {
+    const mod = this.modules.get(moduleId);
+    if (!mod) return false;
+    if (mod.dispose) await mod.dispose();
+    for (const method of this.moduleRpcNames.get(moduleId) ?? []) {
+      this.rpcMethods.delete(method);
+    }
+    this.moduleRpcNames.delete(moduleId);
+    this.modules.delete(moduleId);
+    return true;
+  }
+
+  listManifests(): ModuleManifest[] {
+    return [...this.modules.values()].map((m) => m.manifest);
+  }
+
+  listMethods(): Array<{ readonly method: string; readonly riskClass: string; readonly description: string }> {
+    return [...this.rpcMethods.values()].map((m) => ({
+      method: m.method,
+      riskClass: m.riskClass,
+      description: m.description,
+    }));
+  }
+
+  async invoke(
+    method: string,
+    rawParams: unknown,
+    idempotencyKey?: string,
+  ): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> {
+    if (idempotencyKey) {
+      const cached = this.sink.getIdempotentResponse(idempotencyKey);
+      if (cached !== undefined) return { ok: true, result: cached };
+    }
+    const reg = this.rpcMethods.get(method);
+    if (!reg) {
+      return { ok: false, code: 'METHOD_NOT_FOUND', message: `Unknown RPC method: ${method}`, status: 404 };
+    }
+    const parsed = reg.inputSchema.safeParse(rawParams ?? {});
+    if (!parsed.success) {
+      return {
+        ok: false,
+        code: 'INVALID_PARAMS',
+        message: parsed.error.issues.map((i) => `${i.path.join('.') || 'root'}: ${i.message}`).join('; '),
+        status: 400,
+      };
+    }
+    try {
+      const result = await reg.handler(parsed.data);
+      if (idempotencyKey) {
+        this.sink.saveIdempotentResponse(idempotencyKey, method, result);
+      }
+      return { ok: true, result };
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'INTERNAL_ERROR',
+        message: error instanceof Error ? error.message : String(error),
+        status: 500,
+      };
+    }
+  }
+
+  async disposeAll(): Promise<void> {
+    for (const mod of this.modules.values()) {
+      if (mod.dispose) await mod.dispose();
+    }
+  }
+}
+
+export interface WsConnectionAdapter {
+  send(frame: WsServerFrame): void;
+}
+
+interface ClientSubState {
+  readonly adapter: WsConnectionAdapter;
+  sessionFilter?: string | undefined;
+  subscribed: boolean;
+}
+
+/**
+ * Unified WebSocket RPC + cursor-resumable delta hub.
+ * Every connected WebUI, Tauri Desktop, and CLI client speaks this exact protocol.
+ */
+export class KernelWsHub {
+  private readonly clients = new Set<ClientSubState>();
+  private readonly unsubSink: () => void;
+
+  constructor(
+    private readonly sink: EventSink,
+    private readonly registry: ModuleRegistry,
+  ) {
+    this.unsubSink = this.sink.subscribe((envelope) => {
+      for (const client of this.clients) {
+        if (!client.subscribed) continue;
+        if (client.sessionFilter && envelope.sessionId && envelope.sessionId !== client.sessionFilter) {
+          continue;
+        }
+        client.adapter.send({ kind: 'event', envelope });
+      }
+    });
+  }
+
+  attach(adapter: WsConnectionAdapter): {
+    readonly onMessage: (raw: string) => Promise<void>;
+    readonly onClose: () => void;
+  } {
+    const state: ClientSubState = { adapter, subscribed: false };
+    this.clients.add(state);
+
+    const onMessage = async (raw: string): Promise<void> => {
+      let json: unknown;
+      try {
+        json = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      const parsed = WsClientFrameSchema.safeParse(json);
+      if (!parsed.success) return;
+      await this.handleFrame(state, parsed.data);
+    };
+
+    const onClose = (): void => {
+      this.clients.delete(state);
+    };
+
+    return { onMessage, onClose };
+  }
+
+  private async handleFrame(client: ClientSubState, frame: WsClientFrame): Promise<void> {
+    switch (frame.kind) {
+      case 'ping':
+        client.adapter.send({ kind: 'pong', ts: frame.ts });
+        break;
+      case 'subscribe': {
+        client.subscribed = true;
+        client.sessionFilter = frame.sessionId;
+        if (frame.sinceSeq === undefined || frame.sinceSeq === 0) {
+          client.adapter.send({ kind: 'snapshot', snapshot: this.sink.getShellSnapshot() });
+          return;
+        }
+        const replay = this.sink.readEventsSince(frame.sinceSeq, frame.sessionId);
+        if (replay.gap) {
+          client.adapter.send({
+            kind: 'gap',
+            expectedSeq: frame.sinceSeq + 1,
+            currentSeq: this.sink.getCurrentSeq(),
+          });
+          client.adapter.send({ kind: 'snapshot', snapshot: this.sink.getShellSnapshot() });
+          return;
+        }
+        for (const env of replay.events) {
+          client.adapter.send({ kind: 'event', envelope: env });
+        }
+        break;
+      }
+      case 'unsubscribe':
+        if (!frame.sessionId || client.sessionFilter === frame.sessionId) {
+          client.sessionFilter = undefined;
+          client.subscribed = false;
+        }
+        break;
+      case 'rpc.request': {
+        const res = await this.registry.invoke(frame.method, frame.params, frame.idempotencyKey);
+        if (res.ok) {
+          client.adapter.send({
+            kind: 'rpc.response',
+            requestId: frame.requestId,
+            ok: true,
+            result: res.result,
+          });
+        } else {
+          client.adapter.send({
+            kind: 'rpc.response',
+            requestId: frame.requestId,
+            ok: false,
+            error: { code: res.code, message: res.message, status: res.status },
+          });
+        }
+        break;
+      }
+    }
+  }
+
+  dispose(): void {
+    this.unsubSink();
+    this.clients.clear();
+  }
+}

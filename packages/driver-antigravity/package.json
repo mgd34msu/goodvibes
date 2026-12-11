@@ -1,0 +1,14 @@
+{
+  "name": "@goodvibes/driver-antigravity",
+  "version": "4.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@goodvibes/contracts": "workspace:*",
+    "@goodvibes/driver-acp": "workspace:*",
+    "@goodvibes/driver-core": "workspace:*"
+  }
+}

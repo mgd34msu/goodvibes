@@ -1,0 +1,16 @@
+{
+  "name": "@goodvibes/driver-native",
+  "version": "4.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@goodvibes/contracts": "workspace:*",
+    "@goodvibes/driver-core": "workspace:*",
+    "@goodvibes/policy-jev": "workspace:*",
+    "@goodvibes/redaction": "workspace:*",
+    "@goodvibes/tools-core": "workspace:*"
+  }
+}

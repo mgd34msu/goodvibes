@@ -1,0 +1,15 @@
+{
+  "name": "@goodvibes/driver-core",
+  "version": "4.0.0-alpha.1",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@goodvibes/contracts": "workspace:*",
+    "@goodvibes/redaction": "workspace:*"
+  }
+}

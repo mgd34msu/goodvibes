@@ -1,1 +1,0 @@
-export { spawnRecorderProcess, isExecutableOnPath, createTerminalCaptureOpener as createAgentCaptureOpener, type TerminalCaptureOpenerOptions as AgentCaptureOpenerOptions } from '@goodvibes/engine/terminal-shell/audio-capture';

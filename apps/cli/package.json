@@ -1,0 +1,21 @@
+{
+  "name": "@goodvibes/cli",
+  "version": "4.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "goodvibes": "./src/index.ts",
+    "goodvibes-agent": "./src/agent-alias.ts"
+  },
+  "exports": {
+    ".": "./src/cli.ts"
+  },
+  "dependencies": {
+    "@goodvibes/client-runtime": "workspace:*",
+    "@goodvibes/contracts": "workspace:*",
+    "@goodvibes/daemon": "workspace:*",
+    "@goodvibes/driver-core": "workspace:*",
+    "@goodvibes/import-v3": "workspace:*",
+    "@goodvibes/kernel": "workspace:*"
+  }
+}

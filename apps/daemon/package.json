@@ -1,0 +1,32 @@
+{
+  "name": "@goodvibes/daemon",
+  "version": "4.0.0-alpha.1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/server.ts"
+  },
+  "dependencies": {
+    "@goodvibes/client-runtime": "workspace:*",
+    "@goodvibes/contracts": "workspace:*",
+    "@goodvibes/driver-acp": "workspace:*",
+    "@goodvibes/driver-antigravity": "workspace:*",
+    "@goodvibes/driver-claude-code": "workspace:*",
+    "@goodvibes/driver-codex": "workspace:*",
+    "@goodvibes/driver-core": "workspace:*",
+    "@goodvibes/driver-muse": "workspace:*",
+    "@goodvibes/driver-native": "workspace:*",
+    "@goodvibes/driver-opencode": "workspace:*",
+    "@goodvibes/fleet": "workspace:*",
+    "@goodvibes/forge-github": "workspace:*",
+    "@goodvibes/import-v3": "workspace:*",
+    "@goodvibes/kernel": "workspace:*",
+    "@goodvibes/policy-jev": "workspace:*",
+    "@goodvibes/preview": "workspace:*",
+    "@goodvibes/pty": "workspace:*",
+    "@goodvibes/redaction": "workspace:*",
+    "@goodvibes/tools-core": "workspace:*",
+    "@goodvibes/vcs-git": "workspace:*",
+    "zod": "^3.24.2"
+  }
+}

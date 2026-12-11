@@ -28,7 +28,7 @@ const ISSUER_PATTERNS: ReadonlyArray<{ readonly pattern: RegExp; readonly replac
   { pattern: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, replacement: '[REDACTED_AWS_KEY]' },
   { pattern: /\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b/g, replacement: '[REDACTED_API_KEY]' },
   { pattern: /\bAIza[0-9A-Za-z_-]{35}\b/g, replacement: '[REDACTED_API_KEY]' },
-  { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, replacement: '[REDACTED_PRIVATE_KEY]' },
+  { pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\s\S]*$)/g, replacement: '[REDACTED_PRIVATE_KEY]' },
   { pattern: /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, replacement: '[REDACTED_JWT]' },
 ];
 
@@ -136,8 +136,11 @@ function isPlainEnglishWord(token: string): boolean {
 export function redactLocalText(text: string, secretValues: readonly string[] = []): string {
   if (text.length === 0) return text;
   let out = text;
-  for (const secret of secretValues) {
-    if (secret.length >= 6) out = out.split(secret).join('[REDACTED]');
+  if (secretValues.length > 0) {
+    const sortedSecrets = [...secretValues].filter((s) => s.length >= 6).sort((a, b) => b.length - a.length);
+    for (const secret of sortedSecrets) {
+      out = out.split(secret).join('[REDACTED]');
+    }
   }
   for (const { pattern, replacement } of ISSUER_PATTERNS) {
     out = out.replace(pattern, replacement);
@@ -145,9 +148,9 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
   out = out.replace(BEARER_RE, (full, prefix: string, token: string) =>
     isPlainEnglishWord(token) ? full : `${prefix}[REDACTED_TOKEN]`,
   );
-  // Explicit credential-named inline assignments (e.g. password=..., api_key="...")
+  // Explicit credential-named inline assignments (handles both bare api_key=... and JSON-quoted "api_key": "...")
   out = out.replace(
-    /(\b(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key)\b\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)/gi,
+    /((?:["'])?\b(?:api[_-]?key|password|passwd|passphrase|client[_-]?secret|access[_-]?token|refresh[_-]?token|auth[_-]?token|private[_-]?key|secret[_-]?key)\b(?:["'])?\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}\]]+)/gi,
     '$1[REDACTED]',
   );
   out = redactPaymentCards(out);
@@ -212,7 +215,13 @@ export function redactValue(
   pathPrefix: readonly string[] = [],
 ): unknown {
   if (typeof value === 'string') {
-    if (tier === 'telemetry') return '[REDACTED_TEXT]';
+    if (tier === 'telemetry') {
+      const leaf = pathPrefix.at(-1);
+      if (pathPrefix.length === 0 || (leaf && TELEMETRY_FREE_TEXT_TOKENS.has(normalizeToken(leaf)))) {
+        return '[REDACTED_TEXT]';
+      }
+      return redactExportText(value, ctx);
+    }
     const trimmed = value.trim();
     if (depth < 4 && value.length <= 65_536 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
       try {
@@ -258,7 +267,7 @@ export function redactValue(
   const out = Object.create(null) as Record<string, unknown>;
   for (const k of keys) {
     const v = record[k];
-    const safeKey = tier === 'export' ? redactExportText(k, ctx) : redactLocalText(k, ctx.secretValues);
+    const safeKey = tier !== 'local' ? redactExportText(k, ctx) : redactLocalText(k, ctx.secretValues);
     const keyRedacted = safeKey !== k;
     const norm = normalizeToken(k);
     const isSiblingVal = SIBLING_VALUE_TOKENS.has(norm);

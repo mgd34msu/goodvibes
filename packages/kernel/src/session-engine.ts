@@ -23,6 +23,8 @@ export interface TurnExecutionContext {
   readonly userMessageId: string;
   readonly assistantMessageId: string;
   readonly prompt: string;
+  /** True ONLY when initiated directly by a fresh owner prompt on an idle session (not pre-queued or delegated). */
+  readonly explicitOwnerTurn: boolean;
   readonly signal: AbortSignal;
 }
 
@@ -164,7 +166,11 @@ export class SessionEngine {
   // Sending, Queuing & Steering (Server-Owned Turn Settlement)
   // -------------------------------------------------------------------------
 
-  sendMessage(sessionId: string, content: string): {
+  sendMessage(
+    sessionId: string,
+    content: string,
+    options?: { readonly explicitOwnerTurn?: boolean | undefined },
+  ): {
     readonly queued: boolean;
     readonly messageId: string;
     readonly turnId?: string;
@@ -188,7 +194,7 @@ export class SessionEngine {
       return { queued: true, messageId: item.id };
     }
 
-    const { userMessageId, turnId } = this.startTurnInternal(session, trimmed);
+    const { userMessageId, turnId } = this.startTurnInternal(session, trimmed, undefined, options?.explicitOwnerTurn ?? true);
     return { queued: false, messageId: userMessageId, turnId };
   }
 
@@ -203,10 +209,6 @@ export class SessionEngine {
       return { messageId: userMessageId, steered: false };
     }
 
-    const existingQueue = this.sink.listQueued(sessionId);
-    if (existingQueue.length > 0 && existingQueue[0]!.position === 0) {
-      this.sink.db.query('UPDATE queued_messages SET position = position + 1 WHERE session_id = ?').run(sessionId);
-    }
     const item: QueuedMessageRecord = {
       id: randomUUID(),
       sessionId,
@@ -214,6 +216,7 @@ export class SessionEngine {
       position: 0,
       createdAt: Date.now(),
     };
+    // Event-sourced steer: queue.enqueued at position 0 shifts existing queued items atomically in EventSink
     this.sink.commit([{ event: { type: 'queue.enqueued', item }, sessionId }]);
     this.cancelTurn(sessionId);
     return { messageId: item.id, steered: true };
@@ -248,7 +251,12 @@ export class SessionEngine {
     return true;
   }
 
-  private startTurnInternal(session: SessionRecord, content: string, dequeuedItemId?: string): {
+  private startTurnInternal(
+    session: SessionRecord,
+    content: string,
+    dequeuedItemId?: string,
+    explicitOwnerTurn = dequeuedItemId === undefined,
+  ): {
     readonly userMessageId: string;
     readonly assistantMessageId: string;
     readonly turnId: string;
@@ -306,7 +314,7 @@ export class SessionEngine {
     this.sink.commit(events, [
       {
         kind: 'run_turn',
-        payload: { sessionId: session.id, turnId, userMessageId, assistantMessageId, prompt: content },
+        payload: { sessionId: session.id, turnId, userMessageId, assistantMessageId, prompt: content, explicitOwnerTurn },
       },
     ]);
     void this.drainOutbox();
@@ -522,8 +530,8 @@ export class SessionEngine {
     approved: boolean,
     options?: { readonly scope?: ApprovalScope; readonly reason?: string },
   ): ApprovalRecord | undefined {
-    const existing = this.sink.listApprovals(false).find((a) => a.id === approvalId);
-    if (!existing) return undefined;
+    const existing = this.sink.getApproval(approvalId);
+    if (!existing || existing.status !== 'pending') return undefined;
     const pending = this.pendingApprovals.get(approvalId);
     if (pending && options?.scope && options.scope !== 'once') {
       this.policy.remember({
@@ -544,6 +552,36 @@ export class SessionEngine {
     pending?.resolve(approved);
     this.pendingApprovals.delete(approvalId);
     return resolved;
+  }
+
+  /** Fork an existing session (copying messages up to an optional anchor message ID) into a new branch session. */
+  forkSession(sourceSessionId: string, options?: { readonly title?: string | undefined; readonly upToMessageId?: string | undefined }): SessionRecord {
+    const src = this.sink.getSession(sourceSessionId);
+    if (!src) throw new Error(`Session not found: ${sourceSessionId}`);
+    const forked = this.createSession({
+      projectId: src.projectId,
+      title: options?.title?.trim() || `${src.title} (fork)`,
+      driverId: src.driverId,
+      ...(src.model !== undefined ? { model: src.model } : {}),
+      ...(src.worktreePath !== undefined ? { worktreePath: src.worktreePath } : {}),
+      ...(src.branchName !== undefined ? { branchName: src.branchName } : {}),
+    });
+    const srcMessages = this.sink.listMessages(sourceSessionId);
+    const copied: MessageRecord[] = [];
+    for (const m of srcMessages) {
+      copied.push({
+        ...m,
+        id: randomUUID(),
+        sessionId: forked.id,
+      });
+      if (options?.upToMessageId && m.id === options.upToMessageId) break;
+    }
+    if (copied.length > 0) {
+      this.sink.commit(copied.map((message) => ({ event: { type: 'message.upserted' as const, message }, sessionId: forked.id })));
+    }
+    // Propagate untrusted-content exposure into the forked session
+    this.policy.exposure.inherit(sourceSessionId, forked.id);
+    return forked;
   }
 
   recordCheckpoint(checkpoint: CheckpointRecord): void {
@@ -588,6 +626,7 @@ export class SessionEngine {
     const userMessageId = String(row.payload['userMessageId'] ?? '');
     const assistantMessageId = String(row.payload['assistantMessageId'] ?? '');
     const prompt = String(row.payload['prompt'] ?? '');
+    const explicitOwnerTurn = row.payload['explicitOwnerTurn'] === true;
     const session = this.sink.getSession(sessionId);
     if (!session) {
       this.sink.markOutboxDone(row.id);
@@ -602,6 +641,7 @@ export class SessionEngine {
         userMessageId,
         assistantMessageId,
         prompt,
+        explicitOwnerTurn,
         signal: controller.signal,
       });
       this.sink.markOutboxDone(row.id);

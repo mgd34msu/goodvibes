@@ -43,6 +43,7 @@ export class EventSink {
   private readonly subscribers = new Set<EventSubscriber>();
   private previewTargets: PreviewTargetRecord[] = [];
   private driverStatuses: DriverStatusRecord[] = [];
+  private eventsSincePrune = 0;
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
@@ -79,10 +80,11 @@ export class EventSink {
       CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status, id);
 
       CREATE TABLE IF NOT EXISTS idempotency (
-        key TEXT PRIMARY KEY,
+        key TEXT NOT NULL,
         method TEXT NOT NULL,
         response_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (key, method)
       );
 
       CREATE TABLE IF NOT EXISTS settings (
@@ -173,7 +175,87 @@ export class EventSink {
         is_background_service INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS permission_rules (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        session_id TEXT,
+        workspace_root TEXT,
+        tool_name TEXT NOT NULL,
+        action TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
     `);
+  }
+
+  /**
+   * Recover from an unclean daemon crash: resets any sessions left in `running`/`waiting_approval`
+   * back to `idle`, fails stale `pending`/`running` outbox rows, settles orphaned `streaming`
+   * messages, denies unresolvable `pending` approvals, and clears stuck `running` fleet nodes.
+   */
+  recoverInterruptedWork(): { readonly recoveredSessions: number; readonly recoveredOutbox: number } {
+    return this.db.transaction(() => {
+      const now = Date.now();
+      const recoveredSessions = this.db.query(
+        'UPDATE sessions SET status = \'idle\', active_turn_id = NULL, updated_at = ? WHERE status IN (\'running\', \'waiting_approval\')',
+      ).run(now).changes;
+      const recoveredOutbox = this.db.query(
+        'UPDATE outbox SET status = \'failed\' WHERE status IN (\'pending\', \'running\')',
+      ).run().changes;
+      this.db.query(
+        'UPDATE approvals SET status = \'denied\', decision_reason = \'Interrupted by daemon restart\', resolved_at = ? WHERE status = \'pending\'',
+      ).run(now);
+      this.db.query(
+        'UPDATE messages SET delivery_state = \'cancelled\', updated_at = ? WHERE delivery_state = \'streaming\'',
+      ).run(now);
+      this.db.query(
+        'UPDATE fleet_nodes SET status = \'idle\', updated_at = ? WHERE status = \'running\' AND is_background_service = 0',
+      ).run(now);
+      return { recoveredSessions, recoveredOutbox };
+    })();
+  }
+
+  listPermissionRules(): Array<{
+    readonly id: string;
+    readonly scope: 'once' | 'session' | 'workspace' | 'always';
+    readonly sessionId?: string | undefined;
+    readonly workspaceRoot?: string | undefined;
+    readonly toolName: string;
+    readonly action: 'allow' | 'deny';
+    readonly createdAt: number;
+  }> {
+    return this.db.query<
+      { id: string; scope: string; session_id: string | null; workspace_root: string | null; tool_name: string; action: string; created_at: number },
+      []
+    >('SELECT * FROM permission_rules ORDER BY created_at ASC LIMIT 500').all().map((r) => ({
+      id: r.id,
+      scope: r.scope as 'once' | 'session' | 'workspace' | 'always',
+      ...(r.session_id !== null ? { sessionId: r.session_id } : {}),
+      ...(r.workspace_root !== null ? { workspaceRoot: r.workspace_root } : {}),
+      toolName: r.tool_name,
+      action: r.action as 'allow' | 'deny',
+      createdAt: r.created_at,
+    }));
+  }
+
+  savePermissionRule(rule: {
+    readonly id?: string | undefined;
+    readonly scope: string;
+    readonly sessionId?: string | undefined;
+    readonly workspaceRoot?: string | undefined;
+    readonly toolName: string;
+    readonly action: 'allow' | 'deny';
+    readonly createdAt?: number | undefined;
+  }): void {
+    const id = rule.id ?? `rule_${randomUUID().slice(0, 10)}`;
+    this.db.query(`
+      INSERT OR REPLACE INTO permission_rules (id, scope, session_id, workspace_root, tool_name, action, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, rule.scope, rule.sessionId ?? null, rule.workspaceRoot ?? null, rule.toolName, rule.action, rule.createdAt ?? Date.now());
+  }
+
+  revokePermissionRule(id: string): boolean {
+    return this.db.query('DELETE FROM permission_rules WHERE id = ?').run(id).changes > 0;
   }
 
   close(): void {
@@ -253,8 +335,10 @@ export class EventSink {
         }
       }
 
-      // Bounded replay window retention
-      if (lastSeq > MAX_RETAINED_EVENTS && lastSeq % 500 === 0) {
+      // Bounded replay window retention (counter-based so multi-event batches never skip pruning)
+      this.eventsSincePrune += entries.length;
+      if (lastSeq > MAX_RETAINED_EVENTS && this.eventsSincePrune >= 500) {
+        this.eventsSincePrune = 0;
         this.db.query('DELETE FROM events WHERE seq <= ?').run(lastSeq - MAX_RETAINED_EVENTS);
       }
     });
@@ -319,6 +403,7 @@ export class EventSink {
         this.db.query('DELETE FROM queued_messages WHERE session_id = ?').run(event.sessionId);
         this.db.query('DELETE FROM approvals WHERE session_id = ?').run(event.sessionId);
         this.db.query('DELETE FROM checkpoints WHERE session_id = ?').run(event.sessionId);
+        this.db.query('DELETE FROM fleet_nodes WHERE session_id = ?').run(event.sessionId);
         break;
       case 'message.upserted': {
         const m = event.message;
@@ -338,6 +423,10 @@ export class EventSink {
       }
       case 'queue.enqueued': {
         const q = event.item;
+        // Event-sourced steer priority: inserting at position 0 shifts existing queued items atomically
+        if (q.position === 0) {
+          this.db.query('UPDATE queued_messages SET position = position + 1 WHERE session_id = ?').run(q.sessionId);
+        }
         this.db.query(
           'INSERT OR REPLACE INTO queued_messages (id, session_id, content, position, created_at) VALUES (?, ?, ?, ?, ?)',
         ).run(q.id, q.sessionId, q.content, q.position, q.createdAt);
@@ -485,20 +574,22 @@ export class EventSink {
   // -------------------------------------------------------------------------
 
   claimPendingOutbox(limit = 16): OutboxRow[] {
-    const rows = this.db.query<
-      { id: number; event_seq: number; kind: string; payload_json: string; attempts: number },
-      [number]
-    >('SELECT id, event_seq, kind, payload_json, attempts FROM outbox WHERE status = \'pending\' ORDER BY id ASC LIMIT ?')
-      .all(limit);
-    const mark = this.db.query('UPDATE outbox SET status = \'running\', attempts = attempts + 1 WHERE id = ?');
-    for (const r of rows) mark.run(r.id);
-    return rows.map((r) => ({
-      id: r.id,
-      eventSeq: r.event_seq,
-      kind: r.kind,
-      payload: JSON.parse(r.payload_json) as Record<string, unknown>,
-      attempts: r.attempts + 1,
-    }));
+    return this.db.transaction(() => {
+      const rows = this.db.query<
+        { id: number; event_seq: number; kind: string; payload_json: string; attempts: number },
+        [number]
+      >('SELECT id, event_seq, kind, payload_json, attempts FROM outbox WHERE status = \'pending\' ORDER BY id ASC LIMIT ?')
+        .all(limit);
+      const mark = this.db.query('UPDATE outbox SET status = \'running\', attempts = attempts + 1 WHERE id = ?');
+      for (const r of rows) mark.run(r.id);
+      return rows.map((r) => ({
+        id: r.id,
+        eventSeq: r.event_seq,
+        kind: r.kind,
+        payload: JSON.parse(r.payload_json) as Record<string, unknown>,
+        attempts: r.attempts + 1,
+      }));
+    })();
   }
 
   markOutboxDone(id: number): void {
@@ -509,16 +600,147 @@ export class EventSink {
     this.db.query('UPDATE outbox SET status = \'failed\' WHERE id = ?').run(id);
   }
 
-  getIdempotentResponse(key: string): unknown | undefined {
-    const row = this.db.query<{ response_json: string }, [string]>(
-      'SELECT response_json FROM idempotency WHERE key = ?',
-    ).get(key);
+  getIdempotentResponse(key: string, method?: string): unknown | undefined {
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    const row = method !== undefined
+      ? this.db.query<{ response_json: string }, [string, string, number]>(
+          'SELECT response_json FROM idempotency WHERE key = ? AND method = ? AND created_at >= ?',
+        ).get(key, method, cutoff)
+      : this.db.query<{ response_json: string }, [string, number]>(
+          'SELECT response_json FROM idempotency WHERE key = ? AND created_at >= ?',
+        ).get(key, cutoff);
     return row ? (JSON.parse(row.response_json) as unknown) : undefined;
   }
 
   saveIdempotentResponse(key: string, method: string, response: unknown): void {
+    const now = Date.now();
     this.db.query('INSERT OR REPLACE INTO idempotency (key, method, response_json, created_at) VALUES (?, ?, ?, ?)')
-      .run(key, method, JSON.stringify(response), Date.now());
+      .run(key, method, JSON.stringify(response), now);
+    this.db.query('DELETE FROM idempotency WHERE created_at < ?').run(now - 24 * 60 * 60 * 1000);
+  }
+
+  getApproval(approvalId: string): ApprovalRecord | undefined {
+    const r = this.db.query<
+      {
+        id: string;
+        session_id: string;
+        turn_id: string;
+        call_id: string;
+        tool_name: string;
+        risk_class: string;
+        summary: string;
+        detail: string | null;
+        status: string;
+        decision_reason: string | null;
+        created_at: number;
+        resolved_at: number | null;
+      },
+      [string]
+    >('SELECT * FROM approvals WHERE id = ?').get(approvalId);
+    if (!r) return undefined;
+    return {
+      id: r.id,
+      sessionId: r.session_id,
+      turnId: r.turn_id,
+      callId: r.call_id,
+      toolName: r.tool_name,
+      riskClass: r.risk_class as ApprovalRecord['riskClass'],
+      summary: r.summary,
+      ...(r.detail !== null ? { detail: r.detail } : {}),
+      status: r.status as ApprovalRecord['status'],
+      ...(r.decision_reason !== null ? { decisionReason: r.decision_reason } : {}),
+      createdAt: r.created_at,
+      ...(r.resolved_at !== null ? { resolvedAt: r.resolved_at } : {}),
+    };
+  }
+
+  /** Cross-session search over session titles and message content using literal case-insensitive substring matching. */
+  searchSessionsAndMessages(query: string, limit = 50): {
+    readonly sessions: SessionRecord[];
+    readonly messages: Array<{ readonly sessionId: string; readonly sessionTitle: string; readonly message: MessageRecord }>;
+  } {
+    const clamped = Math.max(1, Math.min(200, Math.floor(Number.isFinite(limit) ? limit : 50)));
+    const needle = query.trim().toLowerCase();
+    if (!needle) return { sessions: this.listSessions().slice(0, clamped), messages: [] };
+    const sessions = this.db.query<
+      {
+        id: string;
+        project_id: string;
+        title: string;
+        driver_id: string;
+        model: string | null;
+        worktree_path: string | null;
+        branch_name: string | null;
+        status: string;
+        active_turn_id: string | null;
+        created_at: number;
+        updated_at: number;
+      },
+      [string, number]
+    >('SELECT * FROM sessions WHERE INSTR(LOWER(title), ?) > 0 ORDER BY updated_at DESC LIMIT ?').all(needle, clamped).map((r) => ({
+      id: r.id,
+      projectId: r.project_id,
+      title: r.title,
+      driverId: r.driver_id as SessionRecord['driverId'],
+      ...(r.model !== null ? { model: r.model } : {}),
+      ...(r.worktree_path !== null ? { worktreePath: r.worktree_path } : {}),
+      ...(r.branch_name !== null ? { branchName: r.branch_name } : {}),
+      status: r.status as SessionRecord['status'],
+      activeTurnId: r.active_turn_id,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    }));
+    const msgRows = this.db.query<
+      {
+        id: string;
+        session_id: string;
+        session_title: string;
+        turn_id: string | null;
+        role: string;
+        content: string;
+        driver_id: string | null;
+        delivery_state: string;
+        tools_json: string | null;
+        created_at: number;
+        updated_at: number;
+      },
+      [string, number]
+    >(`
+      SELECT m.*, s.title AS session_title
+      FROM messages m
+      JOIN sessions s ON s.id = m.session_id
+      WHERE INSTR(LOWER(m.content), ?) > 0
+      ORDER BY m.created_at DESC
+      LIMIT ?
+    `).all(needle, clamped);
+    const messages = msgRows.map((r) => ({
+      sessionId: r.session_id,
+      sessionTitle: r.session_title,
+      message: {
+        id: r.id,
+        sessionId: r.session_id,
+        ...(r.turn_id !== null ? { turnId: r.turn_id } : {}),
+        role: r.role as MessageRecord['role'],
+        content: r.content,
+        ...(r.driver_id !== null ? { driverId: r.driver_id as SessionRecord['driverId'] } : {}),
+        deliveryState: r.delivery_state as MessageRecord['deliveryState'],
+        ...(r.tools_json !== null ? { tools: JSON.parse(r.tools_json) as MessageRecord['tools'] } : {}),
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      },
+    }));
+    return { sessions, messages };
+  }
+
+  /** Rewind a session's messages by removing all messages strictly after `upToMessageId` (tie-breaking on rowid). */
+  rewindSessionMessages(sessionId: string, upToMessageId: string): number {
+    const anchor = this.db.query<{ created_at: number; rid: number }, [string, string]>(
+      'SELECT created_at, rowid AS rid FROM messages WHERE session_id = ? AND id = ?',
+    ).get(sessionId, upToMessageId);
+    if (!anchor) throw new Error(`Message not found in session: ${upToMessageId}`);
+    return this.db.query(
+      'DELETE FROM messages WHERE session_id = ? AND (created_at > ? OR (created_at = ? AND rowid > ?))',
+    ).run(sessionId, anchor.created_at, anchor.created_at, anchor.rid).changes;
   }
 
   // -------------------------------------------------------------------------

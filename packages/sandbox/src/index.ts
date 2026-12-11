@@ -30,6 +30,7 @@ export interface ContainedRunResult {
   readonly truncated: boolean;
   readonly durationMs: number;
   readonly sandboxedWithBwrap: boolean;
+  readonly sandboxBackend?: 'bwrap' | 'seatbelt' | 'none' | undefined;
 }
 
 const SECRET_ENV_PATTERN = /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|AUTH)(?:$|_)/i;
@@ -115,6 +116,7 @@ export function buildSanitizedEnv(
 }
 
 let cachedBwrapPath: string | null | undefined;
+let cachedSeatbeltPath: string | null | undefined;
 
 export function detectBubblewrapPath(): string | null {
   if (cachedBwrapPath !== undefined) return cachedBwrapPath;
@@ -123,19 +125,119 @@ export function detectBubblewrapPath(): string | null {
     return null;
   }
   const found = Bun.which('bwrap');
-  cachedBwrapPath = found && existsSync(found) ? found : null;
+  if (!found || !existsSync(found)) {
+    cachedBwrapPath = null;
+    return null;
+  }
+  // Probe whether user namespaces AND --proc /proc + --unshare-pid/ipc/uts are actually permitted on this Linux host
+  try {
+    const probe = Bun.spawnSync(
+      [found, '--ro-bind', '/', '/', '--proc', '/proc', '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--', 'true'],
+      { stdout: 'ignore', stderr: 'ignore' },
+    );
+    cachedBwrapPath = probe.exitCode === 0 ? found : null;
+  } catch {
+    cachedBwrapPath = null;
+  }
   return cachedBwrapPath;
+}
+
+export function detectSeatbeltPath(): string | null {
+  if (cachedSeatbeltPath !== undefined) return cachedSeatbeltPath;
+  if (process.platform !== 'darwin') {
+    cachedSeatbeltPath = null;
+    return null;
+  }
+  const seatbelt = '/usr/bin/sandbox-exec';
+  cachedSeatbeltPath = existsSync(seatbelt) ? seatbelt : null;
+  return cachedSeatbeltPath;
+}
+
+function buildSeatbeltProfile(cwd: string, isolateNetwork: boolean): string {
+  const escapedCwd = cwd.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return [
+    '(version 1)',
+    '(allow default)',
+    '(deny file-write*)',
+    `(allow file-write* (subpath "${escapedCwd}") (subpath "/tmp") (subpath "/private/tmp") (literal "/dev/null"))`,
+    ...(isolateNetwork ? ['(deny network*)'] : []),
+  ].join('\n');
+}
+
+/**
+ * Wrap an argv array with the available OS containment backend (Linux `bwrap` or
+ * macOS Seatbelt `sandbox-exec`). Shared by `runContained` and long-running background commands.
+ */
+export function wrapContainedCommand(
+  argv: readonly string[],
+  options: {
+    readonly cwd: string;
+    readonly useBubblewrap?: boolean | undefined;
+    readonly boundary?: 'host-allowed' | 'required' | undefined;
+    readonly isolateNetwork?: boolean | undefined;
+  },
+): { readonly cmd: string[]; readonly sandboxedWithBwrap: boolean; readonly sandboxBackend: 'bwrap' | 'seatbelt' | 'none' } {
+  const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
+  const wantSandbox = Boolean(options.useBubblewrap || needsBoundary);
+  const bwrap = wantSandbox ? detectBubblewrapPath() : null;
+  const seatbelt = !bwrap && wantSandbox ? detectSeatbeltPath() : null;
+  if (needsBoundary && !bwrap && !seatbelt) {
+    throw new ContainmentUnavailableError(
+      options.isolateNetwork
+        ? 'Refused to run with isolateNetwork=true without OS sandbox containment (bwrap or seatbelt).'
+        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap or seatbelt) is available.',
+    );
+  }
+  if (bwrap) {
+    return {
+      cmd: [
+        bwrap,
+        '--ro-bind', '/usr', '/usr',
+        '--ro-bind', '/bin', '/bin',
+        '--ro-bind', '/lib', '/lib',
+        ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
+        '--ro-bind', '/etc', '/etc',
+        '--proc', '/proc',
+        '--dev', '/dev',
+        '--tmpfs', '/tmp',
+        '--bind', options.cwd, options.cwd,
+        '--chdir', options.cwd,
+        '--unshare-pid',
+        '--unshare-ipc',
+        '--unshare-uts',
+        '--die-with-parent',
+        ...(options.isolateNetwork ? ['--unshare-net'] : []),
+        '--',
+        ...argv,
+      ],
+      sandboxedWithBwrap: true,
+      sandboxBackend: 'bwrap',
+    };
+  }
+  if (seatbelt) {
+    return {
+      cmd: [seatbelt, '-p', buildSeatbeltProfile(options.cwd, Boolean(options.isolateNetwork)), '--', ...argv],
+      sandboxedWithBwrap: false,
+      sandboxBackend: 'seatbelt',
+    };
+  }
+  return { cmd: [...argv], sandboxedWithBwrap: false, sandboxBackend: 'none' };
 }
 
 async function readStreamBounded(
   stream: ReadableStream<Uint8Array> | null | undefined,
   maxBytes: number,
+  killSignal?: AbortSignal,
 ): Promise<{ text: string; truncated: boolean }> {
   if (!stream) return { text: '', truncated: false };
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
   let truncated = false;
+  const onKill = (): void => {
+    void reader.cancel().catch(() => {});
+  };
+  killSignal?.addEventListener('abort', onKill, { once: true });
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -153,7 +255,10 @@ async function readStreamBounded(
         truncated = true;
       }
     }
+  } catch {
+    // Stream cancelled during forced termination
   } finally {
+    killSignal?.removeEventListener('abort', onKill);
     reader.releaseLock();
   }
   const combined = new Uint8Array(total);
@@ -169,7 +274,7 @@ async function readStreamBounded(
  * Run a subprocess through GoodVibes's contained execution layer:
  * - enforces workspace root containment when provided
  * - strips ambient secret environment variables unless explicitly allowlisted
- * - optionally wraps with Linux `bwrap` when requested and available
+ * - wraps with Linux `bwrap` or macOS Seatbelt (`sandbox-exec`) when requested and available
  * - enforces bounded output capture, timeout, and clean AbortSignal termination
  */
 export async function runContained(
@@ -184,38 +289,12 @@ export async function runContained(
   const maxBytes = options.maxOutputBytes ?? 256 * 1024;
   const startedAt = Date.now();
 
-  let cmd = [...argv];
-  let sandboxedWithBwrap = false;
-  const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
-  const bwrap = (options.useBubblewrap || needsBoundary) ? detectBubblewrapPath() : null;
-  if (needsBoundary && !bwrap) {
-    throw new ContainmentUnavailableError(
-      options.isolateNetwork
-        ? 'Refused to run with isolateNetwork=true without bubblewrap OS containment.'
-        : 'Refused to run with boundary="required" because no OS sandbox backend (bwrap) is available.',
-    );
-  }
-  if (bwrap) {
-    const bwrapArgs = [
-      bwrap,
-      '--ro-bind', '/usr', '/usr',
-      '--ro-bind', '/bin', '/bin',
-      '--ro-bind', '/lib', '/lib',
-      ...(existsSync('/lib64') ? ['--ro-bind', '/lib64', '/lib64'] : []),
-      '--ro-bind', '/etc', '/etc',
-      '--proc', '/proc',
-      '--dev', '/dev',
-      '--tmpfs', '/tmp',
-      '--bind', cwd, cwd,
-      '--chdir', cwd,
-      '--die-with-parent',
-      ...(options.isolateNetwork ? ['--unshare-net'] : []),
-      '--',
-      ...argv,
-    ];
-    cmd = bwrapArgs;
-    sandboxedWithBwrap = true;
-  }
+  const { cmd, sandboxedWithBwrap, sandboxBackend } = wrapContainedCommand(argv, {
+    cwd,
+    useBubblewrap: options.useBubblewrap,
+    boundary: options.boundary,
+    isolateNetwork: options.isolateNetwork,
+  });
 
   let timedOut = false;
   let aborted = false;
@@ -227,12 +306,14 @@ export async function runContained(
     stderr: 'pipe',
   });
 
+  const readerKillController = new AbortController();
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   const terminateProcess = (): void => {
     try { proc.kill('SIGTERM'); } catch { /* already exited */ }
     if (!killTimer) {
       killTimer = setTimeout(() => {
         try { proc.kill('SIGKILL'); } catch { /* already exited */ }
+        readerKillController.abort();
       }, 1_500);
       (killTimer as unknown as { unref?: () => void }).unref?.();
     }
@@ -257,8 +338,8 @@ export async function runContained(
 
   try {
     const [stdoutRes, stderrRes, exitCode] = await Promise.all([
-      readStreamBounded(proc.stdout, maxBytes),
-      readStreamBounded(proc.stderr, maxBytes),
+      readStreamBounded(proc.stdout, maxBytes, readerKillController.signal),
+      readStreamBounded(proc.stderr, maxBytes, readerKillController.signal),
       proc.exited,
     ]);
     return {
@@ -270,6 +351,7 @@ export async function runContained(
       truncated: stdoutRes.truncated || stderrRes.truncated,
       durationMs: Date.now() - startedAt,
       sandboxedWithBwrap,
+      sandboxBackend,
     };
   } finally {
     if (timer) clearTimeout(timer);

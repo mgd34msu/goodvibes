@@ -46,6 +46,7 @@
         "@goodvibes/forge-github": "workspace:*",
         "@goodvibes/forge-gitlab": "workspace:*",
         "@goodvibes/import-v3": "workspace:*",
+        "@goodvibes/judgment": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
         "@goodvibes/mod-bookmarks": "workspace:*",
         "@goodvibes/mod-browser": "workspace:*",
@@ -78,6 +79,7 @@
         "@goodvibes/preview": "workspace:*",
         "@goodvibes/pty": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/secrets": "workspace:*",
         "@goodvibes/secrets-1password": "workspace:*",
         "@goodvibes/tools-core": "workspace:*",
         "@goodvibes/tracker-jira": "workspace:*",
@@ -506,6 +508,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
       },
     },
     "packages/judgment": {
@@ -558,6 +561,16 @@
     "packages/sandbox": {
       "name": "@goodvibes/sandbox",
       "version": "4.0.0-alpha.1",
+    },
+    "packages/secrets": {
+      "name": "@goodvibes/secrets",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/policy-jev": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
     },
     "packages/tools-core": {
       "name": "@goodvibes/tools-core",
@@ -684,6 +697,8 @@
     "@goodvibes/redaction": ["@goodvibes/redaction@workspace:packages/redaction"],
 
     "@goodvibes/sandbox": ["@goodvibes/sandbox@workspace:packages/sandbox"],
+
+    "@goodvibes/secrets": ["@goodvibes/secrets@workspace:packages/secrets"],
 
     "@goodvibes/secrets-1password": ["@goodvibes/secrets-1password@workspace:modules/secrets-1password"],
 

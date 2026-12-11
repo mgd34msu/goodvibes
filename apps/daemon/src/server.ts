@@ -1,16 +1,19 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, userInfo } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import {
   ApprovalScopeSchema,
   defineModule,
   DriverIdSchema,
   PermissionModeSchema,
+  ReasoningEffortSchema,
   type DriverId,
   type GoodVibesModule,
   type ModuleManifest,
+  type PermissionMode,
+  type ReasoningEffort,
 } from '@goodvibes/contracts';
 import { AcpAgentDriver } from '@goodvibes/driver-acp';
 import { AntigravityAgentDriver } from '@goodvibes/driver-antigravity';
@@ -18,18 +21,81 @@ import { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver } from '@goodvibes/driver-codex';
 import { DriverRegistry, type AgentDriver, type DriverSession } from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
-import { NativeAgentDriver } from '@goodvibes/driver-native';
+import { BUILTIN_PROVIDERS, NativeAgentDriver } from '@goodvibes/driver-native';
 import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
 import { createFleetModule, FleetCoordinator } from '@goodvibes/fleet';
 import { createForgeGitHubModule, GitHubForgeService } from '@goodvibes/forge-github';
 import { importFromV3 } from '@goodvibes/import-v3';
+import { createSystemOnePort, judgmentConfigFromEnv } from '@goodvibes/judgment';
 import { EventSink, KernelWsHub, ModuleRegistry, SessionEngine } from '@goodvibes/kernel';
-import { ExposureTracker, PolicyGate } from '@goodvibes/policy-jev';
+import { createJudgmentPolicyEvaluator, ExposureTracker, PolicyGate } from '@goodvibes/policy-jev';
 import { createPreviewModule, PreviewRegistry } from '@goodvibes/preview';
 import { createPtyModule, PtyManager } from '@goodvibes/pty';
-import { createBuiltinCoreTools, ToolRegistry } from '@goodvibes/tools-core';
+import { redactExportText, redactValue } from '@goodvibes/redaction';
+import { createSecretsModule, EncryptedSecretsStore } from '@goodvibes/secrets';
+import { createBuiltinCoreTools, McpHttpClient, McpStdioPluginClient, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
 import { createVcsGitModule } from '@goodvibes/vcs-git';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
+
+const FORBIDDEN_WORKSPACE_ROOTS = new Set(['/', '/etc', '/usr', '/bin', '/sbin', '/var', '/proc', '/sys', '/dev', '/boot', '/root']);
+const FORBIDDEN_WORKSPACE_PREFIXES = ['/etc/', '/usr/', '/bin/', '/sbin/', '/proc/', '/sys/', '/dev/', '/boot/', '/root/'];
+
+function resolvePathThroughSymlinks(target: string, hops = 0): string {
+  if (hops > 32) return target;
+  const abs = resolve(target);
+  try {
+    return realpathSync(abs);
+  } catch {
+    try {
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) {
+        const linkTarget = readlinkSync(abs);
+        const parentReal = resolvePathThroughSymlinks(dirname(abs), hops);
+        return resolvePathThroughSymlinks(resolve(parentReal, linkTarget), hops + 1);
+      }
+    } catch {
+      // Non-existent leaf
+    }
+    const parent = dirname(abs);
+    if (parent === abs) return abs;
+    const leaf = abs.slice(parent.length).replace(/^\/+/, '');
+    const resolvedParent = resolvePathThroughSymlinks(parent, hops);
+    return leaf ? join(resolvedParent, leaf) : resolvedParent;
+  }
+}
+
+function validateWorkspacePath(rawPath: string): string {
+  const resolved = resolve(rawPath.trim());
+  const candidates = [resolved, resolvePathThroughSymlinks(resolved)];
+  for (const c of candidates) {
+    if (!c || FORBIDDEN_WORKSPACE_ROOTS.has(c) || FORBIDDEN_WORKSPACE_PREFIXES.some((prefix) => c.startsWith(prefix))) {
+      throw new Error(`Refused restricted workspace/worktree path: "${resolved}"`);
+    }
+  }
+  return resolved;
+}
+
+function isAllowedWsOrigin(origin: string | null): boolean {
+  if (!origin) return true; // Non-browser CLI/Tauri/native WS clients
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol === 'tauri:' || parsed.protocol === 'goodvibes:') return true;
+    const h = parsed.hostname.toLowerCase();
+    return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]' || h === 'tauri.localhost';
+  } catch {
+    return false;
+  }
+}
+
+function securityHeaders(): Record<string, string> {
+  return {
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'SAMEORIGIN',
+    'referrer-policy': 'no-referrer',
+    'content-security-policy':
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:* http://127.0.0.1:* http://localhost:*; frame-src 'self' http://127.0.0.1:* http://localhost:*;",
+  };
+}
 
 export interface OptInModuleEntry {
   readonly manifest: ModuleManifest;
@@ -87,18 +153,62 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const token = options.token ?? randomBytes(24).toString('hex');
 
   const sink = new EventSink(dbPath);
+  // Recover any sessions/outbox rows left stuck from an unclean prior crash
+  sink.recoverInterruptedWork();
+
+  const secrets = new EncryptedSecretsStore(dataDir);
   const exposure = new ExposureTracker();
-  const policy = new PolicyGate({ exposure });
+
+  // Wire System One / Jev decision model evaluator automatically when configured
+  let jevEvaluator: ReturnType<typeof createJudgmentPolicyEvaluator> | undefined;
+  const decisionEnv: Record<string, string | undefined> = {
+    ...process.env,
+    ...(secrets.get('TYPESAFE_API_KEY') ? { TYPESAFE_API_KEY: secrets.get('TYPESAFE_API_KEY') } : {}),
+    ...(secrets.get('GOODVIBES_DECISION_API_KEY') ? { TYPESAFE_API_KEY: secrets.get('GOODVIBES_DECISION_API_KEY') } : {}),
+  };
+  const savedDecisionUrl = sink.getSetting<string | null>('decision.baseUrl', null);
+  if (savedDecisionUrl) decisionEnv['TYPESAFE_BASE_URL'] = savedDecisionUrl;
+  if (decisionEnv['TYPESAFE_API_KEY']) {
+    try {
+      const cfg = judgmentConfigFromEnv(decisionEnv);
+      jevEvaluator = createJudgmentPolicyEvaluator(createSystemOnePort(cfg));
+    } catch {
+      // Invalid decision model config; PolicyGate fails safe to ask
+    }
+  }
+
+  const policy = new PolicyGate({
+    exposure,
+    jev: jevEvaluator,
+    ruleStore: {
+      load: () => sink.listPermissionRules(),
+      save: (rule) => sink.savePermissionRule(rule),
+      revoke: (id) => sink.revokePermissionRule(id),
+    },
+  });
   const engine = new SessionEngine(sink, policy);
-  const registry = new ModuleRegistry(sink);
   const tools = new ToolRegistry();
   tools.registerAll(createBuiltinCoreTools());
+  const registry = new ModuleRegistry(sink, {
+    hasTool: (name) => tools.get(name) !== undefined,
+    registerTool: (tool) => tools.registerModuleTool(tool),
+    unregisterTool: (name) => { tools.unregister(name); },
+  });
 
+  // Live MCP client manager (stdio & HTTP/SSE servers)
+  const mcpClients = new Map<string, { readonly client: McpStdioPluginClient | McpHttpClient; readonly toolNames: string[] }>();
+
+  let nativeDriver: NativeAgentDriver | undefined;
   const drivers = new DriverRegistry();
   if (options.customDrivers && options.customDrivers.length > 0) {
     for (const d of options.customDrivers) drivers.register(d);
   } else {
-    drivers.register(new NativeAgentDriver({ tools, exposure }));
+    nativeDriver = new NativeAgentDriver({
+      tools,
+      exposure,
+      secretResolver: (k) => secrets.resolveRef(k),
+    });
+    drivers.register(nativeDriver);
     drivers.register(new ClaudeCodeAgentDriver());
     drivers.register(new CodexAgentDriver());
     drivers.register(new OpenCodeAgentDriver());
@@ -127,91 +237,110 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     isBackgroundService: true,
   });
 
-  // Track active driver sessions and last-applied model per GoodVibes session
+  // Track active driver sessions and delegated child sessions
   const activeDriverSessions = new Map<string, { session: DriverSession; model?: string | undefined }>();
+  const delegatedChildSessions = new Set<string>();
 
   // Wire SessionEngine's TurnExecutor to the unified AgentDriver pipeline
   engine.setTurnExecutor(async (ctx) => {
-    const project = sink.listProjects().find((p) => p.id === ctx.session.projectId);
-    const cwd = ctx.session.worktreePath ?? project?.path ?? process.cwd();
-    const providerDrivers = sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
-    const defaultDriver = sink.getSetting<DriverId>('drivers.default', 'native');
-    const driver = drivers.resolveForTurn({
-      sessionDriverId: ctx.session.driverId,
-      model: ctx.session.model,
-      defaultDriver,
-      providerDrivers,
-    });
-
-    // Only reset untrusted exposure for direct owner turns (session turn initiated via sendMessage)
-    exposure.resetOnOwnerTurn(ctx.session.id, true);
-
-    let cached = activeDriverSessions.get(ctx.session.id);
-    if (!cached || cached.session.driverId !== driver.id) {
-      if (cached) await cached.session.stop().catch(() => {});
-      const started = await driver.startSession({
-        sessionId: ctx.session.id,
-        cwd,
-        model: ctx.session.model,
-      });
-      cached = { session: started, model: ctx.session.model };
-      activeDriverSessions.set(ctx.session.id, cached);
-    } else if (ctx.session.model && ctx.session.model !== cached.model) {
-      await cached.session.setModel?.(ctx.session.model);
-      cached.model = ctx.session.model;
-    }
-    const dSession = cached.session;
-
-    // Show external harness as active in Fleet while running (keyed per turn so next queued turn is never overwritten)
-    const fleetNodeId = `turn_${ctx.turnId}`;
-    if (driver.id !== 'native') {
-      fleet.upsertNode({
-        id: fleetNodeId,
-        sessionId: ctx.session.id,
-        label: `${driver.displayName}: ${ctx.session.title}`,
-        kind: 'external-harness',
-        driverId: driver.id,
-        status: 'running',
-        isBackgroundService: false,
-      });
-    }
-
     try {
-      const result = await dSession.sendTurn(
-        ctx.prompt,
-        {
-          onDelta: (delta) => engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta),
-          onToolCall: (tool) => engine.emitToolCall(ctx.session.id, ctx.turnId, tool),
-          onToolResult: (callId, status, detail, error) =>
-            engine.emitToolResult(ctx.session.id, ctx.turnId, callId, status, detail, error),
-          onApproval: async (req) => {
-            const decision = await engine.gateToolAction({
-              sessionId: ctx.session.id,
-              turnId: ctx.turnId,
-              callId: req.callId,
-              toolName: req.toolName,
-              riskClass: req.riskClass,
-              summary: req.summary,
-              workspaceRoot: cwd,
-              command: req.command,
-              targetPaths: req.targetPaths,
-              signal: ctx.signal,
-            });
-            return decision.allowed;
-          },
-        },
-        ctx.signal,
-      );
-      if (driver.id !== 'native') fleet.finishNode(fleetNodeId);
-      if (result.cancelled || ctx.signal.aborted) {
-        engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
-      } else {
-        engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
+      const project = sink.listProjects().find((p) => p.id === ctx.session.projectId);
+      const cwd = ctx.session.worktreePath ?? project?.path ?? process.cwd();
+      const providerDrivers = sink.getSetting<Record<string, DriverId>>('drivers.providers', {});
+      const defaultDriver = sink.getSetting<DriverId>('drivers.default', 'native');
+      const driver = drivers.resolveForTurn({
+        sessionDriverId: ctx.session.driverId,
+        model: ctx.session.model,
+        defaultDriver,
+        providerDrivers,
+      });
+
+      // Only reset untrusted exposure on explicit fresh owner turns (NEVER on pre-queued follow-ups or delegated subagents)
+      if (ctx.explicitOwnerTurn) {
+        exposure.resetOnOwnerTurn(ctx.session.id, true);
       }
-    } catch (err) {
-      if (driver.id !== 'native') fleet.finishNode(fleetNodeId);
-      const message = err instanceof Error ? err.message : String(err);
-      engine.settleTurnFailed(ctx.session.id, ctx.turnId, ctx.assistantMessageId, message);
+
+      const reasoningEffort = sink.getSetting<ReasoningEffort | undefined>('model.reasoningEffort', undefined);
+      let cached = activeDriverSessions.get(ctx.session.id);
+      if (!cached || cached.session.driverId !== driver.id) {
+        if (cached) await cached.session.stop().catch(() => {});
+        // Carry prior conversation history on driver switch or daemon restart, excluding the current turn's messages
+        const priorMessages = sink
+          .listMessages(ctx.session.id)
+          .filter((m) => m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim().length > 0)
+          .slice(-40)
+          .map((m) => ({ role: m.role, content: m.content }));
+        const started = await driver.startSession({
+          sessionId: ctx.session.id,
+          cwd,
+          model: ctx.session.model,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+          ...(priorMessages.length > 0 ? { history: priorMessages } : {}),
+        });
+        cached = { session: started, model: ctx.session.model };
+        activeDriverSessions.set(ctx.session.id, cached);
+      } else if (ctx.session.model && ctx.session.model !== cached.model) {
+        await cached.session.setModel?.(ctx.session.model);
+        cached.model = ctx.session.model;
+      }
+      const dSession = cached.session;
+
+      // Show external harness as active in Fleet while running (keyed per turn so next queued turn is never overwritten)
+      const fleetNodeId = `turn_${ctx.turnId}`;
+      if (driver.id !== 'native') {
+        fleet.upsertNode({
+          id: fleetNodeId,
+          sessionId: ctx.session.id,
+          label: `${driver.displayName}: ${ctx.session.title}`,
+          kind: 'external-harness',
+          driverId: driver.id,
+          status: 'running',
+          isBackgroundService: false,
+        });
+      }
+
+      try {
+        const result = await dSession.sendTurn(
+          ctx.prompt,
+          {
+            onDelta: (delta) => engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta),
+            onToolCall: (tool) => engine.emitToolCall(ctx.session.id, ctx.turnId, tool),
+            onToolResult: (callId, status, detail, error) =>
+              engine.emitToolResult(ctx.session.id, ctx.turnId, callId, status, detail, error),
+            onApproval: async (req) => {
+              const decision = await engine.gateToolAction({
+                sessionId: ctx.session.id,
+                turnId: ctx.turnId,
+                callId: req.callId,
+                toolName: req.toolName,
+                riskClass: req.riskClass,
+                summary: req.summary,
+                workspaceRoot: cwd,
+                command: req.command,
+                targetPaths: req.targetPaths,
+                signal: ctx.signal,
+              });
+              return decision.allowed;
+            },
+          },
+          ctx.signal,
+        );
+        if (driver.id !== 'native') fleet.finishNode(fleetNodeId);
+        if (result.cancelled || ctx.signal.aborted) {
+          engine.settleTurnCancelled(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
+        } else {
+          engine.settleTurnCompleted(ctx.session.id, ctx.turnId, ctx.assistantMessageId, result.content);
+        }
+      } catch (err) {
+        if (driver.id !== 'native') fleet.finishNode(fleetNodeId);
+        const message = err instanceof Error ? err.message : String(err);
+        engine.settleTurnFailed(ctx.session.id, ctx.turnId, ctx.assistantMessageId, message);
+      }
+    } finally {
+      if (delegatedChildSessions.has(ctx.session.id)) {
+        fleet.finishNode(`sub_${ctx.session.id}`);
+        delegatedChildSessions.delete(ctx.session.id);
+      }
     }
   });
 
@@ -266,7 +395,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }),
         handler: async (p) => engine.upsertProject({
           name: p.name,
-          path: resolve(p.path),
+          path: validateWorkspacePath(p.path),
           ...(p.id !== undefined ? { id: p.id } : {}),
           ...(p.defaultBranch !== undefined ? { defaultBranch: p.defaultBranch } : {}),
         }),
@@ -283,7 +412,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           worktreePath: z.string().optional(),
           branchName: z.string().optional(),
         }),
-        handler: async (p) => engine.createSession(p),
+        handler: async (p) => engine.createSession({
+          ...p,
+          ...(p.worktreePath !== undefined ? { worktreePath: validateWorkspacePath(p.worktreePath) } : {}),
+        }),
       });
       ctx.registerRpc({
         method: 'session.update',
@@ -297,7 +429,84 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           worktreePath: z.string().optional(),
           branchName: z.string().optional(),
         }),
-        handler: async (p) => engine.updateSession(p.sessionId, p),
+        handler: async (p) => engine.updateSession(p.sessionId, {
+          ...p,
+          ...(p.worktreePath !== undefined ? { worktreePath: validateWorkspacePath(p.worktreePath) } : {}),
+        }),
+      });
+      ctx.registerRpc({
+        method: 'session.search',
+        riskClass: 'read',
+        description: 'Search sessions and message transcripts across the workspace',
+        inputSchema: z.object({ query: z.string(), limit: z.number().int().min(1).max(200).optional() }),
+        handler: async (p) => sink.searchSessionsAndMessages(p.query, p.limit ?? 50),
+      });
+      ctx.registerRpc({
+        method: 'session.fork',
+        riskClass: 'write',
+        description: 'Fork an existing session into a new branch session',
+        inputSchema: z.object({
+          sessionId: z.string().min(1),
+          title: z.string().optional(),
+          upToMessageId: z.string().optional(),
+        }),
+        handler: async (p) => engine.forkSession(p.sessionId, { title: p.title, upToMessageId: p.upToMessageId }),
+      });
+      ctx.registerRpc({
+        method: 'session.rewind',
+        riskClass: 'write',
+        description: 'Rewind conversation messages back to a chosen message anchor',
+        inputSchema: z.object({
+          sessionId: z.string().min(1),
+          upToMessageId: z.string().min(1),
+        }),
+        handler: async (p) => {
+          const removed = sink.rewindSessionMessages(p.sessionId, p.upToMessageId);
+          const ds = activeDriverSessions.get(p.sessionId);
+          if (ds) {
+            await ds.session.stop().catch(() => {});
+            activeDriverSessions.delete(p.sessionId);
+          }
+          return { ok: true, removedMessages: removed };
+        },
+      });
+      ctx.registerRpc({
+        method: 'session.export',
+        riskClass: 'read',
+        description: 'Export a session as Markdown or export-tier redacted JSON',
+        inputSchema: z.object({
+          sessionId: z.string().min(1),
+          format: z.enum(['markdown', 'json']).optional(),
+          redactForExport: z.boolean().optional(),
+        }),
+        handler: async (p) => {
+          const detail = sink.getSessionDetail(p.sessionId);
+          if (!detail) throw new Error(`Session not found: ${p.sessionId}`);
+          const secretVals = secrets.allSecretValuesForRedaction();
+          let currentUser: string | undefined;
+          try { currentUser = userInfo().username; } catch { /* ignore */ }
+          const exportCtx = {
+            secretValues: secretVals,
+            homeDirectory: homedir(),
+            ...(currentUser ? { userName: currentUser } : {}),
+          };
+          if ((p.format ?? 'markdown') === 'json') {
+            const payload = p.redactForExport !== false
+              ? redactValue(detail, 'export', exportCtx)
+              : detail;
+            return {
+              format: 'json',
+              content: JSON.stringify(payload, null, 2),
+            };
+          }
+          const sanitize = (text: string): string =>
+            p.redactForExport !== false ? redactExportText(text, exportCtx) : text;
+          const lines = [`# ${sanitize(detail.session.title)}`, ''];
+          for (const m of detail.messages) {
+            lines.push(`## ${m.role.toUpperCase()}`, '', sanitize(m.content), '');
+          }
+          return { format: 'markdown', content: lines.join('\n') };
+        },
       });
       ctx.registerRpc({
         method: 'session.delete',
@@ -406,6 +615,182 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         handler: async (p) => ({ mode: engine.setPermissionMode(p.mode) }),
       });
       ctx.registerRpc({
+        method: 'permissions.rules.list',
+        riskClass: 'read',
+        description: 'List durable permission allow/deny rules',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({ rules: policy.listRules() }),
+      });
+      ctx.registerRpc({
+        method: 'permissions.rules.add',
+        riskClass: 'admin',
+        description: 'Add a remembered permission rule',
+        inputSchema: z.object({
+          scope: ApprovalScopeSchema,
+          toolName: z.string().min(1),
+          action: z.enum(['allow', 'deny']),
+          sessionId: z.string().optional(),
+          workspaceRoot: z.string().optional(),
+        }),
+        handler: async (p) => {
+          policy.remember({
+            scope: p.scope,
+            toolName: p.toolName,
+            action: p.action,
+            ...(p.sessionId ? { sessionId: p.sessionId } : {}),
+            ...(p.workspaceRoot ? { workspaceRoot: p.workspaceRoot } : {}),
+          });
+          return { rules: policy.listRules() };
+        },
+      });
+      ctx.registerRpc({
+        method: 'permissions.rules.revoke',
+        riskClass: 'admin',
+        description: 'Revoke a stored permission rule by ID',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => ({ revoked: policy.revokeRule(p.id) }),
+      });
+      ctx.registerRpc({
+        method: 'providers.list',
+        riskClass: 'read',
+        description: 'List all 50 built-in native model providers and live configuration status',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({
+          providers: nativeDriver
+            ? nativeDriver.listProviders()
+            : BUILTIN_PROVIDERS.map((p) => ({ ...p, configured: false })),
+        }),
+      });
+      ctx.registerRpc({
+        method: 'drivers.usage',
+        riskClass: 'read',
+        description: 'Probe live subscription usage/rate-limit windows for external harnesses',
+        inputSchema: z.object({}).optional(),
+        handler: async () => {
+          const results = await Promise.all(
+            drivers.list()
+              .filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused)
+              .map(async (d) => {
+                try {
+                  return await d.probeUsage!();
+                } catch {
+                  return { driverId: d.id, available: false, windows: [] };
+                }
+              }),
+          );
+          return { usage: results };
+        },
+      });
+      ctx.registerRpc({
+        method: 'tools.list',
+        riskClass: 'read',
+        description: 'List all registered agent tools (built-in, opt-in modules, and MCP servers)',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({
+          tools: tools.list().map((t) => ({ name: t.name, riskClass: t.riskClass, description: t.description })),
+        }),
+      });
+      ctx.registerRpc({
+        method: 'mcp.servers.list',
+        riskClass: 'read',
+        description: 'List connected out-of-process MCP servers and their pinned tool digests',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({
+          servers: [...mcpClients.entries()].map(([id, entry]) => ({
+            id,
+            transport: entry.client.config.transport ?? (entry.client.config.url ? 'http' : 'stdio'),
+            toolCount: entry.toolNames.length,
+            tools: entry.toolNames,
+            digest: entry.client.getToolsDigest(),
+          })),
+        }),
+      });
+      ctx.registerRpc({
+        method: 'mcp.servers.add',
+        riskClass: 'admin',
+        description: 'Connect an out-of-process stdio or HTTP MCP server and register its tools',
+        inputSchema: z.object({
+          id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+          transport: z.enum(['stdio', 'http']).optional(),
+          command: z.array(z.string().min(1)).optional(),
+          url: z.string().url().optional(),
+          cwd: z.string().optional(),
+          expectedToolsDigest: z.string().optional(),
+        }),
+        handler: async (p) => {
+          if (mcpClients.has(p.id)) throw new Error(`MCP server already connected: ${p.id}`);
+          const safeCwd = p.cwd ? validateWorkspacePath(p.cwd) : process.cwd();
+          const client = p.url || p.transport === 'http'
+            ? new McpHttpClient({ id: p.id, transport: 'http', url: p.url, cwd: safeCwd, expectedToolsDigest: p.expectedToolsDigest })
+            : new McpStdioPluginClient({ id: p.id, transport: 'stdio', command: p.command, cwd: safeCwd, expectedToolsDigest: p.expectedToolsDigest });
+          try {
+            await client.start();
+            const discovered = await client.listTools();
+            const toolNames: string[] = [];
+            for (const tool of discovered) {
+              tools.register(tool);
+              toolNames.push(tool.name);
+            }
+            mcpClients.set(p.id, { client, toolNames });
+            return { id: p.id, toolNames, digest: client.getToolsDigest() };
+          } catch (err) {
+            await client.stop().catch(() => {});
+            throw err;
+          }
+        },
+      });
+      ctx.registerRpc({
+        method: 'mcp.servers.remove',
+        riskClass: 'admin',
+        description: 'Disconnect an MCP server and unregister its tools',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          const entry = mcpClients.get(p.id);
+          if (!entry) return { removed: false };
+          for (const name of entry.toolNames) tools.unregister(name);
+          await entry.client.stop().catch(() => {});
+          mcpClients.delete(p.id);
+          return { removed: true };
+        },
+      });
+      ctx.registerRpc({
+        method: 'delegate.spawn',
+        riskClass: 'write',
+        description: 'Spawn a parallel subagent task on a child session tracked in Fleet',
+        inputSchema: z.object({
+          projectId: z.string().min(1),
+          parentSessionId: z.string().optional(),
+          title: z.string().trim().min(1),
+          prompt: z.string().trim().min(1),
+          driverId: DriverIdSchema.optional(),
+          model: z.string().optional(),
+        }),
+        handler: async (p) => {
+          const child = engine.createSession({
+            projectId: p.projectId,
+            title: p.title,
+            ...(p.driverId ? { driverId: p.driverId } : {}),
+            ...(p.model ? { model: p.model } : {}),
+          });
+          if (p.parentSessionId) {
+            exposure.inherit(p.parentSessionId, child.id);
+          }
+          delegatedChildSessions.add(child.id);
+          fleet.upsertNode({
+            id: `sub_${child.id}`,
+            ...(p.parentSessionId ? { parentId: p.parentSessionId } : {}),
+            sessionId: child.id,
+            label: p.title,
+            kind: 'subagent',
+            driverId: child.driverId,
+            status: 'running',
+            isBackgroundService: false,
+          });
+          const sent = engine.sendMessage(child.id, p.prompt, { explicitOwnerTurn: false });
+          return { sessionId: child.id, turnId: sent.turnId };
+        },
+      });
+      ctx.registerRpc({
         method: 'drivers.status',
         riskClass: 'read',
         description: 'Probe status of all registered AgentDrivers',
@@ -440,13 +825,37 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ctx.registerRpc({
         method: 'settings.set',
         riskClass: 'admin',
-        description: 'Write a daemon setting',
+        description: 'Write a validated daemon setting and broadcast settings.updated',
         inputSchema: z.object({ key: z.string().min(1), value: z.unknown().refine((v) => v !== undefined, 'value is required') }),
         handler: async (p) => {
           if (p.key === 'modules.enabled' && (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string'))) {
             throw new Error('modules.enabled must be an array of module IDs');
           }
+          if (p.key === 'permissions.mode') {
+            const parsed = PermissionModeSchema.safeParse(p.value);
+            if (!parsed.success) throw new Error('permissions.mode must be one of ask, jev-decides, plan, just-vibes, yolo');
+            engine.setPermissionMode(parsed.data);
+            return { ok: true };
+          }
+          if (p.key === 'drivers.default') {
+            const parsed = DriverIdSchema.safeParse(p.value);
+            if (!parsed.success) throw new Error('Invalid drivers.default driver ID');
+            engine.setDefaultDriver(parsed.data);
+            return { ok: true };
+          }
+          if (p.key === 'model.reasoningEffort') {
+            const parsed = ReasoningEffortSchema.safeParse(p.value);
+            if (!parsed.success) throw new Error('model.reasoningEffort must be one of none, low, medium, high, max');
+          }
           sink.setSetting(p.key, p.value);
+          sink.commit([{
+            event: {
+              type: 'settings.updated',
+              permissionMode: sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+              defaultDriver: sink.getSetting<DriverId>('drivers.default', 'native'),
+              providerDrivers: sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
+            },
+          }]);
           return { ok: true };
         },
       });
@@ -494,6 +903,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   });
 
   await registry.register(coreModule);
+  await registry.register(createSecretsModule(secrets));
   await registry.register(createVcsGitModule());
   await registry.register(createForgeGitHubModule(github));
   await registry.register(createPtyModule(pty));
@@ -539,6 +949,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         return Response.json({ ok: true, version: '4.0.0-alpha.1', cursor: sink.getCurrentSeq() });
       }
       if (url.pathname === '/ws') {
+        if (!isAllowedWsOrigin(req.headers.get('origin'))) {
+          return new Response('Forbidden Origin', { status: 403 });
+        }
         if (!isAuthorized(req, true)) return new Response('Unauthorized', { status: 401 });
         const upgraded = srv.upgrade(req, { data: {} });
         return upgraded ? undefined : new Response('WebSocket upgrade failed', { status: 400 });
@@ -587,11 +1000,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             realCandidate.startsWith(`${distRoot}${sep}`)
             && statSync(realCandidate).isFile()
           ) {
-            return new Response(Bun.file(realCandidate));
+            return new Response(Bun.file(realCandidate), { headers: securityHeaders() });
           }
         }
         const fallback = join(distRoot, 'index.html');
-        if (existsSync(fallback)) return new Response(Bun.file(fallback));
+        if (existsSync(fallback)) return new Response(Bun.file(fallback), { headers: securityHeaders() });
       }
       return new Response('Not Found', { status: 404 });
     },
@@ -646,12 +1059,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         await ds.session.stop().catch(() => {});
       }
       activeDriverSessions.clear();
+      for (const entry of mcpClients.values()) {
+        await entry.client.stop().catch(() => {});
+      }
+      mcpClients.clear();
+      stopAllBackgroundProcesses();
       hub.dispose();
       await registry.disposeAll();
       server.stop(true);
       sink.close();
       if (options.writeDiscoveryFile !== false && existsSync(discoveryPath)) {
-        try { rmSync(discoveryPath, { force: true }); } catch { /* ignore */ }
+        try {
+          const parsed = JSON.parse(readFileSync(discoveryPath, 'utf8')) as { pid?: number };
+          if (parsed.pid === process.pid) {
+            rmSync(discoveryPath, { force: true });
+          }
+        } catch { /* ignore */ }
       }
     },
   };

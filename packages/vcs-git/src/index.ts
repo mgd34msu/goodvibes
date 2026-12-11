@@ -220,12 +220,18 @@ export async function createHiddenCheckpoint(input: {
  * Refuses to roll back filesystem state if the driver cannot roll back unless
  * `forceFilesystemOnly` is explicitly set.
  */
+const COMMIT_SHA_RE = /^[0-9a-f]{7,64}$/i;
+
 export async function restoreHiddenCheckpoint(input: {
   readonly cwd: string;
   readonly checkpoint: CheckpointRecord;
   readonly rollbackDriver?: (() => Promise<boolean>) | undefined;
   readonly forceFilesystemOnly?: boolean | undefined;
+  readonly cleanUntracked?: boolean | undefined;
 }): Promise<RollbackSyncResult> {
+  if (!COMMIT_SHA_RE.test(input.checkpoint.commitSha)) {
+    throw new Error(`Invalid checkpoint commitSha: "${input.checkpoint.commitSha}"`);
+  }
   let driverRolledBack = false;
   if (input.rollbackDriver) {
     driverRolledBack = await input.rollbackDriver();
@@ -233,16 +239,55 @@ export async function restoreHiddenCheckpoint(input: {
       throw new Error('Driver refused conversation rollback; pass forceFilesystemOnly to revert files alone.');
     }
   }
+  // Remove only files tracked in the working tree that aren't in the checkpoint, then checkout the checkpoint tree
   const checkoutRes = await git(input.cwd, ['checkout', input.checkpoint.commitSha, '--', '.']);
   if (!checkoutRes.ok) {
     throw new Error(`Checkpoint restore failed: ${checkoutRes.stderr}`);
   }
-  await git(input.cwd, ['clean', '-fd']);
+  if (input.cleanUntracked !== false) {
+    // Preserve sensitive/untracked env files (.env*) while removing newly created untracked artifacts
+    await git(input.cwd, ['clean', '-fd', '-e', '.env', '-e', '.env.*']);
+  }
   return {
     checkpointId: input.checkpoint.id,
     restoredCommitSha: input.checkpoint.commitSha,
     driverRolledBack,
   };
+}
+
+export async function stageFiles(cwd: string, paths: readonly string[]): Promise<void> {
+  if (paths.length === 0) throw new Error('stageFiles requires at least one path');
+  for (const p of paths) {
+    if (!p || p.startsWith('-') || p.includes('\0')) throw new Error(`Invalid git path: "${p}"`);
+  }
+  const res = await git(cwd, ['add', '--', ...paths]);
+  if (!res.ok) throw new Error(`git add failed: ${res.stderr}`);
+}
+
+export async function unstageFiles(cwd: string, paths: readonly string[]): Promise<void> {
+  if (paths.length === 0) throw new Error('unstageFiles requires at least one path');
+  for (const p of paths) {
+    if (!p || p.startsWith('-') || p.includes('\0')) throw new Error(`Invalid git path: "${p}"`);
+  }
+  const res = await git(cwd, ['reset', 'HEAD', '--', ...paths]);
+  if (!res.ok) throw new Error(`git reset failed: ${res.stderr}`);
+}
+
+export async function commitStaged(cwd: string, message: string): Promise<{ readonly sha: string; readonly summary: string }> {
+  const cleanMsg = message.trim();
+  if (!cleanMsg) throw new Error('Commit message cannot be empty');
+  const res = await git(cwd, ['commit', '-m', cleanMsg]);
+  if (!res.ok) throw new Error(`git commit failed: ${res.stderr || res.stdout}`);
+  const head = await git(cwd, ['rev-parse', 'HEAD']);
+  return { sha: head.stdout.trim(), summary: res.stdout.trim().split('\n')[0] ?? 'Committed' };
+}
+
+export async function revertFileChanges(cwd: string, filePath: string): Promise<void> {
+  if (!filePath || filePath.startsWith('-') || filePath.includes('\0')) {
+    throw new Error(`Invalid filePath: "${filePath}"`);
+  }
+  const res = await git(cwd, ['checkout', 'HEAD', '--', filePath]);
+  if (!res.ok) throw new Error(`Revert failed: ${res.stderr}`);
 }
 
 export function createVcsGitModule(): GoodVibesModule {
@@ -253,7 +298,19 @@ export function createVcsGitModule(): GoodVibesModule {
       version: '4.0.0-alpha.1',
       kind: 'vcs',
       description: 'Git status, unified diffs, per-thread worktrees, and hidden-ref checkpoints',
-      capabilities: ['git.status', 'git.diff', 'git.worktree', 'git.checkpoint'],
+      capabilities: [
+        'git.status',
+        'git.diff',
+        'git.stage',
+        'git.unstage',
+        'git.commit',
+        'git.revertFile',
+        'git.worktree.list',
+        'git.worktree.create',
+        'git.worktree.remove',
+        'git.checkpoint.create',
+        'git.checkpoint.restore',
+      ],
     },
     setup(ctx) {
       ctx.registerRpc({
@@ -303,12 +360,62 @@ export function createVcsGitModule(): GoodVibesModule {
         method: 'git.checkpoint.create',
         riskClass: 'write',
         description: 'Create a hidden-ref checkpoint without polluting branch history',
-        inputSchema: z.object({ cwd: z.string().min(1), sessionId: z.string().min(1), turnNumber: z.number().int().nonnegative() }),
+        inputSchema: z.object({ cwd: z.string().min(1), sessionId: z.string().min(1), turnNumber: z.number().int().nonnegative(), label: z.string().optional() }),
         handler: async (input) => {
           const cp = await createHiddenCheckpoint(input);
           ctx.publishEvent({ type: 'checkpoint.created', checkpoint: cp }, input.sessionId);
           return cp;
         },
+      });
+      ctx.registerRpc({
+        method: 'git.checkpoint.restore',
+        riskClass: 'write',
+        description: 'Restore a hidden-ref checkpoint',
+        inputSchema: z.object({
+          cwd: z.string().min(1),
+          checkpoint: z.object({
+            id: z.string().min(1),
+            sessionId: z.string().min(1),
+            refName: z.string().min(1),
+            commitSha: z.string().regex(/^[0-9a-f]{7,64}$/i),
+            label: z.string(),
+            createdAt: z.number().int(),
+          }),
+          forceFilesystemOnly: z.boolean().optional(),
+        }),
+        handler: async (input) => restoreHiddenCheckpoint({
+          cwd: input.cwd,
+          checkpoint: input.checkpoint,
+          forceFilesystemOnly: input.forceFilesystemOnly ?? true,
+        }),
+      });
+      ctx.registerRpc({
+        method: 'git.stage',
+        riskClass: 'write',
+        description: 'Stage workspace files for commit',
+        inputSchema: z.object({ cwd: z.string().min(1), paths: z.array(z.string().min(1)).min(1) }),
+        handler: async (input) => { await stageFiles(input.cwd, input.paths); return { ok: true }; },
+      });
+      ctx.registerRpc({
+        method: 'git.unstage',
+        riskClass: 'write',
+        description: 'Unstage workspace files',
+        inputSchema: z.object({ cwd: z.string().min(1), paths: z.array(z.string().min(1)).min(1) }),
+        handler: async (input) => { await unstageFiles(input.cwd, input.paths); return { ok: true }; },
+      });
+      ctx.registerRpc({
+        method: 'git.commit',
+        riskClass: 'write',
+        description: 'Create a git commit from staged changes',
+        inputSchema: z.object({ cwd: z.string().min(1), message: z.string().trim().min(1) }),
+        handler: async (input) => commitStaged(input.cwd, input.message),
+      });
+      ctx.registerRpc({
+        method: 'git.revertFile',
+        riskClass: 'write',
+        description: 'Revert unstaged changes to a tracked file back to HEAD',
+        inputSchema: z.object({ cwd: z.string().min(1), filePath: z.string().min(1) }),
+        handler: async (input) => { await revertFileChanges(input.cwd, input.filePath); return { ok: true }; },
       });
     },
   });

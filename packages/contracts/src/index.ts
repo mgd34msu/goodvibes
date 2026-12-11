@@ -71,6 +71,30 @@ export const APPROVAL_SCOPES = ['once', 'session', 'workspace', 'always'] as con
 export const ApprovalScopeSchema = z.enum(APPROVAL_SCOPES);
 export type ApprovalScope = z.infer<typeof ApprovalScopeSchema>;
 
+export const REASONING_EFFORTS = ['none', 'low', 'medium', 'high', 'max'] as const;
+export const ReasoningEffortSchema = z.enum(REASONING_EFFORTS);
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+
+export const AttachmentRecordSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  mimeType: z.string().min(1),
+  sizeBytes: z.number().int().nonnegative(),
+  dataBase64: z.string().optional(),
+  path: z.string().optional(),
+});
+export type AttachmentRecord = z.infer<typeof AttachmentRecordSchema>;
+
+export const TurnUsageSchema = z.object({
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  cacheReadTokens: z.number().int().nonnegative().optional(),
+  cacheWriteTokens: z.number().int().nonnegative().optional(),
+  costUsd: z.number().nonnegative().optional(),
+  model: z.string().optional(),
+});
+export type TurnUsage = z.infer<typeof TurnUsageSchema>;
+
 // ---------------------------------------------------------------------------
 // Domain Records (Materialized Projections)
 // ---------------------------------------------------------------------------
@@ -390,8 +414,18 @@ export interface ModuleManifest {
   readonly capabilities: readonly string[];
 }
 
+export interface ModuleToolRegistration {
+  readonly name: string;
+  readonly description: string;
+  readonly riskClass: RiskClass;
+  readonly inputSchema: z.ZodTypeAny;
+  readonly activityLabel?: ((input: unknown) => string) | undefined;
+  readonly execute: (input: unknown, ctx: { readonly cwd: string; readonly workspaceRoot: string; readonly sessionId: string }) => Promise<{ readonly output: string; readonly isError?: boolean; readonly detail?: string }>;
+}
+
 export interface ModuleContext {
   readonly registerRpc: <TInput, TOutput>(reg: RpcMethodRegistration<TInput, TOutput>) => void;
+  readonly registerTool?: ((tool: ModuleToolRegistration) => void) | undefined;
   readonly publishEvent: (event: SessionEvent, sessionId?: string) => EventEnvelope;
 }
 

@@ -1,6 +1,7 @@
 import type {
   GoodVibesModule,
   ModuleManifest,
+  ModuleToolRegistration,
   RpcMethodRegistration,
   WsClientFrame,
   WsServerFrame,
@@ -8,15 +9,24 @@ import type {
 import { WsClientFrameSchema } from '@goodvibes/contracts';
 import type { EventSink } from './event-sink.ts';
 
+export interface ModuleToolBridge {
+  readonly hasTool: (name: string) => boolean;
+  readonly registerTool: (tool: ModuleToolRegistration) => void;
+  readonly unregisterTool: (name: string) => void;
+}
+
 export class ModuleRegistry {
   private readonly modules = new Map<string, GoodVibesModule>();
   private readonly pendingRegistrations = new Map<string, Promise<void>>();
   private readonly moduleRpcNames = new Map<string, string[]>();
+  private readonly moduleToolNames = new Map<string, string[]>();
   private readonly rpcMethods = new Map<string, RpcMethodRegistration>();
   private readonly sink: EventSink;
+  private readonly toolBridge?: ModuleToolBridge | undefined;
 
-  constructor(sink: EventSink) {
+  constructor(sink: EventSink, toolBridge?: ModuleToolBridge) {
     this.sink = sink;
+    this.toolBridge = toolBridge;
   }
 
   has(moduleId: string): boolean {
@@ -40,6 +50,7 @@ export class ModuleRegistry {
       throw new Error(`Duplicate module id: ${id}`);
     }
     const ownedMethods: string[] = [];
+    const ownedTools: string[] = [];
     const run = Promise.resolve().then(async () => {
       try {
         await mod.setup({
@@ -50,13 +61,26 @@ export class ModuleRegistry {
             this.rpcMethods.set(reg.method, reg as RpcMethodRegistration);
             ownedMethods.push(reg.method);
           },
+          registerTool: (tool) => {
+            if (this.toolBridge) {
+              if (this.toolBridge.hasTool(tool.name)) {
+                throw new Error(`Duplicate tool name: ${tool.name}`);
+              }
+              this.toolBridge.registerTool(tool);
+              ownedTools.push(tool.name);
+            }
+          },
           publishEvent: (event, sessionId) => this.sink.commit([{ event, sessionId }])[0]!,
         });
         this.modules.set(id, mod);
         this.moduleRpcNames.set(id, ownedMethods);
+        this.moduleToolNames.set(id, ownedTools);
       } catch (err) {
         for (const method of ownedMethods) {
           this.rpcMethods.delete(method);
+        }
+        for (const toolName of ownedTools) {
+          this.toolBridge?.unregisterTool(toolName);
         }
         throw err;
       } finally {
@@ -74,7 +98,11 @@ export class ModuleRegistry {
     for (const method of this.moduleRpcNames.get(moduleId) ?? []) {
       this.rpcMethods.delete(method);
     }
+    for (const toolName of this.moduleToolNames.get(moduleId) ?? []) {
+      this.toolBridge?.unregisterTool(toolName);
+    }
     this.moduleRpcNames.delete(moduleId);
+    this.moduleToolNames.delete(moduleId);
     this.modules.delete(moduleId);
     return true;
   }
@@ -97,7 +125,7 @@ export class ModuleRegistry {
     idempotencyKey?: string,
   ): Promise<{ readonly ok: true; readonly result: unknown } | { readonly ok: false; readonly code: string; readonly message: string; readonly status: number }> {
     if (idempotencyKey) {
-      const cached = this.sink.getIdempotentResponse(idempotencyKey);
+      const cached = this.sink.getIdempotentResponse(idempotencyKey, method);
       if (cached !== undefined) return { ok: true, result: cached };
     }
     const reg = this.rpcMethods.get(method);

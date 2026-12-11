@@ -1,10 +1,17 @@
-import { lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { RiskClass } from '@goodvibes/contracts';
+import type { ModuleToolRegistration, RiskClass } from '@goodvibes/contracts';
 import type { ExposureTracker } from '@goodvibes/policy-jev';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertWithinWorkspace, buildSanitizedEnv, runContained } from '@goodvibes/sandbox';
+import { assertWithinWorkspace, buildSanitizedEnv, runContained, wrapContainedCommand } from '@goodvibes/sandbox';
+import { fetchSafePublicText, readBoundedTextStream } from './ssrf.ts';
+import { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
+
+export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
+export { assertSafePublicHttpUrl, fetchSafePublicText, isRestrictedHost, readBoundedTextStream } from './ssrf.ts';
+export { McpHttpClient, McpStdioPluginClient, type McpServerConfig } from './mcp-clients.ts';
 
 export interface ToolExecutionContext {
   readonly sessionId: string;
@@ -25,22 +32,90 @@ export interface CoreToolDefinition<TInput = unknown> {
   readonly riskClass: RiskClass;
   readonly description: string;
   readonly inputSchema: z.ZodType<TInput>;
+  /** Optional explicit JSON Schema (e.g. from MCP servers) overriding Zod conversion. */
+  readonly rawJsonSchema?: JsonSchemaObject | undefined;
   /** Human-readable activity label shown live in WebUI/Desktop/CLI (NEVER `[REDACTED]`). */
   describeActivity(input: TInput): { readonly label: string; readonly detail?: string | undefined; readonly command?: string | undefined; readonly targetPaths?: readonly string[] | undefined };
   execute(input: TInput, ctx: ToolExecutionContext): Promise<ToolRunOutput>;
 }
 
-const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo']);
+const IGNORE_DIRS = new Set(['node_modules', '.git', 'dist', 'target', '.next', '.turbo', '.goodvibes']);
+const MAX_UNDO_PER_SESSION = 50;
 
-export function createBuiltinCoreTools(): CoreToolDefinition[] {
+interface UndoEntry {
+  readonly path: string;
+  readonly previousContent: string | null;
+  readonly savedAt: number;
+}
+
+interface TodoItem {
+  readonly id: string;
+  readonly text: string;
+  readonly status: 'pending' | 'in_progress' | 'done';
+}
+
+interface BackgroundProcessRecord {
+  readonly id: string;
+  readonly sessionId: string;
+  readonly command: string;
+  readonly cwd: string;
+  readonly startedAt: number;
+  readonly proc: Bun.Subprocess<'ignore', 'pipe', 'pipe'>;
+  output: string;
+  exitCode: number | null;
+}
+
+const activeBgProcessesGlobal = new Set<BackgroundProcessRecord>();
+
+/** Terminate all spawned background tool processes cleanly (e.g. on daemon shutdown). */
+export function stopAllBackgroundProcesses(): void {
+  for (const rec of activeBgProcessesGlobal) {
+    try { rec.proc.kill('SIGTERM'); } catch { /* exited */ }
+  }
+  activeBgProcessesGlobal.clear();
+}
+
+const SYMBOL_LINE_RE = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const\s+[A-Za-z_]\w*\s*=\s*(?:async\s+)?\(|pub\s+(?:fn|struct|enum|trait)|fn\s+|def\s+|func\s+)/;
+
+function stripHtmlTagsLinear(html: string): string {
+  let out = '';
+  let inTag = false;
+  for (let i = 0; i < html.length; i += 1) {
+    const ch = html[i]!;
+    if (ch === '<') inTag = true;
+    else if (ch === '>') { inTag = false; out += ' '; }
+    else if (!inTag) out += ch;
+  }
+  return out.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/\s+/g, ' ').trim();
+}
+
+export function createBuiltinCoreTools(options?: {
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+}): CoreToolDefinition[] {
+  const env = options?.env ?? process.env;
+  const fetchImpl = options?.fetchImpl ?? fetch;
+
+  const undoStacks = new Map<string, UndoEntry[]>();
+  const todoLists = new Map<string, TodoItem[]>();
+  const bgProcesses = new Map<string, BackgroundProcessRecord>();
+
+  const pushUndo = (sessionId: string, absPath: string): void => {
+    const stack = undoStacks.get(sessionId) ?? [];
+    const prev = existsSync(absPath) ? readFileSync(absPath, 'utf8') : null;
+    stack.push({ path: absPath, previousContent: prev, savedAt: Date.now() });
+    if (stack.length > MAX_UNDO_PER_SESSION) stack.shift();
+    undoStacks.set(sessionId, stack);
+  };
+
   const readTool: CoreToolDefinition<{ path: string; startLine?: number | undefined; endLine?: number | undefined }> = {
     name: 'read',
     riskClass: 'read',
     description: 'Read a text file inside the workspace with optional 1-based line range.',
     inputSchema: z.object({
-      path: z.string().min(1),
-      startLine: z.number().int().positive().optional(),
-      endLine: z.number().int().positive().optional(),
+      path: z.string().min(1).describe('Workspace-relative or workspace-contained file path'),
+      startLine: z.number().int().positive().optional().describe('1-based starting line number'),
+      endLine: z.number().int().positive().optional().describe('1-based inclusive ending line number'),
     }),
     describeActivity(input) {
       const range = input.startLine ? `:${input.startLine}${input.endLine ? `-${input.endLine}` : ''}` : '';
@@ -64,13 +139,17 @@ export function createBuiltinCoreTools(): CoreToolDefinition[] {
   const writeTool: CoreToolDefinition<{ path: string; content: string }> = {
     name: 'write',
     riskClass: 'write',
-    description: 'Create or overwrite a file inside the workspace.',
-    inputSchema: z.object({ path: z.string().min(1), content: z.string() }),
+    description: 'Create or overwrite a file inside the workspace (snapshots previous content for undo_edit).',
+    inputSchema: z.object({
+      path: z.string().min(1).describe('File path inside workspace'),
+      content: z.string().describe('Full text content to write'),
+    }),
     describeActivity(input) {
       return { label: `Writing ${input.path}`, detail: input.path, targetPaths: [input.path] };
     },
     async execute(input, ctx) {
       const full = assertWithinWorkspace(ctx.workspaceRoot, input.path);
+      pushUndo(ctx.sessionId, full);
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, input.content, 'utf8');
       return { ok: true, output: `Wrote ${Buffer.byteLength(input.content, 'utf8')} bytes to ${input.path}`, summary: input.path };
@@ -80,12 +159,12 @@ export function createBuiltinCoreTools(): CoreToolDefinition[] {
   const editTool: CoreToolDefinition<{ path: string; target: string; replacement: string; replaceAll?: boolean | undefined }> = {
     name: 'edit',
     riskClass: 'write',
-    description: 'Replace exact text in an existing workspace file.',
+    description: 'Replace exact text in an existing workspace file. Refuses ambiguous multi-match targets unless replaceAll=true.',
     inputSchema: z.object({
-      path: z.string().min(1),
-      target: z.string().min(1),
-      replacement: z.string(),
-      replaceAll: z.boolean().optional(),
+      path: z.string().min(1).describe('File path inside workspace'),
+      target: z.string().min(1).describe('Exact existing text to find'),
+      replacement: z.string().describe('Replacement text'),
+      replaceAll: z.boolean().optional().describe('Set true to replace all occurrences when target appears multiple times'),
     }),
     describeActivity(input) {
       return { label: `Editing ${input.path}`, detail: input.path, targetPaths: [input.path] };
@@ -93,25 +172,107 @@ export function createBuiltinCoreTools(): CoreToolDefinition[] {
     async execute(input, ctx) {
       const full = assertWithinWorkspace(ctx.workspaceRoot, input.path);
       const original = readFileSync(full, 'utf8');
-      if (!original.includes(input.target)) {
+      const parts = original.split(input.target);
+      const count = parts.length - 1;
+      if (count === 0) {
         return { ok: false, output: '', error: `Target text not found in ${input.path}` };
       }
+      if (count > 1 && !input.replaceAll) {
+        return {
+          ok: false,
+          output: '',
+          error: `Ambiguous edit: target matched ${count} occurrences in ${input.path}. Include more surrounding context or pass replaceAll: true.`,
+        };
+      }
+      pushUndo(ctx.sessionId, full);
       const updated = input.replaceAll
-        ? original.split(input.target).join(input.replacement)
+        ? parts.join(input.replacement)
         : original.replace(input.target, () => input.replacement);
       writeFileSync(full, updated, 'utf8');
-      return { ok: true, output: `Updated ${input.path}`, summary: input.path };
+      return { ok: true, output: `Updated ${input.path} (${count} replacement${count === 1 ? '' : 's'})`, summary: input.path };
     },
   };
 
-  const execTool: CoreToolDefinition<{ command: string; cwd?: string | undefined; timeoutMs?: number | undefined }> = {
+  const multiEditTool: CoreToolDefinition<{
+    path: string;
+    edits: Array<{ target: string; replacement: string; replaceAll?: boolean | undefined }>;
+  }> = {
+    name: 'multi_edit',
+    riskClass: 'write',
+    description: 'Atomically apply multiple exact text edits to a single workspace file (rolls back if any edit fails).',
+    inputSchema: z.object({
+      path: z.string().min(1).describe('File path inside workspace'),
+      edits: z.array(z.object({
+        target: z.string().min(1),
+        replacement: z.string(),
+        replaceAll: z.boolean().optional(),
+      })).min(1).describe('Ordered list of edits to apply atomically'),
+    }),
+    describeActivity(input) {
+      return { label: `Editing ${input.path} (${input.edits.length} hunks)`, detail: input.path, targetPaths: [input.path] };
+    },
+    async execute(input, ctx) {
+      const full = assertWithinWorkspace(ctx.workspaceRoot, input.path);
+      const original = readFileSync(full, 'utf8');
+      let working = original;
+      for (let i = 0; i < input.edits.length; i += 1) {
+        const e = input.edits[i]!;
+        const parts = working.split(e.target);
+        const count = parts.length - 1;
+        if (count === 0) {
+          return { ok: false, output: '', error: `Edit #${i + 1} target not found in ${input.path}; no edits applied.` };
+        }
+        if (count > 1 && !e.replaceAll) {
+          return { ok: false, output: '', error: `Edit #${i + 1} matched ${count} times in ${input.path}; add context or set replaceAll.` };
+        }
+        working = e.replaceAll ? parts.join(e.replacement) : working.replace(e.target, () => e.replacement);
+      }
+      pushUndo(ctx.sessionId, full);
+      writeFileSync(full, working, 'utf8');
+      return { ok: true, output: `Applied ${input.edits.length} edits to ${input.path}`, summary: `${input.path} (${input.edits.length} edits)` };
+    },
+  };
+
+  const undoEditTool: CoreToolDefinition<{ path?: string | undefined }> = {
+    name: 'undo_edit',
+    riskClass: 'write',
+    description: 'Restore the most recent pre-edit snapshot for a file (or the last edited file in this session).',
+    inputSchema: z.object({
+      path: z.string().optional().describe('Optional workspace file path to restore; defaults to most recently edited file'),
+    }),
+    describeActivity(input) {
+      return { label: `Undoing edit${input.path ? ` on ${input.path}` : ''}`, detail: input.path };
+    },
+    async execute(input, ctx) {
+      const stack = undoStacks.get(ctx.sessionId);
+      if (!stack || stack.length === 0) {
+        return { ok: false, output: '', error: 'No edit snapshots available to undo in this session.' };
+      }
+      const wanted = input.path ? assertWithinWorkspace(ctx.workspaceRoot, input.path) : undefined;
+      let idx = stack.length - 1;
+      if (wanted) {
+        while (idx >= 0 && stack[idx]!.path !== wanted) idx -= 1;
+      }
+      if (idx < 0) return { ok: false, output: '', error: `No undo snapshot found for ${input.path}` };
+      const [entry] = stack.splice(idx, 1);
+      if (entry!.previousContent === null) {
+        return { ok: false, output: '', error: `File ${relative(ctx.workspaceRoot, entry!.path)} did not exist before write; delete manually if desired.` };
+      }
+      writeFileSync(entry!.path, entry!.previousContent, 'utf8');
+      const rel = relative(ctx.workspaceRoot, entry!.path);
+      return { ok: true, output: `Restored previous content of ${rel}`, summary: rel };
+    },
+  };
+
+  const execTool: CoreToolDefinition<{ command: string; cwd?: string | undefined; timeoutMs?: number | undefined; requireSandbox?: boolean | undefined }> = {
     name: 'exec',
     riskClass: 'exec',
-    description: 'Execute a shell command inside the workspace through the OS sandbox.',
+    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS).',
     inputSchema: z.object({
-      command: z.string().min(1),
-      cwd: z.string().optional(),
-      timeoutMs: z.number().int().positive().max(600_000).optional(),
+      command: z.string().min(1).describe('Shell command to execute'),
+      cwd: z.string().optional().describe('Optional working directory inside workspace'),
+      timeoutMs: z.number().int().positive().max(600_000).optional().describe('Timeout in milliseconds (default 60000)'),
+      requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
     }),
     describeActivity(input) {
       const clean = redactLocalText(input.command.replace(/\s+/g, ' ').trim());
@@ -123,6 +284,7 @@ export function createBuiltinCoreTools(): CoreToolDefinition[] {
         cwd,
         workspaceRoot: ctx.workspaceRoot,
         useBubblewrap: true,
+        ...(input.requireSandbox ? { boundary: 'required' as const } : {}),
         timeoutMs: input.timeoutMs ?? 60_000,
         signal: ctx.signal,
       });
@@ -147,8 +309,8 @@ export function createBuiltinCoreTools(): CoreToolDefinition[] {
     riskClass: 'read',
     description: 'Find workspace files matching a glob pattern.',
     inputSchema: z.object({
-      pattern: z.string().min(1),
-      dir: z.string().optional(),
+      pattern: z.string().min(1).describe('Glob pattern such as "**/*.ts"'),
+      dir: z.string().optional().describe('Optional subdirectory inside workspace'),
       maxResults: z.number().int().positive().max(500).optional(),
     }),
     describeActivity(input) {
@@ -177,13 +339,15 @@ export function createBuiltinCoreTools(): CoreToolDefinition[] {
     },
   };
 
-  const grepTool: CoreToolDefinition<{ query: string; dir?: string | undefined; maxMatches?: number | undefined }> = {
+  const grepTool: CoreToolDefinition<{ query: string; dir?: string | undefined; regex?: boolean | undefined; glob?: string | undefined; maxMatches?: number | undefined }> = {
     name: 'grep',
     riskClass: 'read',
-    description: 'Search text across workspace files.',
+    description: 'Search text or regex across workspace files with optional glob filter.',
     inputSchema: z.object({
-      query: z.string().min(1),
-      dir: z.string().optional(),
+      query: z.string().min(1).describe('Text or regular expression to search for'),
+      dir: z.string().optional().describe('Subdirectory inside workspace'),
+      regex: z.boolean().optional().describe('Treat query as a regular expression (default false = fixed string)'),
+      glob: z.string().optional().describe('Optional file glob filter, e.g. "*.ts"'),
       maxMatches: z.number().int().positive().max(200).optional(),
     }),
     describeActivity(input) {
@@ -194,16 +358,30 @@ export function createBuiltinCoreTools(): CoreToolDefinition[] {
       const maxMatches = input.maxMatches ?? 100;
       const rgPath = Bun.which('rg');
       if (rgPath) {
-        const res = await runContained(
-          [rgPath, '-n', '--no-heading', '-F', '-m', String(maxMatches), '--', input.query, '.'],
-          { cwd: root, workspaceRoot: ctx.workspaceRoot, signal: ctx.signal, timeoutMs: 15_000 },
-        );
+        const rgArgs = [rgPath, '-n', '--no-heading', '-m', String(maxMatches)];
+        if (!input.regex) rgArgs.push('-F');
+        if (input.glob && !input.glob.startsWith('-') && !input.glob.includes('..')) {
+          rgArgs.push('--glob', input.glob);
+        }
+        rgArgs.push('--', input.query, '.');
+        const res = await runContained(rgArgs, { cwd: root, workspaceRoot: ctx.workspaceRoot, signal: ctx.signal, timeoutMs: 15_000 });
+        if (res.timedOut) {
+          return { ok: false, output: '', error: 'grep search timed out' };
+        }
+        // ripgrep exit 0 = matches found, exit 1 = no matches, exit >= 2 = syntax/IO error
+        if (res.exitCode >= 2) {
+          return { ok: false, output: '', error: redactLocalText(res.stderr.trim() || `rg failed with exit code ${res.exitCode}`) };
+        }
+        const rawLines = res.stdout.trim() ? res.stdout.trim().split('\n') : [];
+        const capped = rawLines.slice(0, maxMatches);
         return {
           ok: true,
-          output: redactLocalText(res.stdout.trim()) || '(no matches)',
-          summary: `${res.stdout ? res.stdout.trim().split('\n').length : 0} matches`,
+          output: redactLocalText(capped.join('\n')) || '(no matches)',
+          summary: `${capped.length} matches${rawLines.length > maxMatches ? ` (capped at ${maxMatches})` : ''}`,
         };
       }
+      const matcher = input.regex ? new RegExp(input.query) : null;
+      const fileGlob = input.glob ? new Bun.Glob(input.glob) : null;
       const hits: string[] = [];
       const walk = (dir: string): void => {
         if (hits.length >= maxMatches) return;
@@ -211,18 +389,17 @@ export function createBuiltinCoreTools(): CoreToolDefinition[] {
           if (IGNORE_DIRS.has(entry)) continue;
           const full = join(dir, entry);
           let st: ReturnType<typeof lstatSync>;
-          try {
-            st = lstatSync(full);
-          } catch {
-            continue;
-          }
+          try { st = lstatSync(full); } catch { continue; }
           if (st.isSymbolicLink()) continue;
           if (st.isDirectory()) walk(full);
           else if (st.isFile() && st.size <= 512 * 1024) {
+            const rel = relative(root, full);
+            if (fileGlob && !fileGlob.match(rel) && !fileGlob.match(entry)) continue;
             const lines = readFileSync(full, 'utf8').split('\n');
             for (let i = 0; i < lines.length; i += 1) {
-              if (lines[i]!.includes(input.query)) {
-                hits.push(`${relative(root, full)}:${i + 1}:${redactLocalText(lines[i]!)}`);
+              const line = lines[i]!;
+              if (matcher ? matcher.test(line) : line.includes(input.query)) {
+                hits.push(`${rel}:${i + 1}:${redactLocalText(line)}`);
                 if (hits.length >= maxMatches) return;
               }
             }
@@ -237,24 +414,278 @@ export function createBuiltinCoreTools(): CoreToolDefinition[] {
   const fetchTool: CoreToolDefinition<{ url: string }> = {
     name: 'fetch',
     riskClass: 'network',
-    description: 'Fetch text content from an HTTP/HTTPS URL (marks session as externally exposed).',
-    inputSchema: z.object({ url: z.string().url() }),
+    description: 'Fetch text content from a public HTTP/HTTPS URL (SSRF-protected, bounded read, marks session exposed).',
+    inputSchema: z.object({ url: z.string().url().describe('Public HTTP or HTTPS URL') }),
     describeActivity(input) {
       const safeUrl = redactLocalText(input.url);
       return { label: `Fetching ${safeUrl}`, detail: safeUrl };
     },
     async execute(input, ctx) {
-      const parsed = new URL(input.url);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return { ok: false, output: '', error: `Unsupported URL scheme: ${parsed.protocol}` };
+      const res = await fetchSafePublicText(input.url, { signal: ctx.signal, maxBytes: 128 * 1024, fetchImpl });
+      ctx.exposure?.record(ctx.sessionId, 'web', new URL(res.finalUrl).origin);
+      const safe = redactLocalText(res.text);
+      if (!res.ok) {
+        return { ok: false, output: safe, error: `HTTP ${res.status}` };
       }
-      ctx.exposure?.record(ctx.sessionId, 'web', parsed.origin);
-      const resp = await fetch(input.url, { signal: ctx.signal });
-      const text = (await resp.text()).slice(0, 64 * 1024);
-      if (!resp.ok) {
-        return { ok: false, output: redactLocalText(text), error: `HTTP ${resp.status}` };
+      return { ok: true, output: safe, summary: `HTTP ${res.status} (${safe.length} chars${res.truncated ? ', truncated' : ''})` };
+    },
+  };
+
+  const webSearchTool: CoreToolDefinition<{ query: string; maxResults?: number | undefined }> = {
+    name: 'web_search',
+    riskClass: 'network',
+    description: 'Search the web using configured Brave, Tavily, SearXNG, or DuckDuckGo HTML search (marks session exposed).',
+    inputSchema: z.object({
+      query: z.string().trim().min(1).describe('Search query'),
+      maxResults: z.number().int().min(1).max(15).optional(),
+    }),
+    describeActivity(input) {
+      return { label: `Searching web: ${input.query.slice(0, 64)}`, detail: input.query };
+    },
+    async execute(input, ctx) {
+      const limit = input.maxResults ?? 6;
+      const braveKey = env['BRAVE_SEARCH_API_KEY']?.trim();
+      const tavilyKey = env['TAVILY_API_KEY']?.trim();
+
+      if (braveKey) {
+        ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.search.brave.com');
+        const resp = await fetchImpl(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(input.query)}&count=${limit}`, {
+          redirect: 'error',
+          headers: { 'X-Subscription-Token': braveKey, accept: 'application/json' },
+          signal: ctx.signal,
+        });
+        if (!resp.ok) return { ok: false, output: '', error: `Brave Search failed: HTTP ${resp.status}` };
+        const body = await readBoundedTextStream(resp, 256 * 1024);
+        const parsed = JSON.parse(body.text || '{}') as { web?: { results?: Array<{ title?: string; url?: string; description?: string }> } };
+        const rows = (parsed.web?.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.description ?? ''}`);
+        return { ok: true, output: redactLocalText(rows.join('\n\n') || '(no results)', [braveKey]), summary: `${rows.length} results` };
       }
-      return { ok: true, output: redactLocalText(text), summary: `HTTP ${resp.status} (${text.length} chars)` };
+
+      if (tavilyKey) {
+        ctx.exposure?.record(ctx.sessionId, 'web-search', 'api.tavily.com');
+        const resp = await fetchImpl('https://api.tavily.com/search', {
+          method: 'POST',
+          redirect: 'error',
+          headers: { 'content-type': 'application/json' },
+          signal: ctx.signal,
+          body: JSON.stringify({ api_key: tavilyKey, query: input.query, max_results: limit }),
+        });
+        if (!resp.ok) return { ok: false, output: '', error: `Tavily Search failed: HTTP ${resp.status}` };
+        const body = await readBoundedTextStream(resp, 256 * 1024);
+        const parsed = JSON.parse(body.text || '{}') as { results?: Array<{ title?: string; url?: string; content?: string }> };
+        const rows = (parsed.results ?? []).slice(0, limit).map((r, i) => `${i + 1}. ${r.title ?? ''}\n   ${r.url ?? ''}\n   ${r.content ?? ''}`);
+        return { ok: true, output: redactLocalText(rows.join('\n\n') || '(no results)', [tavilyKey]), summary: `${rows.length} results` };
+      }
+
+      // Default zero-key DuckDuckGo HTML fallback
+      const ddg = await fetchSafePublicText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(input.query)}`, {
+        signal: ctx.signal,
+        maxBytes: 256 * 1024,
+        fetchImpl,
+      });
+      ctx.exposure?.record(ctx.sessionId, 'web-search', 'html.duckduckgo.com');
+      if (!ddg.ok) return { ok: false, output: '', error: `Web search failed: HTTP ${ddg.status}` };
+      const hits: string[] = [];
+      const linkRe = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
+      let match: RegExpExecArray | null;
+      while ((match = linkRe.exec(ddg.text)) !== null && hits.length < limit) {
+        const href = match[1] ?? '';
+        const title = stripHtmlTagsLinear(match[2] ?? '');
+        hits.push(`${hits.length + 1}. ${title}\n   ${href}`);
+      }
+      return { ok: true, output: redactLocalText(hits.join('\n\n') || '(no results)'), summary: `${hits.length} results` };
+    },
+  };
+
+  const repoMapTool: CoreToolDefinition<{ dir?: string | undefined; maxFiles?: number | undefined }> = {
+    name: 'repo_map',
+    riskClass: 'read',
+    description: 'Generate a concise code map of workspace files and exported/top-level symbols (TS/JS/Rust/Python/Go).',
+    inputSchema: z.object({
+      dir: z.string().optional().describe('Subdirectory inside workspace'),
+      maxFiles: z.number().int().min(1).max(200).optional(),
+    }),
+    describeActivity(input) {
+      return { label: `Mapping repository${input.dir ? ` (${input.dir})` : ''}`, detail: input.dir ?? '.' };
+    },
+    async execute(input, ctx) {
+      const root = input.dir ? assertWithinWorkspace(ctx.workspaceRoot, input.dir) : ctx.workspaceRoot;
+      const maxFiles = input.maxFiles ?? 80;
+      const entries: string[] = [];
+      const walk = (dir: string): void => {
+        if (entries.length >= maxFiles) return;
+        for (const name of readdirSync(dir).sort()) {
+          if (IGNORE_DIRS.has(name)) continue;
+          const full = join(dir, name);
+          let st: ReturnType<typeof lstatSync>;
+          try { st = lstatSync(full); } catch { continue; }
+          if (st.isSymbolicLink()) continue;
+          if (st.isDirectory()) walk(full);
+          else if (st.isFile() && st.size <= 256 * 1024 && /\.(?:ts|tsx|js|jsx|rs|py|go)$/.test(name)) {
+            const rel = relative(root, full);
+            const syms = readFileSync(full, 'utf8')
+              .split('\n')
+              .map((line, i) => ({ line: line.trim(), num: i + 1 }))
+              .filter((l) => SYMBOL_LINE_RE.test(l.line))
+              .slice(0, 12)
+              .map((l) => `  L${l.num}: ${l.line.slice(0, 100)}`);
+            entries.push(syms.length > 0 ? `${rel}\n${syms.join('\n')}` : rel);
+            if (entries.length >= maxFiles) return;
+          }
+        }
+      };
+      walk(root);
+      return { ok: true, output: redactLocalText(entries.join('\n') || '(no source files found)'), summary: `${entries.length} files mapped` };
+    },
+  };
+
+  const todoTool: CoreToolDefinition<{ action: 'list' | 'set'; items?: Array<{ id?: string | undefined; text: string; status: 'pending' | 'in_progress' | 'done' }> | undefined }> = {
+    name: 'todo',
+    riskClass: 'read',
+    description: 'Read or update the structured task/work-plan checklist for the current session.',
+    inputSchema: z.object({
+      action: z.enum(['list', 'set']).describe('Read or replace the session checklist'),
+      items: z.array(z.object({
+        id: z.string().optional(),
+        text: z.string().min(1),
+        status: z.enum(['pending', 'in_progress', 'done']),
+      })).optional(),
+    }),
+    describeActivity(input) {
+      return { label: input.action === 'set' ? `Updating plan (${input.items?.length ?? 0} items)` : 'Reading work plan' };
+    },
+    async execute(input, ctx) {
+      if (input.action === 'set') {
+        const items: TodoItem[] = (input.items ?? []).map((it, idx) => ({
+          id: it.id?.trim() || `t_${idx + 1}`,
+          text: redactLocalText(it.text.trim()),
+          status: it.status,
+        }));
+        todoLists.set(ctx.sessionId, items);
+      }
+      const list = todoLists.get(ctx.sessionId) ?? [];
+      const formatted = list.map((it) => `[${it.status === 'done' ? 'x' : it.status === 'in_progress' ? '~' : ' '}] ${it.id}: ${it.text}`).join('\n');
+      return { ok: true, output: formatted || '(empty work plan)', summary: `${list.length} items` };
+    },
+  };
+
+  const artifactsTool: CoreToolDefinition<{ action: 'write' | 'read' | 'list'; name?: string | undefined; content?: string | undefined }> = {
+    name: 'artifacts',
+    riskClass: 'write',
+    description: 'Write, read, or list structured session artifacts under .goodvibes-artifacts/ inside the workspace.',
+    inputSchema: z.object({
+      action: z.enum(['write', 'read', 'list']),
+      name: z.string().optional().describe('Artifact filename (letters, numbers, ., _, -)'),
+      content: z.string().optional(),
+    }),
+    describeActivity(input) {
+      return { label: `Artifact ${input.action}${input.name ? ` ${input.name}` : ''}`, detail: input.name };
+    },
+    async execute(input, ctx) {
+      const dir = assertWithinWorkspace(ctx.workspaceRoot, '.goodvibes-artifacts');
+      if (input.action === 'list') {
+        if (!existsSync(dir)) return { ok: true, output: '(no artifacts)', summary: '0 artifacts' };
+        const files = readdirSync(dir).sort();
+        return { ok: true, output: files.join('\n') || '(no artifacts)', summary: `${files.length} artifacts` };
+      }
+      const safeName = input.name?.trim() ?? '';
+      if (!/^[A-Za-z0-9._-]{1,120}$/.test(safeName) || safeName === '.' || safeName === '..') {
+        return { ok: false, output: '', error: 'Invalid artifact filename' };
+      }
+      const target = assertWithinWorkspace(ctx.workspaceRoot, join('.goodvibes-artifacts', safeName));
+      if (input.action === 'read') {
+        if (!existsSync(target)) return { ok: false, output: '', error: `Artifact not found: ${safeName}` };
+        return { ok: true, output: redactLocalText(readFileSync(target, 'utf8')), summary: safeName };
+      }
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(target, input.content ?? '', 'utf8');
+      return { ok: true, output: `Saved artifact .goodvibes-artifacts/${safeName}`, summary: safeName };
+    },
+  };
+
+  const bgExecTool: CoreToolDefinition<{ action: 'start' | 'list' | 'output' | 'stop'; command?: string | undefined; id?: string | undefined }> = {
+    name: 'bg_exec',
+    riskClass: 'exec',
+    description: 'Start, list, read output of, or stop background workspace processes (dev servers, watchers, long builds).',
+    inputSchema: z.object({
+      action: z.enum(['start', 'list', 'output', 'stop']),
+      command: z.string().optional().describe('Shell command when action="start"'),
+      id: z.string().optional().describe('Background process ID for action="output" or "stop"'),
+    }),
+    describeActivity(input) {
+      return {
+        label: input.action === 'start' ? `Starting background: ${redactLocalText(input.command ?? '').slice(0, 56)}` : `Background process: ${input.action}`,
+        ...(input.command ? { command: input.command } : {}),
+      };
+    },
+    async execute(input, ctx) {
+      if (input.action === 'list') {
+        const owned = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId);
+        const lines = owned.map((p) => `${p.id} [${p.exitCode === null ? 'running' : `exit ${p.exitCode}`}] ${redactLocalText(p.command)}`);
+        return { ok: true, output: lines.join('\n') || '(no background processes)', summary: `${lines.length} processes` };
+      }
+      if (input.action === 'output') {
+        const rec = input.id ? bgProcesses.get(input.id) : undefined;
+        if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
+        return { ok: true, output: redactLocalText(rec.output) || '(no output yet)', summary: rec.exitCode === null ? 'running' : `exit ${rec.exitCode}` };
+      }
+      if (input.action === 'stop') {
+        const rec = input.id ? bgProcesses.get(input.id) : undefined;
+        if (!rec || rec.sessionId !== ctx.sessionId) return { ok: false, output: '', error: `Unknown background process: ${input.id ?? ''}` };
+        try { rec.proc.kill('SIGTERM'); } catch { /* exited */ }
+        bgProcesses.delete(rec.id);
+        activeBgProcessesGlobal.delete(rec);
+        return { ok: true, output: `Stopped background process ${rec.id}`, summary: rec.id };
+      }
+      const cmd = input.command?.trim();
+      if (!cmd) return { ok: false, output: '', error: 'command is required when action="start"' };
+      const ownedCount = [...bgProcesses.values()].filter((p) => p.sessionId === ctx.sessionId).length;
+      if (ownedCount >= 8) {
+        return { ok: false, output: '', error: 'Maximum concurrent background processes (8) reached for this session; stop one first.' };
+      }
+      const id = `bg_${randomUUID().slice(0, 8)}`;
+      const wrapped = wrapContainedCommand(['sh', '-c', cmd], { cwd: ctx.workspaceRoot, useBubblewrap: true });
+      const proc = Bun.spawn(wrapped.cmd, {
+        cwd: ctx.workspaceRoot,
+        env: buildSanitizedEnv(process.env),
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const rec: BackgroundProcessRecord = {
+        id,
+        sessionId: ctx.sessionId,
+        command: cmd,
+        cwd: ctx.workspaceRoot,
+        startedAt: Date.now(),
+        proc,
+        output: '',
+        exitCode: null,
+      };
+      bgProcesses.set(id, rec);
+      activeBgProcessesGlobal.add(rec);
+      const pump = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
+        const reader = stream.getReader();
+        const dec = new TextDecoder();
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) {
+              rec.output = (rec.output + dec.decode(value, { stream: true })).slice(-64 * 1024);
+            }
+          }
+        } catch { /* ignore */ } finally {
+          reader.releaseLock();
+        }
+      };
+      void pump(proc.stdout);
+      void pump(proc.stderr);
+      void proc.exited.then((code) => {
+        rec.exitCode = code;
+        activeBgProcessesGlobal.delete(rec);
+      });
+      return { ok: true, output: `Started background process ${id} (${wrapped.sandboxBackend})`, summary: id };
     },
   };
 
@@ -262,10 +693,17 @@ export function createBuiltinCoreTools(): CoreToolDefinition[] {
     readTool as CoreToolDefinition,
     writeTool as CoreToolDefinition,
     editTool as CoreToolDefinition,
+    multiEditTool as CoreToolDefinition,
+    undoEditTool as CoreToolDefinition,
     execTool as CoreToolDefinition,
     globTool as CoreToolDefinition,
     grepTool as CoreToolDefinition,
     fetchTool as CoreToolDefinition,
+    webSearchTool as CoreToolDefinition,
+    repoMapTool as CoreToolDefinition,
+    todoTool as CoreToolDefinition,
+    artifactsTool as CoreToolDefinition,
+    bgExecTool as CoreToolDefinition,
   ];
 }
 
@@ -280,6 +718,36 @@ export class ToolRegistry {
     for (const tool of tools) this.register(tool);
   }
 
+  unregister(name: string): boolean {
+    return this.tools.delete(name);
+  }
+
+  /** Adapt an opt-in module's `ctx.registerTool(...)` into a first-class CoreToolDefinition. */
+  registerModuleTool(reg: ModuleToolRegistration): void {
+    this.register({
+      name: reg.name,
+      riskClass: reg.riskClass,
+      description: reg.description,
+      inputSchema: reg.inputSchema,
+      describeActivity: (input) => ({
+        label: reg.activityLabel ? redactLocalText(reg.activityLabel(input)) : `Running ${reg.name}`,
+      }),
+      execute: async (input, ctx) => {
+        const res = await reg.execute(input, {
+          cwd: ctx.workspaceRoot,
+          workspaceRoot: ctx.workspaceRoot,
+          sessionId: ctx.sessionId,
+        });
+        return {
+          ok: !res.isError,
+          output: redactLocalText(res.output),
+          ...(res.detail ? { summary: redactLocalText(res.detail) } : {}),
+          ...(res.isError ? { error: redactLocalText(res.output) || `${reg.name} failed` } : {}),
+        };
+      },
+    });
+  }
+
   get(name: string): CoreToolDefinition | undefined {
     return this.tools.get(name);
   }
@@ -289,171 +757,6 @@ export class ToolRegistry {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Out-of-Process MCP / Plugin Host (stdio JSON-RPC 2.0)
-// ---------------------------------------------------------------------------
-
-export interface McpServerConfig {
-  readonly id: string;
-  readonly command: readonly string[];
-  readonly cwd: string;
-  readonly env?: Record<string, string | undefined> | undefined;
-}
-
-interface PendingRpc {
-  readonly resolve: (val: unknown) => void;
-  readonly reject: (err: Error) => void;
-}
-
-/**
- * Crash-isolated out-of-process MCP client / plugin host speaking JSON-RPC 2.0
- * over stdio. Third-party plugins written in TS, Rust, Python, or Go plug in
- * here and every exposed tool automatically routes through GoodVibes PolicyGate.
- */
-export class McpStdioPluginClient {
-  private proc?: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | undefined;
-  private nextId = 1;
-  private readonly pending = new Map<number, PendingRpc>();
-  private closed = false;
-
-  constructor(readonly config: McpServerConfig) {}
-
-  async start(): Promise<void> {
-    if (this.proc) return;
-    this.closed = false;
-    const [bin, ...args] = this.config.command;
-    if (!bin) throw new Error(`MCP server "${this.config.id}" command is empty`);
-    const proc = Bun.spawn([bin, ...args], {
-      cwd: this.config.cwd,
-      env: buildSanitizedEnv(process.env, this.config.env),
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    this.proc = proc;
-    void this.drainStderr(proc.stderr);
-    void this.readLoop(proc, proc.stdout);
-    try {
-      await this.request('initialize', {
-        protocolVersion: '2024-11-05',
-        clientInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
-        capabilities: {},
-      });
-      this.notify('notifications/initialized', {});
-    } catch (err) {
-      await this.stop();
-      throw err;
-    }
-  }
-
-  private async drainStderr(stream: ReadableStream<Uint8Array>): Promise<void> {
-    const reader = stream.getReader();
-    try {
-      while (!this.closed) {
-        const { done } = await reader.read();
-        if (done) break;
-      }
-    } catch { /* ignore */ } finally {
-      reader.releaseLock();
-    }
-  }
-
-  private async readLoop(proc: Bun.Subprocess<'pipe', 'pipe', 'pipe'>, stream: ReadableStream<Uint8Array>): Promise<void> {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    let buf = '';
-    try {
-      while (!this.closed && this.proc === proc) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        if (!value) continue;
-        buf += decoder.decode(value, { stream: true });
-        while (true) {
-          const idx = buf.indexOf('\n');
-          if (idx === -1) break;
-          const line = buf.slice(0, idx).trim();
-          buf = buf.slice(idx + 1);
-          if (!line) continue;
-          try {
-            const msg = JSON.parse(line) as { id?: number; result?: unknown; error?: { message?: string } };
-            if (typeof msg.id === 'number') {
-              const p = this.pending.get(msg.id);
-              if (p) {
-                this.pending.delete(msg.id);
-                if (msg.error) p.reject(new Error(msg.error.message ?? 'MCP error'));
-                else p.resolve(msg.result);
-              }
-            }
-          } catch {
-            // ignore non-JSON diagnostic lines
-          }
-        }
-      }
-    } catch {
-      // stream closed on kill or plugin exit
-    } finally {
-      reader.releaseLock();
-      if (this.proc === proc) {
-        this.proc = undefined;
-        for (const p of this.pending.values()) {
-          p.reject(new Error(`MCP plugin "${this.config.id}" disconnected`));
-        }
-        this.pending.clear();
-      }
-    }
-  }
-
-  private notify(method: string, params: unknown): void {
-    if (!this.proc) return;
-    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`);
-  }
-
-  async request(method: string, params: unknown): Promise<unknown> {
-    if (!this.proc) throw new Error(`MCP server "${this.config.id}" is not started`);
-    const id = this.nextId++;
-    const payload = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
-    return new Promise<unknown>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.proc!.stdin.write(payload);
-    });
-  }
-
-  async listTools(): Promise<CoreToolDefinition[]> {
-    const res = (await this.request('tools/list', {})) as {
-      tools?: Array<{ name: string; description?: string }>;
-    };
-    return (res.tools ?? []).map((t): CoreToolDefinition => ({
-      name: `mcp:${this.config.id}:${t.name}`,
-      riskClass: 'exec',
-      description: t.description ?? `MCP tool ${t.name} from ${this.config.id}`,
-      inputSchema: z.record(z.string(), z.unknown()),
-      describeActivity: () => ({ label: `MCP ${this.config.id}:${t.name}`, detail: t.name }),
-      execute: async (input) => {
-        const callRes = (await this.request('tools/call', { name: t.name, arguments: input })) as {
-          content?: Array<{ type: string; text?: string }>;
-          isError?: boolean;
-        };
-        const text = (callRes.content ?? []).map((c) => c.text ?? '').filter(Boolean).join('\n');
-        const safeText = redactLocalText(text);
-        return {
-          ok: !callRes.isError,
-          output: safeText,
-          ...(callRes.isError ? { error: safeText || 'MCP tool failed' } : {}),
-        };
-      },
-    }));
-  }
-
-  async stop(): Promise<void> {
-    this.closed = true;
-    const proc = this.proc;
-    this.proc = undefined;
-    for (const p of this.pending.values()) {
-      p.reject(new Error(`MCP plugin "${this.config.id}" stopped`));
-    }
-    this.pending.clear();
-    if (proc) {
-      try { proc.kill('SIGTERM'); } catch { /* exited */ }
-    }
-  }
+export function getToolJsonSchema(tool: CoreToolDefinition): JsonSchemaObject {
+  return tool.rawJsonSchema ?? zodToJsonSchema(tool.inputSchema);
 }

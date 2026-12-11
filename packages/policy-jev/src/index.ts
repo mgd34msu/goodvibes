@@ -1,3 +1,5 @@
+import { lstatSync, readlinkSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import type { ApprovalScope, PermissionMode, RiskClass } from '@goodvibes/contracts';
 import { ExposureTracker } from './exposure.ts';
 
@@ -11,6 +13,16 @@ export {
   type CredentialScopeDeclaration,
 } from './credential-scope.ts';
 
+export type PolicyBatteryKind =
+  | 'tool'
+  | 'shell-exec'
+  | 'edit-target'
+  | 'link-host'
+  | 'egress'
+  | 'payment'
+  | 'browser-action'
+  | 'memory-promotion';
+
 export interface PolicyRequest {
   readonly sessionId: string;
   readonly workspaceRoot: string;
@@ -20,6 +32,7 @@ export interface PolicyRequest {
   readonly command?: string | undefined;
   readonly targetPaths?: readonly string[] | undefined;
   readonly mode: PermissionMode;
+  readonly battery?: PolicyBatteryKind | undefined;
 }
 
 export type PolicyDecision =
@@ -44,17 +57,66 @@ const DESTRUCTIVE_COMMAND_PATTERNS: ReadonlyArray<{ readonly re: RegExp; readonl
 ];
 
 const SENSITIVE_PATH_PATTERNS: ReadonlyArray<RegExp> = [
-  /(?:^|[\s/"'=<>(`;|&])\.ssh\/id_/,
-  /(?:^|[\s/"'=<>(`;|&])\.aws\/credentials(?=$|[\s"';|&><)`*?[])/,
-  /(?:^|[\s/"'=<>(`;|&])\.gnupg\//,
-  /(?:^|[\s/"'=<>(`;|&])\.env(?:\.[a-zA-Z0-9_.-]*)?(?=$|[\s"';|&><)`*?[])/,
+  /(?:^|[\s/"'=<>(`;|&:])\.ssh\/(?:id_|config(?=$|[\s"';|&><)`*?[\]{}]))/i,
+  /(?:^|[\s/"'=<>(`;|&:])\.aws\/credentials(?=$|[\s"';|&><)`*?[\]{}])/i,
+  /(?:^|[\s/"'=<>(`;|&:])\.gnupg\//i,
+  /(?:^|[\s/"'=<>(`;|&:])\.env(?:\.[a-zA-Z0-9_.-]*)?(?=$|[\s"';|&><)`*?[\]{}])/i,
+  /(?:^|[\s/"'=<>(`;|&:])\.git\/(?:hooks\/|config(?=$|[\s"';|&><)`*?[\]{}]))/i,
+  /(?:^|[\s/"'=<>(`;|&:])\.kube\/config(?=$|[\s"';|&><)`*?[\]{}])/i,
+  /(?:^|[\s/"'=<>(`;|&:])\.docker\/config\.json(?=$|[\s"';|&><)`*?[\]{}])/i,
+  /(?:^|[\s/"'=<>(`;|&:])\.(?:npmrc|netrc|git-credentials)(?=$|[\s"';|&><)`*?[\]{}])/i,
+  /(?:^|[\s/"'=<>(`;|&:])(?:goodvibes\.db|daemon\.json|secrets\.enc|secrets\.key)(?=$|[\s"';|&><)`*?[\]{}])/i,
+  /\.(?:pem|key|p12|pfx)(?=$|[\s"';|&><)`*?[\]{}])/i,
 ];
 
 const SAFE_READ_ONLY_CMD_RE = /^(?:git\s+(?:status|diff|log|show|rev-parse)\b|git\s+branch(?:\s+(?:--list|--show-current|-a|--all|-r|--remotes|-v|-vv))?$|(?:ls|pwd|cat|head|tail|wc|rg|grep|find|which|uname|echo)\b)/;
-const SHELL_METACHAR_RE = /[;&|><`$\\\r\n]/;
+// Block shell chaining, redirection, command substitution, escaping, AND globbing (*, ?, [, ], {, })
+const SHELL_METACHAR_RE = /[;&|><`$\\\r\n*?[\]{}]/;
 const UNSAFE_FIND_FLAG_RE = /\bfind\b[^\n]*\s(?:-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)\b)/;
 const UNSAFE_RG_FLAG_RE = /\brg\b[^\n]*\s--pre(?:-glob)?(?:=|\s|$)/;
 const UNSAFE_GIT_FLAG_RE = /\bgit\b[^\n]*\s(?:--output(?:=|\s|$)|--ext-diff\b)/;
+
+/** Resolve existing paths, parent-directory symlinks for new files, AND dangling symlinks (up to 32 hops). */
+function resolvePathThroughSymlinks(target: string, depth = 0): string {
+  if (depth > 32) return target;
+  const abs = resolve(target);
+  try {
+    return realpathSync(abs);
+  } catch {
+    // Check if leaf itself is a dangling symlink
+    try {
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) {
+        const linkTarget = readlinkSync(abs);
+        const parentReal = resolvePathThroughSymlinks(dirname(abs), depth);
+        return resolvePathThroughSymlinks(resolve(parentReal, linkTarget), depth + 1);
+      }
+    } catch {
+      // Non-existent leaf — resolve parent recursively and re-join leaf name
+    }
+    const parent = dirname(abs);
+    if (parent === abs) return abs;
+    const leaf = abs.slice(parent.length).replace(/^\/+/, '');
+    const resolvedParent = resolvePathThroughSymlinks(parent, depth);
+    return leaf ? join(resolvedParent, leaf) : resolvedParent;
+  }
+}
+
+function expandTargetPathsWithRealpath(workspaceRoot: string, paths?: readonly string[]): string[] {
+  if (!paths || paths.length === 0) return [];
+  const out = new Set<string>();
+  for (const p of paths) {
+    out.add(p);
+    try {
+      const abs = resolve(workspaceRoot, p);
+      out.add(abs);
+      out.add(resolvePathThroughSymlinks(abs));
+    } catch {
+      // Keep raw path
+    }
+  }
+  return [...out];
+}
 
 function isSafeReadOnlyShellCommand(command: string): boolean {
   const trimmed = command.trim();
@@ -70,25 +132,60 @@ function isSafeReadOnlyShellCommand(command: string): boolean {
   return SAFE_READ_ONLY_CMD_RE.test(trimmed);
 }
 
-interface RememberedRule {
+export interface RememberedRule {
+  readonly id?: string | undefined;
   readonly scope: ApprovalScope;
   readonly sessionId?: string | undefined;
   readonly workspaceRoot?: string | undefined;
   readonly toolName: string;
   readonly action: 'allow' | 'deny';
+  readonly createdAt?: number | undefined;
+}
+
+export interface PolicyRuleStore {
+  load(): RememberedRule[];
+  save(rule: RememberedRule): void;
+  revoke?(id: string): boolean;
 }
 
 export class PolicyGate {
   private readonly remembered: RememberedRule[] = [];
-  private readonly jev?: JevEvaluator | undefined;
+  private jev?: JevEvaluator | undefined;
+  private readonly ruleStore?: PolicyRuleStore | undefined;
   readonly exposure: ExposureTracker;
 
-  constructor(options?: { readonly jev?: JevEvaluator | undefined; readonly exposure?: ExposureTracker | undefined }) {
+  constructor(options?: {
+    readonly jev?: JevEvaluator | undefined;
+    readonly exposure?: ExposureTracker | undefined;
+    readonly ruleStore?: PolicyRuleStore | undefined;
+  }) {
     this.jev = options?.jev;
     this.exposure = options?.exposure ?? new ExposureTracker();
+    this.ruleStore = options?.ruleStore;
+    if (this.ruleStore) {
+      for (const rule of this.ruleStore.load()) {
+        this.remembered.push(rule);
+      }
+    }
+  }
+
+  setJevEvaluator(jev: JevEvaluator | undefined): void {
+    this.jev = jev;
+  }
+
+  listRules(): readonly RememberedRule[] {
+    return [...this.remembered];
+  }
+
+  revokeRule(id: string): boolean {
+    const idx = this.remembered.findIndex((r) => r.id === id);
+    if (idx >= 0) this.remembered.splice(idx, 1);
+    const removedPersisted = this.ruleStore?.revoke?.(id) ?? false;
+    return idx >= 0 || removedPersisted;
   }
 
   remember(rule: {
+    readonly id?: string;
     readonly scope: ApprovalScope;
     readonly sessionId?: string;
     readonly workspaceRoot?: string;
@@ -96,7 +193,15 @@ export class PolicyGate {
     readonly action: 'allow' | 'deny';
   }): void {
     if (rule.scope === 'once') return;
-    this.remembered.push(rule);
+    const stored: RememberedRule = {
+      ...rule,
+      id: rule.id ?? `rule_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: Date.now(),
+    };
+    this.remembered.push(stored);
+    if (stored.scope === 'workspace' || stored.scope === 'always') {
+      this.ruleStore?.save(stored);
+    }
   }
 
   private matchMemory(req: PolicyRequest): RememberedRule | undefined {
@@ -128,8 +233,9 @@ export class PolicyGate {
     const cmdVariantsForPaths = req.command !== undefined
       ? [req.command, req.command.replace(/["']/g, '')]
       : [];
+    const expandedTargetPaths = expandTargetPathsWithRealpath(req.workspaceRoot, req.targetPaths);
     const touchesSensitivePath =
-      req.targetPaths?.some((p) => SENSITIVE_PATH_PATTERNS.some((re) => re.test(p)))
+      expandedTargetPaths.some((p) => SENSITIVE_PATH_PATTERNS.some((re) => re.test(p)))
       || cmdVariantsForPaths.some((c) => SENSITIVE_PATH_PATTERNS.some((re) => re.test(c)));
     if (touchesSensitivePath) {
       if (req.mode !== 'yolo') {

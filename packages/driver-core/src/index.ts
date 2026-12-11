@@ -1,4 +1,4 @@
-import type { DriverId, DriverStatusRecord, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
+import type { AttachmentRecord, DriverId, DriverStatusRecord, ReasoningEffort, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
 export { redactLocalText } from '@goodvibes/redaction';
 
 export interface DriverApprovalRequest {
@@ -19,6 +19,7 @@ export interface DriverTurnUsage {
 
 export interface DriverTurnCallbacks {
   readonly onDelta: (delta: string) => void;
+  readonly onThinkingDelta?: ((delta: string) => void) | undefined;
   readonly onToolCall: (tool: ToolActivitySummary) => void;
   readonly onToolResult: (
     callId: string,
@@ -28,6 +29,7 @@ export interface DriverTurnCallbacks {
   ) => void;
   readonly onApproval: (req: DriverApprovalRequest) => Promise<boolean>;
   readonly onUsage?: ((usage: DriverTurnUsage) => void) | undefined;
+  readonly attachments?: readonly AttachmentRecord[] | undefined;
 }
 
 export interface DriverTurnResult {
@@ -36,12 +38,21 @@ export interface DriverTurnResult {
   readonly usage?: DriverTurnUsage | undefined;
 }
 
+export interface DriverMcpServerSpec {
+  readonly id: string;
+  readonly command?: readonly string[] | undefined;
+  readonly url?: string | undefined;
+  readonly env?: Record<string, string> | undefined;
+}
+
 export interface DriverSessionOptions {
   readonly sessionId: string;
   readonly cwd: string;
   readonly model?: string | undefined;
+  readonly reasoningEffort?: ReasoningEffort | undefined;
   readonly systemPrompt?: string | undefined;
   readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;
+  readonly mcpServers?: readonly DriverMcpServerSpec[] | undefined;
 }
 
 export interface DriverSession {

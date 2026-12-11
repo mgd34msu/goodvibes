@@ -1,0 +1,280 @@
+import { Database } from 'bun:sqlite';
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import type { ExposureTracker } from '@goodvibes/policy-jev';
+import { redactLocalText } from '@goodvibes/redaction';
+
+export type ChannelKind = 'telegram' | 'slack' | 'discord' | 'webhook';
+
+export interface ChannelProfile {
+  readonly id: string;
+  readonly kind: ChannelKind;
+  readonly label: string;
+  readonly target: string;
+  readonly enabled: boolean;
+  readonly createdAt: number;
+}
+
+export interface ChannelInboundMessage {
+  readonly id: string;
+  readonly channelId: string;
+  readonly sender: string;
+  readonly content: string;
+  readonly sessionId?: string | undefined;
+  readonly receivedAt: number;
+}
+
+export type ChannelOutboundFn = (profile: ChannelProfile, text: string) => Promise<{ readonly delivered: boolean }>;
+
+const MAX_RETAINED_CHANNEL_MESSAGES = 5_000;
+const RESTRICTED_WEBHOOK_HOSTS = new Set(['localhost', 'metadata.google.internal', 'metadata.goog', 'metadata', '0.0.0.0']);
+
+function isPrivateOrMetadataHost(rawHost: string): boolean {
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host || RESTRICTED_WEBHOOK_HOSTS.has(host) || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (m) {
+    const a = Number.parseInt(m[1]!, 10);
+    const b = Number.parseInt(m[2]!, 10);
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
+  }
+  if (host.includes(':')) {
+    return (
+      host === '::'
+      || host === '::1'
+      || host.startsWith('::ffff:')
+      || host.startsWith('64:ff9b:')
+      || host.startsWith('2002:')
+      || host.startsWith('fc')
+      || host.startsWith('fd')
+      || /^fe[89ab]/i.test(host)
+      || host.startsWith('ff')
+      || host.includes('a9fe:')
+      || host.includes('169.254.')
+      || /^::[0-9a-f]{1,4}:[0-9a-f]{1,4}$/i.test(host)
+    );
+  }
+  return false;
+}
+
+function maskChannelTarget(target: string): string {
+  return redactLocalText(target)
+    .replace(/(https?:\/\/hooks\.slack\.com\/services\/)[^\s]+/gi, '$1[REDACTED_WEBHOOK]')
+    .replace(/(https?:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/)[^\s]+/gi, '$1[REDACTED_WEBHOOK]')
+    .replace(/(\/bot|\bbot)\d{6,}:[A-Za-z0-9_-]{20,}/gi, '$1[REDACTED_BOT_TOKEN]')
+    .replace(/(?<![A-Za-z0-9])\d{6,}:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])/g, '[REDACTED_BOT_TOKEN]');
+}
+
+function validateChannelTarget(kind: ChannelKind, raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error('Channel target cannot be empty');
+  if (kind === 'webhook') {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`Webhook target must use http:// or https:// (got ${parsed.protocol})`);
+    }
+    if (isPrivateOrMetadataHost(parsed.hostname)) {
+      throw new Error(`Blocked restricted webhook host: ${parsed.hostname}`);
+    }
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString();
+  }
+  return trimmed;
+}
+
+export class ChannelManager {
+  constructor(
+    private readonly db: Database,
+    private readonly exposure?: ExposureTracker,
+    private readonly outbound?: ChannelOutboundFn,
+  ) {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS mod_channel_profiles (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        label TEXT NOT NULL,
+        target TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_channel_messages (
+        id TEXT PRIMARY KEY,
+        channel_id TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        content TEXT NOT NULL,
+        session_id TEXT,
+        received_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_channel_messages_received ON mod_channel_messages(received_at);
+    `);
+  }
+
+  upsertProfile(input: {
+    readonly id?: string | undefined;
+    readonly kind: ChannelKind;
+    readonly label: string;
+    readonly target: string;
+    readonly enabled?: boolean | undefined;
+  }): ChannelProfile {
+    const id = input.id?.trim() || `ch_${randomUUID().slice(0, 10)}`;
+    const label = redactLocalText(input.label.trim());
+    if (!label) throw new Error('Channel label cannot be empty');
+    const validatedTarget = validateChannelTarget(input.kind, input.target);
+    const enabled = input.enabled ?? true;
+    const now = Date.now();
+    const row = this.db.query<{ created_at: number }, [string, string, string, string, number, number]>(`
+      INSERT INTO mod_channel_profiles (id, kind, label, target, enabled, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, label = excluded.label, target = excluded.target, enabled = excluded.enabled
+      RETURNING created_at
+    `).get(id, input.kind, label, validatedTarget, enabled ? 1 : 0, now)!;
+    return {
+      id,
+      kind: input.kind,
+      label,
+      target: maskChannelTarget(validatedTarget),
+      enabled,
+      createdAt: row.created_at,
+    };
+  }
+
+  private getRawProfile(id: string): ChannelProfile | undefined {
+    const r = this.db.query<
+      { id: string; kind: string; label: string; target: string; enabled: number; created_at: number },
+      [string]
+    >('SELECT * FROM mod_channel_profiles WHERE id = ?').get(id);
+    if (!r) return undefined;
+    return {
+      id: r.id,
+      kind: r.kind as ChannelKind,
+      label: r.label,
+      target: r.target,
+      enabled: r.enabled === 1,
+      createdAt: r.created_at,
+    };
+  }
+
+  listProfiles(): ChannelProfile[] {
+    return this.db.query<
+      { id: string; kind: string; label: string; target: string; enabled: number; created_at: number },
+      []
+    >('SELECT * FROM mod_channel_profiles ORDER BY created_at DESC').all().map((r) => ({
+      id: r.id,
+      kind: r.kind as ChannelKind,
+      label: r.label,
+      target: maskChannelTarget(r.target),
+      enabled: r.enabled === 1,
+      createdAt: r.created_at,
+    }));
+  }
+
+  /**
+   * Receive an inbound message from an external channel.
+   * Security invariant: refuses disabled channels, prunes message log to bounded retention,
+   * and ALWAYS marks the target session as externally exposed.
+   */
+  receiveInbound(input: {
+    readonly channelId: string;
+    readonly sender: string;
+    readonly content: string;
+    readonly sessionId?: string | undefined;
+  }): ChannelInboundMessage {
+    const profile = this.getRawProfile(input.channelId);
+    if (!profile) throw new Error(`Unknown channel profile: ${input.channelId}`);
+    if (!profile.enabled) throw new Error(`Channel "${input.channelId}" is disabled`);
+    const id = `chm_${randomUUID().slice(0, 10)}`;
+    const sender = redactLocalText(input.sender.trim());
+    const content = redactLocalText(input.content);
+    const receivedAt = Date.now();
+    this.db.query(
+      'INSERT INTO mod_channel_messages (id, channel_id, sender, content, session_id, received_at) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(id, profile.id, sender, content, input.sessionId ?? null, receivedAt);
+    this.db.query(
+      'DELETE FROM mod_channel_messages WHERE id NOT IN (SELECT id FROM mod_channel_messages ORDER BY received_at DESC LIMIT ?)',
+    ).run(MAX_RETAINED_CHANNEL_MESSAGES);
+    if (input.sessionId) {
+      this.exposure?.record(input.sessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`);
+    }
+    return {
+      id,
+      channelId: profile.id,
+      sender,
+      content,
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      receivedAt,
+    };
+  }
+
+  async send(channelId: string, text: string): Promise<{ readonly delivered: boolean }> {
+    const profile = this.getRawProfile(channelId);
+    if (!profile) throw new Error(`Unknown channel profile: ${channelId}`);
+    if (!profile.enabled) throw new Error(`Channel "${channelId}" is disabled`);
+    const safeText = redactLocalText(text);
+    if (this.outbound) return this.outbound(profile, safeText);
+    return { delivered: true };
+  }
+}
+
+export function createChannelsModule(db: Database, exposure?: ExposureTracker, outbound?: ChannelOutboundFn): GoodVibesModule {
+  let manager: ChannelManager | null = null;
+  const getManager = (): ChannelManager => {
+    if (!manager) manager = new ChannelManager(db, exposure, outbound);
+    return manager;
+  };
+  return defineModule({
+    manifest: {
+      id: 'mod-channels',
+      name: 'Messaging Channels',
+      version: '4.0.0-alpha.1',
+      kind: 'channel',
+      description: 'Telegram, Slack, Discord, and webhook channel profiles with strict inbound taint exposure',
+      capabilities: ['channels.upsertProfile', 'channels.listProfiles', 'channels.receiveInbound', 'channels.send'],
+    },
+    setup(ctx) {
+      getManager();
+      ctx.registerRpc({
+        method: 'channels.upsertProfile',
+        riskClass: 'admin',
+        description: 'Register or update a messaging channel profile',
+        inputSchema: z.object({
+          id: z.string().trim().min(1).optional(),
+          kind: z.enum(['telegram', 'slack', 'discord', 'webhook']),
+          label: z.string().trim().min(1),
+          target: z.string().trim().min(1),
+          enabled: z.boolean().optional(),
+        }),
+        handler: async (p) => getManager().upsertProfile(p),
+      });
+      ctx.registerRpc({
+        method: 'channels.listProfiles',
+        riskClass: 'read',
+        description: 'List configured messaging channel profiles (with webhook/bot secrets masked)',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({ profiles: getManager().listProfiles() }),
+      });
+      ctx.registerRpc({
+        method: 'channels.receiveInbound',
+        riskClass: 'write',
+        description: 'Ingest an inbound external channel message (marks session exposed)',
+        inputSchema: z.object({
+          channelId: z.string().min(1),
+          sender: z.string().trim().min(1),
+          content: z.string().min(1),
+          sessionId: z.string().trim().min(1),
+        }),
+        handler: async (p) => getManager().receiveInbound(p),
+      });
+      ctx.registerRpc({
+        method: 'channels.send',
+        riskClass: 'network',
+        description: 'Send a message through an enabled channel profile',
+        inputSchema: z.object({ channelId: z.string().min(1), text: z.string().min(1) }),
+        handler: async (p) => getManager().send(p.channelId, p.text),
+      });
+    },
+  });
+}

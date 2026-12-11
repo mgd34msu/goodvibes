@@ -36,6 +36,16 @@
     { "path": "../../modules/mod-browser" },
     { "path": "../../modules/mod-skills" },
     { "path": "../../modules/mod-templates" },
-    { "path": "../../modules/mod-hooks" }
+    { "path": "../../modules/mod-hooks" },
+    { "path": "../../modules/mod-email" },
+    { "path": "../../modules/mod-calendar" },
+    { "path": "../../modules/mod-voice" },
+    { "path": "../../modules/mod-payments" },
+    { "path": "../../modules/mod-homeassistant" },
+    { "path": "../../modules/mod-bookmarks" },
+    { "path": "../../modules/mod-checkins" },
+    { "path": "../../modules/mod-occasions" },
+    { "path": "../../modules/mod-channels" },
+    { "path": "../../modules/mod-owner-profile" }
   ]
 }

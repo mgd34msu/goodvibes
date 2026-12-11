@@ -157,11 +157,15 @@ export function redactLocalText(text: string, secretValues: readonly string[] = 
 /** Mask credentials/cards PLUS owner identity (home directory, username, profile values) for outbound export. */
 export function redactExportText(text: string, ctx: ExportRedactionContext = {}): string {
   let out = redactLocalText(text, ctx.secretValues);
-  // Mask longer/specific profile values (e.g. email addresses) BEFORE shorter username tokens.
+  // Mask longer/specific profile values (e.g. email addresses) BEFORE shorter username tokens, case-insensitively.
   if (ctx.profileValues) {
-    const sorted = [...ctx.profileValues].filter((v) => v.length >= 3).sort((a, b) => b.length - a.length);
+    const sorted = [...ctx.profileValues].filter((v) => v.length >= 2).sort((a, b) => b.length - a.length);
     for (const val of sorted) {
-      out = out.split(val).join('[REDACTED_PROFILE]');
+      const escaped = escapeRegExp(val);
+      const re = val.length <= 4
+        ? new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, 'gi')
+        : new RegExp(escaped, 'gi');
+      out = out.replace(re, '[REDACTED_PROFILE]');
     }
   }
   if (ctx.homeDirectory) {

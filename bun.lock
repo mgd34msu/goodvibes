@@ -45,15 +45,25 @@
         "@goodvibes/forge-github": "workspace:*",
         "@goodvibes/import-v3": "workspace:*",
         "@goodvibes/kernel": "workspace:*",
+        "@goodvibes/mod-bookmarks": "workspace:*",
         "@goodvibes/mod-browser": "workspace:*",
+        "@goodvibes/mod-calendar": "workspace:*",
+        "@goodvibes/mod-channels": "workspace:*",
+        "@goodvibes/mod-checkins": "workspace:*",
         "@goodvibes/mod-ci-watch": "workspace:*",
+        "@goodvibes/mod-email": "workspace:*",
+        "@goodvibes/mod-homeassistant": "workspace:*",
         "@goodvibes/mod-hooks": "workspace:*",
         "@goodvibes/mod-knowledge": "workspace:*",
         "@goodvibes/mod-memory": "workspace:*",
+        "@goodvibes/mod-occasions": "workspace:*",
+        "@goodvibes/mod-owner-profile": "workspace:*",
+        "@goodvibes/mod-payments": "workspace:*",
         "@goodvibes/mod-schedules": "workspace:*",
         "@goodvibes/mod-skills": "workspace:*",
         "@goodvibes/mod-templates": "workspace:*",
         "@goodvibes/mod-triggers": "workspace:*",
+        "@goodvibes/mod-voice": "workspace:*",
         "@goodvibes/mod-watchers": "workspace:*",
         "@goodvibes/mod-workflows": "workspace:*",
         "@goodvibes/policy-jev": "workspace:*",
@@ -88,6 +98,15 @@
         "vite": "^8.3.3",
       },
     },
+    "modules/mod-bookmarks": {
+      "name": "@goodvibes/mod-bookmarks",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
     "modules/mod-browser": {
       "name": "@goodvibes/mod-browser",
       "version": "4.0.0-alpha.1",
@@ -98,12 +117,59 @@
         "zod": "^3.24.2",
       },
     },
+    "modules/mod-calendar": {
+      "name": "@goodvibes/mod-calendar",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-channels": {
+      "name": "@goodvibes/mod-channels",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/policy-jev": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-checkins": {
+      "name": "@goodvibes/mod-checkins",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
     "modules/mod-ci-watch": {
       "name": "@goodvibes/mod-ci-watch",
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/forge-github": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-email": {
+      "name": "@goodvibes/mod-email",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/policy-jev": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-homeassistant": {
+      "name": "@goodvibes/mod-homeassistant",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
         "zod": "^3.24.2",
       },
     },
@@ -126,6 +192,33 @@
     },
     "modules/mod-memory": {
       "name": "@goodvibes/mod-memory",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-occasions": {
+      "name": "@goodvibes/mod-occasions",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-owner-profile": {
+      "name": "@goodvibes/mod-owner-profile",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-payments": {
+      "name": "@goodvibes/mod-payments",
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
@@ -160,6 +253,15 @@
     },
     "modules/mod-triggers": {
       "name": "@goodvibes/mod-triggers",
+      "version": "4.0.0-alpha.1",
+      "dependencies": {
+        "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/redaction": "workspace:*",
+        "zod": "^3.24.2",
+      },
+    },
+    "modules/mod-voice": {
+      "name": "@goodvibes/mod-voice",
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
@@ -402,15 +504,33 @@
 
     "@goodvibes/kernel": ["@goodvibes/kernel@workspace:packages/kernel"],
 
+    "@goodvibes/mod-bookmarks": ["@goodvibes/mod-bookmarks@workspace:modules/mod-bookmarks"],
+
     "@goodvibes/mod-browser": ["@goodvibes/mod-browser@workspace:modules/mod-browser"],
 
+    "@goodvibes/mod-calendar": ["@goodvibes/mod-calendar@workspace:modules/mod-calendar"],
+
+    "@goodvibes/mod-channels": ["@goodvibes/mod-channels@workspace:modules/mod-channels"],
+
+    "@goodvibes/mod-checkins": ["@goodvibes/mod-checkins@workspace:modules/mod-checkins"],
+
     "@goodvibes/mod-ci-watch": ["@goodvibes/mod-ci-watch@workspace:modules/mod-ci-watch"],
+
+    "@goodvibes/mod-email": ["@goodvibes/mod-email@workspace:modules/mod-email"],
+
+    "@goodvibes/mod-homeassistant": ["@goodvibes/mod-homeassistant@workspace:modules/mod-homeassistant"],
 
     "@goodvibes/mod-hooks": ["@goodvibes/mod-hooks@workspace:modules/mod-hooks"],
 
     "@goodvibes/mod-knowledge": ["@goodvibes/mod-knowledge@workspace:modules/mod-knowledge"],
 
     "@goodvibes/mod-memory": ["@goodvibes/mod-memory@workspace:modules/mod-memory"],
+
+    "@goodvibes/mod-occasions": ["@goodvibes/mod-occasions@workspace:modules/mod-occasions"],
+
+    "@goodvibes/mod-owner-profile": ["@goodvibes/mod-owner-profile@workspace:modules/mod-owner-profile"],
+
+    "@goodvibes/mod-payments": ["@goodvibes/mod-payments@workspace:modules/mod-payments"],
 
     "@goodvibes/mod-schedules": ["@goodvibes/mod-schedules@workspace:modules/mod-schedules"],
 
@@ -419,6 +539,8 @@
     "@goodvibes/mod-templates": ["@goodvibes/mod-templates@workspace:modules/mod-templates"],
 
     "@goodvibes/mod-triggers": ["@goodvibes/mod-triggers@workspace:modules/mod-triggers"],
+
+    "@goodvibes/mod-voice": ["@goodvibes/mod-voice@workspace:modules/mod-voice"],
 
     "@goodvibes/mod-watchers": ["@goodvibes/mod-watchers@workspace:modules/mod-watchers"],
 

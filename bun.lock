@@ -523,10 +523,12 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
+        "@goodvibes/judgment": "workspace:*",
         "@goodvibes/policy-jev": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
         "@goodvibes/sandbox": "workspace:*",
         "@goodvibes/tools-core": "workspace:*",
+        "zod": "^3.24.2",
       },
     },
     "packages/driver-opencode": {

@@ -41,6 +41,7 @@ import {
   HOSTED_BASE_URL,
   type JudgmentConfig,
   type JudgmentFallback,
+  type JudgmentPort,
 } from '@goodvibes/judgment';
 import {
   acquireHomeSingleWriterLock,
@@ -316,9 +317,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     deleteSession: (sessionId) => sink.clearSessionExposure(sessionId),
   });
 
+  let currentJudgmentPort: JudgmentPort | undefined;
   // Wire System One / Jev decision model evaluator automatically when configured (supporting hosted keys,
   // keyless local/self-hosted System One endpoints, ordered fallbacks, and live secret/setting reload).
   const buildJevEvaluator = (): ReturnType<typeof createJudgmentPolicyEvaluator> | undefined => {
+    currentJudgmentPort = undefined;
     const savedDecisionUrl = sink.getSetting<unknown>('decision.baseUrl', null);
     const envBaseUrl = process.env['TYPESAFE_BASE_URL']?.trim();
     const rawBaseUrl = (typeof savedDecisionUrl === 'string' && savedDecisionUrl.trim())
@@ -392,7 +395,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         retry: {},
         ...(fallbacks.length > 0 ? { fallbacks } : {}),
       };
-      return createJudgmentPolicyEvaluator(createSystemOnePort(cfg), { timeoutMs, secretValuesProvider });
+      const port = createSystemOnePort(cfg);
+      currentJudgmentPort = port;
+      return createJudgmentPolicyEvaluator(port, { timeoutMs, secretValuesProvider });
     } catch {
       // Invalid decision model config; PolicyGate fails safe to ask
       return undefined;
@@ -581,9 +586,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     nativeDriver = new NativeAgentDriver({
       tools,
       exposure,
+      judgmentPort: () => currentJudgmentPort,
       secretResolver: (k) => secrets.resolveRef(k),
+      secretWriter: (k, v) => secrets.set(k, v),
       secretValuesProvider,
       customProvidersPath: join(dataDir, 'providers.json'),
+      compactionSnapshotDir: dbPath !== ':memory:' ? join(dataDir, 'compaction-snapshots') : undefined,
+      contextWindowOverridesPath: dbPath !== ':memory:' ? join(dataDir, 'context-window-overrides.json') : undefined,
       fallbackModels: () => {
         const raw = sink.getSetting<unknown>('model.fallbackChain', []);
         return Array.isArray(raw) ? raw.filter((m): m is string => typeof m === 'string' && m.trim().length > 0) : [];
@@ -2286,6 +2295,133 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           outboxWorker: engine.getOutboxWorkerStats(),
         }),
       });
+      ctx.registerRpc({
+        method: 'providers.health',
+        riskClass: 'read',
+        description: 'Inspect live provider health holds (rate limits, auth errors, transient outages)',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({ health: nativeDriver?.providerHealth.readHealth() ?? {} }),
+      });
+      ctx.registerRpc({
+        method: 'providers.contextWindows',
+        riskClass: 'read',
+        description: 'Inspect learned, overridden, and resolved model context windows',
+        inputSchema: z.object({ model: z.string().min(1).optional() }).optional(),
+        handler: async (p) => ({
+          ...(p?.model && nativeDriver ? { resolved: nativeDriver.contextWindows.resolve(p.model) } : {}),
+          registry: nativeDriver?.contextWindows.snapshot() ?? { overrides: {}, observed: {}, accepted: {} },
+        }),
+      });
+      ctx.registerRpc({
+        method: 'providers.contextWindows.setOverride',
+        riskClass: 'admin',
+        description: 'Set or clear a user context window override for a model',
+        inputSchema: z.object({ model: z.string().min(1), tokens: z.number().int().nullable() }),
+        handler: async (p) => {
+          if (!nativeDriver) throw new Error('Native driver is not active');
+          nativeDriver.contextWindows.setOverride(p.model, p.tokens);
+          return { ok: true, resolved: nativeDriver.contextWindows.resolve(p.model) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'compaction.snapshots',
+        riskClass: 'read',
+        description: 'List pre-compaction conversation snapshots (optionally filtered by sessionId)',
+        inputSchema: z.object({ sessionId: z.string().min(1).optional() }).optional(),
+        handler: async (p) => ({
+          snapshots: (nativeDriver?.compactionSnapshots.list(p?.sessionId) ?? []).map((s) => ({
+            snapshotId: s.snapshotId,
+            sessionId: s.sessionId,
+            timestamp: s.timestamp,
+            trigger: s.trigger,
+            strategy: s.strategy,
+            messagesBefore: s.messagesBefore,
+            messagesAfter: s.messagesAfter,
+            tokensBeforeEstimate: s.tokensBeforeEstimate,
+            tokensAfterEstimate: s.tokensAfterEstimate,
+            lineage: s.lineage,
+          })),
+        }),
+      });
+      ctx.registerRpc({
+        method: 'compaction.restore',
+        riskClass: 'write',
+        description: 'Inspect and restore a saved pre-compaction snapshot back into a session transcript',
+        inputSchema: z.object({ sessionId: z.string().min(1), snapshotRef: z.string().min(1) }),
+        handler: async (p) => {
+          if (!nativeDriver) throw new Error('Native driver is not active');
+          const sess = sink.getSession(p.sessionId);
+          if (!sess) throw new Error(`Session not found: ${p.sessionId}`);
+          if (sess.status !== 'idle') {
+            throw new Error(`Cannot restore compaction snapshot while session "${p.sessionId}" is ${sess.status}`);
+          }
+          const snap = nativeDriver.compactionSnapshots.get(p.snapshotRef, p.sessionId);
+          if (!snap) throw new Error(`Compaction snapshot not found: ${p.snapshotRef}`);
+          const active = activeDriverSessions.get(p.sessionId);
+          if (active) {
+            activeDriverSessions.delete(p.sessionId);
+            await active.session.stop().catch(() => {});
+          }
+          const now = Date.now();
+          let restoredCount = 0;
+          // Index tool results by toolCallId so assistant toolCalls reconstruct tools_json faithfully (never forging role:'user' rows)
+          const toolResultsByCallId = new Map<string, string>();
+          for (const m of snap.before) {
+            if (m.role === 'tool' && m.toolCallId) {
+              toolResultsByCallId.set(m.toolCallId, m.content);
+            }
+          }
+          sink.db.transaction(() => {
+            sink.db.query('DELETE FROM messages WHERE session_id = ?').run(p.sessionId);
+            const insertMsg = sink.db.query(`
+              INSERT INTO messages (id, session_id, turn_id, role, content, thinking, driver_id, delivery_state, tools_json, attachments_json, created_at, updated_at)
+              VALUES (?, ?, NULL, ?, ?, NULL, NULL, 'sent', ?, NULL, ?, ?)
+            `);
+            for (const m of snap.before) {
+              if (m.role === 'system' || m.role === 'tool') continue;
+              const ts = now + restoredCount;
+              const toolsJson = m.role === 'assistant' && m.toolCalls && m.toolCalls.length > 0
+                ? JSON.stringify(m.toolCalls.map((tc) => {
+                    const out = toolResultsByCallId.get(tc.id);
+                    return {
+                      callId: tc.id,
+                      toolName: tc.name,
+                      status: 'done' as const,
+                      label: tc.name,
+                      ...(out ? { detail: out.slice(0, 240) } : {}),
+                      startedAt: ts,
+                      finishedAt: ts,
+                    };
+                  }))
+                : null;
+              insertMsg.run(`restored_${snap.snapshotId}_${restoredCount}`, p.sessionId, m.role, m.content, toolsJson, ts, ts);
+              restoredCount += 1;
+            }
+            sink.db.query('UPDATE sessions SET updated_at = ? WHERE id = ?').run(now, p.sessionId);
+          })();
+          const updatedSession = sink.getSession(p.sessionId);
+          if (updatedSession) {
+            sink.commit([{ event: { type: 'session.updated', session: updatedSession } }]);
+          }
+          return { ok: true, snapshotId: snap.snapshotId, restoredMessages: restoredCount };
+        },
+      });
+      ctx.registerRpc({
+        method: 'cache.metrics',
+        riskClass: 'read',
+        description: 'Return prompt-cache hit-rate and token savings telemetry across native turns',
+        inputSchema: z.object({}).optional(),
+        handler: async () => ({
+          metrics: nativeDriver?.cacheHits.getMetrics() ?? {
+            turnsRecorded: 0,
+            totalFreshInputTokens: 0,
+            totalCacheReadTokens: 0,
+            totalCacheWriteTokens: 0,
+            totalCacheWriteLongTokens: 0,
+            hitRate: 0,
+          },
+        }),
+      });
     },
   });
 
@@ -2787,6 +2923,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       await ds.session.stop().catch(() => {});
     }
     activeDriverSessions.clear();
+    nativeDriver?.dispose();
     for (const entry of mcpClients.values()) {
       await entry.client.stop().catch(() => {});
     }

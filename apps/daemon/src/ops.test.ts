@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { GoodVibesClient, applyEnvelope, createInitialClientState } from '@goodvibes/client-runtime';
 import { WEBSOCKET_CHUNK_CHARS, type EventEnvelope } from '@goodvibes/contracts';
+import { NativeAgentDriver } from '@goodvibes/driver-native';
 import { BootRollbackCoordinator, BootRollbackTriggeredError, decideCrashLoopRollback, writePreviousVersionSidecar } from './boot-rollback.ts';
 import { compareVersions, DaemonAutoUpdater } from './auto-updater.ts';
 import { startDaemon } from './server.ts';
@@ -590,6 +591,54 @@ describe('Milestone A: Daemon boot-rollback, auto-updater, SSE fallback & chunke
       ]);
       const receivedHuge = await bigEvent;
       expect(receivedHuge.length).toBe(hugePayload.length);
+
+      // Milestone B P0 #4 regression: compaction.restore preserves assistant toolCalls as tools_json, never forges user rows from tool messages, emits session.updated, and rejects non-idle restore
+      const native = daemon.drivers.get('native');
+      expect(native instanceof NativeAgentDriver).toBe(true);
+      if (native instanceof NativeAgentDriver) {
+        const snap = native.compactionSnapshots.save({
+          sessionId: sess.id,
+          timestamp: Date.now(),
+          trigger: 'manual',
+          strategy: 'autocompact',
+          messagesBefore: 5,
+          messagesAfter: 2,
+          tokensBeforeEstimate: 500,
+          tokensAfterEstimate: 100,
+          before: [
+            { role: 'system', content: 'sys prompt' },
+            { role: 'user', content: 'check file a.ts' },
+            { role: 'assistant', content: 'Reading a.ts', toolCalls: [{ id: 'tc_r1', name: 'read', arguments: '{"path":"a.ts"}' }] },
+            { role: 'tool', toolCallId: 'tc_r1', toolName: 'read', content: 'file body here' },
+            { role: 'assistant', content: 'Done reading a.ts' },
+          ],
+        });
+        let sawSessionUpdated = false;
+        wsClient.subscribeEvents((env) => {
+          if (env.event.type === 'session.updated' && env.event.session.id === sess.id) {
+            sawSessionUpdated = true;
+          }
+        });
+        const restoreRes = await wsClient.call<{ ok: boolean; restoredMessages: number }>('compaction.restore', {
+          sessionId: sess.id,
+          snapshotRef: snap.snapshotId,
+        });
+        expect(restoreRes.ok).toBe(true);
+        // 5 input messages minus 1 system minus 1 tool = 3 restored transcript messages (tool folded into assistant tools_json)
+        expect(restoreRes.restoredMessages).toBe(3);
+        const restoredMsgs = daemon.sink.listMessages(sess.id);
+        expect(restoredMsgs.map((m) => m.role)).toEqual(['user', 'assistant', 'assistant']);
+        expect(restoredMsgs[1]?.tools?.[0]).toMatchObject({ callId: 'tc_r1', toolName: 'read', detail: 'file body here' });
+        expect(sawSessionUpdated).toBe(true);
+
+        // Non-idle session must refuse compaction.restore
+        daemon.sink.db.query("UPDATE sessions SET status = 'running' WHERE id = ?").run(sess.id);
+        await expect(
+          wsClient.call('compaction.restore', { sessionId: sess.id, snapshotRef: snap.snapshotId }),
+        ).rejects.toThrow(/running/);
+        daemon.sink.db.query("UPDATE sessions SET status = 'idle' WHERE id = ?").run(sess.id);
+      }
+
       wsClient.disconnect();
     } finally {
       await daemon.stop();

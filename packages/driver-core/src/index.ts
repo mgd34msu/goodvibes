@@ -1,6 +1,49 @@
 import type { AttachmentRecord, DriverId, DriverStatusRecord, PermissionMode, ReasoningEffort, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
+import type { TurnInputParty } from '@goodvibes/policy-jev';
+import type { SpawnSandboxPolicy } from '@goodvibes/sandbox';
 import { redactLocalText } from '@goodvibes/redaction';
 export { redactLocalText };
+
+export {
+  AMBIENT_API_KEY_STRIP_KEYS,
+  buildAcpHarnessEnv,
+  buildClaudeHarnessEnv,
+  buildCodexHarnessEnv,
+  buildConciseHarnessAppendPrompt,
+  buildMuseHarnessEnv,
+  buildOpenCodeHarnessEnv,
+  CLAUDE_SUBSCRIPTION_STRIP_KEYS,
+  isRateLimitOrQuotaError,
+  MAX_HARNESS_APPEND_PROMPT_CHARS,
+  NESTED_HOST_SESSION_ENV_KEYS,
+  resolveHarnessSandboxBinds,
+  sanitizeSubscriptionCliEnv,
+} from './env.ts';
+export {
+  ANTIGRAVITY_HARNESS_PAUSED,
+  discoverHostedHarnesses,
+  getKnownBinarySearchDirs,
+  isAntigravityBinaryPath,
+  isHarnessPaused,
+  KNOWN_ACP_CANDIDATES,
+  resolveHarnessBinary,
+  type DiscoveredHarness,
+} from './discovery.ts';
+export {
+  createHarnessApprovalRouter,
+  detectUnverifiableCommand,
+  evaluateHostedHarnessPolicyDeny,
+  type CreateHarnessApprovalRouterOptions,
+  type HarnessApprovalDecision,
+  type HarnessApprovalInput,
+  type HarnessApprovalKind,
+  type HarnessApprovalMode,
+} from './approval-router.ts';
+export {
+  HARNESS_MODELS_CACHE_TTL_MS,
+  HARNESS_USAGE_CACHE_TTL_MS,
+  HarnessProviderService,
+} from './provider-service.ts';
 
 export interface DriverApprovalRequest {
   readonly callId: string;
@@ -9,6 +52,15 @@ export interface DriverApprovalRequest {
   readonly summary: string;
   readonly command?: string | undefined;
   readonly targetPaths?: readonly string[] | undefined;
+  readonly kind?: 'command' | 'file-change' | 'permissions' | 'tool' | undefined;
+  readonly acpKind?: string | undefined;
+  readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+  readonly unverifiableReason?: string | undefined;
+}
+
+export interface DriverApprovalOutcome {
+  readonly approved: boolean;
+  readonly scope?: 'once' | 'session' | 'workspace' | 'always' | undefined;
 }
 
 export interface DriverTurnUsage {
@@ -29,7 +81,9 @@ export interface DriverTurnCallbacks {
     error?: string,
   ) => void;
   readonly onApproval: (req: DriverApprovalRequest) => Promise<boolean>;
+  readonly onApprovalDetailed?: ((req: DriverApprovalRequest) => Promise<DriverApprovalOutcome>) | undefined;
   readonly onUsage?: ((usage: DriverTurnUsage) => void) | undefined;
+  readonly onUsageLimitsUpdate?: ((limits: DriverUsageLimits) => void) | undefined;
   readonly attachments?: readonly AttachmentRecord[] | undefined;
 }
 
@@ -43,6 +97,7 @@ export interface DriverMcpServerSpec {
   readonly id: string;
   readonly command?: readonly string[] | undefined;
   readonly url?: string | undefined;
+  readonly headers?: Record<string, string> | undefined;
   readonly env?: Record<string, string> | undefined;
 }
 
@@ -55,6 +110,13 @@ export interface DriverSessionOptions {
   readonly systemPrompt?: string | undefined;
   readonly history?: ReadonlyArray<{ readonly role: 'user' | 'assistant' | 'system'; readonly content: string }> | undefined;
   readonly mcpServers?: readonly DriverMcpServerSpec[] | undefined;
+  readonly resumeSessionId?: string | undefined;
+  readonly profileId?: string | undefined;
+  readonly claudeConfigDir?: string | undefined;
+  readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
+  readonly maxTurns?: number | undefined;
+  readonly approvalMode?: 'interactive' | 'autonomous' | undefined;
+  readonly turnInputParty?: TurnInputParty | undefined;
 }
 
 export interface DriverSession {
@@ -75,14 +137,49 @@ export interface DriverSession {
 export interface DriverUsageWindow {
   readonly label: string;
   readonly usedPct: number;
+  readonly durationMinutes?: number | undefined;
   readonly resetsAt?: string | undefined;
 }
 
 export interface DriverUsageLimits {
   readonly driverId: DriverId;
   readonly available: boolean;
+  readonly partial?: boolean | undefined;
+  readonly probeFailed?: boolean | undefined;
+  readonly unauthenticated?: boolean | undefined;
+  readonly tier?: string | undefined;
+  readonly accountEmail?: string | undefined;
   readonly summary?: string | undefined;
   readonly windows: readonly DriverUsageWindow[];
+}
+
+export interface DriverModelInfo {
+  readonly id: string;
+  readonly displayName: string;
+  readonly providerId?: string | undefined;
+  readonly effortLevels?: readonly string[] | undefined;
+  readonly defaultEffort?: string | undefined;
+}
+
+export interface DriverAuthStatus {
+  readonly driverId: DriverId;
+  readonly loggedIn: boolean;
+  readonly supported: boolean;
+  readonly email?: string | undefined;
+  readonly subscriptionType?: string | undefined;
+  readonly planLabel?: string | undefined;
+  readonly detail?: string | undefined;
+}
+
+export interface DriverAuthFlowSnapshot {
+  readonly flowId: string;
+  readonly driverId: DriverId;
+  readonly method: string;
+  readonly status: 'pending' | 'awaiting_url' | 'awaiting_code' | 'succeeded' | 'failed' | 'cancelled';
+  readonly authUrl?: string | undefined;
+  readonly acceptsCode?: boolean | undefined;
+  readonly error?: string | undefined;
+  readonly startedAt: number;
 }
 
 export interface AgentDriver {
@@ -92,7 +189,15 @@ export interface AgentDriver {
   readonly testingNote?: string | undefined;
   readonly capabilities: DriverStatusRecord['capabilities'];
   probeStatus(): Promise<DriverStatusRecord>;
-  probeUsage?(): Promise<DriverUsageLimits>;
+  probeUsage?(options?: { readonly profileId?: string | undefined }): Promise<DriverUsageLimits>;
+  probeModels?(options?: { readonly profileId?: string | undefined }): Promise<readonly DriverModelInfo[]>;
+  authStatus?(options?: { readonly profileId?: string | undefined }): Promise<DriverAuthStatus>;
+  startAuthLogin?(options?: { readonly method?: string | undefined; readonly profileId?: string | undefined; readonly remote?: boolean | undefined }): Promise<DriverAuthFlowSnapshot>;
+  getAuthFlow?(flowId: string): DriverAuthFlowSnapshot | undefined;
+  submitAuthCode?(flowId: string, code: string): Promise<DriverAuthFlowSnapshot>;
+  cancelAuthLogin?(flowId: string): Promise<boolean>;
+  logoutAuth?(options?: { readonly profileId?: string | undefined }): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }>;
+  dispose?(): void;
   startSession(options: DriverSessionOptions): Promise<DriverSession>;
 }
 
@@ -179,48 +284,8 @@ export class DriverRegistry {
 /**
  * Strip ambient API keys, proxy base URLs, and nested session markers before
  * spawning external subscription CLI harnesses so they use the user's own login cleanly.
+ * (Implemented case-insensitively in `./env.ts` and re-exported above.)
  */
-export function sanitizeSubscriptionCliEnv(
-  baseEnv: Record<string, string | undefined>,
-  extraStripKeys: readonly string[] = [],
-  overrides: Record<string, string> = {},
-): Record<string, string> {
-  const strip = new Set<string>([
-    'ANTHROPIC_API_KEY',
-    'ANTHROPIC_AUTH_TOKEN',
-    'ANTHROPIC_BASE_URL',
-    'OPENAI_API_KEY',
-    'OPENAI_BASE_URL',
-    'AZURE_OPENAI_API_KEY',
-    'CODEX_API_KEY',
-    'OPENROUTER_API_KEY',
-    'GEMINI_API_KEY',
-    'GOOGLE_API_KEY',
-    'GOOGLE_APPLICATION_CREDENTIALS',
-    'GOOGLE_GENAI_USE_VERTEXAI',
-    'META_API_KEY',
-    'META_ACCESS_TOKEN',
-    'GITHUB_TOKEN',
-    'GH_TOKEN',
-    'AWS_SECRET_ACCESS_KEY',
-    'AWS_SESSION_TOKEN',
-    'CLAUDECODE',
-    'CLAUDE_CODE_SSE_PORT',
-    'CLAUDE_CODE_OAUTH_TOKEN',
-    'CLAUDE_CODE_USE_BEDROCK',
-    'CLAUDE_CODE_USE_VERTEX',
-    ...extraStripKeys,
-  ]);
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(baseEnv)) {
-    if (v === undefined || strip.has(k)) continue;
-    out[k] = v;
-  }
-  for (const [k, v] of Object.entries(overrides)) {
-    out[k] = v;
-  }
-  return out;
-}
 
 /** Line-buffered NDJSON reader with bounded line ceiling for stdio CLI harnesses. */
 export class NdjsonLineBuffer {

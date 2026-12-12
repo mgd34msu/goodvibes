@@ -15,7 +15,7 @@ import type {
   ToolActivitySummary,
   TurnUsage,
 } from '@goodvibes/contracts';
-import { PolicyGate } from '@goodvibes/policy-jev';
+import { PolicyGate, type TurnInputParty } from '@goodvibes/policy-jev';
 import { redactLocalText } from '@goodvibes/redaction';
 import type { EventSink, OutboxRow } from './event-sink.ts';
 
@@ -48,7 +48,13 @@ export class SessionEngine {
   private readonly activeToolNames = new Map<string, string>();
   private readonly pendingApprovals = new Map<
     string,
-    { resolve: (approved: boolean) => void; sessionId: string; toolName: string; workspaceRoot: string }
+    {
+      resolve: (res: { readonly approved: boolean; readonly scope: ApprovalScope }) => void;
+      sessionId: string;
+      toolName: string;
+      workspaceRoot: string;
+      reachesProduct: boolean;
+    }
   >();
   private turnExecutor?: TurnExecutor | undefined;
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
@@ -57,6 +63,7 @@ export class SessionEngine {
     readonly permissionMode?: PermissionMode | undefined;
     readonly reasoningEffort?: string | undefined;
     readonly systemPrompt?: string | undefined;
+    readonly turnInputParty?: TurnInputParty | undefined;
   }>();
   private drainingOutbox = false;
   private readonly activeEffectIds = new Set<number>();
@@ -124,22 +131,40 @@ export class SessionEngine {
       readonly permissionMode?: PermissionMode | undefined;
       readonly reasoningEffort?: string | undefined;
       readonly systemPrompt?: string | undefined;
+      readonly turnInputParty?: TurnInputParty | undefined;
     } | undefined,
   ): void {
     const key = `session.overrides.${sessionId}`;
+    const existing = this.getSessionOverrides(sessionId);
     if (!overrides) {
-      this.sessionOverrides.delete(sessionId);
-      this.sink.deleteSetting(key);
-    } else {
-      this.sessionOverrides.set(sessionId, overrides);
-      this.sink.setSetting(key, overrides);
+      // Monotonic party pin: once a session is marked as 'other', never drop that pin on clear.
+      if (existing?.turnInputParty?.party === 'other') {
+        const pinned = { turnInputParty: existing.turnInputParty };
+        this.sessionOverrides.set(sessionId, pinned);
+        this.sink.setSetting(key, pinned);
+      } else {
+        this.sessionOverrides.delete(sessionId);
+        this.sink.deleteSetting(key);
+      }
+      return;
     }
+    const effectiveParty: TurnInputParty | undefined =
+      existing?.turnInputParty?.party === 'other'
+        ? existing.turnInputParty
+        : overrides.turnInputParty ?? existing?.turnInputParty;
+    const merged = {
+      ...overrides,
+      ...(effectiveParty ? { turnInputParty: effectiveParty } : {}),
+    };
+    this.sessionOverrides.set(sessionId, merged);
+    this.sink.setSetting(key, merged);
   }
 
   getSessionOverrides(sessionId: string): {
     readonly permissionMode?: PermissionMode | undefined;
     readonly reasoningEffort?: string | undefined;
     readonly systemPrompt?: string | undefined;
+    readonly turnInputParty?: TurnInputParty | undefined;
   } | undefined {
     const cached = this.sessionOverrides.get(sessionId);
     if (cached) return cached;
@@ -147,6 +172,7 @@ export class SessionEngine {
       readonly permissionMode?: PermissionMode | undefined;
       readonly reasoningEffort?: string | undefined;
       readonly systemPrompt?: string | undefined;
+      readonly turnInputParty?: TurnInputParty | undefined;
     } | null>(`session.overrides.${sessionId}`, null);
     if (stored) {
       this.sessionOverrides.set(sessionId, stored);
@@ -656,8 +682,13 @@ export class SessionEngine {
     readonly summary: string;
     readonly command?: string | undefined;
     readonly targetPaths?: readonly string[] | undefined;
+    readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+    readonly rawCommandUnverifiable?: string | undefined;
+    readonly turnInputParty?: TurnInputParty | undefined;
+    readonly goodvibesHomes?: readonly string[] | undefined;
+    readonly autonomous?: boolean | undefined;
     readonly signal?: AbortSignal | undefined;
-  }): Promise<{ readonly allowed: boolean; readonly reason: string }> {
+  }): Promise<{ readonly allowed: boolean; readonly scope: ApprovalScope; readonly reason: string }> {
     if (this.lifecycleHooks?.onPreTool) {
       try {
         const hookRes = await this.lifecycleHooks.onPreTool({
@@ -668,14 +699,19 @@ export class SessionEngine {
           workspaceRoot: input.workspaceRoot,
         });
         if (!hookRes.allow) {
-          return { allowed: false, reason: hookRes.reason ?? 'Blocked by pre-tool hook' };
+          return { allowed: false, scope: 'once', reason: hookRes.reason ?? 'Blocked by pre-tool hook' };
         }
       } catch (err) {
-        return { allowed: false, reason: `Pre-tool hook failed: ${err instanceof Error ? err.message : String(err)}` };
+        return { allowed: false, scope: 'once', reason: `Pre-tool hook failed: ${err instanceof Error ? err.message : String(err)}` };
       }
     }
-    const mode = this.getSessionOverrides(input.sessionId)?.permissionMode
+    const overrides = this.getSessionOverrides(input.sessionId);
+    const mode = overrides?.permissionMode
       ?? this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+    const effectiveParty: TurnInputParty | undefined =
+      overrides?.turnInputParty?.party === 'other'
+        ? overrides.turnInputParty
+        : input.turnInputParty ?? overrides?.turnInputParty;
     const decision = await this.policy.evaluate({
       sessionId: input.sessionId,
       workspaceRoot: input.workspaceRoot,
@@ -684,11 +720,24 @@ export class SessionEngine {
       summary: input.summary,
       command: input.command,
       targetPaths: input.targetPaths,
+      rawInput: input.rawInput,
+      rawCommandUnverifiable: input.rawCommandUnverifiable,
+      turnInputParty: effectiveParty,
+      goodvibesHomes: input.goodvibesHomes,
       mode,
       ...(input.signal ? { signal: input.signal } : {}),
     });
-    if (decision.action === 'allow') return { allowed: true, reason: decision.reason };
-    if (decision.action === 'deny') return { allowed: false, reason: decision.reason };
+    if (decision.action === 'allow') return { allowed: true, scope: 'once', reason: decision.reason };
+    if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason };
+
+    // Autonomous / background / delegated sessions NEVER block on an interactive owner prompt — fail closed on 'ask'
+    if (input.autonomous) {
+      return {
+        allowed: false,
+        scope: 'once',
+        reason: `Autonomous session requires explicit approval (fail-closed): ${decision.reason}`,
+      };
+    }
 
     const extraSecrets = this.secretValuesProvider?.();
     const approval: ApprovalRecord = {
@@ -703,9 +752,8 @@ export class SessionEngine {
       status: 'pending',
       createdAt: Date.now(),
     };
-    this.sink.commit([{ event: { type: 'approval.requested', approval }, sessionId: input.sessionId }]);
-
-    const approved = await new Promise<boolean>((resolve) => {
+    const reachesProduct = Boolean(decision.reachesProduct);
+    const outcome = await new Promise<{ readonly approved: boolean; readonly scope: ApprovalScope }>((resolve) => {
       const onAbort = (): void => {
         if (!this.pendingApprovals.has(approval.id)) return;
         this.pendingApprovals.delete(approval.id);
@@ -721,8 +769,10 @@ export class SessionEngine {
           },
           sessionId: input.sessionId,
         }]);
-        resolve(false);
+        resolve({ approved: false, scope: 'once' });
       };
+      // Register pending approval BEFORE emitting `approval.requested` so synchronous EventSink subscribers
+      // can resolve immediately without racing the promise listener.
       this.pendingApprovals.set(approval.id, {
         resolve: (val) => {
           input.signal?.removeEventListener('abort', onAbort);
@@ -731,7 +781,12 @@ export class SessionEngine {
         sessionId: input.sessionId,
         toolName: input.toolName,
         workspaceRoot: input.workspaceRoot,
+        reachesProduct,
       });
+      this.sink.commit([{ event: { type: 'approval.requested', approval }, sessionId: input.sessionId }]);
+      if (!this.pendingApprovals.has(approval.id)) {
+        return;
+      }
       if (input.signal?.aborted) {
         onAbort();
         return;
@@ -739,7 +794,11 @@ export class SessionEngine {
       input.signal?.addEventListener('abort', onAbort, { once: true });
     });
 
-    return { allowed: approved, reason: approved ? 'Approved by owner.' : 'Denied by owner.' };
+    return {
+      allowed: outcome.approved,
+      scope: reachesProduct ? 'once' : outcome.scope,
+      reason: outcome.approved ? 'Approved by owner.' : 'Denied by owner.',
+    };
   }
 
   resolveApproval(
@@ -750,9 +809,12 @@ export class SessionEngine {
     const existing = this.sink.getApproval(approvalId);
     if (!existing || existing.status !== 'pending') return undefined;
     const pending = this.pendingApprovals.get(approvalId);
-    if (pending && options?.scope && options.scope !== 'once') {
+    const requestedScope: ApprovalScope = options?.scope ?? 'once';
+    // Actions reaching GoodVibes product state / CLI / secrets are strictly one-shot and NEVER cached across turns/sessions.
+    const effectiveScope: ApprovalScope = pending?.reachesProduct ? 'once' : requestedScope;
+    if (pending && effectiveScope !== 'once' && !pending.reachesProduct) {
       this.policy.remember({
-        scope: options.scope,
+        scope: effectiveScope,
         sessionId: pending.sessionId,
         workspaceRoot: pending.workspaceRoot,
         toolName: pending.toolName,
@@ -766,7 +828,7 @@ export class SessionEngine {
       resolvedAt: Date.now(),
     };
     this.sink.commit([{ event: { type: 'approval.resolved', approval: resolved }, sessionId: existing.sessionId }]);
-    pending?.resolve(approved);
+    pending?.resolve({ approved, scope: effectiveScope });
     this.pendingApprovals.delete(approvalId);
     return resolved;
   }

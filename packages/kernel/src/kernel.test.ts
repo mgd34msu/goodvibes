@@ -161,4 +161,78 @@ describe('@goodvibes/kernel event-sourced engine', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test('gateToolAction clamps product-reach approvals to once (never remembers) and monotonically pins non-owner turnInputParty', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-reach-'));
+    const gvHome = join(dir, 'gv-home');
+    try {
+      const sink = new EventSink(':memory:');
+      const engine = new SessionEngine(sink);
+      engine.setPermissionMode('yolo');
+      const proj = engine.upsertProject({ name: 'p', path: dir });
+      const sess = engine.createSession({ projectId: proj.id, title: 'Reach Test' });
+
+      // 1. Product-reach action asks owner even in YOLO mode, and resolving with scope='always' clamps to 'once' and never remembers
+      let askCount = 0;
+      const unsub = sink.subscribe((env) => {
+        if (env.event.type === 'approval.requested') {
+          askCount += 1;
+          engine.resolveApproval(env.event.approval.id, true, { scope: 'always' });
+        }
+      });
+      const first = await engine.gateToolAction({
+        sessionId: sess.id,
+        turnId: 't1',
+        callId: 'c1',
+        workspaceRoot: dir,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'list secrets',
+        command: 'goodvibes secrets list',
+        goodvibesHomes: [gvHome],
+      });
+      expect(first.allowed).toBe(true);
+      expect(first.scope).toBe('once');
+      expect(askCount).toBe(1);
+
+      // Second identical product-reach call MUST ask again (proving scope='always' was NOT persisted to PolicyGate memory)
+      const second = await engine.gateToolAction({
+        sessionId: sess.id,
+        turnId: 't2',
+        callId: 'c2',
+        workspaceRoot: dir,
+        toolName: 'exec',
+        riskClass: 'exec',
+        summary: 'list secrets again',
+        command: 'goodvibes secrets list',
+        goodvibesHomes: [gvHome],
+      });
+      expect(second.allowed).toBe(true);
+      expect(second.scope).toBe('once');
+      expect(askCount).toBe(2);
+      unsub();
+
+      // 2. Monotonic non-owner party pin: once set to 'other', clearing or overwriting back to 'owner' keeps 'other'
+      engine.setSessionOverrides(sess.id, { turnInputParty: { party: 'other', who: 'acp:peer' } });
+      engine.setSessionOverrides(sess.id, { turnInputParty: { party: 'owner' } });
+      expect(engine.getSessionOverrides(sess.id)?.turnInputParty).toEqual({ party: 'other', who: 'acp:peer' });
+      engine.setSessionOverrides(sess.id, undefined);
+      expect(engine.getSessionOverrides(sess.id)?.turnInputParty).toEqual({ party: 'other', who: 'acp:peer' });
+
+      // Non-owner session denies write even in yolo mode
+      const writeGate = await engine.gateToolAction({
+        sessionId: sess.id,
+        turnId: 't3',
+        callId: 'c3',
+        workspaceRoot: dir,
+        toolName: 'write',
+        riskClass: 'write',
+        summary: 'write file',
+      });
+      expect(writeGate.allowed).toBe(false);
+      sink.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,0 +1,244 @@
+import type { DriverId } from '@goodvibes/contracts';
+import type { AgentDriver, DriverAuthFlowSnapshot, DriverAuthStatus, DriverModelInfo, DriverUsageLimits } from './index.ts';
+
+/**
+ * Harness Provider Service lifted from `main@0793f5bee:harnesses/provider-service.ts`:
+ * - Generation-guarded per-`(driverId, profileId)` usage (5m TTL) and model (10m TTL) caches
+ * - In-flight probe coalescing so concurrent UI/RPC callers never stampede vendor CLIs
+ * - Never negative-caches transient `probeFailed` or `unauthenticated` usage snapshots
+ * - Ingests streamed partial usage updates (e.g., Claude `rate_limit_event`, Muse `usage/changed`)
+ *   while allowing full probes to refresh on demand
+ * - Bumps generation on auth login/logout/change so stale in-flight probes from a prior account cannot resurrect old data
+ */
+
+export const HARNESS_USAGE_CACHE_TTL_MS = 5 * 60_000;
+export const HARNESS_MODELS_CACHE_TTL_MS = 10 * 60_000;
+
+interface CachedUsageEntry {
+  readonly usage: DriverUsageLimits;
+  readonly cachedAt: number;
+  readonly generation: number;
+}
+
+interface CachedModelsEntry {
+  readonly models: readonly DriverModelInfo[];
+  readonly cachedAt: number;
+  readonly generation: number;
+}
+
+export class HarnessProviderService {
+  private readonly usageCache = new Map<string, CachedUsageEntry>();
+  private readonly modelsCache = new Map<string, CachedModelsEntry>();
+  private readonly inflightUsage = new Map<string, Promise<DriverUsageLimits>>();
+  private readonly inflightModels = new Map<string, Promise<readonly DriverModelInfo[]>>();
+  private readonly generations = new Map<string, number>();
+  private readonly now: () => number;
+
+  constructor(
+    private readonly getDriver: (id: DriverId) => AgentDriver | undefined,
+    options?: { readonly now?: (() => number) | undefined },
+  ) {
+    this.now = options?.now ?? (() => Date.now());
+  }
+
+  private cacheKey(driverId: DriverId, profileId?: string): string {
+    return `${driverId}:${profileId?.trim() || 'default'}`;
+  }
+
+  getGeneration(driverId: DriverId, profileId?: string): number {
+    return this.generations.get(this.cacheKey(driverId, profileId)) ?? 0;
+  }
+
+  /** Bump generation and evict cached usage/models on auth state transitions (login/logout/account switch). */
+  invalidate(driverId: DriverId, profileId?: string): number {
+    const key = this.cacheKey(driverId, profileId);
+    const nextGen = (this.generations.get(key) ?? 0) + 1;
+    this.generations.set(key, nextGen);
+    this.usageCache.delete(key);
+    this.modelsCache.delete(key);
+    return nextGen;
+  }
+
+  /** Ingest a streamed/partial usage update from an active harness turn into cache. */
+  ingestLiveUsage(driverId: DriverId, usage: DriverUsageLimits, profileId?: string): void {
+    if (!usage.available) return;
+    const key = this.cacheKey(driverId, profileId);
+    const gen = this.generations.get(key) ?? 0;
+    this.usageCache.set(key, {
+      usage,
+      cachedAt: this.now(),
+      generation: gen,
+    });
+  }
+
+  /** Probe usage with 5m TTL, in-flight coalescing, generation guard, and zero negative caching on transient failures. */
+  async getUsage(
+    driverId: DriverId,
+    options?: { readonly profileId?: string | undefined; readonly forceRefresh?: boolean | undefined },
+  ): Promise<DriverUsageLimits> {
+    const driver = this.getDriver(driverId);
+    if (!driver || !driver.probeUsage) {
+      return {
+        driverId,
+        available: false,
+        summary: `Usage probing not supported for "${driverId}"`,
+        windows: [],
+      };
+    }
+    const key = this.cacheKey(driverId, options?.profileId);
+    const now = this.now();
+    const cached = this.usageCache.get(key);
+    if (
+      !options?.forceRefresh
+      && cached
+      && cached.generation === (this.generations.get(key) ?? 0)
+      && !cached.usage.partial
+      && now - cached.cachedAt < HARNESS_USAGE_CACHE_TTL_MS
+    ) {
+      return cached.usage;
+    }
+
+    const existing = this.inflightUsage.get(key);
+    if (existing) return existing;
+
+    const startGen = this.generations.get(key) ?? 0;
+    const promise = (async (): Promise<DriverUsageLimits> => {
+      try {
+        const result = await driver.probeUsage!({ profileId: options?.profileId });
+        // Never cache stale-generation results or transient probe failures / unauthenticated snapshots
+        if (
+          (this.generations.get(key) ?? 0) === startGen
+          && result.available
+          && !result.probeFailed
+          && !result.unauthenticated
+        ) {
+          this.usageCache.set(key, {
+            usage: result,
+            cachedAt: this.now(),
+            generation: startGen,
+          });
+        }
+        return result;
+      } catch (err) {
+        return {
+          driverId,
+          available: false,
+          probeFailed: true,
+          summary: err instanceof Error ? err.message : String(err),
+          windows: [],
+        };
+      }
+    })().finally(() => {
+      if (this.inflightUsage.get(key) === promise) {
+        this.inflightUsage.delete(key);
+      }
+    });
+
+    this.inflightUsage.set(key, promise);
+    return promise;
+  }
+
+  /** Probe live model catalog with 10m TTL, in-flight coalescing, and generation guard. */
+  async getModels(
+    driverId: DriverId,
+    options?: { readonly profileId?: string | undefined; readonly forceRefresh?: boolean | undefined },
+  ): Promise<readonly DriverModelInfo[]> {
+    const driver = this.getDriver(driverId);
+    if (!driver) return [];
+    const key = this.cacheKey(driverId, options?.profileId);
+    const now = this.now();
+    const cached = this.modelsCache.get(key);
+    if (
+      !options?.forceRefresh
+      && cached
+      && cached.generation === (this.generations.get(key) ?? 0)
+      && now - cached.cachedAt < HARNESS_MODELS_CACHE_TTL_MS
+    ) {
+      return cached.models;
+    }
+
+    const existing = this.inflightModels.get(key);
+    if (existing) return existing;
+
+    const startGen = this.generations.get(key) ?? 0;
+    const promise = (async (): Promise<readonly DriverModelInfo[]> => {
+      let models: readonly DriverModelInfo[];
+      if (driver.probeModels) {
+        models = await driver.probeModels({ profileId: options?.profileId });
+      } else {
+        const status = await driver.probeStatus();
+        models = status.models.map((id) => ({ id, displayName: id }));
+      }
+      if ((this.generations.get(key) ?? 0) === startGen && models.length > 0) {
+        this.modelsCache.set(key, {
+          models,
+          cachedAt: this.now(),
+          generation: startGen,
+        });
+      }
+      return models;
+    })().finally(() => {
+      if (this.inflightModels.get(key) === promise) {
+        this.inflightModels.delete(key);
+      }
+    });
+
+    this.inflightModels.set(key, promise);
+    return promise;
+  }
+
+  async authStatus(driverId: DriverId, profileId?: string): Promise<DriverAuthStatus> {
+    const driver = this.getDriver(driverId);
+    if (!driver) return { driverId, loggedIn: false, supported: false, detail: `Unknown driver: ${driverId}` };
+    if (driver.authStatus) {
+      return driver.authStatus({ profileId });
+    }
+    const status = await driver.probeStatus();
+    return { driverId, loggedIn: status.authenticated, supported: false };
+  }
+
+  async startAuthLogin(
+    driverId: DriverId,
+    options?: { readonly method?: string | undefined; readonly profileId?: string | undefined; readonly remote?: boolean | undefined },
+  ): Promise<DriverAuthFlowSnapshot> {
+    const driver = this.getDriver(driverId);
+    if (!driver?.startAuthLogin) {
+      throw new Error(`Interactive auth login is not supported for driver "${driverId}"`);
+    }
+    this.invalidate(driverId, options?.profileId);
+    return driver.startAuthLogin(options);
+  }
+
+  getAuthFlow(driverId: DriverId, flowId: string): DriverAuthFlowSnapshot | undefined {
+    const driver = this.getDriver(driverId);
+    return driver?.getAuthFlow?.(flowId);
+  }
+
+  async submitAuthCode(driverId: DriverId, flowId: string, code: string, profileId?: string): Promise<DriverAuthFlowSnapshot> {
+    const driver = this.getDriver(driverId);
+    if (!driver?.submitAuthCode) {
+      throw new Error(`Auth code submission is not supported for driver "${driverId}"`);
+    }
+    const snap = await driver.submitAuthCode(flowId, code);
+    if (snap.status === 'succeeded') {
+      this.invalidate(driverId, profileId);
+    }
+    return snap;
+  }
+
+  async cancelAuthLogin(driverId: DriverId, flowId: string): Promise<boolean> {
+    const driver = this.getDriver(driverId);
+    if (!driver?.cancelAuthLogin) return false;
+    return driver.cancelAuthLogin(flowId);
+  }
+
+  async logoutAuth(driverId: DriverId, profileId?: string): Promise<{ readonly ok: boolean; readonly detail?: string | undefined }> {
+    const driver = this.getDriver(driverId);
+    if (!driver?.logoutAuth) {
+      throw new Error(`Auth logout is not supported for driver "${driverId}"`);
+    }
+    const res = await driver.logoutAuth({ profileId });
+    this.invalidate(driverId, profileId);
+    return res;
+  }
+}

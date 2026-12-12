@@ -8,6 +8,7 @@
   },
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",
-    "@goodvibes/driver-core": "workspace:*"
+    "@goodvibes/driver-core": "workspace:*",
+    "@goodvibes/sandbox": "workspace:*"
   }
 }

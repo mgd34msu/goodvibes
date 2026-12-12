@@ -15,7 +15,7 @@ describe('driver-opencode', () => {
 
     const driver = new OpenCodeAgentDriver({
       baseUrl: 'http://127.0.0.1:41234',
-      password: 'secret-pw',
+      password: 'opencode-test-password-16',
       fetchImpl: fakeFetch,
     });
     const session = await driver.startSession({ sessionId: 's1', cwd: '/tmp' });

@@ -3,8 +3,24 @@ import { resolve } from 'node:path';
 import type { ApprovalScope, PermissionMode, RiskClass } from '@goodvibes/contracts';
 import { assertWithinWorkspace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { ExposureTracker } from './exposure.ts';
+import {
+  extractCommandCandidatesFromRawInput,
+  isModelNeverCapability,
+  reachesProductPastGate,
+  type TurnInputParty,
+} from './product-reach.ts';
 
 export { createJudgmentPolicyEvaluator, createSystemOnePolicyEvaluator } from './jev-evaluator.ts';
+export {
+  extractCommandCandidatesFromRawInput,
+  isModelNeverCapability,
+  MODEL_NEVER_CAPABILITIES,
+  PRODUCT_PATH_KEYS,
+  reachesProductPastGate,
+  type ProductReachInput,
+  type ProductReachResult,
+  type TurnInputParty,
+} from './product-reach.ts';
 export {
   ExposureTracker,
   type ConversationExposure,
@@ -36,15 +52,19 @@ export interface PolicyRequest {
   readonly summary: string;
   readonly command?: string | undefined;
   readonly targetPaths?: readonly string[] | undefined;
+  readonly rawInput?: Readonly<Record<string, unknown>> | undefined;
+  readonly rawCommandUnverifiable?: string | undefined;
+  readonly turnInputParty?: TurnInputParty | undefined;
+  readonly goodvibesHomes?: readonly string[] | undefined;
   readonly mode: PermissionMode;
   readonly battery?: PolicyBatteryKind | undefined;
   readonly signal?: AbortSignal | undefined;
 }
 
 export type PolicyDecision =
-  | { readonly action: 'allow'; readonly reason: string; readonly decidedBy: 'rule' | 'memory' | 'jev' }
-  | { readonly action: 'deny'; readonly reason: string; readonly decidedBy: 'rule' | 'memory' | 'jev' }
-  | { readonly action: 'ask'; readonly reason: string; readonly decidedBy: 'rule' | 'jev' };
+  | { readonly action: 'allow'; readonly reason: string; readonly decidedBy: 'rule' | 'memory' | 'jev'; readonly reachesProduct?: boolean | undefined }
+  | { readonly action: 'deny'; readonly reason: string; readonly decidedBy: 'rule' | 'memory' | 'jev'; readonly reachesProduct?: boolean | undefined }
+  | { readonly action: 'ask'; readonly reason: string; readonly decidedBy: 'rule' | 'jev'; readonly reachesProduct?: boolean | undefined };
 
 /** Pluggable semantic Jev decision model port (used only when mode === 'jev-decides'). */
 export interface JevEvaluator {
@@ -454,13 +474,77 @@ export class PolicyGate {
   }
 
   async evaluate(req: PolicyRequest): Promise<PolicyDecision> {
-    // 0. Owner & built-in NEVER-RUN hard-deny rail: enforced unconditionally EVEN IN YOLO MODE.
-    const cmdCandidates = req.command ? expandShellCommandCandidates(req.command, req.workspaceRoot) : [];
-    if (req.command) {
-      const neverRunReason = this.checkNeverRun(req.command, req.workspaceRoot);
+    // 0. Non-overridable capability & boundary guards (enforced unconditionally EVEN IN YOLO MODE):
+    // 0a. MODEL_NEVER: owner-only/self-escalation operations blocked across all modes
+    if (isModelNeverCapability(req.toolName)) {
+      return {
+        action: 'deny',
+        reason: `Blocked by MODEL_NEVER policy: "${req.toolName}" requires direct owner action.`,
+        decidedBy: 'rule',
+      };
+    }
+
+    // 0b. Unverifiable command input: fail closed unconditionally
+    if (req.rawCommandUnverifiable) {
+      return {
+        action: 'deny',
+        reason: `Blocked unverifiable command input: ${req.rawCommandUnverifiable}`,
+        decidedBy: 'rule',
+      };
+    }
+
+    // Collect ALL command strings up front (`req.command` + polymorphic `req.rawInput` / `metadata` fields).
+    // Any action carrying a shell command cannot fast-path as `riskClass: 'read'` — promote to `'exec'` so
+    // non-owner, exposure, Plan, Ask, and Jev rails inspect all commands uniformly.
+    const allRawCommands = [
+      ...(req.command ? [req.command] : []),
+      ...extractCommandCandidatesFromRawInput(req.rawInput),
+    ];
+    const effectiveRiskClass: RiskClass =
+      req.riskClass === 'read' && allRawCommands.length > 0 ? 'exec' : req.riskClass;
+
+    // 0c. Non-owner turn input boundary: non-owner sessions stay strictly read-only in EVERY mode (even yolo)
+    if (req.turnInputParty?.party === 'other' && effectiveRiskClass !== 'read') {
+      const who = req.turnInputParty.who ? ` (${req.turnInputParty.who})` : '';
+      return {
+        action: 'deny',
+        reason: `Non-owner session${who} is restricted to read-only operations; blocked ${req.toolName} (${effectiveRiskClass}).`,
+        decidedBy: 'rule',
+      };
+    }
+
+    // 0d. Owner & built-in NEVER-RUN hard-deny rail: enforced unconditionally EVEN IN YOLO MODE.
+    // Inspect BOTH `req.command` AND all command-bearing fields in `req.rawInput` (`command`, `cmd`, `script`, `commands`).
+    const cmdCandidates: string[] = [];
+    for (const rawCmd of allRawCommands) {
+      const neverRunReason = this.checkNeverRun(rawCmd, req.workspaceRoot);
       if (neverRunReason) {
         return { action: 'deny', reason: neverRunReason, decidedBy: 'rule' };
       }
+      for (const expanded of expandShellCommandCandidates(rawCmd, req.workspaceRoot)) {
+        if (!cmdCandidates.includes(expanded)) cmdCandidates.push(expanded);
+      }
+    }
+
+    // 0e. Product-reach probe: actions touching GoodVibes binaries or ~/.goodvibes state are NEVER auto-approved (even in yolo or just-vibes)
+    const productReach = reachesProductPastGate(
+      {
+        toolName: req.toolName,
+        workspaceRoot: req.workspaceRoot,
+        command: req.command,
+        targetPaths: req.targetPaths,
+        rawInput: req.rawInput,
+        goodvibesHomes: req.goodvibesHomes,
+      },
+      cmdCandidates,
+    );
+    if (productReach.reachesProduct) {
+      return {
+        action: req.mode === 'plan' || req.mode === 'just-vibes' ? 'deny' : 'ask',
+        reason: `Product-reach guard: ${productReach.reason ?? 'Action reaches GoodVibes internals and requires explicit owner confirmation.'}`,
+        decidedBy: 'rule',
+        reachesProduct: true,
+      };
     }
 
     // 0b. Explicit remembered DENY rules apply before destructive/just-vibes/read fast-paths (unless yolo).
@@ -497,15 +581,21 @@ export class PolicyGate {
       }
     }
 
+    // Inspect ALL extracted command strings (req.command + polymorphic rawInput fields) for read-only & memory fast-paths
+    const allCommandsReadOnly =
+      allRawCommands.length > 0 && allRawCommands.every((c) => isSafeReadOnlyShellCommand(c));
+    const hasSecondaryDifferingCommand =
+      allRawCommands.length > 1 && new Set(allRawCommands.map((c) => c.trim())).size > 1;
+
     // 2. Plan mode strictly permits safe read-only operations.
     if (req.mode === 'plan') {
-      if (req.riskClass === 'read') {
+      if (effectiveRiskClass === 'read') {
         return { action: 'allow', reason: 'Read-only operation allowed in Plan mode.', decidedBy: 'rule' };
       }
-      if (req.riskClass === 'exec' && req.command && isSafeReadOnlyShellCommand(req.command)) {
+      if (effectiveRiskClass === 'exec' && allCommandsReadOnly) {
         return { action: 'allow', reason: 'Read-only inspection command allowed in Plan mode.', decidedBy: 'rule' };
       }
-      return { action: 'deny', reason: `Tool "${req.toolName}" (${req.riskClass}) is blocked in Plan mode.`, decidedBy: 'rule' };
+      return { action: 'deny', reason: `Tool "${req.toolName}" (${effectiveRiskClass}) is blocked in Plan mode.`, decidedBy: 'rule' };
     }
 
     // 2b. Exposure tightening: a session that read untrusted outside content
@@ -514,7 +604,7 @@ export class PolicyGate {
     if (
       req.mode !== 'yolo'
       && this.exposure.isExposed(req.sessionId)
-      && (req.riskClass === 'write' || req.riskClass === 'exec' || req.riskClass === 'network' || req.riskClass === 'admin')
+      && (effectiveRiskClass === 'write' || effectiveRiskClass === 'exec' || effectiveRiskClass === 'network' || effectiveRiskClass === 'admin')
     ) {
       const origins = this.exposure.get(req.sessionId).map((e) => `${e.surface}:${e.origin}`).join(', ');
       return {
@@ -529,36 +619,43 @@ export class PolicyGate {
       return { action: 'allow', reason: 'Allowed in YOLO mode.', decidedBy: 'rule' };
     }
     if (req.mode === 'just-vibes') {
-      if (req.riskClass === 'admin') {
+      if (effectiveRiskClass === 'admin') {
         return { action: 'ask', reason: 'Admin action requires confirmation even in Just vibes mode.', decidedBy: 'rule' };
       }
       return { action: 'allow', reason: 'Workspace action allowed in Just vibes mode.', decidedBy: 'rule' };
     }
 
     // 4. Read-only tools are always low-risk when not touching sensitive paths.
-    if (req.riskClass === 'read') {
+    if (effectiveRiskClass === 'read') {
       return { action: 'allow', reason: 'Safe read-only workspace operation.', decidedBy: 'rule' };
     }
 
-    // 5. Remembered user approval rules (including tiered commandPrefix / pathPrefix matching).
+    // 5. Remembered user approval rules (never allow-fast-path when polymorphic rawInput carries a differing secondary command)
     const mem = this.matchMemory(req);
-    if (mem) {
+    if (mem && (mem.action === 'deny' || !hasSecondaryDifferingCommand)) {
       return { action: mem.action, reason: `Matched remembered ${mem.scope} decision for ${req.toolName}.`, decidedBy: 'memory' };
     }
 
     // 6. Ask mode asks the user directly.
     if (req.mode === 'ask') {
-      return { action: 'ask', reason: `Confirm ${req.toolName} (${req.riskClass}).`, decidedBy: 'rule' };
+      return { action: 'ask', reason: `Confirm ${req.toolName} (${effectiveRiskClass}).`, decidedBy: 'rule' };
     }
 
     // 7. Jev decides mode: safe read-only shell commands pass fast, otherwise consult semantic JevEvaluator (fail-ask).
-    if (req.riskClass === 'exec' && req.command && isSafeReadOnlyShellCommand(req.command)) {
+    if (effectiveRiskClass === 'exec' && allCommandsReadOnly) {
       return { action: 'allow', reason: 'Read-only inspection command approved by Jev fast-path.', decidedBy: 'rule' };
     }
 
     if (this.jev) {
       try {
-        const res = await this.jev.evaluate(req);
+        const normalizedCommand = allRawCommands.length > 0
+          ? [...new Set(allRawCommands.map((c) => c.trim()))].join(' ; ')
+          : req.command;
+        const res = await this.jev.evaluate({
+          ...req,
+          riskClass: effectiveRiskClass,
+          ...(normalizedCommand !== undefined ? { command: normalizedCommand } : {}),
+        });
         return { action: res.verdict, reason: res.reason, decidedBy: 'jev' };
       } catch {
         return { action: 'ask', reason: 'Jev evaluator unavailable; asking owner.', decidedBy: 'jev' };
@@ -568,7 +665,7 @@ export class PolicyGate {
     // Fail-safe when no Jev / System One model is configured: ask owner for writes, exec, network, and admin.
     return {
       action: 'ask',
-      reason: `No Jev decision model is configured; confirm ${req.toolName} (${req.riskClass}).`,
+      reason: `No Jev decision model is configured; confirm ${req.toolName} (${effectiveRiskClass}).`,
       decidedBy: 'jev',
     };
   }

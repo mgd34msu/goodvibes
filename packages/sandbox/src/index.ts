@@ -21,6 +21,8 @@ export interface ContainedRunOptions {
   readonly cwd: string;
   readonly workspaceRoot?: string | undefined;
   readonly env?: Record<string, string | undefined> | undefined;
+  /** When true, use `options.env` as the complete environment (after dynamic-linker stripping) instead of merging over `process.env`. */
+  readonly replaceEnv?: boolean | undefined;
   readonly allowSecretEnvKeys?: readonly string[] | undefined;
   readonly timeoutMs?: number | undefined;
   readonly maxOutputBytes?: number | undefined;
@@ -50,7 +52,7 @@ export interface ContainedRunResult {
 }
 
 const SECRET_ENV_PATTERN = /(?:^|_)(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIAL|AUTH)(?:$|_)/i;
-const DANGEROUS_INJECTION_ENV_KEYS = new Set([
+export const DANGEROUS_INJECTION_ENV_KEYS: ReadonlySet<string> = new Set([
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
   'LD_AUDIT',
@@ -61,6 +63,20 @@ const DANGEROUS_INJECTION_ENV_KEYS = new Set([
   'ENV',
   'NODE_OPTIONS',
 ]);
+
+/** Strip dynamic-linker and shell-startup injection variables case-insensitively. */
+export function stripDynamicLinkerEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) continue;
+    const upper = k.toUpperCase();
+    if (DANGEROUS_INJECTION_ENV_KEYS.has(upper) || upper.startsWith('DYLD_')) continue;
+    out[k] = v;
+  }
+  return out;
+}
 
 function resolveRealOrParent(p: string, hops = 0): string {
   if (hops > 32) {
@@ -197,7 +213,8 @@ export function buildSanitizedEnv(
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(baseEnv)) {
     if (v === undefined) continue;
-    if (DANGEROUS_INJECTION_ENV_KEYS.has(k.toUpperCase())) continue;
+    const upper = k.toUpperCase();
+    if (DANGEROUS_INJECTION_ENV_KEYS.has(upper) || upper.startsWith('DYLD_')) continue;
     if (!allow.has(k) && SECRET_ENV_PATTERN.test(k)) continue;
     out[k] = v;
   }
@@ -314,6 +331,7 @@ export function buildSeatbeltProfile(
   isolateNetwork: boolean,
   homeDir: string = homedir(),
   privateTmpDir?: string | undefined,
+  extra?: { readonly extraRoBinds?: readonly string[] | undefined; readonly extraRwBinds?: readonly string[] | undefined },
 ): string {
   const lexicalCwd = resolve(cwd);
   const realCwd = resolveRealOrParent(cwd);
@@ -322,6 +340,36 @@ export function buildSeatbeltProfile(
   const tmpVariants = privateTmpDir
     ? [...new Set([...macPathVariants(resolve(privateTmpDir)), ...macPathVariants(resolveRealOrParent(privateTmpDir))])]
     : ['/tmp', '/private/tmp'];
+
+  const deniedHomeTargets = realHome ? SEATBELT_DENIED_HOME_SUBPATHS.map((s) => join(realHome, s)) : [];
+  const isForbiddenSystemTarget = (candidate: string): boolean => {
+    const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+    return (
+      norm === '/'
+      || norm === '/tmp'
+      || norm === '/private/tmp'
+      || norm === '/opt'
+      || norm.startsWith('/opt/')
+      || norm === '/nix'
+      || norm.startsWith('/nix/')
+      || norm === '/Applications'
+      || norm.startsWith('/Applications/')
+      || FORBIDDEN_SYSTEM_ROOTS.has(norm)
+      || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
+    );
+  };
+  const filterExtraBind = (rawPath: string, allowSystemRo: boolean): string[] => {
+    const abs = resolve(rawPath);
+    const real = resolveRealOrParent(abs);
+    if (real === '/' || (realHome && (real === realHome || !escapesRelative(relative(real, realHome))))) return [];
+    if (!allowSystemRo && (isForbiddenSystemTarget(abs) || isForbiddenSystemTarget(real))) return [];
+    if (deniedHomeTargets.some((d) => !escapesRelative(relative(d, real)) || !escapesRelative(relative(real, d)))) {
+      return [];
+    }
+    return [...new Set([...macPathVariants(abs), ...macPathVariants(real)])];
+  };
+  const extraRoVariants = (extra?.extraRoBinds ?? []).flatMap((p) => filterExtraBind(p, true));
+  const extraRwVariants = (extra?.extraRwBinds ?? []).flatMap((p) => filterExtraBind(p, false));
 
   const readAllowSubpaths = [
     '/usr',
@@ -342,6 +390,8 @@ export function buildSeatbeltProfile(
     '/Applications/Xcode.app',
     ...cwdVariants,
     ...tmpVariants,
+    ...extraRoVariants,
+    ...extraRwVariants,
   ];
   if (realHome) {
     for (const rel of SEATBELT_ALLOWED_HOME_TOOLCHAINS) {
@@ -369,6 +419,7 @@ export function buildSeatbeltProfile(
   const writeAllowExpr = [
     ...cwdVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
     ...tmpVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
+    ...extraRwVariants.map((p) => `(subpath "${escapeSbplString(p)}")`),
     '(literal "/dev/null")',
     '(literal "/dev/tty")',
   ].join(' ');
@@ -402,6 +453,8 @@ export function wrapContainedCommand(
     readonly boundary?: 'host-allowed' | 'required' | undefined;
     readonly isolateNetwork?: boolean | undefined;
     readonly privateTmpDir?: string | undefined;
+    readonly extraRoBinds?: readonly string[] | undefined;
+    readonly extraRwBinds?: readonly string[] | undefined;
   },
 ): { readonly cmd: string[]; readonly sandboxedWithBwrap: boolean; readonly sandboxBackend: 'bwrap' | 'seatbelt' | 'none' } {
   const needsBoundary = options.boundary === 'required' || options.isolateNetwork === true;
@@ -523,6 +576,44 @@ export function wrapContainedCommand(
       }
     }
 
+    // Explicit caller-supplied extra read-only & read-write binds (e.g. vendor CLI config/cache dirs)
+    // Strictly refuses ALL FORBIDDEN_SYSTEM_ROOTS / FORBIDDEN_SYSTEM_PREFIXES, `/tmp`, `$HOME` root/ancestors,
+    // and any sensitive credential/GoodVibes subpath.
+    const extraRwBindsArgs: string[] = [];
+    const seenRwBinds = new Set<string>([realCwd]);
+    const isSafeExtraBind = (candidate: string, isWritable: boolean): boolean => {
+      const norm = candidate.length > 1 ? candidate.replace(/\/+$/, '') : candidate;
+      if (norm === '/' || norm === '/tmp' || norm === '/private/tmp') return false;
+      if (
+        FORBIDDEN_SYSTEM_ROOTS.has(norm)
+        || FORBIDDEN_SYSTEM_PREFIXES.some((prefix) => norm.startsWith(prefix))
+      ) {
+        return false;
+      }
+      if (realHome && (norm === realHome || !escapesRelative(relative(norm, realHome)))) return false;
+      if (deniedHomeTargets.some((d) => !escapesRelative(relative(d, norm)) || !escapesRelative(relative(norm, d)))) {
+        return false;
+      }
+      if (isWritable && (norm === '/opt' || norm.startsWith('/opt/') || norm === '/nix' || norm.startsWith('/nix/'))) {
+        return false;
+      }
+      return true;
+    };
+    for (const rawRo of options.extraRoBinds ?? []) {
+      if (!rawRo || !existsSync(rawRo)) continue;
+      const realRo = resolveRealOrParent(rawRo);
+      if (seenRoBinds.has(realRo) || !isSafeExtraBind(realRo, false)) continue;
+      seenRoBinds.add(realRo);
+      extraRoBinds.push('--ro-bind', realRo, realRo);
+    }
+    for (const rawRw of options.extraRwBinds ?? []) {
+      if (!rawRw || !existsSync(rawRw)) continue;
+      const realRw = resolveRealOrParent(rawRw);
+      if (seenRwBinds.has(realRw) || !isSafeExtraBind(realRw, true)) continue;
+      seenRwBinds.add(realRw);
+      extraRwBindsArgs.push('--bind', realRw, realRw);
+    }
+
     return {
       cmd: [
         bwrap,
@@ -537,6 +628,7 @@ export function wrapContainedCommand(
         '--dev', '/dev',
         '--tmpfs', '/tmp',
         ...extraRoBinds,
+        ...extraRwBindsArgs,
         '--bind', realCwd, realCwd,
         ...sensitiveCovers,
         '--chdir', realCwd,
@@ -556,7 +648,16 @@ export function wrapContainedCommand(
   if (seatbelt) {
     const realCwd = resolveRealOrParent(options.cwd);
     return {
-      cmd: [seatbelt, '-p', buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), homedir(), options.privateTmpDir), '--', ...argv],
+      cmd: [
+        seatbelt,
+        '-p',
+        buildSeatbeltProfile(realCwd, Boolean(options.isolateNetwork), homedir(), options.privateTmpDir, {
+          extraRoBinds: options.extraRoBinds,
+          extraRwBinds: options.extraRwBinds,
+        }),
+        '--',
+        ...argv,
+      ],
       sandboxedWithBwrap: false,
       sandboxBackend: 'seatbelt',
     };
@@ -638,11 +739,15 @@ export async function runContained(
   let onAbort: (() => void) | undefined;
 
   try {
-    const env = buildSanitizedEnv(
-      process.env,
-      privateTmpDir ? { ...options.env, TMPDIR: privateTmpDir } : options.env,
-      options.allowSecretEnvKeys,
-    );
+    const env = options.replaceEnv
+      ? stripDynamicLinkerEnv(
+          privateTmpDir ? { ...(options.env ?? {}), TMPDIR: privateTmpDir } : (options.env ?? {}),
+        )
+      : buildSanitizedEnv(
+          process.env,
+          privateTmpDir ? { ...options.env, TMPDIR: privateTmpDir } : options.env,
+          options.allowSecretEnvKeys,
+        );
 
     const { cmd, sandboxedWithBwrap, sandboxBackend } = wrapContainedCommand(argv, {
       cwd,
@@ -754,4 +859,192 @@ export function launchDetachedCommand(
     stderr: 'ignore',
   });
   proc.unref();
+}
+
+// ---------------------------------------------------------------------------
+// Long-Running Contained Process Spawning & Graceful Teardown (CLI Harnesses / ACP)
+// ---------------------------------------------------------------------------
+
+export type SpawnSandboxPolicy = 'contain' | 'host';
+
+export interface ContainedProcessOptions {
+  readonly cwd: string;
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly stdin?: 'pipe' | 'ignore' | undefined;
+  readonly stdout?: 'pipe' | 'ignore' | undefined;
+  readonly stderr?: 'pipe' | 'ignore' | undefined;
+  /** `'contain'` (default) wraps with OS `bwrap`/Seatbelt via `wrapContainedCommand`; `'host'` runs directly with scrubbed dynamic-linker env. */
+  readonly sandboxPolicy?: SpawnSandboxPolicy | undefined;
+  readonly boundary?: 'host-allowed' | 'required' | undefined;
+  readonly isolateNetwork?: boolean | undefined;
+  readonly extraRoBinds?: readonly string[] | undefined;
+  readonly extraRwBinds?: readonly string[] | undefined;
+}
+
+export interface ContainedProcessHandle {
+  readonly pid: number;
+  readonly stdin?: { write(data: string | Uint8Array): unknown; flush?: () => unknown; end?: () => unknown } | undefined;
+  readonly stdout?: ReadableStream<Uint8Array> | undefined;
+  readonly stderr?: ReadableStream<Uint8Array> | undefined;
+  readonly exited: Promise<number>;
+  readonly sandboxBackend: 'bwrap' | 'seatbelt' | 'none';
+  readonly sandboxedWithBwrap: boolean;
+  readonly wrappedCmd: readonly string[];
+  kill(signal?: number | NodeJS.Signals): void;
+}
+
+/**
+ * Single canonical long-running subprocess launcher used by ALL external CLI harnesses
+ * (`claude-code`, `codex`, `opencode`, `muse`, `acp`) and local plugins:
+ * - enforces `assertSafeWorkspaceDir(cwd)`
+ * - strips dynamic-linker / injection env vars case-insensitively
+ * - wraps via `wrapContainedCommand` (`bwrap` / Seatbelt) whenever `sandboxPolicy !== 'host'`
+ * - allocates and cleans up a private Seatbelt `TMPDIR` on macOS.
+ */
+export function spawnContainedProcess(
+  argv: readonly string[],
+  options: ContainedProcessOptions,
+): ContainedProcessHandle {
+  if (argv.length === 0 || !argv[0]?.trim()) {
+    throw new Error('spawnContainedProcess requires a non-empty argv');
+  }
+  const safeCwd = assertSafeWorkspaceDir(options.cwd, 'harness working directory');
+  const policy: SpawnSandboxPolicy = options.sandboxPolicy ?? 'contain';
+  const useSandbox = policy === 'contain';
+  if (!useSandbox && (options.boundary === 'required' || options.isolateNetwork === true)) {
+    throw new ContainmentUnavailableError(
+      'Cannot satisfy boundary="required" or isolateNetwork=true when sandboxPolicy="host".',
+    );
+  }
+
+  const needsSeatbeltTmp = useSandbox && process.platform === 'darwin' && detectSeatbeltPath() !== null;
+  const privateTmpDir = needsSeatbeltTmp ? mkdtempSync(join(tmpdir(), 'gv-sb-proc-')) : undefined;
+
+  try {
+    const cleanEnv = stripDynamicLinkerEnv(options.env ?? process.env);
+    if (privateTmpDir) {
+      cleanEnv['TMPDIR'] = privateTmpDir;
+      cleanEnv['TEMP'] = privateTmpDir;
+      cleanEnv['TMP'] = privateTmpDir;
+    }
+
+    const wrapped = useSandbox
+      ? wrapContainedCommand(argv, {
+          cwd: safeCwd,
+          useBubblewrap: true,
+          boundary: options.boundary ?? 'host-allowed',
+          isolateNetwork: options.isolateNetwork ?? false,
+          privateTmpDir,
+          extraRoBinds: options.extraRoBinds,
+          extraRwBinds: options.extraRwBinds,
+        })
+      : { cmd: [...argv], sandboxedWithBwrap: false, sandboxBackend: 'none' as const };
+
+    const proc = Bun.spawn(wrapped.cmd, {
+      cwd: safeCwd,
+      env: cleanEnv,
+      stdin: options.stdin ?? 'pipe',
+      stdout: options.stdout ?? 'pipe',
+      stderr: options.stderr ?? 'pipe',
+    });
+
+    const exited = proc.exited.finally(() => {
+      if (privateTmpDir) {
+        try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+    });
+
+    return {
+      pid: proc.pid,
+      stdin: options.stdin === 'ignore' ? undefined : proc.stdin,
+      stdout: options.stdout === 'ignore' ? undefined : proc.stdout,
+      stderr: options.stderr === 'ignore' ? undefined : proc.stderr,
+      exited,
+      sandboxBackend: wrapped.sandboxBackend,
+      sandboxedWithBwrap: wrapped.sandboxedWithBwrap,
+      wrappedCmd: wrapped.cmd,
+      kill: (sig?: number | NodeJS.Signals) => {
+        try {
+          if (sig !== undefined) proc.kill(sig);
+          else proc.kill();
+        } catch {
+          // Process already exited
+        }
+      },
+    };
+  } catch (err) {
+    if (privateTmpDir) {
+      try { rmSync(privateTmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    throw err;
+  }
+}
+
+export interface StopChildOptions {
+  readonly cancel?: (() => Promise<void> | void) | undefined;
+  readonly graceMs?: number | undefined;
+  readonly forcedExitMs?: number | undefined;
+}
+
+/**
+ * Deterministic graceful child teardown matching `main`'s `stopAcpChild`:
+ * 1. Optional protocol cancel (bounded by `graceMs`)
+ * 2. Close stdin + send `SIGTERM` + wait up to `graceMs` (default 250ms)
+ * 3. Escalate to `SIGKILL` + wait up to `forcedExitMs` (default 5000ms)
+ */
+export async function stopChildGracefully(
+  child: Pick<ContainedProcessHandle, 'exited' | 'kill'> & { readonly pid?: number | undefined; readonly stdin?: ContainedProcessHandle['stdin'] | undefined },
+  options?: StopChildOptions,
+): Promise<void> {
+  const graceMs = Math.max(10, options?.graceMs ?? 250);
+  const forcedExitMs = Math.max(50, options?.forcedExitMs ?? 5_000);
+
+  let exited = false;
+  const exitDone = child.exited.then(
+    () => { exited = true; },
+    () => { exited = true; },
+  );
+
+  const waitWithTimer = async (ms: number): Promise<boolean> => {
+    if (exited) return true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        exitDone,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, ms);
+          (timer as unknown as { unref?: () => void }).unref?.();
+        }),
+      ]);
+      return exited;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  if (options?.cancel && !exited) {
+    try {
+      let cancelTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.resolve(options.cancel()).catch(() => {}),
+        new Promise<void>((resolve) => {
+          cancelTimer = setTimeout(resolve, graceMs);
+          (cancelTimer as unknown as { unref?: () => void }).unref?.();
+        }),
+      ]).finally(() => {
+        if (cancelTimer) clearTimeout(cancelTimer);
+      });
+    } catch {
+      // Ignore cancel errors during teardown
+    }
+  }
+
+  try { child.stdin?.end?.(); } catch { /* ignore */ }
+  if (exited) return;
+
+  try { child.kill('SIGTERM'); } catch { /* ignore */ }
+  if (await waitWithTimer(graceMs)) return;
+
+  try { child.kill('SIGKILL'); } catch { /* ignore */ }
+  await waitWithTimer(forcedExitMs);
 }

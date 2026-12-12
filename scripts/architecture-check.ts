@@ -15,11 +15,6 @@ const ALLOWED_DIRECT_SPAWN_FILES = new Set([
   'packages/pty/src/index.ts',
   'packages/tools-core/src/index.ts',
   'packages/tools-core/src/mcp-clients.ts',
-  'packages/driver-acp/src/index.ts',
-  'packages/driver-claude-code/src/index.ts',
-  'packages/driver-codex/src/index.ts',
-  'packages/driver-muse/src/index.ts',
-  'packages/driver-opencode/src/index.ts',
   'modules/mod-power/src/index.ts',
 ]);
 
@@ -178,7 +173,7 @@ for (const file of allTests) {
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) {
       const exprText = node.expression.getText(sf);
-      if (/\b(?:Bun\.spawn|Bun\.spawnSync|spawn|spawnSync|execFile|execFileSync|exec|execSync)$/.test(exprText)) {
+      if (/\b(?:Bun\.spawn|Bun\.spawnSync|spawn|spawnSync|spawnContainedProcess|runContained|execFile|execFileSync|exec|execSync)$/.test(exprText)) {
         const firstArg = node.arguments[0]?.getText(sf) ?? '';
         if (/['"]agy['"]/.test(firstArg)) {
           console.error(`SAFETY VIOLATION ${relative(repoRoot, file)}: live Antigravity (agy) process spawn in test is forbidden`);

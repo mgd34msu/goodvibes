@@ -74,11 +74,13 @@ describe('driver-antigravity (local stub unit tests ONLY — never live agy)', (
       expect(parseAntigravityUsageJson('not-json').available).toBe(false);
       expect(parseGeminiThoughtLevels([{ id: 'thought_level', options: [{ value: 'low' }, { value: 'high' }] }])).toEqual(['low', 'high']);
 
-      // Refuse non-Gemini models
+      // Refuse non-Gemini models AND Gemini orchestrator models on startSession and setModel
       await expect(driver.startSession({ sessionId: 's1', cwd: baseHome, model: 'anthropic/claude-sonnet-4' })).rejects.toThrow(/Refused to route/);
+      await expect(driver.startSession({ sessionId: 's1b', cwd: baseHome, model: 'google/gemini-orchestrator' })).rejects.toThrow(/not a supported Gemini model/i);
 
       // Works cleanly against local stub
       const session = await driver.startSession({ sessionId: 's2', cwd: baseHome, model: 'google/gemini-2.5-pro' });
+      await expect(session.setModel!('google/gemini-orchestrator')).rejects.toThrow(/not a supported Gemini model/i);
       expect(spawnedCmd[0]).toBe('agy');
       expect(spawnedCmd).toContain('--app-data-dir');
       const res = await session.sendTurn(

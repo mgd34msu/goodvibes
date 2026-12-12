@@ -5,6 +5,7 @@ import type { DriverStatusRecord } from '@goodvibes/contracts';
 import { AcpAgentDriver, type AcpSpawnFn } from '@goodvibes/driver-acp';
 import {
   assertDriverModelCompatible,
+  sanitizeSubscriptionCliEnv,
   type AgentDriver,
   type DriverSession,
   type DriverSessionOptions,
@@ -14,6 +15,46 @@ import {
 
 export const ANTIGRAVITY_TESTING_NOTE =
   'Antigravity (agy) is implemented behind AgentDriver, but live/E2E testing is paused until Google further clarifies its Terms of Service and Acceptable Use Policy.';
+
+export const MIN_ANTIGRAVITY_ACP_VERSION = [1, 5, 1] as const;
+
+/** Parse an Antigravity CLI semver tuple `[major, minor, patch]` without executing any binary. */
+export function parseAntigravityCliVersion(raw: string): readonly [number, number, number] | null {
+  const m = /\b(\d+)\.(\d+)\.(\d+)\b/.exec(raw);
+  if (!m?.[1] || !m[2] || !m[3]) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])] as const;
+}
+
+export function isAntigravityVersionSupported(ver: readonly [number, number, number] | null): boolean {
+  if (!ver) return false;
+  const [maj, min, pat] = ver;
+  const [reqMaj, reqMin, reqPat] = MIN_ANTIGRAVITY_ACP_VERSION;
+  if (maj !== reqMaj) return maj > reqMaj;
+  if (min !== reqMin) return min > reqMin;
+  return pat >= reqPat;
+}
+
+/** Allow only Gemini models through Antigravity, rejecting Orchestrator or non-Gemini model IDs. */
+export function isAntigravityGeminiModel(modelId: string): boolean {
+  const m = modelId.trim().toLowerCase();
+  if (!m || m.includes('orchestrator')) return false;
+  return m.startsWith('google/gemini') || m.startsWith('gemini');
+}
+
+function assertAntigravityGeminiModel(model?: string): void {
+  if (!model) return;
+  assertDriverModelCompatible('antigravity', model);
+  if (!isAntigravityGeminiModel(model)) {
+    throw new Error(`Model "${model}" is not a supported Gemini model for Antigravity (orchestrator and non-Gemini models are rejected)`);
+  }
+}
+
+/** Pure host-env sanitizer for Antigravity ACP spawns (never strips HOME; strips ambient API/proxy/nested vars). */
+export function sanitizeAntigravityHostEnvironment(
+  baseEnv: Readonly<Record<string, string | undefined>>,
+): Record<string, string> {
+  return sanitizeSubscriptionCliEnv(baseEnv, ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_GENAI_USE_VERTEXAI']);
+}
 
 export interface AntigravityProfilePaths {
   readonly profileDir: string;
@@ -140,7 +181,7 @@ export class AntigravityAgentDriver implements AgentDriver {
       e2eTestingPaused: true,
       testingNote: ANTIGRAVITY_TESTING_NOTE,
       beforeStart: (sessionOpts) => {
-        assertDriverModelCompatible('antigravity', sessionOpts.model);
+        assertAntigravityGeminiModel(sessionOpts.model);
         mkdirSync(this.paths.appDataDir, { recursive: true, mode: 0o700 });
       },
     });
@@ -174,12 +215,12 @@ export class AntigravityAgentDriver implements AgentDriver {
     if (!this.hasStubSpawn) {
       throw new Error(ANTIGRAVITY_TESTING_NOTE);
     }
-    assertDriverModelCompatible('antigravity', options.model);
+    assertAntigravityGeminiModel(options.model);
     const inner = await this.acp.startSession(options);
     return {
       ...inner,
       setModel: async (model: string) => {
-        assertDriverModelCompatible('antigravity', model);
+        assertAntigravityGeminiModel(model);
         await inner.setModel?.(model);
       },
     };

@@ -10,6 +10,8 @@
   },
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",
-    "@goodvibes/redaction": "workspace:*"
+    "@goodvibes/policy-jev": "workspace:*",
+    "@goodvibes/redaction": "workspace:*",
+    "@goodvibes/sandbox": "workspace:*"
   }
 }

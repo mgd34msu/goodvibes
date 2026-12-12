@@ -474,6 +474,8 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
+        "@goodvibes/policy-jev": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/driver-antigravity": {
@@ -491,6 +493,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/driver-codex": {
@@ -499,6 +502,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/driver-core": {
@@ -506,7 +510,9 @@
       "version": "4.0.0-alpha.1",
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
+        "@goodvibes/policy-jev": "workspace:*",
         "@goodvibes/redaction": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/driver-muse": {
@@ -515,6 +521,7 @@
       "dependencies": {
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/driver-native": {
@@ -538,6 +545,7 @@
         "@goodvibes/contracts": "workspace:*",
         "@goodvibes/driver-acp": "workspace:*",
         "@goodvibes/driver-core": "workspace:*",
+        "@goodvibes/sandbox": "workspace:*",
       },
     },
     "packages/fleet": {

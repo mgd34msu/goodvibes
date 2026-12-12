@@ -18,7 +18,7 @@ import {
   type TurnUsage,
 } from '@goodvibes/contracts';
 import { resolveGoodVibesNextHome, startDaemon, type DaemonOptions, type RunningDaemon } from '@goodvibes/daemon';
-import { createAcpStdioHost } from '@goodvibes/driver-acp';
+import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { importFromV3 } from '@goodvibes/import-v3';
 import { EventSink } from '@goodvibes/kernel';
@@ -1634,37 +1634,73 @@ export async function runCli(options: CliRunOptions): Promise<number> {
       console.info = (...a: unknown[]) => console.error(...a);
       console.debug = (...a: unknown[]) => console.error(...a);
       try {
-      let activeAcpTurn: { readonly sessionId: string; readonly abort: () => void } | null = null;
+      const acpParty = acpConnectionParty(process.env);
+      const activeAcpTurns = new Map<string, { readonly sessionId: string; readonly abort: () => void }>();
       const host = createAcpStdioHost(
         {
-          async createSession(sessionCwd) {
+          async createSession(sessionCwd, mcpServers) {
+            if (mcpServers && mcpServers.length > 0) {
+              throw new Error(
+                `Per-session ACP MCP servers (${mcpServers.map((s) => s.id).join(', ')}) are not yet supported by the GoodVibes daemon; configure MCP servers via 'goodvibes mcp'.`,
+              );
+            }
             const p = await client!.call<{ id: string }>('project.upsert', { name: basename(sessionCwd) || 'workspace', path: sessionCwd });
             const s = await client!.call<SessionRecord>('session.create', {
               projectId: p.id,
-              title: 'ACP session',
+              title: acpParty.party === 'other' ? `ACP session (${acpParty.who ?? 'external'})` : 'ACP session',
               ...(parsed.driver ? { driverId: parsed.driver } : {}),
               ...(parsed.model ? { model: parsed.model } : {}),
+              turnInputParty: acpParty,
+              // Non-owner ACP invocations tighten to read-only plan ceiling
+              ...(acpParty.party === 'other' ? { permissionMode: 'plan' } : {}),
             });
             return s.id;
           },
-          async runPrompt(sid, prompt, onDelta) {
-            await new Promise<void>((resolveTurn, rejectTurn) => {
+          async loadSession(sid) {
+            const res = await client!.call<{ session?: SessionRecord }>('session.get', { sessionId: sid }).catch(() => null);
+            if (!res?.session) return false;
+            if (acpParty.party === 'other') {
+              await client!.call('session.tightenCeiling', {
+                sessionId: sid,
+                permissionMode: 'plan',
+                turnInputParty: acpParty,
+              });
+            }
+            return true;
+          },
+          async cancelSession(sid) {
+            await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+          },
+          async closeSession(sid) {
+            await client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+          },
+          async runPrompt(sid, prompt, onDelta, onToolUpdate, extra) {
+            return new Promise((resolveTurn, rejectTurn) => {
               let done = false;
+              let cancelRequested = Boolean(extra?.signal?.aborted);
               const cleanup = (): void => {
-                if (activeAcpTurn?.sessionId === sid) activeAcpTurn = null;
+                if (activeAcpTurns.get(sid)?.sessionId === sid) {
+                  activeAcpTurns.delete(sid);
+                }
                 unsub();
                 unsubState();
+                extra?.signal?.removeEventListener('abort', onExternalCancel);
               };
-              activeAcpTurn = {
+              const onExternalCancel = (): void => {
+                cancelRequested = true;
+                void client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+              };
+              extra?.signal?.addEventListener('abort', onExternalCancel, { once: true });
+              activeAcpTurns.set(sid, {
                 sessionId: sid,
                 abort: () => {
                   if (!done) {
                     done = true;
                     cleanup();
-                    rejectTurn(new Error('ACP host interrupted by signal'));
+                    resolveTurn({ outcome: 'cancelled' });
                   }
                 },
-              };
+              });
               const unsubState = client!.subscribeState((st) => {
                 if (!done && st.connection === 'disconnected') {
                   done = true;
@@ -1676,19 +1712,70 @@ export async function runCli(options: CliRunOptions): Promise<number> {
                 if (env.sessionId && env.sessionId !== sid) return;
                 if (env.event.type === 'turn.delta') {
                   onDelta(env.event.delta);
+                } else if (env.event.type === 'turn.thinking_delta') {
+                  extra?.onThinkingDelta?.(env.event.delta);
+                } else if (env.event.type === 'turn.tool_call') {
+                  onToolUpdate?.({
+                    callId: env.event.tool.callId,
+                    title: env.event.tool.label,
+                    kind: env.event.tool.toolName,
+                    status: 'in_progress',
+                    isStart: true,
+                  });
+                } else if (env.event.type === 'turn.tool_result') {
+                  onToolUpdate?.({
+                    callId: env.event.callId,
+                    title: env.event.detail ?? env.event.callId,
+                    status: env.event.status === 'done' ? 'completed' : 'failed',
+                    ...(env.event.error ? { error: env.event.error } : {}),
+                  });
                 } else if (env.event.type === 'approval.requested') {
-                  void client!.call('approval.resolve', {
-                    approvalId: env.event.approval.id,
-                    approved: false,
-                    reason: 'ACP host session requires explicit permission mode',
-                  }).catch(() => {});
-                } else if (env.event.type === 'turn.completed' || env.event.type === 'turn.cancelled') {
-                  if (!done) { done = true; cleanup(); resolveTurn(); }
+                  const appr = env.event.approval;
+                  const acpKind =
+                    appr.riskClass === 'exec' || appr.riskClass === 'admin'
+                      ? 'execute'
+                      : appr.riskClass === 'write'
+                        ? 'edit'
+                        : appr.riskClass === 'network'
+                          ? 'fetch'
+                          : 'read';
+                  const rawInput = appr.detail
+                    ? (acpKind === 'execute' ? { command: appr.detail } : { detail: appr.detail })
+                    : undefined;
+                  void (async () => {
+                    const decision = extra?.requestPermission
+                      ? await extra.requestPermission({
+                          sessionId: sid,
+                          toolCallId: appr.callId,
+                          title: appr.summary,
+                          kind: acpKind,
+                          ...(rawInput ? { rawInput } : {}),
+                        })
+                      : { approved: false, scope: 'once' as const };
+                    await client!.call('approval.resolve', {
+                      approvalId: appr.id,
+                      approved: decision.approved,
+                      scope: decision.scope,
+                      reason: decision.approved ? 'Approved via ACP client' : 'Denied via ACP client',
+                    }).catch(() => {});
+                  })();
+                } else if (env.event.type === 'turn.completed') {
+                  if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'completed' }); }
+                } else if (env.event.type === 'turn.cancelled') {
+                  if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
                 } else if (env.event.type === 'turn.failed') {
-                  if (!done) { done = true; cleanup(); rejectTurn(new Error(env.event.error)); }
+                  if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'failed', error: env.event.error }); }
                 }
               });
-              void client!.call('turn.send', { sessionId: sid, content: prompt }).catch((e) => {
+              if (cancelRequested) {
+                if (!done) { done = true; cleanup(); resolveTurn({ outcome: 'cancelled' }); }
+                return;
+              }
+              void client!.call('turn.send', { sessionId: sid, content: prompt }).then(() => {
+                if (cancelRequested && !done) {
+                  void client!.call('turn.cancel', { sessionId: sid }).catch(() => {});
+                }
+              }).catch((e) => {
                 if (!done) { done = true; cleanup(); rejectTurn(e instanceof Error ? e : new Error(String(e))); }
               });
             });
@@ -1697,27 +1784,39 @@ export async function runCli(options: CliRunOptions): Promise<number> {
         { writeLine: (line) => out(`${line}\n`) },
       );
 
-      let acpChain: Promise<void> = Promise.resolve();
+      const inflightLines = new Set<Promise<void>>();
       let acpShuttingDown = false;
       await new Promise<void>((resolveAcp) => {
         const rl = createInterface({ input: process.stdin });
         const onSig = (): void => {
           acpShuttingDown = true;
-          const cur = activeAcpTurn;
-          if (cur && client) {
-            void cancelWithGrace(client, cur.sessionId).finally(() => cur.abort());
+          for (const cur of [...activeAcpTurns.values()]) {
+            if (client) {
+              void cancelWithGrace(client, cur.sessionId).finally(() => cur.abort());
+            } else {
+              cur.abort();
+            }
           }
           rl.close();
         };
         process.on('SIGINT', onSig);
         process.on('SIGTERM', onSig);
         rl.on('line', (line) => {
-          acpChain = acpChain.then(() => (acpShuttingDown ? undefined : host.handleLine(line))).catch(() => {});
+          if (acpShuttingDown) return;
+          // Dispatch concurrently so `session/cancel` and bidirectional `session/request_permission`
+          // responses are processed immediately while `session/prompt` is in flight.
+          const p = host.handleLine(line).catch(() => {}).finally(() => {
+            inflightLines.delete(p);
+          });
+          inflightLines.add(p);
         });
         rl.on('close', () => {
+          acpShuttingDown = true;
           process.off('SIGINT', onSig);
           process.off('SIGTERM', onSig);
-          void acpChain.finally(resolveAcp);
+          void host.dispose().catch(() => {}).finally(() => {
+            void Promise.allSettled([...inflightLines]).finally(resolveAcp);
+          });
         });
       });
       return 0;

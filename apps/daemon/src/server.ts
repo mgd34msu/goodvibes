@@ -27,7 +27,15 @@ import { AcpAgentDriver } from '@goodvibes/driver-acp';
 import { AntigravityAgentDriver, ANTIGRAVITY_TESTING_NOTE } from '@goodvibes/driver-antigravity';
 import { ClaudeCodeAgentDriver } from '@goodvibes/driver-claude-code';
 import { CodexAgentDriver } from '@goodvibes/driver-codex';
-import { DriverRegistry, type AgentDriver, type DriverMcpServerSpec, type DriverSession, type DriverTurnUsage } from '@goodvibes/driver-core';
+import {
+  detectUnverifiableCommand,
+  DriverRegistry,
+  HarnessProviderService,
+  type AgentDriver,
+  type DriverMcpServerSpec,
+  type DriverSession,
+  type DriverTurnUsage,
+} from '@goodvibes/driver-core';
 import { MuseAgentDriver } from '@goodvibes/driver-muse';
 import { BUILTIN_PROVIDERS, NativeAgentDriver, pollDeviceCodeOAuth, startDeviceCodeOAuth } from '@goodvibes/driver-native';
 import { OpenCodeAgentDriver } from '@goodvibes/driver-opencode';
@@ -579,6 +587,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   };
 
   let nativeDriver: NativeAgentDriver | undefined;
+  let claudeDriver: ClaudeCodeAgentDriver | undefined;
   const drivers = new DriverRegistry();
   if (options.customDrivers && options.customDrivers.length > 0) {
     for (const d of options.customDrivers) drivers.register(d);
@@ -598,14 +607,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         return Array.isArray(raw) ? raw.filter((m): m is string => typeof m === 'string' && m.trim().length > 0) : [];
       },
     });
+    claudeDriver = new ClaudeCodeAgentDriver({ stateDir: dataDir });
     drivers.register(nativeDriver);
-    drivers.register(new ClaudeCodeAgentDriver());
+    drivers.register(claudeDriver);
     drivers.register(new CodexAgentDriver());
     drivers.register(new OpenCodeAgentDriver());
     drivers.register(new MuseAgentDriver());
     drivers.register(new AcpAgentDriver());
     drivers.register(new AntigravityAgentDriver({ baseHome: dataDir }));
   }
+
+  const harnessProviderService = new HarnessProviderService((id) => drivers.get(id));
 
   // Probe driver availability cleanly (never spawns live Antigravity!)
   sink.setDriverStatuses(await drivers.probeAll());
@@ -628,26 +640,46 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const narrowSessionCeiling = (
     sessionId: string,
     sourceSessionId?: string,
-    extraOverrides?: { readonly reasoningEffort?: ReasoningEffort | undefined; readonly systemPrompt?: string | undefined },
+    extraOverrides?: {
+      readonly permissionMode?: PermissionMode | undefined;
+      readonly turnInputParty?: { readonly party: 'owner' | 'other'; readonly who?: string | undefined } | undefined;
+      readonly reasoningEffort?: ReasoningEffort | undefined;
+      readonly systemPrompt?: string | undefined;
+    },
   ): void => {
     const caller = requestPrincipalStorage.getStore();
     const peerCeiling = caller?.kind === 'device' ? caller.peerCeiling : undefined;
     const existing = engine.getSessionOverrides(sessionId);
     const sourceOverride = sourceSessionId ? engine.getSessionOverrides(sourceSessionId) : undefined;
     const hostMode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
-    const hasCeiling = Boolean(peerCeiling || existing?.permissionMode || sourceOverride?.permissionMode);
+    const hasCeiling = Boolean(
+      peerCeiling || existing?.permissionMode || sourceOverride?.permissionMode || extraOverrides?.permissionMode,
+    );
     let narrowedPermission: PermissionMode | undefined;
     if (hasCeiling) {
       narrowedPermission = hostMode;
       if (existing?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, existing.permissionMode);
       if (sourceOverride?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, sourceOverride.permissionMode);
       if (peerCeiling) narrowedPermission = intersectModeCeiling(narrowedPermission, peerCeiling);
+      if (extraOverrides?.permissionMode) narrowedPermission = intersectModeCeiling(narrowedPermission, extraOverrides.permissionMode);
     }
+    const mergedParty =
+      existing?.turnInputParty?.party === 'other'
+        ? existing.turnInputParty
+        : sourceOverride?.turnInputParty?.party === 'other'
+          ? sourceOverride.turnInputParty
+          : extraOverrides?.turnInputParty ?? existing?.turnInputParty ?? sourceOverride?.turnInputParty;
     const mergedReasoning = extraOverrides?.reasoningEffort ?? existing?.reasoningEffort ?? sourceOverride?.reasoningEffort;
     const mergedPrompt = extraOverrides?.systemPrompt ?? existing?.systemPrompt ?? sourceOverride?.systemPrompt;
-    if (narrowedPermission !== undefined || mergedReasoning !== undefined || mergedPrompt !== undefined) {
+    if (
+      narrowedPermission !== undefined
+      || mergedParty !== undefined
+      || mergedReasoning !== undefined
+      || mergedPrompt !== undefined
+    ) {
       engine.setSessionOverrides(sessionId, {
         ...(narrowedPermission !== undefined ? { permissionMode: narrowedPermission } : {}),
+        ...(mergedParty !== undefined ? { turnInputParty: mergedParty } : {}),
         ...(mergedReasoning !== undefined ? { reasoningEffort: mergedReasoning } : {}),
         ...(mergedPrompt !== undefined ? { systemPrompt: mergedPrompt } : {}),
       });
@@ -927,6 +959,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           cwd,
           model: ctx.session.model,
           permissionMode: effectivePermMode,
+          ...(sessionOv?.turnInputParty ? { turnInputParty: sessionOv.turnInputParty } : {}),
           ...(reasoningEffort ? { reasoningEffort } : {}),
           ...(systemPrompt ? { systemPrompt } : {}),
           ...(mcpServers.length > 0 ? { mcpServers } : {}),
@@ -975,6 +1008,27 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       };
 
       try {
+        const isAutonomousSession = delegatedChildSessions.has(ctx.session.id) || triggerOriginSessions.has(ctx.session.id);
+        const evaluateTurnApproval = async (req: Parameters<NonNullable<Parameters<DriverSession['sendTurn']>[1]['onApprovalDetailed']>>[0]) => {
+          const unverifiable = req.unverifiableReason ?? detectUnverifiableCommand(req);
+          const decision = await engine.gateToolAction({
+            sessionId: ctx.session.id,
+            turnId: ctx.turnId,
+            callId: req.callId,
+            toolName: req.toolName,
+            riskClass: req.riskClass,
+            summary: req.summary,
+            workspaceRoot: cwd,
+            command: req.command,
+            targetPaths: req.targetPaths,
+            rawInput: req.rawInput,
+            rawCommandUnverifiable: unverifiable,
+            goodvibesHomes: [dataDir],
+            autonomous: isAutonomousSession,
+            signal: ctx.signal,
+          });
+          return { approved: decision.allowed, scope: decision.scope };
+        };
         const result = await dSession.sendTurn(
           ctx.prompt,
           {
@@ -984,24 +1038,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             onUsage: (u) => {
               emitUsageIfChanged(u);
             },
+            onUsageLimitsUpdate: (limits) => {
+              harnessProviderService.ingestLiveUsage(driver.id, limits);
+            },
             onToolCall: (tool) => engine.emitToolCall(ctx.session.id, ctx.turnId, tool),
             onToolResult: (callId, status, detail, error) =>
               engine.emitToolResult(ctx.session.id, ctx.turnId, callId, status, detail, error),
-            onApproval: async (req) => {
-              const decision = await engine.gateToolAction({
-                sessionId: ctx.session.id,
-                turnId: ctx.turnId,
-                callId: req.callId,
-                toolName: req.toolName,
-                riskClass: req.riskClass,
-                summary: req.summary,
-                workspaceRoot: cwd,
-                command: req.command,
-                targetPaths: req.targetPaths,
-                signal: ctx.signal,
-              });
-              return decision.allowed;
-            },
+            onApproval: async (req) => (await evaluateTurnApproval(req)).approved,
+            onApprovalDetailed: evaluateTurnApproval,
           },
           ctx.signal,
         );
@@ -1334,6 +1378,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           model: z.string().optional(),
           worktreePath: z.string().optional(),
           branchName: z.string().optional(),
+          permissionMode: PermissionModeSchema.optional(),
+          turnInputParty: z.object({
+            party: z.enum(['owner', 'other']),
+            who: z.string().max(200).optional(),
+          }).optional(),
           reasoningEffort: ReasoningEffortSchema.optional(),
           systemPrompt: z.string().optional(),
         }),
@@ -1354,10 +1403,39 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             exposure.inherit(p.parentSessionId, created.id);
           }
           narrowSessionCeiling(created.id, p.parentSessionId, {
+            ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
+            ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
             ...(p.reasoningEffort !== undefined ? { reasoningEffort: p.reasoningEffort } : {}),
             ...(p.systemPrompt !== undefined ? { systemPrompt: p.systemPrompt } : {}),
           });
           return created;
+        },
+      });
+      ctx.registerRpc({
+        method: 'session.tightenCeiling',
+        riskClass: 'write',
+        description: 'Monotonically tighten a session permission ceiling and/or pin non-owner turnInputParty (never widens)',
+        inputSchema: z.object({
+          sessionId: z.string().min(1),
+          permissionMode: PermissionModeSchema.optional(),
+          turnInputParty: z.object({
+            party: z.enum(['owner', 'other']),
+            who: z.string().max(200).optional(),
+          }).optional(),
+        }),
+        handler: async (p) => {
+          const existing = sink.getSession(p.sessionId);
+          if (!existing) throw new Error(`Session not found: ${p.sessionId}`);
+          narrowSessionCeiling(p.sessionId, undefined, {
+            ...(p.permissionMode !== undefined ? { permissionMode: p.permissionMode } : {}),
+            ...(p.turnInputParty !== undefined ? { turnInputParty: p.turnInputParty } : {}),
+          });
+          const active = activeDriverSessions.get(p.sessionId);
+          if (active) {
+            activeDriverSessions.delete(p.sessionId);
+            await active.session.stop().catch(() => {});
+          }
+          return { ok: true, overrides: engine.getSessionOverrides(p.sessionId) ?? null };
         },
       });
       ctx.registerRpc({
@@ -1765,21 +1843,124 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       ctx.registerRpc({
         method: 'drivers.usage',
         riskClass: 'read',
-        description: 'Probe live subscription usage/rate-limit windows for external harnesses',
-        inputSchema: z.object({}).optional(),
-        handler: async () => {
+        description: 'Probe live subscription usage/rate-limit windows for external harnesses (generation-cached)',
+        inputSchema: z.object({
+          driverId: DriverIdSchema.optional(),
+          profileId: z.string().min(1).optional(),
+          forceRefresh: z.boolean().optional(),
+        }).optional(),
+        handler: async (p) => {
+          const targets = p?.driverId
+            ? [drivers.get(p.driverId)].filter((d): d is AgentDriver => Boolean(d && !d.e2eTestingPaused))
+            : drivers.list().filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused);
           const results = await Promise.all(
-            drivers.list()
-              .filter((d) => typeof d.probeUsage === 'function' && !d.e2eTestingPaused)
-              .map(async (d) => {
-                try {
-                  return await d.probeUsage!();
-                } catch {
-                  return { driverId: d.id, available: false, windows: [] };
-                }
-              }),
+            targets.map((d) => harnessProviderService.getUsage(d.id, { profileId: p?.profileId, forceRefresh: p?.forceRefresh })),
           );
           return { usage: results };
+        },
+      });
+      ctx.registerRpc({
+        method: 'drivers.models',
+        riskClass: 'read',
+        description: 'Probe live model catalog and reasoning effort levels for a harness driver (generation-cached)',
+        inputSchema: z.object({
+          driverId: DriverIdSchema,
+          profileId: z.string().min(1).optional(),
+          forceRefresh: z.boolean().optional(),
+        }),
+        handler: async (p) => {
+          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          const models = await harnessProviderService.getModels(p.driverId, {
+            profileId: p.profileId,
+            forceRefresh: p.forceRefresh,
+          });
+          return { driverId: p.driverId, models };
+        },
+      });
+      ctx.registerRpc({
+        method: 'drivers.auth.status',
+        riskClass: 'read',
+        description: 'Probe live CLI harness authentication status (e.g. claude auth status --json / codex account/read)',
+        inputSchema: z.object({
+          driverId: DriverIdSchema,
+          profileId: z.string().min(1).optional(),
+        }),
+        handler: async (p) => {
+          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          return harnessProviderService.authStatus(p.driverId, p.profileId);
+        },
+      });
+      ctx.registerRpc({
+        method: 'drivers.auth.start',
+        riskClass: 'admin',
+        description: 'Start an in-app CLI harness OAuth login flow (e.g. Claude Code claudeai/console/sso)',
+        inputSchema: z.object({
+          driverId: DriverIdSchema,
+          method: z.string().min(1).optional(),
+          profileId: z.string().min(1).optional(),
+          remote: z.boolean().optional(),
+        }),
+        handler: async (p) => {
+          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          return harnessProviderService.startAuthLogin(p.driverId, {
+            method: p.method,
+            profileId: p.profileId,
+            remote: p.remote,
+          });
+        },
+      });
+      ctx.registerRpc({
+        method: 'drivers.auth.flow',
+        riskClass: 'read',
+        description: 'Inspect an in-progress or recently finished CLI harness OAuth login flow snapshot',
+        inputSchema: z.object({
+          driverId: DriverIdSchema,
+          flowId: z.string().min(1),
+        }),
+        handler: async (p) => {
+          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          return { flow: harnessProviderService.getAuthFlow(p.driverId, p.flowId) ?? null };
+        },
+      });
+      ctx.registerRpc({
+        method: 'drivers.auth.submitCode',
+        riskClass: 'admin',
+        description: 'Submit an OAuth authorization code for a remote/code-paste harness login flow',
+        inputSchema: z.object({
+          driverId: DriverIdSchema,
+          flowId: z.string().min(1),
+          code: z.string().min(1),
+          profileId: z.string().min(1).optional(),
+        }),
+        handler: async (p) => {
+          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          return harnessProviderService.submitAuthCode(p.driverId, p.flowId, p.code, p.profileId);
+        },
+      });
+      ctx.registerRpc({
+        method: 'drivers.auth.cancel',
+        riskClass: 'admin',
+        description: 'Cancel an in-progress CLI harness login flow',
+        inputSchema: z.object({
+          driverId: DriverIdSchema,
+          flowId: z.string().min(1),
+        }),
+        handler: async (p) => {
+          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          return { cancelled: await harnessProviderService.cancelAuthLogin(p.driverId, p.flowId) };
+        },
+      });
+      ctx.registerRpc({
+        method: 'drivers.auth.logout',
+        riskClass: 'admin',
+        description: 'Log out of a CLI harness subscription profile and invalidate cached usage/models',
+        inputSchema: z.object({
+          driverId: DriverIdSchema,
+          profileId: z.string().min(1).optional(),
+        }),
+        handler: async (p) => {
+          if (p.driverId === 'antigravity') throw new Error(ANTIGRAVITY_TESTING_NOTE);
+          return harnessProviderService.logoutAuth(p.driverId, p.profileId);
         },
       });
       ctx.registerRpc({
@@ -2924,6 +3105,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     }
     activeDriverSessions.clear();
     nativeDriver?.dispose();
+    claudeDriver?.dispose();
+    for (const d of drivers.list()) {
+      d.dispose?.();
+    }
     for (const entry of mcpClients.values()) {
       await entry.client.stop().catch(() => {});
     }

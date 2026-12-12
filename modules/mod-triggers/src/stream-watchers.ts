@@ -1,0 +1,156 @@
+import type { SafeRegex } from '@goodvibes/sandbox';
+import { compileSafeTriggerRegex } from './extract.ts';
+
+export interface StreamWatcherConfig {
+  readonly id: string;
+  readonly eventType: string;
+  readonly matchPattern?: string | undefined;
+  readonly excludePattern?: string | undefined;
+  readonly dedupTtlMs?: number | undefined;
+  readonly maxQueue?: number | undefined;
+  readonly maxLineChars?: number | undefined;
+}
+
+export interface StreamLineEvent {
+  readonly watcherId: string;
+  readonly eventType: string;
+  readonly line: string;
+  readonly truncated: boolean;
+  readonly at: number;
+}
+
+export interface StreamProcessorStats {
+  readonly linesSeen: number;
+  readonly matched: number;
+  readonly emitted: number;
+  readonly deduped: number;
+  readonly droppedTotal: number;
+  readonly truncatedTotal: number;
+  readonly queued: number;
+}
+
+const DEFAULT_MAX_LINE_CHARS = 8_192;
+const DEFAULT_MAX_QUEUE = 256;
+const DEFAULT_DEDUP_TTL_MS = 60_000;
+const MAX_DEDUP_ENTRIES = 4_096;
+
+export class StreamLineProcessor {
+  readonly id: string;
+  readonly eventType: string;
+  private readonly matchRe: SafeRegex | null;
+  private readonly excludeRe: SafeRegex | null;
+  private readonly dedupTtlMs: number;
+  private readonly maxQueue: number;
+  private readonly maxLineChars: number;
+  private carry = '';
+  private readonly dedupSeen = new Map<string, number>();
+  private readonly queue: StreamLineEvent[] = [];
+  private linesSeen = 0;
+  private matched = 0;
+  private emitted = 0;
+  private deduped = 0;
+  private droppedTotal = 0;
+  private truncatedTotal = 0;
+
+  constructor(config: StreamWatcherConfig) {
+    this.id = config.id;
+    this.eventType = config.eventType;
+    this.matchRe = config.matchPattern ? compileSafeTriggerRegex(config.matchPattern, 'Stream matchPattern') : null;
+    this.excludeRe = config.excludePattern ? compileSafeTriggerRegex(config.excludePattern, 'Stream excludePattern') : null;
+    this.dedupTtlMs = Math.max(0, config.dedupTtlMs ?? DEFAULT_DEDUP_TTL_MS);
+    this.maxQueue = Math.max(1, Math.min(config.maxQueue ?? DEFAULT_MAX_QUEUE, 10_000));
+    this.maxLineChars = Math.max(64, Math.min(config.maxLineChars ?? DEFAULT_MAX_LINE_CHARS, 65_536));
+  }
+
+  private processCompleteLine(rawLine: string, now: number): void {
+    const clean = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (clean.length === 0) return;
+    this.linesSeen += 1;
+
+    let line = clean;
+    let truncated = false;
+    if (line.length > this.maxLineChars) {
+      line = line.slice(0, this.maxLineChars);
+      truncated = true;
+      this.truncatedTotal += 1;
+    }
+
+    if (this.matchRe && !this.matchRe.test(line)) return;
+    if (this.excludeRe && this.excludeRe.test(line)) return;
+    this.matched += 1;
+
+    if (this.dedupTtlMs > 0) {
+      const prevAt = this.dedupSeen.get(line);
+      if (prevAt !== undefined && now - prevAt < this.dedupTtlMs) {
+        this.deduped += 1;
+        return;
+      }
+      this.dedupSeen.set(line, now);
+      if (this.dedupSeen.size > MAX_DEDUP_ENTRIES) {
+        // Evict expired first, then oldest
+        for (const [k, ts] of this.dedupSeen.entries()) {
+          if (now - ts >= this.dedupTtlMs || this.dedupSeen.size > MAX_DEDUP_ENTRIES) {
+            this.dedupSeen.delete(k);
+          }
+          if (this.dedupSeen.size <= MAX_DEDUP_ENTRIES) break;
+        }
+      }
+    }
+
+    if (this.queue.length >= this.maxQueue) {
+      this.droppedTotal += 1;
+      return;
+    }
+    this.queue.push({
+      watcherId: this.id,
+      eventType: this.eventType,
+      line,
+      truncated,
+      at: now,
+    });
+  }
+
+  push(chunk: string, now = Date.now()): StreamLineEvent[] {
+    if (!chunk) return [];
+    const combined = this.carry + chunk;
+    const parts = combined.split('\n');
+    this.carry = parts.pop() ?? '';
+    // Process completed lines BEFORE flushing an oversized trailing carry to preserve strict line order
+    for (const part of parts) {
+      this.processCompleteLine(part, now);
+    }
+    if (this.carry.length > this.maxLineChars * 2) {
+      this.processCompleteLine(this.carry.slice(0, this.maxLineChars + 1), now);
+      this.carry = '';
+    }
+    return this.flush();
+  }
+
+  flush(): StreamLineEvent[] {
+    if (this.queue.length === 0) return [];
+    const batch = this.queue.splice(0, this.queue.length);
+    this.emitted += batch.length;
+    return batch;
+  }
+
+  finish(now = Date.now()): StreamLineEvent[] {
+    if (this.carry.length > 0) {
+      const remaining = this.carry;
+      this.carry = '';
+      this.processCompleteLine(remaining, now);
+    }
+    return this.flush();
+  }
+
+  stats(): StreamProcessorStats {
+    return {
+      linesSeen: this.linesSeen,
+      matched: this.matched,
+      emitted: this.emitted,
+      deduped: this.deduped,
+      droppedTotal: this.droppedTotal,
+      truncatedTotal: this.truncatedTotal,
+      queued: this.queue.length,
+    };
+  }
+}

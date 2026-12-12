@@ -26,6 +26,10 @@ export {
   type DiscoverOpenAiModelsOptions,
   type LocalRuntimeDescriptor,
 } from './local-discovery.ts';
+export {
+  compileSafeRegex,
+  SafeRegex,
+} from './safe-regex.ts';
 
 export interface ContainedRunOptions {
   readonly cwd: string;

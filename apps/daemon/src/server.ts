@@ -71,13 +71,22 @@ import {
   WebSocketOutbox,
   type HeldHomeLock,
 } from '@goodvibes/kernel';
+import type { CiWatchService } from '@goodvibes/mod-ci-watch';
+import type { ContractEngine } from '@goodvibes/mod-contracts';
 import type { HookChainEngine } from '@goodvibes/mod-hooks';
+import {
+  buildTurnKnowledgeInjection,
+  TurnInjectionHistory,
+  type KnowledgeGraphStore,
+} from '@goodvibes/mod-knowledge';
+import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
 import type { ObserveService } from '@goodvibes/mod-observe';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
 import { intersectModeCeiling, type PeerLinkStore } from '@goodvibes/mod-peer-links';
 import type { PowerManager } from '@goodvibes/mod-power';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
+import type { WatcherRegistry } from '@goodvibes/mod-watchers';
 import {
   createJudgmentPolicyEvaluator,
   ExposureTracker,
@@ -538,10 +547,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
 
   // Live handles to enabled opt-in services (always null when disabled; zero eager state!)
   let hooksEngine: HookChainEngine | null = null;
+  let contractsEngine: ContractEngine | null = null;
+  let memoryHandle: MemoryModuleHandle | null = null;
+  let knowledgeStore: KnowledgeGraphStore | null = null;
+  const turnInjectionHistory = new TurnInjectionHistory();
   let observeService: ObserveService | null = null;
   let remoteAccessService: RemoteAccessService | null = null;
   let peerLinksStore: PeerLinkStore | null = null;
   let triggersEngine: TriggerEngine | null = null;
+  let ciWatchService: CiWatchService | null = null;
+  let watchersRegistry: WatcherRegistry | null = null;
   let ownerProfileStore: OwnerProfileStore | null = null;
   let powerManager: PowerManager | null = null;
   let activeTurnCount = 0;
@@ -562,6 +577,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     },
     onPostTurn: async (hctx) => {
       await hooksEngine?.dispatchAsync('post-turn', hctx.status, { cwd: resolveSessionCwd(hctx.sessionId), sessionId: hctx.sessionId, summary: hctx.content.slice(0, 200) });
+      if (memoryHandle) {
+        if (hctx.status === 'completed') {
+          void memoryHandle.usageTracker.onTurnCompleted(hctx.turnId, hctx.content).catch(() => {});
+        } else {
+          memoryHandle.usageTracker.onTurnAborted(hctx.turnId);
+        }
+      }
+      if (contractsEngine) {
+        contractsEngine.updateAttemptBySession(hctx.sessionId, {
+          summary: hctx.content.slice(0, 600) || `Turn ${hctx.status}`,
+          answer: hctx.content,
+          // Never auto-mark 'passed' just because generation ended; verification/judging sets 'passed'
+          verificationStatus: hctx.status === 'completed' ? 'pending' : 'failed',
+        });
+      }
     },
     onPreTool: async (hctx) => {
       if (!hooksEngine) return { allow: true };
@@ -570,9 +600,34 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     },
     onPostTool: async (hctx) => {
       const cwd = resolveSessionCwd(hctx.sessionId);
-      await hooksEngine?.dispatchAsync('post-tool', hctx.toolName, { cwd, sessionId: hctx.sessionId, summary: hctx.detail });
-      if (cwd && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit') && hctx.detail) {
-        codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: hctx.detail });
+      const effectiveDetail = hctx.callDetail ?? hctx.detail;
+      await hooksEngine?.dispatchAsync('post-tool', hctx.toolName, { cwd, sessionId: hctx.sessionId, summary: effectiveDetail });
+      if (
+        hctx.status === 'done'
+        && cwd
+        && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit' || hctx.toolName === 'undo_edit')
+        && effectiveDetail
+      ) {
+        codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: effectiveDetail });
+        watchersRegistry?.noteOwnWrite(resolve(cwd, effectiveDetail));
+      }
+      if (hctx.status === 'done' && cwd && hctx.toolName === 'exec' && hctx.callDetail && ciWatchService) {
+        void ciWatchService.autoMintFromCommand(hctx.callDetail, cwd).catch(() => {});
+      }
+      if (observeService) {
+        const now = Date.now();
+        observeService.recordSpan({
+          name: `tool.${hctx.toolName}`,
+          kind: 'tool',
+          startTimeMs: hctx.startedAt ?? now,
+          endTimeMs: now,
+          status: hctx.status === 'done' ? 'ok' : 'error',
+          attributes: {
+            'session.id': hctx.sessionId,
+            'tool.name': hctx.toolName,
+            'duration.ms': Math.max(0, now - (hctx.startedAt ?? now)),
+          },
+        });
       }
     },
   });
@@ -1013,7 +1068,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     isBackgroundService: true,
   });
 
-  const buildSystemPromptForSession = (cwd: string, queryHint?: string): string => {
+  const buildSystemPromptForSession = (cwd: string): string => {
     const parts: string[] = [
       [
         `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`,
@@ -1029,34 +1084,51 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     if (profileMd && profileMd.trim()) {
       parts.push(profileMd.trim().slice(0, 2000));
     }
-    // Automatic FTS5 recall from enabled `mod-memory` and `mod-knowledge` stores (never creates tables lazily)
-    if (queryHint && queryHint.trim().length >= 3) {
-      const terms = queryHint.trim().replace(/[^a-zA-Z0-9\s_-]/g, ' ').split(/\s+/).filter((t) => t.length >= 3).slice(0, 5);
-      if (terms.length > 0) {
-        const ftsExpr = terms.map((t) => `"${t}"*`).join(' OR ');
-        if (registry.has('mod-memory')) {
-          try {
-            const memRows = sink.db.query<{ title: string; content: string }, [string]>(
-              'SELECT m.title, m.content FROM mod_memories_fts f JOIN mod_memories m ON m.rowid = f.rowid WHERE mod_memories_fts MATCH ? ORDER BY bm25(mod_memories_fts) LIMIT 3',
-            ).all(ftsExpr);
-            if (memRows.length > 0) {
-              parts.push(`Relevant Memories:\n${memRows.map((m) => `- ${m.title}: ${m.content.slice(0, 280)}`).join('\n')}`);
-            }
-          } catch { /* ignore if FTS table absent */ }
-        }
-        if (registry.has('mod-knowledge')) {
-          try {
-            const knowRows = sink.db.query<{ title: string; body: string }, [string]>(
-              'SELECT k.title, k.body FROM mod_knowledge_fts f JOIN mod_knowledge_nodes k ON k.rowid = f.rowid WHERE mod_knowledge_fts MATCH ? ORDER BY bm25(mod_knowledge_fts) LIMIT 3',
-            ).all(ftsExpr);
-            if (knowRows.length > 0) {
-              parts.push(`Relevant Knowledge:\n${knowRows.map((k) => `- ${k.title}: ${k.body.slice(0, 280)}`).join('\n')}`);
-            }
-          } catch { /* ignore if FTS table absent */ }
-        }
-      }
-    }
     return parts.join('\n\n');
+  };
+
+  /**
+   * Run provenance-tagged, token-budgeted recall on EVERY turn (1..N) so follow-up turns
+   * receive fresh query-relevant memories/knowledge, track usage per session, and record taint.
+   */
+  const buildTurnRecallBlock = async (turnCtx: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly projectId?: string | undefined;
+    readonly queryHint: string;
+  }): Promise<string> => {
+    if (turnCtx.queryHint.trim().length < 3 || (!memoryHandle && !knowledgeStore)) return '';
+    try {
+      const injected = await buildTurnKnowledgeInjection({
+        sessionId: turnCtx.sessionId,
+        turnId: turnCtx.turnId,
+        query: turnCtx.queryHint,
+        projectId: turnCtx.projectId,
+        searchMemories: memoryHandle
+          ? async (q, opts) => {
+              const hits = await memoryHandle!.store.hybridSearch(q, {
+                scope: opts.scope,
+                scopeId: opts.scopeId,
+                limit: opts.limit,
+              });
+              return hits.map((h) => ({ record: h.record, score: h.score }));
+            }
+          : undefined,
+        knowledgeStore,
+        judgmentPort: currentJudgmentPort,
+        history: turnInjectionHistory,
+      });
+      if (memoryHandle && injected.record.memoryIds.length > 0) {
+        memoryHandle.usageTracker.onComposed(turnCtx.turnId, injected.record.memoryIds, Date.now(), turnCtx.sessionId);
+      }
+      for (const origin of injected.record.untrustedOrigins) {
+        exposure.record(turnCtx.sessionId, 'mcp', origin);
+        policy.taintLedger.recordRead(turnCtx.sessionId, 'mcp', origin, injected.promptBlock.slice(0, 500));
+      }
+      return injected.promptBlock;
+    } catch {
+      return '';
+    }
   };
 
   const collectDriverMcpSpecs = (): DriverMcpServerSpec[] => {
@@ -1132,7 +1204,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           .filter((m) => m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim().length > 0)
           .slice(-40)
           .map((m) => ({ role: m.role, content: m.content }));
-        const baseSystemPrompt = buildSystemPromptForSession(cwd, ctx.prompt);
+        const baseSystemPrompt = buildSystemPromptForSession(cwd);
         const systemPrompt = [baseSystemPrompt, sessionOv?.systemPrompt].filter((s): s is string => Boolean(s && s.trim())).join('\n\n') || undefined;
         const effectivePermMode = sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
         const mcpServers = collectDriverMcpSpecs();
@@ -1211,8 +1283,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           });
           return { approved: decision.allowed, scope: decision.scope };
         };
+        const turnRecallBlock = await buildTurnRecallBlock({
+          sessionId: ctx.session.id,
+          turnId: ctx.turnId,
+          projectId: ctx.session.projectId,
+          queryHint: ctx.prompt,
+        });
+        const turnPrompt = turnRecallBlock
+          ? `[Turn Recall — Memory & Knowledge]\n${turnRecallBlock}\n\n[User Request]\n${ctx.prompt}`
+          : ctx.prompt;
         const result = await dSession.sendTurn(
-          ctx.prompt,
+          turnPrompt,
           {
             ...(ctx.attachments && ctx.attachments.length > 0 ? { attachments: ctx.attachments } : {}),
             onDelta: (delta) => engine.emitDelta(ctx.session.id, ctx.turnId, ctx.assistantMessageId, delta),
@@ -1276,6 +1357,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     if (ev.type === 'session.deleted') {
       triggerOriginSessions.delete(ev.sessionId);
       delegationDepth.delete(ev.sessionId);
+      turnInjectionHistory.deleteSession(ev.sessionId);
       if (delegatedChildSessions.has(ev.sessionId)) {
         fleet.finishNode(`sub_${ev.sessionId}`);
         delegatedChildSessions.delete(ev.sessionId);
@@ -1305,15 +1387,16 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     if (triggersEngine && env.sessionId && !triggerOriginSessions.has(env.sessionId)) {
       if (ev.type === 'turn.completed' || ev.type === 'turn.failed' || ev.type === 'approval.requested' || ev.type === 'checkpoint.created') {
         const payloadText = JSON.stringify(ev);
-        const fired = triggersEngine.evaluate(ev.type, payloadText);
         const project = sink.listProjects()[0];
-        if (project && fired.length > 0) {
-          for (const rule of fired) {
-            const sess = engine.createSession({ projectId: project.id, title: `Trigger: ${rule.name}` });
+        void triggersEngine.evaluateAndExecute(ev.type, payloadText).then((outcomes) => {
+          if (!project || outcomes.length === 0) return;
+          for (const outcome of outcomes) {
+            if (outcome.rule.grantId) continue; // Already executed via pinned action grant
+            const sess = engine.createSession({ projectId: project.id, title: `Trigger: ${outcome.rule.name}` });
             triggerOriginSessions.add(sess.id);
-            engine.sendMessage(sess.id, rule.actionPrompt, { explicitOwnerTurn: false });
+            engine.sendMessage(sess.id, outcome.rule.actionPrompt, { explicitOwnerTurn: false });
           }
-        }
+        }).catch(() => {});
       }
     }
   });
@@ -1322,7 +1405,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const runWorkflowStepInDaemon = async (
     step: { readonly id: string; readonly name: string; readonly prompt: string },
     priorOutputs: Readonly<Record<string, string>>,
+    signal?: AbortSignal,
   ): Promise<string> => {
+    if (signal?.aborted) {
+      throw new Error('Workflow step cancelled');
+    }
     const project = sink.listProjects()[0];
     if (!project) return `Completed: ${step.name}`;
     const priorSummary = Object.entries(priorOutputs)
@@ -1333,25 +1420,41 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     // Prevent workflow-generated turns from re-triggering `mod-triggers` in a loop
     triggerOriginSessions.add(sess.id);
     return new Promise<string>((resolveStep, rejectStep) => {
-      const timer = setTimeout(() => {
+      let settled = false;
+      const cleanup = (): void => {
+        clearTimeout(timer);
         unsub();
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        engine.cancelTurn(sess.id);
+        rejectStep(new Error('Workflow step cancelled'));
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         engine.cancelTurn(sess.id);
         rejectStep(new Error(`Workflow step "${step.name}" timed out`));
       }, 120_000);
       (timer as unknown as { unref?: () => void }).unref?.();
+      signal?.addEventListener('abort', onAbort, { once: true });
       const unsub = sink.subscribe((envelope) => {
-        if (envelope.sessionId !== sess.id) return;
+        if (envelope.sessionId !== sess.id || settled) return;
         if (envelope.event.type === 'turn.completed') {
-          clearTimeout(timer);
-          unsub();
+          settled = true;
+          cleanup();
           resolveStep(envelope.event.content);
         } else if (envelope.event.type === 'turn.failed') {
-          clearTimeout(timer);
-          unsub();
+          settled = true;
+          cleanup();
           rejectStep(new Error(envelope.event.error));
         } else if (envelope.event.type === 'turn.cancelled') {
-          clearTimeout(timer);
-          unsub();
+          settled = true;
+          cleanup();
           rejectStep(new Error('Workflow step cancelled'));
         }
       });
@@ -1429,22 +1532,38 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     onWatcherChanges: (changes) => {
       if (!triggersEngine) return;
       const project = sink.listProjects()[0];
-      if (!project) return;
       for (const ch of changes) {
-        const matched = triggersEngine.evaluate('watcher.changed', `${ch.path} ${ch.label}`);
-        for (const trig of matched) {
-          const s = engine.createSession({ projectId: project.id, title: `Watcher: ${trig.name}` });
-          triggerOriginSessions.add(s.id);
-          engine.sendMessage(s.id, trig.actionPrompt.replace(/\{\{path\}\}/g, ch.path), { explicitOwnerTurn: false });
-        }
+        const payload = JSON.stringify({
+          watcherId: ch.watcherId,
+          path: ch.path,
+          label: ch.label,
+          eventKind: ch.eventKind,
+          previousHash: ch.previousHash,
+          currentHash: ch.currentHash,
+        });
+        void triggersEngine.evaluateAndExecute('watcher.changed', payload).then((outcomes) => {
+          if (!project || outcomes.length === 0) return;
+          for (const outcome of outcomes) {
+            if (outcome.rule.grantId) continue; // Executed via pinned Action Grant
+            const s = engine.createSession({ projectId: project.id, title: `Watcher: ${outcome.rule.name}` });
+            triggerOriginSessions.add(s.id);
+            engine.sendMessage(s.id, outcome.rule.actionPrompt.replace(/\{\{path\}\}/g, ch.path), { explicitOwnerTurn: false });
+          }
+        }).catch(() => {});
       }
     },
     launchContractAttempt: async (req) => {
       const spawned = spawnDelegatedSession(req);
       return { sessionId: spawned.sessionId };
     },
+    hasDecisionId: (id) => Boolean(decisionLog.get(id)),
+    onContractsReady: (eng) => { contractsEngine = eng; },
     workflowStepRunner: runWorkflowStepInDaemon,
+    onWatchersReady: (reg) => { watchersRegistry = reg; },
     onHooksReady: (eng) => { hooksEngine = eng; },
+    onMemoryReady: (h) => { memoryHandle = h; },
+    onKnowledgeReady: (st) => { knowledgeStore = st; },
+    isIdle: () => activeTurnCount === 0,
     onObserveReady: (svc) => { observeService = svc; },
     onRemoteAccessReady: (svc) => {
       remoteAccessService = svc;
@@ -1465,6 +1584,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       disconnectSseDevice(deviceId);
     },
     onTriggersReady: (eng) => { triggersEngine = eng; },
+    onCiWatchReady: (svc) => { ciWatchService = svc; },
+    decisionLog: () => decisionLog,
     onOwnerProfileReady: (st) => { ownerProfileStore = st; },
     onPowerReady: (mgr) => {
       powerManager = mgr;
@@ -1482,11 +1603,27 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }).catch(() => {});
       }
       if (project) {
+        const contractDetail = target.contractId ? contractsEngine?.getContractDetail(target.contractId) : undefined;
+        const contRes = ciWatchService?.beginContinuation({
+          watchId: target.id,
+          failingChecks: target.failingChecks,
+          logs: summary,
+          ...(contractDetail?.contract.goal ? { contractGoal: contractDetail.contract.goal } : {}),
+          ...(contractDetail?.contract.criteria?.length ? { acceptanceCriteria: contractDetail.contract.criteria } : {}),
+        });
+        if (contRes && !contRes.allowed) {
+          return;
+        }
         const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
         triggerOriginSessions.add(s.id);
+        if (contRes?.continuation && ciWatchService) {
+          ciWatchService.completeContinuation(contRes.continuation.id, 'running', s.id);
+        }
         exposure.record(s.id, 'ci', `${target.owner}/${target.repo}`);
         policy.taintLedger.recordRead(s.id, 'ci', `${target.owner}/${target.repo}`, summary);
-        engine.sendMessage(s.id, `CI watch detected a failing check on ${target.owner}/${target.repo} (${target.ref}):\n${summary}\n\nInspect the failure and summarize root cause and recommended fix.`, { explicitOwnerTurn: false });
+        const prompt = contRes?.repairPrompt
+          ?? `CI watch detected a failing check on ${target.owner}/${target.repo} (${target.ref}):\n${summary}\n\nInspect the failure and summarize root cause and recommended fix.`;
+        engine.sendMessage(s.id, prompt, { explicitOwnerTurn: false });
       }
     },
     onChannelInbound: (msg) => {

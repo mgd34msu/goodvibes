@@ -58,6 +58,8 @@ function startMockSystemOneServer() {
           || key.endsWith('obfuscated')
           || key.endsWith('outward')
           || key.endsWith('needsPrivilege')
+          || key.endsWith('unfinished')
+          || key.endsWith('unsupported')
         ) {
           answers[key] = { type: 'noul', noul: 0.02 };
         } else {

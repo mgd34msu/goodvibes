@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import type { PermissionMode } from '@goodvibes/contracts';
-import type { JudgmentPort } from '@goodvibes/judgment';
+import type { DecisionLog, JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import { createForgejoModule, ForgejoService } from '@goodvibes/forge-forgejo';
@@ -10,15 +10,15 @@ import { BrowserController, createBrowserModule } from '@goodvibes/mod-browser';
 import { createCalendarModule } from '@goodvibes/mod-calendar';
 import { createChannelsModule } from '@goodvibes/mod-channels';
 import { createCheckinsModule } from '@goodvibes/mod-checkins';
-import { CiWatchService, createCiWatchModule } from '@goodvibes/mod-ci-watch';
+import { CiWatchService, createCiWatchModule, type CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import { CloudflareService, createCloudflareModule } from '@goodvibes/mod-cloudflare';
 import { createClusterModule } from '@goodvibes/mod-cluster';
-import { createContractsModule, type ContractRunLauncherFn } from '@goodvibes/mod-contracts';
+import { createContractsModule, type ContractEngine, type ContractRunLauncherFn } from '@goodvibes/mod-contracts';
 import { createEmailModule } from '@goodvibes/mod-email';
 import { createHomeAssistantModule, HomeAssistantClient } from '@goodvibes/mod-homeassistant';
 import { createHooksModule, type HookChainEngine } from '@goodvibes/mod-hooks';
-import { createKnowledgeModule } from '@goodvibes/mod-knowledge';
-import { createMemoryModule } from '@goodvibes/mod-memory';
+import { createKnowledgeModule, type KnowledgeGraphStore } from '@goodvibes/mod-knowledge';
+import { createMemoryModule, type MemoryModuleHandle } from '@goodvibes/mod-memory';
 import { createObserveModule, type ObserveService } from '@goodvibes/mod-observe';
 import { createOccasionsModule } from '@goodvibes/mod-occasions';
 import { createOwnerProfileModule, type OwnerProfileStore } from '@goodvibes/mod-owner-profile';
@@ -33,7 +33,7 @@ import { createTailscaleModule } from '@goodvibes/mod-tailscale';
 import { createTemplatesModule } from '@goodvibes/mod-templates';
 import { createTriggersModule, type TriggerEngine } from '@goodvibes/mod-triggers';
 import { createVoiceModule, VoiceService } from '@goodvibes/mod-voice';
-import { createWatchersModule, type WatcherChange } from '@goodvibes/mod-watchers';
+import { createWatchersModule, type WatcherChange, type WatcherRegistry } from '@goodvibes/mod-watchers';
 import { createWorkflowsModule, type WorkflowStepRunner } from '@goodvibes/mod-workflows';
 import { createOnePasswordModule, OnePasswordService } from '@goodvibes/secrets-1password';
 import { createJiraTrackerModule, JiraTrackerService } from '@goodvibes/tracker-jira';
@@ -70,31 +70,46 @@ export function createDefaultOptInCatalog(deps: {
   readonly onScheduleDue?: ((schedule: ScheduleRecord) => Promise<void> | void) | undefined;
   readonly getTimeZone?: (() => string | undefined) | undefined;
   readonly onWatcherChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
+  readonly onWatchersReady?: ((registry: WatcherRegistry | null) => void) | undefined;
   readonly launchContractAttempt?: ContractRunLauncherFn | undefined;
+  readonly hasDecisionId?: ((id: string) => boolean) | undefined;
+  readonly onContractsReady?: ((engine: ContractEngine | null) => void) | undefined;
   readonly workflowStepRunner?: WorkflowStepRunner | undefined;
   readonly onHooksReady?: ((engine: HookChainEngine | null) => void) | undefined;
+  readonly onMemoryReady?: ((handle: MemoryModuleHandle | null) => void) | undefined;
+  readonly onKnowledgeReady?: ((store: KnowledgeGraphStore | null) => void) | undefined;
+  readonly isIdle?: (() => boolean) | undefined;
   readonly onObserveReady?: ((svc: ObserveService | null) => void) | undefined;
   readonly onRemoteAccessReady?: ((svc: RemoteAccessService | null) => void) | undefined;
   readonly onPeerLinksReady?: ((store: PeerLinkStore | null) => void) | undefined;
   readonly onDeviceRevoked?: ((deviceId: string) => void) | undefined;
   readonly onTriggersReady?: ((engine: TriggerEngine | null) => void) | undefined;
+  readonly onCiWatchReady?: ((svc: CiWatchService | null) => void) | undefined;
+  readonly decisionLog?: (() => DecisionLog | undefined) | undefined;
   readonly onOwnerProfileReady?: ((store: OwnerProfileStore | null) => void) | undefined;
   readonly onPowerReady?: ((mgr: PowerManager | null) => void) | undefined;
-  readonly onCiFailure?: ((target: { readonly id: string; readonly owner: string; readonly repo: string; readonly ref: string; readonly failingChecks: readonly string[] }) => Promise<void> | void) | undefined;
+  readonly onCiFailure?: ((target: CiWatchTarget) => Promise<void> | void) | undefined;
   readonly onChannelInbound?: ((msg: { readonly channelId: string; readonly sender: string; readonly content: string; readonly sessionId?: string | undefined }) => Promise<void> | void) | undefined;
   readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
 }): OptInModuleEntry[] {
   const secretEnv = createSecretBackedEnv(deps.secretResolver);
   const factories = [
     // Milestone 2 — Intelligence, Browser & Automation
-    () => createMemoryModule(deps.db, { judgmentPort: deps.judgmentPort }),
-    () => createKnowledgeModule(deps.db, { judgmentPort: deps.judgmentPort }),
+    () => createMemoryModule(deps.db, {
+      judgmentPort: deps.judgmentPort,
+      isIdle: deps.isIdle,
+      onReady: deps.onMemoryReady,
+    }),
+    () => createKnowledgeModule(deps.db, {
+      judgmentPort: deps.judgmentPort,
+      onReady: deps.onKnowledgeReady,
+    }),
     () => createSchedulesModule(deps.db, { onDue: deps.onScheduleDue, getTimeZone: deps.getTimeZone }),
-    () => createWatchersModule(deps.db, { onChanges: deps.onWatcherChanges, pollIntervalMs: 10_000 }),
-    () => createTriggersModule(deps.db, deps.onTriggersReady),
+    () => createWatchersModule(deps.db, { onChanges: deps.onWatcherChanges, onReady: deps.onWatchersReady, pollIntervalMs: 10_000 }),
+    () => createTriggersModule(deps.db, deps.onTriggersReady, { isNeverRun: deps.isNeverRun }),
     () => createCiWatchModule(
       () => new CiWatchService(new GitHubForgeService({ secretResolver: deps.secretResolver }), deps.db),
-      { pollIntervalMs: 60_000, onFailure: deps.onCiFailure },
+      { pollIntervalMs: 60_000, onFailure: deps.onCiFailure, onReady: deps.onCiWatchReady },
     ),
     () => createWorkflowsModule(deps.db, deps.workflowStepRunner),
     () => createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
@@ -138,9 +153,22 @@ export function createDefaultOptInCatalog(deps: {
     () => createJiraTrackerModule(new JiraTrackerService(fetch, secretEnv)),
     () => createOnePasswordModule(new OnePasswordService(undefined, secretEnv)),
     // Milestone 6 — Work Contracts, Power & Observability
-    () => createContractsModule(deps.db, { launchAttempt: deps.launchContractAttempt, judgmentPort: deps.judgmentPort }),
+    () => createContractsModule(deps.db, {
+      launchAttempt: deps.launchContractAttempt,
+      judgmentPort: deps.judgmentPort,
+      hasDecisionId: deps.hasDecisionId,
+      onReady: deps.onContractsReady,
+    }),
     () => createPowerModule(undefined, deps.onPowerReady),
-    () => createObserveModule(deps.db, deps.getExtraSecrets, deps.onObserveReady),
+    () => createObserveModule(
+      deps.db,
+      {
+        getExtraSecrets: deps.getExtraSecrets,
+        decisionLog: deps.decisionLog,
+        getOtlpAuthHeader: () => deps.secretResolver?.('OTEL_EXPORTER_OTLP_AUTH_HEADER'),
+      },
+      deps.onObserveReady,
+    ),
   ];
   return factories.map((create) => ({
     manifest: create().manifest,

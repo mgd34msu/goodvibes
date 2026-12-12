@@ -1,17 +1,37 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  watch,
+  type FSWatcher,
+} from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import { assertWithinWorkspace } from '@goodvibes/sandbox';
+import { assertSafeWorkspaceDir, assertWithinWorkspace } from '@goodvibes/sandbox';
+
+export type WatcherKind = 'file' | 'directory' | 'glob';
+export type WatcherState = 'running' | 'paused' | 'degraded' | 'stopped' | 'failed';
+export type WatcherEventKind = 'created' | 'modified' | 'deleted';
 
 export interface WatcherRecord {
   readonly id: string;
   readonly workspaceRoot: string;
   readonly path: string;
   readonly label: string;
+  readonly kind: WatcherKind;
+  readonly globPattern?: string | undefined;
+  readonly recursive: boolean;
+  readonly debounceMs: number;
+  readonly state: WatcherState;
   readonly lastHash: string | null;
+  readonly lastEventAt?: number | undefined;
+  readonly lastError?: string | undefined;
   readonly updatedAt: number;
 }
 
@@ -19,79 +39,419 @@ export interface WatcherChange {
   readonly watcherId: string;
   readonly path: string;
   readonly label: string;
+  readonly eventKind: WatcherEventKind;
   readonly previousHash: string | null;
   readonly currentHash: string | null;
 }
 
-const MAX_WATCH_FILE_BYTES = 16 * 1024 * 1024;
+export interface WatcherRegisterInput {
+  readonly workspaceRoot: string;
+  readonly path: string;
+  readonly label?: string | undefined;
+  readonly kind?: WatcherKind | undefined;
+  readonly globPattern?: string | undefined;
+  readonly recursive?: boolean | undefined;
+  readonly debounceMs?: number | undefined;
+}
 
-function hashRegularFileSafe(fullPath: string): string | null {
+export interface WatcherRegistryOptions {
+  readonly onChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
+  readonly enableLiveWatch?: boolean | undefined;
+  readonly maxWatchedPaths?: number | undefined;
+}
+
+export const FILE_WATCHER_MAX_PATHS = 500;
+const MAX_WATCH_FILE_BYTES = 16 * 1024 * 1024;
+const DEFAULT_DEBOUNCE_MS = 100;
+const MAX_DEBOUNCE_MS = 60_000;
+const EXCLUDED_DIRS = new Set(['.git', 'node_modules', '.goodvibes']);
+
+function fileStamp(absPath: string): string {
+  const st = statSync(absPath, { bigint: true, throwIfNoEntry: false });
+  return st ? `${st.ino}:${st.size}:${st.mtimeNs}` : 'absent';
+}
+
+type FileHashProbe =
+  | { readonly kind: 'file'; readonly hash: string }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'oversized' };
+
+function probeRegularFileSafe(fullPath: string): FileHashProbe {
   try {
     const st = lstatSync(fullPath);
-    if (!st.isFile() || st.size > MAX_WATCH_FILE_BYTES) return null;
-    return createHash('sha256').update(readFileSync(fullPath)).digest('hex');
+    if (!st.isFile()) return { kind: 'absent' };
+    if (st.size > MAX_WATCH_FILE_BYTES) return { kind: 'oversized' };
+    return { kind: 'file', hash: createHash('sha256').update(readFileSync(fullPath)).digest('hex') };
   } catch {
-    return null;
+    return { kind: 'absent' };
   }
+}
+
+function hashRegularFileSafe(fullPath: string): string | null {
+  const res = probeRegularFileSafe(fullPath);
+  return res.kind === 'file' ? res.hash : null;
+}
+
+function toPosixRelative(root: string, absPath: string): string {
+  return relative(root, absPath).split(sep).join('/');
+}
+
+function isExcludedRelative(relPath: string): boolean {
+  if (!relPath) return false;
+  const parts = relPath.split('/');
+  for (const part of parts) {
+    if (EXCLUDED_DIRS.has(part)) return true;
+  }
+  return false;
+}
+
+function inferEventKind(previousHash: string | null, currentHash: string | null): WatcherEventKind {
+  if (previousHash === null && currentHash !== null) return 'created';
+  if (previousHash !== null && currentHash === null) return 'deleted';
+  return 'modified';
+}
+
+interface WatcherDbRow {
+  readonly id: string;
+  readonly workspace_root: string;
+  readonly path: string;
+  readonly label: string;
+  readonly kind: string;
+  readonly glob_pattern: string | null;
+  readonly recursive: number;
+  readonly debounce_ms: number;
+  readonly state: string;
+  readonly last_hash: string | null;
+  readonly last_event_at: number | null;
+  readonly last_error: string | null;
+  readonly updated_at: number;
+}
+
+function parseWatcherKind(raw: string | undefined): WatcherKind {
+  if (raw === 'directory' || raw === 'glob') return raw;
+  return 'file';
+}
+
+function parseWatcherState(raw: string | undefined): WatcherState {
+  if (raw === 'paused' || raw === 'degraded' || raw === 'stopped' || raw === 'failed') return raw;
+  return 'running';
 }
 
 export class WatcherRegistry {
   private readonly watchers = new Map<string, WatcherRecord>();
+  /** Per-watcher tracked file hashes (absPath -> sha256 | null) for directory/glob watchers. */
+  private readonly fileHashes = new Map<string, Map<string, string | null>>();
+  /** Active OS FSWatcher handles per watcherId (watchedPath -> FSWatcher). */
+  private readonly liveHandles = new Map<string, Map<string, FSWatcher>>();
+  /** Pending debounce timers keyed by `${watcherId}::${absPath}`. */
+  private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Own-write state stamps keyed by canonical absolute path. */
+  private readonly ownWrites = new Map<string, string>();
+  /** Compiled Bun.Glob instances per watcherId. */
+  private readonly compiledGlobs = new Map<string, Bun.Glob>();
   private readonly db?: Database | undefined;
+  private readonly onChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
+  private readonly enableLiveWatch: boolean;
+  private readonly maxWatchedPaths: number;
+  private closed = false;
 
-  constructor(db?: Database) {
+  constructor(db?: Database, options?: WatcherRegistryOptions) {
     this.db = db;
+    this.onChanges = options?.onChanges;
+    this.enableLiveWatch = options?.enableLiveWatch ?? true;
+    this.maxWatchedPaths = Math.max(1, Math.min(options?.maxWatchedPaths ?? FILE_WATCHER_MAX_PATHS, FILE_WATCHER_MAX_PATHS));
     if (db) {
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS mod_watchers (
-          id TEXT PRIMARY KEY,
-          workspace_root TEXT NOT NULL,
-          path TEXT NOT NULL,
-          label TEXT NOT NULL,
-          last_hash TEXT,
-          updated_at INTEGER NOT NULL
-        );
-      `);
+      this.ensureSchema(db);
       this.loadFromDb();
     }
   }
 
+  private ensureSchema(db: Database): void {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS mod_watchers (
+        id TEXT PRIMARY KEY,
+        workspace_root TEXT NOT NULL,
+        path TEXT NOT NULL,
+        label TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'file',
+        glob_pattern TEXT,
+        recursive INTEGER NOT NULL DEFAULT 1,
+        debounce_ms INTEGER NOT NULL DEFAULT 100,
+        state TEXT NOT NULL DEFAULT 'running',
+        last_hash TEXT,
+        last_event_at INTEGER,
+        last_error TEXT,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+    const cols = new Set(
+      db.query<{ name: string }, []>('PRAGMA table_info(mod_watchers)').all().map((c) => c.name),
+    );
+    const additions: readonly [string, string][] = [
+      ['kind', "TEXT NOT NULL DEFAULT 'file'"],
+      ['glob_pattern', 'TEXT'],
+      ['recursive', 'INTEGER NOT NULL DEFAULT 1'],
+      ['debounce_ms', 'INTEGER NOT NULL DEFAULT 100'],
+      ['state', "TEXT NOT NULL DEFAULT 'running'"],
+      ['last_event_at', 'INTEGER'],
+      ['last_error', 'TEXT'],
+    ];
+    for (const [col, def] of additions) {
+      if (!cols.has(col)) {
+        db.exec(`ALTER TABLE mod_watchers ADD COLUMN ${col} ${def}`);
+      }
+    }
+  }
+
+  private totalKernelWatchCount(): number {
+    let total = 0;
+    for (const map of this.liveHandles.values()) {
+      total += map.size;
+    }
+    return total;
+  }
+
   private loadFromDb(): void {
     if (!this.db) return;
-    const rows = this.db.query<
-      { id: string; workspace_root: string; path: string; label: string; last_hash: string | null; updated_at: number },
-      []
-    >('SELECT id, workspace_root, path, label, last_hash, updated_at FROM mod_watchers ORDER BY updated_at DESC').all();
+    const rows = this.db.query<WatcherDbRow, []>(
+      `SELECT id, workspace_root, path, label, kind, glob_pattern, recursive, debounce_ms, state, last_hash, last_event_at, last_error, updated_at
+       FROM mod_watchers ORDER BY updated_at DESC`,
+    ).all();
     for (const r of rows) {
       if (this.watchers.has(r.id)) continue;
-      this.watchers.set(r.id, {
+      const record: WatcherRecord = {
         id: r.id,
         workspaceRoot: r.workspace_root,
         path: r.path,
         label: r.label,
+        kind: parseWatcherKind(r.kind),
+        ...(r.glob_pattern ? { globPattern: r.glob_pattern } : {}),
+        recursive: r.recursive !== 0,
+        debounceMs: Math.max(0, Math.min(r.debounce_ms, MAX_DEBOUNCE_MS)),
+        state: parseWatcherState(r.state),
         lastHash: r.last_hash,
+        ...(r.last_event_at !== null ? { lastEventAt: r.last_event_at } : {}),
+        ...(r.last_error !== null ? { lastError: r.last_error } : {}),
         updatedAt: r.updated_at,
-      });
+      };
+      this.watchers.set(r.id, record);
+      if (record.globPattern) {
+        this.compiledGlobs.set(record.id, new Bun.Glob(record.globPattern));
+      }
+      if (record.kind !== 'file') {
+        this.snapshotDirectoryHashes(record);
+      }
+      if (this.enableLiveWatch && !this.closed && (record.state === 'running' || record.state === 'degraded')) {
+        this.attachLiveWatches(record);
+      }
     }
   }
 
-  register(input: { readonly workspaceRoot: string; readonly path: string; readonly label?: string | undefined }): WatcherRecord {
-    const canonicalRoot = realpathSync(resolve(input.workspaceRoot));
+  private persistRecord(record: WatcherRecord): void {
+    this.db?.query(
+      `INSERT OR REPLACE INTO mod_watchers
+       (id, workspace_root, path, label, kind, glob_pattern, recursive, debounce_ms, state, last_hash, last_event_at, last_error, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      record.id,
+      record.workspaceRoot,
+      record.path,
+      record.label,
+      record.kind,
+      record.globPattern ?? null,
+      record.recursive ? 1 : 0,
+      record.debounceMs,
+      record.state,
+      record.lastHash,
+      record.lastEventAt ?? null,
+      record.lastError ?? null,
+      record.updatedAt,
+    );
+  }
+
+  private updateRecord(id: string, patch: Partial<Omit<WatcherRecord, 'id' | 'workspaceRoot' | 'path'>>): WatcherRecord | undefined {
+    const existing = this.watchers.get(id);
+    if (!existing) return undefined;
+    const next: WatcherRecord = {
+      ...existing,
+      ...patch,
+      updatedAt: patch.updatedAt ?? Date.now(),
+    };
+    this.watchers.set(id, next);
+    this.persistRecord(next);
+    return next;
+  }
+
+  /**
+   * Record that our own tool just wrote/edited/deleted `absPath`.
+   * State-based (inode + size + mtimeNs), not time-based: if the watcher observes
+   * the file in that exact state, it updates its hash silently without firing an external change.
+   */
+  noteOwnWrite(absPath: string): void {
+    const resolved = resolve(absPath);
+    let canonical = resolved;
+    try {
+      canonical = realpathSync(resolved);
+    } catch {
+      // Deleted or not yet created; use resolved path
+    }
+    const stamp = fileStamp(canonical);
+    this.ownWrites.set(canonical, stamp);
+    if (canonical !== resolved) {
+      this.ownWrites.set(resolved, stamp);
+    }
+    // Bound map size to avoid unbounded memory growth
+    while (this.ownWrites.size > this.maxWatchedPaths * 2) {
+      const oldest = this.ownWrites.keys().next().value;
+      if (oldest === undefined) break;
+      this.ownWrites.delete(oldest);
+    }
+  }
+
+  /**
+   * Check whether `fullPath` is still in the exact state written by our own tool.
+   * Keeps the stamp intact while the file matches so multiple overlapping watchers
+   * (e.g. a file watcher + a glob watcher) all suppress the own write; evicts as soon
+   * as an external writer changes the file's stamp.
+   */
+  private isOwnWrite(fullPath: string): boolean {
+    const expected = this.ownWrites.get(fullPath);
+    if (expected === undefined) return false;
+    const current = fileStamp(fullPath);
+    if (current === expected) {
+      return true;
+    }
+    // File has since been modified again by an external writer — clear stale stamp
+    this.ownWrites.delete(fullPath);
+    return false;
+  }
+
+  private matchesWatcher(record: WatcherRecord, fullPath: string): boolean {
+    let baseDir: string;
+    try {
+      baseDir = assertWithinWorkspace(record.workspaceRoot, record.path);
+    } catch {
+      return false;
+    }
+    const relFromBase = toPosixRelative(baseDir, fullPath);
+    if (!relFromBase || relFromBase.startsWith('..')) return false;
+    const relFromRoot = toPosixRelative(record.workspaceRoot, fullPath);
+    if (isExcludedRelative(relFromRoot) || isExcludedRelative(relFromBase)) return false;
+    if (!record.recursive && relFromBase.includes('/')) return false;
+    if (record.kind === 'glob' && record.globPattern) {
+      const glob = this.compiledGlobs.get(record.id) ?? new Bun.Glob(record.globPattern);
+      this.compiledGlobs.set(record.id, glob);
+      return glob.match(relFromBase) || glob.match(relFromRoot);
+    }
+    return true;
+  }
+
+  private walkDirectoryFiles(
+    record: WatcherRecord,
+    dirPath: string,
+    prevMap?: ReadonlyMap<string, string | null>,
+  ): Map<string, string | null> {
+    const result = new Map<string, string | null>();
+    const queue: string[] = [dirPath];
+    let visitedDirs = 0;
+    while (queue.length > 0 && visitedDirs < this.maxWatchedPaths) {
+      const current = queue.shift()!;
+      visitedDirs += 1;
+      let entries;
+      try {
+        entries = readdirSync(current, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (EXCLUDED_DIRS.has(entry.name)) continue;
+        const childPath = join(current, entry.name);
+        let safeChild: string;
+        try {
+          safeChild = assertWithinWorkspace(record.workspaceRoot, childPath);
+        } catch {
+          continue;
+        }
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          if (record.recursive) queue.push(safeChild);
+          continue;
+        }
+        if (entry.isFile() && this.matchesWatcher(record, safeChild)) {
+          const probe = probeRegularFileSafe(safeChild);
+          if (probe.kind === 'oversized') {
+            const prev = prevMap?.get(safeChild);
+            if (prev !== undefined) result.set(safeChild, prev);
+          } else if (probe.kind === 'file') {
+            result.set(safeChild, probe.hash);
+          }
+        }
+      }
+    }
+    return result;
+  }
+
+  private snapshotDirectoryHashes(record: WatcherRecord): Map<string, string | null> {
+    try {
+      const baseDir = assertWithinWorkspace(record.workspaceRoot, record.path);
+      const map = this.walkDirectoryFiles(record, baseDir);
+      this.fileHashes.set(record.id, map);
+      return map;
+    } catch {
+      const empty = new Map<string, string | null>();
+      this.fileHashes.set(record.id, empty);
+      return empty;
+    }
+  }
+
+  register(input: WatcherRegisterInput): WatcherRecord {
+    const safeRoot = assertSafeWorkspaceDir(resolve(input.workspaceRoot));
+    const canonicalRoot = realpathSync(safeRoot);
     const full = assertWithinWorkspace(canonicalRoot, input.path);
     const id = `watch_${randomUUID().slice(0, 10)}`;
+
+    let kind: WatcherKind = input.kind ?? (input.globPattern ? 'glob' : 'file');
+    if (!input.kind && !input.globPattern) {
+      try {
+        if (lstatSync(full).isDirectory()) {
+          kind = 'directory';
+        }
+      } catch {
+        // Non-existent target defaults to 'file'
+      }
+    }
+    if (kind === 'glob' && !input.globPattern) {
+      throw new Error('Glob watcher requires globPattern');
+    }
+
+    const debounceMs = Math.max(0, Math.min(input.debounceMs ?? DEFAULT_DEBOUNCE_MS, MAX_DEBOUNCE_MS));
+    const recursive = input.recursive ?? true;
     const record: WatcherRecord = {
       id,
       workspaceRoot: canonicalRoot,
       path: input.path,
-      label: input.label ?? `Watch ${input.path}`,
-      lastHash: hashRegularFileSafe(full),
+      label: input.label ?? `Watch ${input.path}${input.globPattern ? ` (${input.globPattern})` : ''}`,
+      kind,
+      ...(input.globPattern ? { globPattern: input.globPattern } : {}),
+      recursive,
+      debounceMs,
+      state: 'running',
+      lastHash: kind === 'file' ? hashRegularFileSafe(full) : null,
       updatedAt: Date.now(),
     };
     this.watchers.set(id, record);
-    this.db?.query(
-      'INSERT OR REPLACE INTO mod_watchers (id, workspace_root, path, label, last_hash, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-    ).run(record.id, record.workspaceRoot, record.path, record.label, record.lastHash, record.updatedAt);
-    return record;
+    if (record.globPattern) {
+      this.compiledGlobs.set(id, new Bun.Glob(record.globPattern));
+    }
+    if (kind !== 'file') {
+      this.snapshotDirectoryHashes(record);
+    }
+    this.persistRecord(record);
+
+    if (this.enableLiveWatch && !this.closed) {
+      this.attachLiveWatches(record);
+    }
+    return this.watchers.get(id) ?? record;
   }
 
   list(): WatcherRecord[] {
@@ -99,40 +459,453 @@ export class WatcherRegistry {
     return [...this.watchers.values()];
   }
 
+  get(id: string): WatcherRecord | undefined {
+    this.loadFromDb();
+    return this.watchers.get(id);
+  }
+
+  pause(id: string): WatcherRecord | undefined {
+    this.loadFromDb();
+    const record = this.watchers.get(id);
+    if (!record) return undefined;
+    this.detachLiveWatches(id);
+    return this.updateRecord(id, { state: 'paused' });
+  }
+
+  resume(id: string): WatcherRecord | undefined {
+    this.loadFromDb();
+    const record = this.watchers.get(id);
+    if (!record) return undefined;
+    const updated = this.updateRecord(id, { state: 'running', lastError: undefined });
+    if (updated && this.enableLiveWatch && !this.closed) {
+      this.attachLiveWatches(updated);
+    }
+    return this.watchers.get(id);
+  }
+
   remove(id: string): boolean {
+    this.detachLiveWatches(id);
+    this.fileHashes.delete(id);
+    this.compiledGlobs.delete(id);
     const removedMem = this.watchers.delete(id);
     const removedDb = this.db ? this.db.query('DELETE FROM mod_watchers WHERE id = ?').run(id).changes > 0 : false;
     return removedMem || removedDb;
   }
 
+  activeHandleCount(): number {
+    return this.totalKernelWatchCount();
+  }
+
   clear(): void {
+    this.closed = true;
+    for (const id of [...this.liveHandles.keys()]) {
+      this.detachLiveWatches(id);
+    }
+    for (const timer of this.debounceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.debounceTimers.clear();
     this.watchers.clear();
+    this.fileHashes.clear();
+    this.compiledGlobs.clear();
+    this.ownWrites.clear();
+  }
+
+  private detachLiveWatches(watcherId: string): void {
+    const handles = this.liveHandles.get(watcherId);
+    if (handles) {
+      for (const h of handles.values()) {
+        try { h.close(); } catch { /* already closed */ }
+      }
+      handles.clear();
+      this.liveHandles.delete(watcherId);
+    }
+    const prefix = `${watcherId}::`;
+    for (const [key, timer] of [...this.debounceTimers.entries()]) {
+      if (key.startsWith(prefix)) {
+        clearTimeout(timer);
+        this.debounceTimers.delete(key);
+      }
+    }
+  }
+
+  private attachLiveWatches(record: WatcherRecord): void {
+    if (this.closed || record.state === 'paused' || record.state === 'stopped') return;
+    this.detachLiveWatches(record.id);
+    const handles = new Map<string, FSWatcher>();
+    this.liveHandles.set(record.id, handles);
+
+    try {
+      assertSafeWorkspaceDir(record.workspaceRoot);
+      const targetPath = assertWithinWorkspace(record.workspaceRoot, record.path);
+      if (record.kind === 'file') {
+        this.attachFileWatch(record, targetPath, handles);
+      } else {
+        this.attachDirectoryWatchTree(record, targetPath, handles);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.updateRecord(record.id, { state: 'degraded', lastError: msg });
+    }
+  }
+
+  private attachSingleHandle(
+    record: WatcherRecord,
+    watchTarget: string,
+    handles: Map<string, FSWatcher>,
+    listener: (eventType: string, filename: string | null) => void,
+  ): boolean {
+    if (handles.has(watchTarget)) return true;
+    if (this.totalKernelWatchCount() >= this.maxWatchedPaths) {
+      this.updateRecord(record.id, {
+        state: 'degraded',
+        lastError: `Kernel watch cap (${this.maxWatchedPaths}) reached; falling back to polling for remaining paths`,
+      });
+      return false;
+    }
+    try {
+      const w = watch(watchTarget, { persistent: false }, (eventType, filename) => {
+        if (this.closed) return;
+        const current = this.watchers.get(record.id);
+        if (!current || current.state === 'paused' || current.state === 'stopped') return;
+        listener(eventType, typeof filename === 'string' ? filename : null);
+      });
+      w.on('error', (err) => {
+        try { w.close(); } catch { /* ignore */ }
+        handles.delete(watchTarget);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.updateRecord(record.id, { state: 'degraded', lastError: msg });
+        if (record.kind !== 'file') {
+          this.scheduleDirectoryRescan(record.id, watchTarget);
+        }
+      });
+      handles.set(watchTarget, w);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.updateRecord(record.id, { state: 'degraded', lastError: msg });
+      return false;
+    }
+  }
+
+  private attachFileWatch(record: WatcherRecord, fullPath: string, handles: Map<string, FSWatcher>): void {
+    const parentDir = dirname(fullPath);
+    const baseName = fullPath.slice(parentDir.length + 1);
+
+    if (existsSync(fullPath)) {
+      this.attachSingleHandle(record, fullPath, handles, (eventType) => {
+        if (eventType === 'rename') {
+          // Atomic rename (editor save, git checkout): close old inode handle and re-attach
+          const existing = handles.get(fullPath);
+          if (existing) {
+            try { existing.close(); } catch { /* ignore */ }
+            handles.delete(fullPath);
+          }
+          if (existsSync(fullPath)) {
+            this.attachFileWatch(record, fullPath, handles);
+          } else if (existsSync(parentDir)) {
+            this.attachParentFallbackWatch(record, parentDir, baseName, fullPath, handles);
+          }
+        }
+        this.schedulePathCheck(record.id, fullPath);
+      });
+    } else if (existsSync(parentDir)) {
+      this.attachParentFallbackWatch(record, parentDir, baseName, fullPath, handles);
+    } else {
+      this.updateRecord(record.id, { state: 'degraded', lastError: `Watch target parent directory does not exist: ${parentDir}` });
+    }
+  }
+
+  private attachParentFallbackWatch(
+    record: WatcherRecord,
+    parentDir: string,
+    baseName: string,
+    fullPath: string,
+    handles: Map<string, FSWatcher>,
+  ): void {
+    this.attachSingleHandle(record, parentDir, handles, (_eventType, filename) => {
+      if (filename && filename !== baseName) return;
+      if (existsSync(fullPath)) {
+        const parentHandle = handles.get(parentDir);
+        if (parentHandle) {
+          try { parentHandle.close(); } catch { /* ignore */ }
+          handles.delete(parentDir);
+        }
+        this.attachFileWatch(record, fullPath, handles);
+      }
+      this.schedulePathCheck(record.id, fullPath);
+    });
+  }
+
+  private attachDirectoryWatchTree(record: WatcherRecord, rootDir: string, handles: Map<string, FSWatcher>): void {
+    if (!existsSync(rootDir)) {
+      this.updateRecord(record.id, { state: 'degraded', lastError: `Watch directory does not exist: ${rootDir}` });
+      return;
+    }
+    const queue: string[] = [rootDir];
+    while (queue.length > 0) {
+      const dir = queue.shift()!;
+      const attached = this.attachSingleHandle(record, dir, handles, (_eventType, filename) => {
+        if (!filename) {
+          this.scheduleDirectoryRescan(record.id, dir);
+          return;
+        }
+        const candidate = join(dir, filename);
+        let safeCandidate: string;
+        try {
+          safeCandidate = assertWithinWorkspace(record.workspaceRoot, candidate);
+        } catch {
+          return;
+        }
+        // If a new subdirectory appeared and we are recursive, watch it too
+        if (record.recursive) {
+          try {
+            const st = lstatSync(safeCandidate);
+            if (st.isDirectory() && !st.isSymbolicLink()) {
+              const rel = toPosixRelative(record.workspaceRoot, safeCandidate);
+              if (!isExcludedRelative(rel) && !handles.has(safeCandidate)) {
+                this.attachDirectoryWatchTree(record, safeCandidate, handles);
+                this.scheduleDirectoryRescan(record.id, safeCandidate);
+              }
+              return;
+            }
+          } catch {
+            // Deleted subdirectory or file: prune dead subdir handles & rescan
+            if (handles.has(safeCandidate)) {
+              for (const [watchedDir, h] of [...handles.entries()]) {
+                if (watchedDir === safeCandidate || watchedDir.startsWith(`${safeCandidate}${sep}`)) {
+                  try { h.close(); } catch { /* ignore */ }
+                  handles.delete(watchedDir);
+                }
+              }
+              this.scheduleDirectoryRescan(record.id, dir);
+              return;
+            }
+          }
+        }
+        if (this.matchesWatcher(record, safeCandidate)) {
+          this.schedulePathCheck(record.id, safeCandidate);
+        }
+      });
+      if (!attached) break;
+
+      if (record.recursive) {
+        let entries;
+        try {
+          entries = readdirSync(dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          if (EXCLUDED_DIRS.has(entry.name) || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+          const childDir = join(dir, entry.name);
+          try {
+            const safeChild = assertWithinWorkspace(record.workspaceRoot, childDir);
+            if (!handles.has(safeChild)) queue.push(safeChild);
+          } catch {
+            // Escaped symlink — skip
+          }
+        }
+      }
+    }
+  }
+
+  private schedulePathCheck(watcherId: string, fullPath: string): void {
+    const record = this.watchers.get(watcherId);
+    if (!record || record.state === 'paused' || record.state === 'stopped') return;
+    const key = `${watcherId}::${fullPath}`;
+    const existing = this.debounceTimers.get(key);
+    if (existing) clearTimeout(existing);
+
+    const run = (): void => {
+      this.debounceTimers.delete(key);
+      const change = this.evaluateSinglePath(watcherId, fullPath);
+      if (change && this.onChanges) {
+        void Promise.resolve(this.onChanges([change])).catch(() => {});
+      }
+    };
+
+    if (record.debounceMs === 0) {
+      run();
+      return;
+    }
+    const timer = setTimeout(run, record.debounceMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.debounceTimers.set(key, timer);
+  }
+
+  private scheduleDirectoryRescan(watcherId: string, dirPath: string): void {
+    const record = this.watchers.get(watcherId);
+    if (!record || record.state === 'paused' || record.state === 'stopped') return;
+    const key = `${watcherId}::dir::${dirPath}`;
+    const existing = this.debounceTimers.get(key);
+    if (existing) clearTimeout(existing);
+
+    const run = (): void => {
+      this.debounceTimers.delete(key);
+      const changes = this.pollWatcher(watcherId);
+      if (changes.length > 0 && this.onChanges) {
+        void Promise.resolve(this.onChanges(changes)).catch(() => {});
+      }
+    };
+
+    if (record.debounceMs === 0) {
+      run();
+      return;
+    }
+    const timer = setTimeout(run, record.debounceMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.debounceTimers.set(key, timer);
+  }
+
+  private evaluateSinglePath(watcherId: string, fullPath: string): WatcherChange | null {
+    const record = this.watchers.get(watcherId);
+    if (!record || record.state === 'paused' || record.state === 'stopped') return null;
+
+    let safePath: string;
+    try {
+      safePath = assertWithinWorkspace(record.workspaceRoot, fullPath);
+    } catch {
+      return null;
+    }
+    const probe = probeRegularFileSafe(safePath);
+    if (probe.kind === 'oversized') return null;
+    const currentHash = probe.kind === 'file' ? probe.hash : null;
+
+    if (record.kind === 'file') {
+      if (currentHash === record.lastHash) return null;
+      if (this.isOwnWrite(safePath)) {
+        this.updateRecord(watcherId, { lastHash: currentHash });
+        return null;
+      }
+      const change: WatcherChange = {
+        watcherId,
+        path: record.path,
+        label: record.label,
+        eventKind: inferEventKind(record.lastHash, currentHash),
+        previousHash: record.lastHash,
+        currentHash,
+      };
+      const now = Date.now();
+      this.updateRecord(watcherId, { lastHash: currentHash, lastEventAt: now, updatedAt: now });
+      return change;
+    }
+
+    if (!this.matchesWatcher(record, safePath)) return null;
+    let hashMap = this.fileHashes.get(watcherId);
+    if (!hashMap) {
+      hashMap = new Map<string, string | null>();
+      this.fileHashes.set(watcherId, hashMap);
+    }
+    const previousHash = hashMap.get(safePath) ?? null;
+    if (currentHash === previousHash) return null;
+
+    if (currentHash === null) {
+      hashMap.delete(safePath);
+    } else {
+      hashMap.set(safePath, currentHash);
+    }
+
+    if (this.isOwnWrite(safePath)) {
+      return null;
+    }
+
+    const now = Date.now();
+    this.updateRecord(watcherId, { lastEventAt: now, updatedAt: now });
+    return {
+      watcherId,
+      path: toPosixRelative(record.workspaceRoot, safePath),
+      label: record.label,
+      eventKind: inferEventKind(previousHash, currentHash),
+      previousHash,
+      currentHash,
+    };
+  }
+
+  private pollWatcher(id: string): WatcherChange[] {
+    const w = this.watchers.get(id);
+    if (!w || w.state === 'paused' || w.state === 'stopped') return [];
+
+    if (w.kind === 'file') {
+      let currentHash: string | null = null;
+      let fullPath: string | null = null;
+      try {
+        fullPath = assertWithinWorkspace(w.workspaceRoot, w.path);
+        const probe = probeRegularFileSafe(fullPath);
+        if (probe.kind === 'oversized') return [];
+        currentHash = probe.kind === 'file' ? probe.hash : null;
+      } catch {
+        currentHash = null;
+      }
+      if (currentHash === w.lastHash) return [];
+      if (fullPath && this.isOwnWrite(fullPath)) {
+        this.updateRecord(id, { lastHash: currentHash });
+        return [];
+      }
+      const now = Date.now();
+      this.updateRecord(id, { lastHash: currentHash, lastEventAt: now, updatedAt: now });
+      return [{
+        watcherId: id,
+        path: w.path,
+        label: w.label,
+        eventKind: inferEventKind(w.lastHash, currentHash),
+        previousHash: w.lastHash,
+        currentHash,
+      }];
+    }
+
+    // Directory / glob watcher scan
+    let baseDir: string;
+    try {
+      baseDir = assertWithinWorkspace(w.workspaceRoot, w.path);
+    } catch {
+      return [];
+    }
+    const prevMap = this.fileHashes.get(id) ?? new Map<string, string | null>();
+    const nextMap = this.walkDirectoryFiles(w, baseDir, prevMap);
+    const changes: WatcherChange[] = [];
+
+    for (const [absPath, currentHash] of nextMap.entries()) {
+      const previousHash = prevMap.get(absPath) ?? null;
+      if (currentHash !== previousHash) {
+        if (this.isOwnWrite(absPath)) continue;
+        changes.push({
+          watcherId: id,
+          path: toPosixRelative(w.workspaceRoot, absPath),
+          label: w.label,
+          eventKind: inferEventKind(previousHash, currentHash),
+          previousHash,
+          currentHash,
+        });
+      }
+    }
+    for (const [absPath, previousHash] of prevMap.entries()) {
+      if (!nextMap.has(absPath) && previousHash !== null) {
+        if (this.isOwnWrite(absPath)) continue;
+        changes.push({
+          watcherId: id,
+          path: toPosixRelative(w.workspaceRoot, absPath),
+          label: w.label,
+          eventKind: 'deleted',
+          previousHash,
+          currentHash: null,
+        });
+      }
+    }
+
+    this.fileHashes.set(id, nextMap);
+    if (changes.length > 0) {
+      const now = Date.now();
+      this.updateRecord(id, { lastEventAt: now, updatedAt: now });
+    }
+    return changes;
   }
 
   poll(): WatcherChange[] {
     this.loadFromDb();
     const changes: WatcherChange[] = [];
-    for (const [id, w] of this.watchers.entries()) {
-      let currentHash: string | null = null;
-      try {
-        const full = assertWithinWorkspace(w.workspaceRoot, w.path);
-        currentHash = hashRegularFileSafe(full);
-      } catch {
-        // Escaped symlink or unreadable path: treat as absent without aborting other watchers
-        currentHash = null;
-      }
-      if (currentHash !== w.lastHash) {
-        changes.push({
-          watcherId: id,
-          path: w.path,
-          label: w.label,
-          previousHash: w.lastHash,
-          currentHash,
-        });
-        const updatedAt = Date.now();
-        this.watchers.set(id, { ...w, lastHash: currentHash, updatedAt });
-        this.db?.query('UPDATE mod_watchers SET last_hash = ?, updated_at = ? WHERE id = ?').run(currentHash, updatedAt, id);
-      }
+    for (const id of [...this.watchers.keys()]) {
+      changes.push(...this.pollWatcher(id));
     }
     return changes;
   }
@@ -143,13 +916,18 @@ export function createWatchersModule(
   options?: {
     readonly onChanges?: ((changes: readonly WatcherChange[]) => Promise<void> | void) | undefined;
     readonly pollIntervalMs?: number | undefined;
+    readonly enableLiveWatch?: boolean | undefined;
+    readonly onReady?: ((registry: WatcherRegistry | null) => void) | undefined;
   },
 ): GoodVibesModule {
   let registry: WatcherRegistry | undefined = registryOrDb instanceof WatcherRegistry ? registryOrDb : undefined;
   const db = registryOrDb && !(registryOrDb instanceof WatcherRegistry) ? registryOrDb : undefined;
   let poller: ReturnType<typeof setInterval> | null = null;
   const getRegistry = (): WatcherRegistry => {
-    registry ??= new WatcherRegistry(db);
+    registry ??= new WatcherRegistry(db, {
+      onChanges: options?.onChanges,
+      enableLiveWatch: options?.enableLiveWatch ?? true,
+    });
     return registry;
   };
   return defineModule({
@@ -158,11 +936,20 @@ export function createWatchersModule(
       name: 'Workspace Watchers',
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
-      description: 'Content-hashed live workspace file watchers contained strictly within workspace root',
-      capabilities: ['watchers.register', 'watchers.list', 'watchers.poll', 'watchers.remove'],
+      description: 'Native fs.watch file, directory, and glob workspace watchers with debouncing and own-write suppression',
+      capabilities: [
+        'watchers.register',
+        'watchers.list',
+        'watchers.poll',
+        'watchers.pause',
+        'watchers.resume',
+        'watchers.remove',
+      ],
     },
     setup(ctx) {
       const reg = getRegistry();
+      options?.onReady?.(reg);
+      // Fallback reconciliation poll for degraded watchers / platforms where fs.watch misses events
       if (options?.onChanges && options.pollIntervalMs && options.pollIntervalMs >= 1_000) {
         poller = setInterval(() => {
           const changes = reg.poll();
@@ -175,35 +962,67 @@ export function createWatchersModule(
       ctx.registerRpc({
         method: 'watchers.register',
         riskClass: 'admin',
-        description: 'Register a workspace file watcher',
-        inputSchema: z.object({ workspaceRoot: z.string().min(1), path: z.string().min(1), label: z.string().optional() }),
+        description: 'Register a live file, directory, or glob workspace watcher',
+        inputSchema: z.object({
+          workspaceRoot: z.string().min(1),
+          path: z.string().min(1),
+          label: z.string().optional(),
+          kind: z.enum(['file', 'directory', 'glob']).optional(),
+          globPattern: z.string().min(1).optional(),
+          recursive: z.boolean().optional(),
+          debounceMs: z.number().int().min(0).max(MAX_DEBOUNCE_MS).optional(),
+        }),
         handler: async (p) => reg.register(p),
       });
       ctx.registerRpc({
         method: 'watchers.list',
         riskClass: 'read',
-        description: 'List active file watchers',
+        description: 'List active workspace watchers',
         inputSchema: z.object({}).optional(),
-        handler: async () => ({ watchers: reg.list() }),
+        handler: async () => ({ watchers: reg.list(), activeHandles: reg.activeHandleCount() }),
       });
       ctx.registerRpc({
         method: 'watchers.poll',
-        riskClass: 'read',
-        description: 'Poll watchers and report changed files',
+        riskClass: 'write',
+        description: 'Reconcile watchers and report any changed files',
         inputSchema: z.object({}).optional(),
         handler: async () => ({ changes: reg.poll() }),
       });
       ctx.registerRpc({
+        method: 'watchers.pause',
+        riskClass: 'admin',
+        description: 'Pause a workspace watcher and release its OS handles',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          const watcher = reg.pause(p.id);
+          if (!watcher) throw new Error(`Watcher not found: ${p.id}`);
+          return watcher;
+        },
+      });
+      ctx.registerRpc({
+        method: 'watchers.resume',
+        riskClass: 'admin',
+        description: 'Resume a paused workspace watcher',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => {
+          const watcher = reg.resume(p.id);
+          if (!watcher) throw new Error(`Watcher not found: ${p.id}`);
+          return watcher;
+        },
+      });
+      ctx.registerRpc({
         method: 'watchers.remove',
         riskClass: 'admin',
-        description: 'Remove a watcher',
+        description: 'Remove a watcher and close its OS handles',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ removed: reg.remove(p.id) }),
       });
     },
     dispose() {
       if (poller) { clearInterval(poller); poller = null; }
+      options?.onReady?.(null);
       registry?.clear();
+      registry = undefined;
     },
   });
 }

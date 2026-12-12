@@ -9,6 +9,7 @@
     "@goodvibes/judgment": "workspace:*",
     "@goodvibes/policy": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
+    "@goodvibes/tools-core": "workspace:*",
     "zod": "^3.24.2"
   }
 }

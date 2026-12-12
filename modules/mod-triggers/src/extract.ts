@@ -1,0 +1,355 @@
+import { createHash } from 'node:crypto';
+import { compileSafeRegex, type SafeRegex } from '@goodvibes/sandbox';
+
+export type TriggerValue =
+  | null
+  | boolean
+  | number
+  | string
+  | readonly TriggerValue[]
+  | { readonly [key: string]: TriggerValue };
+
+export interface TriggerObservation {
+  readonly at: number;
+  readonly value: TriggerValue;
+  readonly text: string;
+  readonly numeric: number | null;
+  readonly hash: string;
+  readonly truncated?: boolean | undefined;
+}
+
+export type ExtractorSpec =
+  | { readonly kind: 'raw' }
+  | { readonly kind: 'jsonpath'; readonly path: string }
+  | { readonly kind: 'regex'; readonly pattern: string; readonly group?: number | undefined }
+  | { readonly kind: 'jq'; readonly expr: string };
+
+export type TriggerRuleOperator =
+  | 'contains'
+  | 'equals'
+  | 'changed'
+  | 'transition'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte';
+
+export const OBSERVATION_SAMPLE_CHARS = 512;
+const MAX_OBSERVED_DEPTH = 32;
+const MAX_REGEX_INPUT_CHARS = 65_536;
+
+export function stableText(value: TriggerValue): string {
+  if (value === null) return 'null';
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  if (Array.isArray(value)) return `[${value.map(stableText).join(',')}]`;
+  const entries = Object.entries(value as Record<string, TriggerValue>).sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${k}:${stableText(v)}`).join(',')}}`;
+}
+
+export function numericOf(value: TriggerValue): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const parsed = Number(trimmed);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  if (Array.isArray(value)) return value.length;
+  return null;
+}
+
+export function compileSafeTriggerRegex(pattern: string, label = 'Trigger regex'): SafeRegex {
+  return compileSafeRegex(pattern, { label });
+}
+
+export function toJsonValue(value: unknown, depth = 0): TriggerValue {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
+  if (typeof value !== 'object') return value === undefined ? null : String(value);
+  if (depth >= MAX_OBSERVED_DEPTH) return '[max-depth]';
+  if (Array.isArray(value)) return value.map((entry: unknown) => toJsonValue(entry, depth + 1));
+  const result: Record<string, TriggerValue> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (entry === undefined) continue;
+    const converted = toJsonValue(entry, depth + 1);
+    if (key === '__proto__') {
+      Object.defineProperty(result, key, {
+        value: converted,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      result[key] = converted;
+    }
+  }
+  return result;
+}
+
+export function textHash(text: string): string {
+  return createHash('sha256').update(text).digest('hex').slice(0, 32);
+}
+
+export function observationHash(observation: TriggerObservation): string {
+  return observation.hash || textHash(observation.text);
+}
+
+export function observationLabel(observation: TriggerObservation): string {
+  return observation.truncated === true ? `${observation.text}… (${observation.hash})` : observation.text;
+}
+
+export function toObservation(raw: TriggerValue, at = Date.now()): TriggerObservation {
+  const value = toJsonValue(raw);
+  const text = stableText(value);
+  return { at, value, text, numeric: numericOf(value), hash: textHash(text) };
+}
+
+export function storedObservation(observation: TriggerObservation): TriggerObservation {
+  if (observation.text.length <= OBSERVATION_SAMPLE_CHARS) return observation;
+  const sample = observation.text.slice(0, OBSERVATION_SAMPLE_CHARS);
+  return {
+    at: observation.at,
+    value: sample,
+    text: sample,
+    numeric: observation.numeric,
+    hash: observationHash(observation),
+    truncated: true,
+  };
+}
+
+function parseJsonIfPossible(input: TriggerValue): TriggerValue {
+  if (typeof input !== 'string') return input;
+  const trimmed = input.trim();
+  if (!trimmed) return input;
+  const first = trimmed[0];
+  if (
+    first !== '{'
+    && first !== '['
+    && first !== '"'
+    && !/^-?\d/.test(trimmed)
+    && trimmed !== 'true'
+    && trimmed !== 'false'
+    && trimmed !== 'null'
+  ) {
+    return input;
+  }
+  try {
+    return toJsonValue(JSON.parse(trimmed) as unknown);
+  } catch {
+    return input;
+  }
+}
+
+interface PathStep {
+  readonly kind: 'key' | 'index' | 'wildcard';
+  readonly key?: string | undefined;
+  readonly index?: number | undefined;
+}
+
+function parseJsonPath(expr: string): PathStep[] {
+  const trimmed = expr.trim();
+  if (!trimmed || (trimmed !== '$' && !trimmed.startsWith('$') && !trimmed.startsWith('.'))) {
+    throw new Error(`Invalid jsonpath expression: ${expr}`);
+  }
+  let pos = trimmed.startsWith('$') ? 1 : 0;
+  const steps: PathStep[] = [];
+  while (pos < trimmed.length && steps.length < MAX_OBSERVED_DEPTH) {
+    const ch = trimmed[pos];
+    if (ch === '.') {
+      pos += 1;
+      if (trimmed[pos] === '*') {
+        steps.push({ kind: 'wildcard' });
+        pos += 1;
+        continue;
+      }
+      const start = pos;
+      while (pos < trimmed.length && trimmed[pos] !== '.' && trimmed[pos] !== '[') pos += 1;
+      const key = trimmed.slice(start, pos);
+      if (key) steps.push({ kind: 'key', key });
+    } else if (ch === '[') {
+      const close = trimmed.indexOf(']', pos + 1);
+      if (close === -1) throw new Error(`Unterminated bracket in path: ${expr}`);
+      const inner = trimmed.slice(pos + 1, close).trim();
+      if (inner === '*' || inner === '') {
+        steps.push({ kind: 'wildcard' });
+      } else if ((inner.startsWith("'") && inner.endsWith("'")) || (inner.startsWith('"') && inner.endsWith('"'))) {
+        steps.push({ kind: 'key', key: inner.slice(1, -1) });
+      } else if (/^-?\d+$/.test(inner)) {
+        steps.push({ kind: 'index', index: Number(inner) });
+      } else {
+        steps.push({ kind: 'key', key: inner });
+      }
+      pos = close + 1;
+    } else {
+      const start = pos;
+      while (pos < trimmed.length && trimmed[pos] !== '.' && trimmed[pos] !== '[') pos += 1;
+      const key = trimmed.slice(start, pos);
+      if (key) steps.push({ kind: 'key', key });
+    }
+  }
+  return steps;
+}
+
+function applyPathSteps(root: TriggerValue, steps: readonly PathStep[]): TriggerValue {
+  let current: TriggerValue[] = [root];
+  let usedWildcard = false;
+
+  for (const step of steps) {
+    const next: TriggerValue[] = [];
+    for (const item of current) {
+      if (item === null || typeof item !== 'object') continue;
+      if (step.kind === 'wildcard') {
+        usedWildcard = true;
+        if (Array.isArray(item)) {
+          next.push(...item);
+        } else {
+          next.push(...Object.values(item as Record<string, TriggerValue>));
+        }
+      } else if (step.kind === 'index') {
+        if (Array.isArray(item)) {
+          const idx = step.index! < 0 ? item.length + step.index! : step.index!;
+          if (idx >= 0 && idx < item.length) {
+            next.push(item[idx]!);
+          }
+        }
+      } else if (step.kind === 'key' && step.key !== undefined) {
+        if (!Array.isArray(item) && Object.prototype.hasOwnProperty.call(item, step.key)) {
+          next.push((item as Record<string, TriggerValue>)[step.key]!);
+        }
+      }
+    }
+    current = next;
+    if (current.length === 0) break;
+  }
+
+  if (usedWildcard) return current;
+  return current.length > 0 ? current[0]! : null;
+}
+
+function evalJqStage(value: TriggerValue, stage: string): TriggerValue {
+  const s = stage.trim();
+  if (!s || s === '.') return value;
+  if (s === 'length') {
+    if (typeof value === 'string' || Array.isArray(value)) return value.length;
+    if (value && typeof value === 'object') return Object.keys(value).length;
+    return 0;
+  }
+  if (s === 'keys') {
+    if (Array.isArray(value)) return value.map((_, i) => i);
+    if (value && typeof value === 'object') return Object.keys(value).sort();
+    return [];
+  }
+  if (s === 'first') {
+    return Array.isArray(value) && value.length > 0 ? value[0]! : null;
+  }
+  if (s === 'last') {
+    return Array.isArray(value) && value.length > 0 ? value[value.length - 1]! : null;
+  }
+  if (s === 'tonumber') {
+    return numericOf(value);
+  }
+  if (s === 'tostring') {
+    return stableText(value);
+  }
+  const joinMatch = /^join\(\s*["']([^"']*)["']\s*\)$/.exec(s);
+  if (joinMatch) {
+    if (!Array.isArray(value)) return stableText(value);
+    return value.map(stableText).join(joinMatch[1]!);
+  }
+  const selectMatch = /^select\(\s*(\.[A-Za-z0-9_.\[\]'"]+)\s*(==|!=|>|>=|<|<=)\s*([^)]+)\)$/.exec(s);
+  if (selectMatch) {
+    const [, fieldExpr, op, rawRhs] = selectMatch;
+    const rhsTrim = rawRhs!.trim();
+    const rhs = (rhsTrim.startsWith('"') && rhsTrim.endsWith('"')) || (rhsTrim.startsWith("'") && rhsTrim.endsWith("'"))
+      ? rhsTrim.slice(1, -1)
+      : rhsTrim === 'true' ? true : rhsTrim === 'false' ? false : rhsTrim === 'null' ? null : Number.isFinite(Number(rhsTrim)) ? Number(rhsTrim) : rhsTrim;
+    const steps = parseJsonPath(fieldExpr!);
+    const testItem = (item: TriggerValue): boolean => {
+      const lhs = applyPathSteps(item, steps);
+      switch (op) {
+        case '==': return stableText(lhs) === stableText(rhs);
+        case '!=': return stableText(lhs) !== stableText(rhs);
+        case '>': return (numericOf(lhs) ?? -Infinity) > (numericOf(rhs) ?? Infinity);
+        case '>=': return (numericOf(lhs) ?? -Infinity) >= (numericOf(rhs) ?? Infinity);
+        case '<': return (numericOf(lhs) ?? Infinity) < (numericOf(rhs) ?? -Infinity);
+        case '<=': return (numericOf(lhs) ?? Infinity) <= (numericOf(rhs) ?? -Infinity);
+        default: return false;
+      }
+    };
+    if (Array.isArray(value)) return value.filter(testItem);
+    return testItem(value) ? value : null;
+  }
+  if (s.startsWith('.') || s.startsWith('$')) {
+    return applyPathSteps(value, parseJsonPath(s));
+  }
+  throw new Error(`Unsupported jq stage: ${s}`);
+}
+
+export function extractValue(rawPayload: string, spec?: ExtractorSpec): TriggerValue {
+  if (!spec || spec.kind === 'raw') {
+    return parseJsonIfPossible(rawPayload);
+  }
+  if (spec.kind === 'regex') {
+    const input = rawPayload.length > MAX_REGEX_INPUT_CHARS
+      ? rawPayload.slice(0, MAX_REGEX_INPUT_CHARS)
+      : rawPayload;
+    const re = compileSafeTriggerRegex(spec.pattern, 'Regex extractor pattern');
+    const m = re.exec(input);
+    if (!m) return null;
+    const groupIdx = spec.group ?? 0;
+    return m[groupIdx] ?? null;
+  }
+  if (spec.kind === 'jsonpath') {
+    const parsed = parseJsonIfPossible(rawPayload);
+    return applyPathSteps(parsed, parseJsonPath(spec.path));
+  }
+  if (spec.kind === 'jq') {
+    let current = parseJsonIfPossible(rawPayload);
+    const stages = spec.expr.split('|').map((p) => p.trim()).filter(Boolean);
+    for (const stage of stages) {
+      current = evalJqStage(current, stage);
+    }
+    return current;
+  }
+  return rawPayload;
+}
+
+export function matchesCondition(params: {
+  readonly operator: TriggerRuleOperator;
+  readonly current: TriggerObservation;
+  readonly previous?: TriggerObservation | undefined;
+  readonly targetValue?: string | undefined;
+  readonly fromValue?: string | undefined;
+}): boolean {
+  const { operator, current, previous, targetValue, fromValue } = params;
+  switch (operator) {
+    case 'contains':
+      return targetValue === undefined || targetValue === ''
+        ? true
+        : current.text.includes(targetValue);
+    case 'equals':
+      return targetValue !== undefined && current.text === targetValue;
+    case 'changed':
+      return previous !== undefined && observationHash(current) !== observationHash(previous);
+    case 'transition': {
+      if (!previous) return false;
+      const fromMatches = fromValue === undefined || fromValue === '' || previous.text === fromValue;
+      const toMatches = targetValue === undefined || targetValue === '' || current.text === targetValue;
+      return fromMatches && toMatches && observationHash(current) !== observationHash(previous);
+    }
+    case 'gt':
+    case 'gte':
+    case 'lt':
+    case 'lte': {
+      if (current.numeric === null || targetValue === undefined) return false;
+      const threshold = Number(targetValue);
+      if (!Number.isFinite(threshold)) return false;
+      if (operator === 'gt') return current.numeric > threshold;
+      if (operator === 'gte') return current.numeric >= threshold;
+      if (operator === 'lt') return current.numeric < threshold;
+      return current.numeric <= threshold;
+    }
+  }
+}

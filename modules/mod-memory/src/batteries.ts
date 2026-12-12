@@ -1,8 +1,9 @@
-import { defineBattery, oneOf, rated, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
+import { defineBattery, defineRerank, oneOf, rated, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
- * Memory System One decision batteries lifted from `main@0793f5bee:platform/memory/batteries/**`.
+ * Memory System One decision batteries lifted from `main@0793f5bee:platform/memory/batteries/**`
+ * and `platform/state/batteries/**`.
  */
 
 export const consolidationSurvivorBattery = defineBattery({
@@ -100,11 +101,122 @@ export const memoryClassBattery = defineBattery({
   ],
 });
 
+export const knowledgeRelevanceBattery = defineBattery({
+  name: 'engine.state.knowledge-relevance',
+  version: 1,
+  description: 'Assesses whether a candidate memory or knowledge record is relevant, task-matched, and scope-matched for turn injection.',
+  accuracyFloor: 0.9,
+  items: {
+    relevant: yesNo(
+      'Is `candidate` meaningfully relevant and helpful for handling `query`?',
+      STAKES_BANDS.low.yesNo,
+    ),
+    task_match: yesNo(
+      'Does `candidate` directly inform the concrete task or question in `query`?',
+      STAKES_BANDS.low.yesNo,
+    ),
+    scope_match: yesNo(
+      'Does `candidate` belong to the appropriate project/global scope for `query`?',
+      STAKES_BANDS.low.yesNo,
+    ),
+  },
+  fixtures: [
+    {
+      name: 'relevant project constraint',
+      state: { query: 'Commit our Milestone H changes on goodvibes-next', candidate: { title: 'Commit trailers', content: 'Never add Co-authored-by trailers in git commits.', scope: 'project' } },
+      expect: { relevant: 'yes', task_match: 'yes', scope_match: 'yes' },
+    },
+    {
+      name: 'unrelated hobby memory',
+      state: { query: 'Fix SQLite WAL lock timeout', candidate: { title: 'Coffee preference', content: 'Prefers dark roast espresso.', scope: 'global' } },
+      expect: { relevant: 'no', task_match: 'no', scope_match: 'no' },
+    },
+  ],
+});
+
+export const memorySearchRerankBattery = defineRerank({
+  name: 'engine.state.memory-search-rerank',
+  version: 1,
+  description: 'Reranks shortlisted memory search candidates by direct relevance to the query.',
+  accuracyFloor: 0.9,
+  instructions: 'Decide whether `candidate` directly answers or informs `query`.',
+  band: STAKES_BANDS.low.yesNo,
+  fixtures: [
+    {
+      name: 'prefers exact test runner rule',
+      query: 'How should tests be run in this repo?',
+      candidates: [
+        { id: 'c1', content: 'Always run bun run test, never plain bun test.' },
+        { id: 'c2', content: 'Theme defaults to dark mode.' },
+      ],
+      expect: { top: 'c1' },
+    },
+    {
+      name: 'no match returns none',
+      query: 'What is the staging Kubernetes ingress IP?',
+      candidates: [
+        { id: 'c1', content: 'Desktop app uses Tauri v2.' },
+      ],
+      expect: { top: 'none' },
+    },
+  ],
+});
+
+export const memoryUsageBattery = defineRerank({
+  name: 'engine.state.memory-usage',
+  version: 1,
+  description: 'Detects which injected memory records were actually used or respected by an assistant turn response.',
+  accuracyFloor: 0.88,
+  instructions: 'Decide whether the assistant response in `query` actually applied, cited, or relied on the injected memory `candidate`.',
+  band: STAKES_BANDS.low.yesNo,
+  together: true,
+  fixtures: [
+    {
+      name: 'detects applied build command',
+      query: 'I ran `bun run validate` and confirmed all 12 CI gates passed.',
+      candidates: [
+        { id: 'm1', content: 'Use `bun run validate` before committing.' },
+        { id: 'm2', content: 'Owner lives in Central Time.' },
+      ],
+      expect: { top: 'm1' },
+    },
+    {
+      name: 'none used',
+      query: 'The sum of 2 and 2 is 4.',
+      candidates: [
+        { id: 'm1', content: 'Use `bun run validate` before committing.' },
+      ],
+      expect: { top: 'none' },
+    },
+  ],
+});
+
+export const memoryReviewPriorityBattery = defineBattery({
+  name: 'engine.state.memory-review-priority',
+  version: 1,
+  description: 'Judges whether a memory record needs owner review due to staleness, ambiguity, low confidence, or potential contradiction.',
+  accuracyFloor: 0.88,
+  items: {
+    needs_review: yesNo(
+      'Should `record` be prioritized for owner review because it looks stale, unverified, contradicted, or ambiguous?',
+      STAKES_BANDS.low.yesNo,
+    ),
+  },
+  fixtures: [
+    { name: 'contradicted old record', state: { record: { title: 'Package manager', content: 'Use yarn', reviewState: 'contradicted', confidence: 40 } }, expect: { needs_review: 'yes' } },
+    { name: 'fresh verified record', state: { record: { title: 'Runtime', content: 'Bun 1.3.14', reviewState: 'reviewed', confidence: 95 } }, expect: { needs_review: 'no' } },
+  ],
+});
+
 export const memoryDecisionBatteries = [
   consolidationSurvivorBattery,
   curatorScoreBattery,
   duplicateAlignmentBattery,
   memoryClassBattery,
+  knowledgeRelevanceBattery,
+  memorySearchRerankBattery,
+  memoryUsageBattery,
+  memoryReviewPriorityBattery,
 ] as const;
 
 registerDecisionBatteries(memoryDecisionBatteries);

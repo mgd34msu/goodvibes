@@ -43,7 +43,16 @@ export interface SessionLifecycleHooks {
   readonly onPreTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly prompt: string; readonly cwd: string }) => Promise<{ readonly allow: boolean; readonly reason?: string }> | { readonly allow: boolean; readonly reason?: string }) | undefined;
   readonly onPostTurn?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly status: 'completed' | 'cancelled' | 'failed'; readonly content: string }) => Promise<void> | void) | undefined;
   readonly onPreTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly toolName: string; readonly summary: string; readonly workspaceRoot: string }) => Promise<{ readonly allow: boolean; readonly reason?: string }> | { readonly allow: boolean; readonly reason?: string }) | undefined;
-  readonly onPostTool?: ((ctx: { readonly sessionId: string; readonly turnId: string; readonly callId: string; readonly toolName: string; readonly status: 'done' | 'error' | 'cancelled'; readonly detail?: string }) => Promise<void> | void) | undefined;
+  readonly onPostTool?: ((ctx: {
+    readonly sessionId: string;
+    readonly turnId: string;
+    readonly callId: string;
+    readonly toolName: string;
+    readonly status: 'done' | 'error' | 'cancelled';
+    readonly detail?: string;
+    readonly callDetail?: string;
+    readonly startedAt?: number;
+  }) => Promise<void> | void) | undefined;
 }
 
 export type TurnExecutor = (ctx: TurnExecutionContext) => Promise<void>;
@@ -53,7 +62,7 @@ export class SessionEngine {
   readonly policy: PolicyGate;
   private readonly activeAbortControllers = new Map<string, AbortController>();
   private readonly queuedAttachments = new Map<string, readonly AttachmentRecord[]>();
-  private readonly activeToolNames = new Map<string, string>();
+  private readonly activeToolMeta = new Map<string, { readonly toolName: string; readonly callDetail?: string | undefined; readonly startedAt: number }>();
   private readonly pendingApprovals = new Map<
     string,
     {
@@ -127,6 +136,7 @@ export class SessionEngine {
       try { controller.abort(); } catch { /* ignore */ }
     }
     this.activeAbortControllers.clear();
+    this.activeToolMeta.clear();
   }
 
   setTurnExecutor(executor: TurnExecutor): void {
@@ -561,7 +571,15 @@ export class SessionEngine {
   }
 
   emitToolCall(sessionId: string, turnId: string, tool: ToolActivitySummary): void {
-    this.activeToolNames.set(tool.callId, tool.toolName);
+    this.activeToolMeta.set(tool.callId, {
+      toolName: tool.toolName,
+      callDetail: tool.detail,
+      startedAt: tool.startedAt ?? Date.now(),
+    });
+    if (this.activeToolMeta.size > 1_000) {
+      const oldest = this.activeToolMeta.keys().next().value;
+      if (oldest !== undefined) this.activeToolMeta.delete(oldest);
+    }
     const extraSecrets = this.secretValuesProvider?.();
     const safeTool: ToolActivitySummary = {
       ...tool,
@@ -580,10 +598,12 @@ export class SessionEngine {
     detail?: string,
     error?: string,
   ): void {
-    const toolName = this.activeToolNames.get(callId) ?? 'unknown';
-    this.activeToolNames.delete(callId);
+    const meta = this.activeToolMeta.get(callId);
+    const toolName = meta?.toolName ?? 'unknown';
+    this.activeToolMeta.delete(callId);
     const extraSecrets = this.secretValuesProvider?.();
     const safeDetail = detail !== undefined ? redactLocalText(detail, extraSecrets) : undefined;
+    const safeCallDetail = meta?.callDetail !== undefined ? redactLocalText(meta.callDetail, extraSecrets) : undefined;
     this.sink.commit([
       {
         event: {
@@ -606,6 +626,8 @@ export class SessionEngine {
       toolName,
       status,
       ...(safeDetail !== undefined ? { detail: safeDetail } : {}),
+      ...(safeCallDetail !== undefined ? { callDetail: safeCallDetail } : {}),
+      ...(meta?.startedAt !== undefined ? { startedAt: meta.startedAt } : {}),
     })).catch(() => {});
   }
 

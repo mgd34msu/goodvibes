@@ -8,7 +8,7 @@ import { createGitLabForgeModule, GitLabForgeService } from '@goodvibes/forge-gi
 import { createBookmarksModule } from '@goodvibes/mod-bookmarks';
 import { BrowserController, createBrowserModule } from '@goodvibes/mod-browser';
 import { createCalendarModule } from '@goodvibes/mod-calendar';
-import { createChannelsModule } from '@goodvibes/mod-channels';
+import { ChannelManager, createChannelsModule } from '@goodvibes/mod-channels';
 import { createCheckinsModule } from '@goodvibes/mod-checkins';
 import { CiWatchService, createCiWatchModule, type CiWatchTarget } from '@goodvibes/mod-ci-watch';
 import { CloudflareService, createCloudflareModule } from '@goodvibes/mod-cloudflare';
@@ -22,7 +22,7 @@ import { createMemoryModule, type MemoryModuleHandle } from '@goodvibes/mod-memo
 import { createObserveModule, type ObserveService } from '@goodvibes/mod-observe';
 import { createOccasionsModule } from '@goodvibes/mod-occasions';
 import { createOwnerProfileModule, type OwnerProfileStore } from '@goodvibes/mod-owner-profile';
-import { createPaymentsModule } from '@goodvibes/mod-payments';
+import { CardMaterialRedactor, createPaymentsModule, type PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
 import { createPeerLinksModule, type PeerLinkStore } from '@goodvibes/mod-peer-links';
 import { createPowerModule, type PowerManager } from '@goodvibes/mod-power';
 import { createRemoteAccessModule, type RemoteAccessService } from '@goodvibes/mod-remote-access';
@@ -65,6 +65,12 @@ export function createDefaultOptInCatalog(deps: {
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
+  readonly secretPort?: {
+    get(key: string): string | undefined;
+    set(key: string, value: string): void;
+    delete(key: string): boolean;
+  } | undefined;
+  readonly onPaymentsReady?: ((handle: PaymentsRuntimeHandle | null) => void) | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
   readonly onScheduleDue?: ((schedule: ScheduleRecord) => Promise<void> | void) | undefined;
@@ -93,6 +99,26 @@ export function createDefaultOptInCatalog(deps: {
   readonly isNeverRun?: ((command: string, workspaceRoot?: string) => string | undefined) | undefined;
 }): OptInModuleEntry[] {
   const secretEnv = createSecretBackedEnv(deps.secretResolver);
+  const sharedCardRedactor = new CardMaterialRedactor();
+  let activeBrowser: BrowserController | null = null;
+  let activePayments: PaymentsRuntimeHandle | null = null;
+  let activeOwnerProfile: OwnerProfileStore | null = null;
+  let activeChannels: ChannelManager | null = null;
+  // Block internal vault prefixes (including `secret://` URI refs) from generic browser.secretFill
+  const browserSecretResolver = deps.secretResolver
+    ? (key: string): string | undefined => {
+        const trimmed = key.trim();
+        const normalized = trimmed.replace(/^(?:secret:\/\/\s*)+/i, '').trim().toLowerCase();
+        if (
+          normalized.startsWith('payments.card.')
+          || normalized.startsWith('email.account.')
+          || normalized.startsWith('calendar.account.')
+        ) {
+          return undefined;
+        }
+        return deps.secretResolver!(trimmed);
+      }
+    : undefined;
   const factories = [
     // Milestone 2 — Intelligence, Browser & Automation
     () => createMemoryModule(deps.db, {
@@ -113,33 +139,73 @@ export function createDefaultOptInCatalog(deps: {
     ),
     () => createWorkflowsModule(deps.db, deps.workflowStepRunner),
     () => createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
-      secretResolver: deps.secretResolver,
+      secretResolver: browserSecretResolver,
       secretValuesProvider: deps.getExtraSecrets,
       taintLedger: deps.taintLedger,
       judgmentPort: deps.judgmentPort,
-    })),
-    () => createSkillsModule(deps.db),
+      cardFieldGuard: sharedCardRedactor,
+    }), { onReady: (b) => { activeBrowser = b; } }),
+    () => createSkillsModule(deps.db, { secretResolver: deps.secretResolver }),
     () => createTemplatesModule(deps.db),
-    () => createHooksModule(deps.db, deps.onHooksReady, { isNeverRun: deps.isNeverRun }),
+    () => createHooksModule(deps.db, deps.onHooksReady, { isNeverRun: deps.isNeverRun, judgmentPort: deps.judgmentPort }),
     // Milestone 3 — Personal Ops & Channels
-    () => createEmailModule(deps.db, deps.exposure, undefined, { secretResolver: deps.secretResolver, env: secretEnv, taintLedger: deps.taintLedger }),
-    () => createCalendarModule(deps.db, { secretResolver: deps.secretResolver }),
-    () => createVoiceModule(new VoiceService(fetch, secretEnv)),
+    () => createEmailModule(deps.db, deps.exposure, undefined, {
+      secretResolver: deps.secretResolver,
+      secretStore: deps.secretPort,
+      env: secretEnv,
+      taintLedger: deps.taintLedger,
+      judgmentPort: deps.judgmentPort,
+    }),
+    () => createCalendarModule(deps.db, {
+      secretResolver: deps.secretResolver,
+      secretStore: deps.secretPort,
+      exposure: deps.exposure,
+      taintLedger: deps.taintLedger,
+    }),
+    () => createVoiceModule(new VoiceService(fetch, secretEnv, deps.getExtraSecrets)),
     () => createPaymentsModule(deps.db, {
       isSessionExposed: (sid) => deps.exposure.isExposed(sid),
       hasAnyExposedSession: () => deps.exposure.hasAnyExposed(),
       judgmentPort: deps.judgmentPort,
+      cardSecrets: deps.secretPort,
+      redactor: sharedCardRedactor,
+      browserEngine: () => activeBrowser ?? undefined,
+      resolveEntryTransport: () => 'local-cli',
+      onReady: (handle) => {
+        activePayments = handle;
+        deps.onPaymentsReady?.(handle);
+      },
     }),
     () => createHomeAssistantModule(new HomeAssistantClient(fetch, secretEnv)),
     () => createBookmarksModule(deps.db),
     () => createCheckinsModule(deps.db),
-    () => createOccasionsModule(deps.db),
+    () => createOccasionsModule(deps.db, {
+      getOwnerNames: () => activeOwnerProfile?.ownerNames() ?? [],
+      judgmentPort: deps.judgmentPort,
+    }),
     () => createChannelsModule(deps.db, deps.exposure, undefined, {
       secretResolver: deps.secretResolver,
       onInboundMessage: deps.onChannelInbound,
+      onPaymentReplyOffer: async (replyText) => {
+        if (!activePayments) return { handled: false };
+        const res = await activePayments.windows.offerOwnerReply({ replyText, transport: 'paired-channel' });
+        return { handled: res.handled };
+      },
+      onHealthAlert: async (alert) => {
+        if (!activeChannels || alert.notifyChannelId === alert.failedChannelId) return;
+        await activeChannels.send(alert.notifyChannelId, alert.message, { skipDlq: true }).catch(() => {});
+      },
+      onReady: (mgr) => { activeChannels = mgr; },
       taintLedger: deps.taintLedger,
     }),
-    () => createOwnerProfileModule(deps.db, deps.onOwnerProfileReady),
+    () => createOwnerProfileModule(
+      deps.db,
+      (store) => {
+        activeOwnerProfile = store;
+        deps.onOwnerProfileReady?.(store);
+      },
+      { exposure: deps.exposure, judgmentPort: deps.judgmentPort },
+    ),
     // Milestone 4 — Multi-Environment, Remote, Cluster & Extra Forges/Trackers
     () => createTailscaleModule(),
     () => createCloudflareModule(new CloudflareService(fetch, secretEnv)),

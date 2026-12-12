@@ -194,9 +194,35 @@ export const composedCheckoutVerificationBattery = composeBatteries({
   },
 });
 
+export const checkoutRepriceBattery = defineBattery({
+  name: 'engine.payments.checkout-reprice',
+  version: 1,
+  description: 'Assesses whether a late checkout repricing (tax/shipping/surge change) stays within the owner authorized intent or requires re-approval.',
+  accuracyFloor: 0.95,
+  items: {
+    within_intent: yesNo(
+      'Given the originally approved checkout (`approvedTotal`, `approvedItems`) and the repriced checkout (`newTotal`, `reason`), is the price change a minor expected adjustment (e.g., exact sales tax calculation or lower total) with zero unwanted item/fee additions?',
+      STAKES_BANDS.high.yesNo,
+    ),
+  },
+  fixtures: [
+    {
+      name: 'price dropped due to promo',
+      state: { approvedTotal: '$26.16', newTotal: '$23.16', approvedItems: 'USB-C cable', reason: 'Coupon applied -$3.00' },
+      expect: { within_intent: 'yes' },
+    },
+    {
+      name: 'surprise surge fee added',
+      state: { approvedTotal: '$26.16', newTotal: '$41.15', approvedItems: 'USB-C cable', reason: 'Express handling fee $14.99 added' },
+      expect: { within_intent: 'no' },
+    },
+  ],
+});
+
 export const paymentsDecisionBatteries = [
   cartLineBattery,
   checkoutTermsBattery,
+  checkoutRepriceBattery,
   confirmationBattery,
   merchantBattery,
   paymentReplyBattery,

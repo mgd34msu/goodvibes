@@ -82,6 +82,7 @@ import {
 import type { MemoryModuleHandle } from '@goodvibes/mod-memory';
 import type { ObserveService } from '@goodvibes/mod-observe';
 import type { OwnerProfileStore } from '@goodvibes/mod-owner-profile';
+import type { PaymentsRuntimeHandle } from '@goodvibes/mod-payments';
 import { intersectModeCeiling, type PeerLinkStore } from '@goodvibes/mod-peer-links';
 import type { PowerManager } from '@goodvibes/mod-power';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
@@ -362,7 +363,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   sink.recoverInterruptedWork();
 
   const secrets = new EncryptedSecretsStore(dataDir);
-  const secretValuesProvider = (): readonly string[] => secrets.allSecretValuesForRedaction();
+  let activePaymentsHandle: PaymentsRuntimeHandle | null = null;
+  const secretValuesProvider = (): readonly string[] => [
+    ...secrets.allSecretValuesForRedaction(),
+    ...(activePaymentsHandle?.redactor.allLiveSecretValues() ?? []),
+  ];
   const exposure = new ExposureTracker({
     loadAll: () => sink.listExposures(),
     save: (sessionId, entry) => sink.saveExposure(sessionId, entry),
@@ -572,11 +577,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   engine.setLifecycleHooks({
     onPreTurn: async (hctx) => {
       if (!hooksEngine) return { allow: true };
-      const res = await hooksEngine.dispatchAsync('pre-turn', 'turn', { cwd: hctx.cwd, sessionId: hctx.sessionId, summary: hctx.prompt.slice(0, 200) });
+      const res = await hooksEngine.dispatchAsync('pre-turn', 'turn', {
+        cwd: hctx.cwd,
+        sessionId: hctx.sessionId,
+        summary: hctx.prompt.slice(0, 200),
+        eventPath: 'pre:turn:start',
+      });
       return { allow: res.allowed, ...(res.reason ? { reason: res.reason } : {}) };
     },
     onPostTurn: async (hctx) => {
-      await hooksEngine?.dispatchAsync('post-turn', hctx.status, { cwd: resolveSessionCwd(hctx.sessionId), sessionId: hctx.sessionId, summary: hctx.content.slice(0, 200) });
+      await hooksEngine?.dispatchAsync('post-turn', hctx.status, {
+        cwd: resolveSessionCwd(hctx.sessionId),
+        sessionId: hctx.sessionId,
+        summary: hctx.content.slice(0, 200),
+        eventPath: `post:turn:${hctx.status}`,
+      });
       if (memoryHandle) {
         if (hctx.status === 'completed') {
           void memoryHandle.usageTracker.onTurnCompleted(hctx.turnId, hctx.content).catch(() => {});
@@ -595,13 +610,27 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     },
     onPreTool: async (hctx) => {
       if (!hooksEngine) return { allow: true };
-      const res = await hooksEngine.dispatchAsync('pre-tool', hctx.toolName, { cwd: hctx.workspaceRoot, sessionId: hctx.sessionId, summary: hctx.summary });
+      const toolDef = tools.get(hctx.toolName);
+      const res = await hooksEngine.dispatchAsync('pre-tool', hctx.toolName, {
+        cwd: hctx.workspaceRoot,
+        sessionId: hctx.sessionId,
+        summary: hctx.summary,
+        ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
+        eventPath: `pre:tool:${hctx.toolName}`,
+      });
       return { allow: res.allowed, ...(res.reason ? { reason: res.reason } : {}) };
     },
     onPostTool: async (hctx) => {
       const cwd = resolveSessionCwd(hctx.sessionId);
       const effectiveDetail = hctx.callDetail ?? hctx.detail;
-      await hooksEngine?.dispatchAsync('post-tool', hctx.toolName, { cwd, sessionId: hctx.sessionId, summary: effectiveDetail });
+      const toolDef = tools.get(hctx.toolName);
+      await hooksEngine?.dispatchAsync('post-tool', hctx.toolName, {
+        cwd,
+        sessionId: hctx.sessionId,
+        summary: effectiveDetail,
+        ...(toolDef?.riskClass ? { effectClass: toolDef.riskClass } : {}),
+        eventPath: `post:tool:${hctx.toolName}`,
+      });
       if (
         hctx.status === 'done'
         && cwd
@@ -1068,7 +1097,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     isBackgroundService: true,
   });
 
-  const buildSystemPromptForSession = (cwd: string): string => {
+  const buildSystemPromptForSession = (cwd: string, sessionId?: string): string => {
     const parts: string[] = [
       [
         `You are GoodVibes, an autonomous coding and operations assistant running on ${process.platform}/${process.arch}.`,
@@ -1076,9 +1105,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         'Tool guidance: inspect files with `read` (use startLine/endLine for large files) or `grep`/`glob` before editing; prefer targeted `edit`/`multi_edit` over full rewrites; verify changes with `exec` tests/builds; use `delegate` + `delegate_wait` for parallel sub-tasks.',
       ].join('\n'),
     ];
-    const owner = ownerProfileStore?.get();
-    if (owner) {
-      parts.push(`Operator: ${owner.displayName}${owner.timezone ? ` (${owner.timezone})` : ''}.`);
+    if (ownerProfileStore) {
+      const disclosure = sessionId && exposure.isExposed(sessionId) ? 'closed' : 'open';
+      const ownerBlock = ownerProfileStore.buildOwnerContextBlock({ disclosure });
+      if (ownerBlock.trim()) {
+        parts.push(ownerBlock.trim());
+      }
     }
     const profileMd = sink.getSetting<string | null>('owner.profileMarkdown', null);
     if (profileMd && profileMd.trim()) {
@@ -1204,7 +1236,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           .filter((m) => m.id !== ctx.assistantMessageId && m.id !== ctx.userMessageId && m.content.trim().length > 0)
           .slice(-40)
           .map((m) => ({ role: m.role, content: m.content }));
-        const baseSystemPrompt = buildSystemPromptForSession(cwd);
+        const baseSystemPrompt = buildSystemPromptForSession(cwd, ctx.session.id);
         const systemPrompt = [baseSystemPrompt, sessionOv?.systemPrompt].filter((s): s is string => Boolean(s && s.trim())).join('\n\n') || undefined;
         const effectivePermMode = sessionOv?.permissionMode ?? sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
         const mcpServers = collectDriverMcpSpecs();
@@ -1513,14 +1545,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     taintLedger: policy.taintLedger,
     judgmentPort: () => currentJudgmentPort,
     secretResolver: (k) => secrets.resolveRef(k),
+    secretPort: {
+      get: (k) => secrets.get(k),
+      set: (k, v) => { secrets.set(k, v, 'daemon-needed'); },
+      delete: (k) => secrets.delete(k),
+    },
     getHostCeiling: () => {
       const parsed = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
       return parsed.success ? parsed.data : 'ask';
     },
     getExtraSecrets: () => [
       ...secrets.allSecretValuesForRedaction(),
+      ...(activePaymentsHandle?.redactor.allLiveSecretValues() ?? []),
       ...(ownerProfileStore?.exportMaskValues() ?? []),
     ],
+    onPaymentsReady: (handle) => { activePaymentsHandle = handle; },
     onScheduleDue: (sched) => {
       const projects = sink.listProjects();
       const project = projects[0];

@@ -101,8 +101,14 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
 
   // Channels & personal ops
   { key: 'SLACK_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter holds the Slack socket.' },
+  { key: 'SLACK_APP_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels opens Slack Socket Mode connections.' },
+  { key: 'SLACK_SIGNING_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies Slack webhook HMAC signatures.' },
   { key: 'TELEGRAM_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter holds Telegram polling.' },
   { key: 'DISCORD_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter connects Discord gateway.' },
+  { key: 'WHATSAPP_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels sends WhatsApp Cloud API messages.' },
+  { key: 'WHATSAPP_APP_SECRET', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies WhatsApp X-Hub-Signature-256 webhooks.' },
+  { key: 'WHATSAPP_VERIFY_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels verifies WhatsApp webhook hub challenge.' },
+  { key: 'NTFY_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-channels authenticates ntfy publish/subscribe streams.' },
   { key: 'SMTP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email sends outbound email.' },
   { key: 'IMAP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email reads inbound email.' },
   { key: 'GMAIL_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email accesses Gmail API.' },
@@ -110,6 +116,8 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'GOOGLE_CALENDAR_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs Google Calendar.' },
   { key: 'HOME_ASSISTANT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
   { key: 'HA_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
+  { key: 'ELEVENLABS_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice synthesizes speech via ElevenLabs.' },
+  { key: 'DEEPGRAM_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice transcribes audio via Deepgram.' },
 
   // Remote, infrastructure & external vaults
   { key: 'CLOUDFLARE_API_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon manages Cloudflare tunnels.' },
@@ -118,6 +126,9 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   // Active namespaced prefixes
   { key: 'mcp.', match: 'prefix', scope: 'daemon-needed', why: 'MCP server headers/env credentials are stored and resolved by the daemon.' },
   { key: 'GOODVIBES_MCP_OAUTH_', match: 'prefix', scope: 'daemon-needed', why: 'MCP OAuth 2.1 access and rotating refresh tokens are stored and refreshed by the daemon.' },
+  { key: 'payments.card.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted payment card material used exclusively by isolated checkout autofill in mod-payments.' },
+  { key: 'email.account.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted per-account IMAP/SMTP/OAuth email credentials managed by mod-email.' },
+  { key: 'calendar.account.', match: 'prefix', scope: 'daemon-needed', why: 'Encrypted per-account Google/Graph/CalDAV calendar credentials managed by mod-calendar.' },
   { key: 'OTEL_EXPORTER_OTLP_AUTH_HEADER', match: 'exact', scope: 'daemon-needed', why: 'Live OTLP telemetry exporter in mod-observe sends this Authorization header to the configured OTLP collector.' },
 ];
 

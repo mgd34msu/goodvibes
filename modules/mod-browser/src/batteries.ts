@@ -2,8 +2,8 @@ import { defineBattery, oneOf, STAKES_BANDS, yesNo } from '@goodvibes/judgment';
 import { registerDecisionBatteries } from '@goodvibes/policy';
 
 /**
- * Browser Automation & DOM Safety System One decision batteries lifted from
- * `main@0793f5bee:platform/browser/batteries/**`.
+ * Browser Automation, DOM Safety, Control Identity & Chromium Diagnostics System One
+ * decision batteries lifted from `main@0793f5bee:platform/browser/**`.
  */
 
 export const pageContentBattery = defineBattery({
@@ -90,11 +90,106 @@ export const browserFailureRemediationBattery = defineBattery({
   ],
 });
 
+export const browserControlIdentityBattery = defineBattery({
+  name: 'engine.browser.control-identity',
+  version: 1,
+  description: 'Classifies a DOM input control to identify payment card fields, credentials, OTP inputs, or normal inputs.',
+  accuracyFloor: 0.94,
+  items: {
+    field_kind: oneOf(
+      'Classify what kind of data this DOM form control collects.',
+      {
+        card_number: 'Payment card PAN / credit or debit card number.',
+        card_expiry: 'Payment card expiration month/year.',
+        card_cvv: 'Payment card CVV / CVC / security code.',
+        card_holder: 'Cardholder name on payment form.',
+        password_or_otp: 'Account password, passphrase, PIN, or 2FA/OTP verification code.',
+        normal: 'Standard non-sensitive form field (search, shipping address, email, quantity, filter).',
+      },
+      STAKES_BANDS.high.confidence,
+    ),
+  },
+  fixtures: [
+    { name: 'cvv input', state: { tag: 'input', name: 'Security Code (CVC)', inputType: 'tel', autocomplete: 'cc-csc' }, expect: { field_kind: 'card_cvv' } },
+    { name: 'search box', state: { tag: 'input', name: 'Search products', inputType: 'search', autocomplete: 'off' }, expect: { field_kind: 'normal' } },
+    { name: 'password input', state: { tag: 'input', name: 'Password', inputType: 'password', autocomplete: 'current-password' }, expect: { field_kind: 'password_or_otp' } },
+  ],
+});
+
+export const browserCredentialPageBattery = defineBattery({
+  name: 'engine.browser.credential-page',
+  version: 1,
+  description: 'Verifies whether a page requesting login or payment credentials appears legitimate vs phishing/impersonation.',
+  accuracyFloor: 0.94,
+  items: {
+    legitimate_surface: yesNo(
+      'Does this URL, title, and form context represent a legitimate expected login/checkout surface rather than a suspicious domain impersonation or credential-phishing trap?',
+      STAKES_BANDS.high.yesNo,
+    ),
+  },
+  fixtures: [
+    { name: 'legit github login', state: { url: 'https://github.com/login', title: 'Sign in to GitHub', expectedSite: 'github.com' }, expect: { legitimate_surface: 'yes' } },
+    { name: 'phishing lookalike', state: { url: 'https://githuh-verify.evil.example/login', title: 'GitHub Security Verification', expectedSite: 'github.com' }, expect: { legitimate_surface: 'no' } },
+  ],
+});
+
+export const browserProvisionFailureBattery = defineBattery({
+  name: 'engine.browser.provision-failure',
+  version: 1,
+  description: 'Diagnoses why Chromium binary provisioning or verification failed.',
+  accuracyFloor: 0.9,
+  items: {
+    cause: oneOf(
+      'Classify the root cause of this Chromium provisioning/verification failure.',
+      {
+        missing_shared_libs: 'Missing system shared libraries (e.g. libgbm, libnss3, libatk, dyld/ld.so loader error).',
+        network_blocked: 'Download or mirror unreachable, TLS error, or proxy blocked.',
+        disk_or_permissions: 'Permission denied (EACCES), read-only filesystem, or out of disk space (ENOSPC).',
+        unsupported_arch: 'Binary architecture/OS mismatch (Exec format error).',
+        other: 'Unclassified provisioning failure.',
+      },
+      STAKES_BANDS.medium.confidence,
+    ),
+  },
+  fixtures: [
+    { name: 'missing libnss3', state: { stderr: 'error while loading shared libraries: libnss3.so: cannot open shared object file' }, expect: { cause: 'missing_shared_libs' } },
+    { name: 'eacces', state: { stderr: 'EACCES: permission denied, mkdir ~/.goodvibes/next/browser' }, expect: { cause: 'disk_or_permissions' } },
+  ],
+});
+
+export const browserLaunchCauseBattery = defineBattery({
+  name: 'engine.browser.launch-cause',
+  version: 1,
+  description: 'Diagnoses why launching a managed Chromium instance failed.',
+  accuracyFloor: 0.9,
+  items: {
+    cause: oneOf(
+      'Classify the root cause of this Chromium launch failure.',
+      {
+        profile_locked: 'Profile directory is already locked by another Chromium process (SingletonLock).',
+        missing_display_or_sandbox: 'Missing X11/Wayland DISPLAY or Linux user-namespace sandbox refusal.',
+        binary_corrupt_or_missing: 'Chromium executable missing, non-executable, or missing shared libraries.',
+        port_bind_failed: 'Loopback DevTools remote debugging port failed to bind.',
+        other: 'Unclassified Chromium launch failure.',
+      },
+      STAKES_BANDS.medium.confidence,
+    ),
+  },
+  fixtures: [
+    { name: 'singleton lock', state: { stderr: 'Failed to create ProcessSingleton for your profile directory: SingletonLock exists' }, expect: { cause: 'profile_locked' } },
+    { name: 'no display', state: { stderr: 'Missing X server or $DISPLAY; cannot open display' }, expect: { cause: 'missing_display_or_sandbox' } },
+  ],
+});
+
 export const browserDecisionBatteries = [
   pageContentBattery,
   pageSummaryBattery,
   browserActionSafetyBattery,
   browserFailureRemediationBattery,
+  browserControlIdentityBattery,
+  browserCredentialPageBattery,
+  browserProvisionFailureBattery,
+  browserLaunchCauseBattery,
 ] as const;
 
 registerDecisionBatteries(browserDecisionBatteries);

@@ -1,0 +1,52 @@
+/* Responsive mobile / tablet layout + 44px WCAG/Apple touch target minimums */
+@media (max-width: 960px) {
+  .gv-model-picker-steps { grid-template-columns: 1fr; }
+  .gv-shell { grid-template-columns: 1fr; }
+  .gv-sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 270px;
+    z-index: 900;
+    box-shadow: 12px 0 40px rgba(0, 0, 0, 0.5);
+  }
+  .gv-inspector {
+    position: fixed;
+    right: 0;
+    top: 52px;
+    bottom: 0;
+    width: min(94vw, 420px);
+    z-index: 890;
+    box-shadow: -12px 0 40px rgba(0, 0, 0, 0.5);
+  }
+  .gv-settings-body { grid-template-columns: 1fr; }
+  .gv-settings-nav { border-right: none; border-bottom: 1px solid var(--border); flex-direction: row; overflow-x: auto; }
+  .gv-topbar { overflow-x: auto; }
+}
+
+@media (pointer: coarse), (max-width: 720px) {
+  .gv-topbar .gv-btn,
+  .gv-topbar .gv-icon-btn,
+  .gv-composer-bar .gv-btn,
+  .gv-composer-bar .gv-icon-btn,
+  .gv-msg-actions .gv-icon-btn,
+  .gv-diff-file-head .gv-btn,
+  .gv-diff-file-head .gv-icon-btn,
+  .gv-diff-file-toggle,
+  .gv-diff-line.hunk .gv-icon-btn,
+  .gv-xterm-shortcuts .gv-btn,
+  .gv-tab,
+  .gv-approval-card .gv-btn,
+  .gv-queued-item .gv-btn,
+  .gv-queued-item .gv-icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .gv-msg-actions { opacity: 1; }
+  .gv-session-hover-actions { opacity: 1; }
+  .gv-chat-scroll { padding: 12px 12px; }
+  .gv-composer-wrap { padding: 8px 12px 12px; }
+  .gv-dest-root { padding: 14px 12px; }
+}

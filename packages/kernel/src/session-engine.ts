@@ -231,11 +231,16 @@ export class SessionEngine {
     return project;
   }
 
+  getAutonomyLevel(): AutonomyLevel {
+    return this.sink.getAutonomyLevel();
+  }
+
   private emitSettingsUpdated(): void {
     this.sink.commit([{
       event: {
         type: 'settings.updated',
         permissionMode: this.sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+        autonomyLevel: this.getAutonomyLevel(),
         defaultDriver: this.sink.getSetting<DriverId>('drivers.default', 'native'),
         providerDrivers: this.sink.getSetting<Record<string, DriverId>>('drivers.providers', {}),
       },

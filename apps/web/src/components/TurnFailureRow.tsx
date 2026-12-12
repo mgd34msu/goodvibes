@@ -1,0 +1,49 @@
+import { useState } from 'react';
+import { AlertTriangle, ChevronDown, ChevronRight, Cpu, KeyRound, RefreshCw } from 'lucide-react';
+import { classifyTurnFailure } from '../lib/turn-failure.ts';
+
+export function TurnFailureRow(props: {
+  readonly errorText: string;
+  readonly onRetry?: (() => void) | undefined;
+  readonly onSwitchModel?: (() => void) | undefined;
+  readonly onSignIn?: (() => void) | undefined;
+}) {
+  const { errorText, onRetry, onSwitchModel, onSignIn } = props;
+  const [showDetail, setShowDetail] = useState(false);
+  const classified = classifyTurnFailure(errorText);
+
+  return (
+    <div className="gv-turn-failure" role="alert">
+      <div className="gv-row-between">
+        <span className="gv-row">
+          <AlertTriangle size={15} className="gv-text-danger" />
+          <strong>{classified.title}</strong>
+        </span>
+        <span className="gv-pill gv-pill-danger">{classified.category}</span>
+      </div>
+      <div className="gv-muted" style={{ fontSize: 12 }}>{classified.guidance}</div>
+      <div className="gv-row-wrap">
+        {classified.canRetry && onRetry && (
+          <button type="button" className="gv-btn gv-btn-accent" onClick={onRetry}>
+            <RefreshCw size={12} /> Retry
+          </button>
+        )}
+        {classified.canSwitchModel && onSwitchModel && (
+          <button type="button" className="gv-btn" onClick={onSwitchModel}>
+            <Cpu size={12} /> Try Another Model
+          </button>
+        )}
+        {classified.canSignIn && onSignIn && (
+          <button type="button" className="gv-btn" onClick={onSignIn}>
+            <KeyRound size={12} /> Sign In / Credentials
+          </button>
+        )}
+        <button type="button" className="gv-btn" onClick={() => setShowDetail((v) => !v)}>
+          {showDetail ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          Details
+        </button>
+      </div>
+      {showDetail && <pre className="gv-code">{classified.rawDetail}</pre>}
+    </div>
+  );
+}

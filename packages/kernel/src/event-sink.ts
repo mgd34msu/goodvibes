@@ -2,25 +2,28 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type {
-  ApprovalRecord,
-  AttachmentRecord,
-  CheckpointRecord,
-  DriverId,
-  DriverStatusRecord,
-  EventEnvelope,
-  FleetNodeRecord,
-  MessageRecord,
-  PermissionMode,
-  PreviewTargetRecord,
-  ProjectRecord,
-  QueuedMessageRecord,
-  SessionDetailSnapshot,
-  SessionEvent,
-  SessionRecord,
-  ShellSnapshot,
-  ToolActivitySummary,
-  TurnUsage,
+import {
+  AUTONOMY_LEVELS,
+  permissionModeToAutonomyLevel,
+  type ApprovalRecord,
+  type AttachmentRecord,
+  type AutonomyLevel,
+  type CheckpointRecord,
+  type DriverId,
+  type DriverStatusRecord,
+  type EventEnvelope,
+  type FleetNodeRecord,
+  type MessageRecord,
+  type PermissionMode,
+  type PreviewTargetRecord,
+  type ProjectRecord,
+  type QueuedMessageRecord,
+  type SessionDetailSnapshot,
+  type SessionEvent,
+  type SessionRecord,
+  type ShellSnapshot,
+  type ToolActivitySummary,
+  type TurnUsage,
 } from '@goodvibes/contracts';
 
 export interface OutboxEffectInput {
@@ -1387,11 +1390,22 @@ export class EventSink {
     }));
   }
 
+  getAutonomyLevel(): AutonomyLevel {
+    const permissionMode = this.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+    const storedAutonomy = this.getSetting<string | null>('autonomy.level', null);
+    return storedAutonomy && (AUTONOMY_LEVELS as readonly string[]).includes(storedAutonomy)
+      ? (storedAutonomy as AutonomyLevel)
+      : permissionModeToAutonomyLevel(permissionMode);
+  }
+
   getShellSnapshot(): ShellSnapshot {
     this.flushStreamingDeltas();
+    const permissionMode = this.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+    const autonomyLevel = this.getAutonomyLevel();
     return {
       cursor: this.getCurrentSeq(),
-      permissionMode: this.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+      permissionMode,
+      autonomyLevel,
       defaultDriver: this.getSetting<DriverId>('drivers.default', 'native'),
       providerDrivers: this.getSetting<Record<string, DriverId>>('drivers.providers', {}),
       drivers: this.driverStatuses,

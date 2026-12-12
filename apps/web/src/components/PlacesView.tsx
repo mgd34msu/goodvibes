@@ -1,20 +1,23 @@
 import { useEffect, useState } from 'react';
-import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Trash2, Upload } from 'lucide-react';
+import { Clock, Globe, KeyRound, MessageSquare, Plug, Power, Radio, Server, Smartphone, Trash2, Upload } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
 import { InfraView } from './InfraView.tsx';
+import { PhoneNodeView } from './PhoneNodeView.tsx';
 
-type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'power' | 'infra';
+export type PlacesTab = 'mcp' | 'secrets' | 'schedules' | 'channels' | 'remote' | 'phone' | 'power' | 'infra';
 
 export function PlacesView(props: {
   readonly client: GoodVibesClient | null;
   readonly state: ClientRuntimeState;
   readonly activeCwd?: string | undefined;
+  readonly initialTab?: PlacesTab | undefined;
   readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }) {
-  const { client, state, activeCwd, onNotify } = props;
-  const [tab, setTab] = useState<PlacesTab>('mcp');
+  const { client, state, activeCwd, initialTab, onNotify } = props;
+  const [tab, setTab] = useState<PlacesTab>(initialTab ?? 'mcp');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
+  const [remoteReady, setRemoteReady] = useState(false);
 
   const [mcpServers, setMcpServers] = useState<Array<{ id: string; transport: string; toolCount: number; digest?: string }>>([]);
   const [mcpId, setMcpId] = useState('');
@@ -62,21 +65,28 @@ export function PlacesView(props: {
       } else if (tab === 'power') {
         const res = await client.call<{ active: boolean; backend: string; reason?: string }>('power.status', {});
         setPowerStatus(res);
-      } else if (tab === 'remote') {
+      } else if (tab === 'remote' || tab === 'phone') {
+        setRemoteReady(false);
         const res = await client.call<{ devices: typeof pairedDevices }>('remote.listDevices', {});
         setPairedDevices(res.devices ?? []);
+        setRemoteReady(true);
       }
     } catch (err) {
       const modMap: Partial<Record<PlacesTab, string>> = {
         schedules: 'mod-schedules',
         channels: 'mod-channels',
         remote: 'mod-remote-access',
+        phone: 'mod-remote-access',
         power: 'mod-power',
       };
       if (isRpcNotFound(err) && modMap[tab]) setDisabledMod(modMap[tab]!);
       else onNotify(errMsg(err), 'error');
     }
   };
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
 
   useEffect(() => {
     if (state.connection === 'connected') void loadTab();
@@ -107,6 +117,7 @@ export function PlacesView(props: {
             ['schedules', 'Schedules', Clock],
             ['channels', 'Channels', MessageSquare],
             ['remote', 'Remote & Pairing', Radio],
+            ['phone', 'Phone Node', Smartphone],
             ['power', 'Power Lock', Power],
             ['infra', 'Infra & Mesh', Server],
           ] as const).map(([id, label, Icon]) => (
@@ -126,6 +137,10 @@ export function PlacesView(props: {
         </div>
       ) : (
         <>
+          {tab === 'phone' && remoteReady && (
+            <PhoneNodeView client={client} onNotify={onNotify} />
+          )}
+
           {tab === 'mcp' && (
             <div className="gv-dest-grid">
               <div className="gv-card">

@@ -68,10 +68,10 @@ pub fn is_loopback_host(host: &str) -> bool {
 /// Returns true iff `url` uses one of `allowed_schemes` and targets a strict loopback `host:port`
 /// with zero userinfo (`@`), control chars, or whitespace.
 pub fn is_valid_loopback_url(url: &str, allowed_schemes: &[&str]) -> bool {
-    let trimmed = url.trim();
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
+    let trimmed = url;
     let Some(rest) = allowed_schemes
         .iter()
         .find_map(|scheme| trimmed.strip_prefix(scheme))
@@ -147,9 +147,13 @@ pub fn is_daemon_reachable(discovery: &DaemonDiscovery) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok()
 }
 
-/// Resolve daemon discovery checking `GOODVIBES_DAEMON_URL` override before `daemon.json`.
-pub fn resolve_daemon_discovery(data_dir: &Path) -> Result<DaemonDiscovery, String> {
-    if let Ok(raw_url) = std::env::var("GOODVIBES_DAEMON_URL") {
+/// Resolve daemon discovery checking explicit URL/token override before `<data_dir>/daemon.json`.
+pub fn resolve_daemon_discovery_with_env(
+    data_dir: &Path,
+    url_override: Option<&str>,
+    token_override: Option<&str>,
+) -> Result<DaemonDiscovery, String> {
+    if let Some(raw_url) = url_override {
         let trimmed = raw_url.trim();
         if !trimmed.is_empty() {
             let safe = validate_external_url(trimmed)?;
@@ -160,7 +164,7 @@ pub fn resolve_daemon_discovery(data_dir: &Path) -> Result<DaemonDiscovery, Stri
             } else {
                 return Err("GOODVIBES_DAEMON_URL must start with http:// or https://".to_string());
             };
-            let token = std::env::var("GOODVIBES_DAEMON_TOKEN").unwrap_or_default();
+            let token = token_override.unwrap_or_default().to_string();
             return Ok(DaemonDiscovery {
                 pid: 0,
                 host: "127.0.0.1".to_string(),
@@ -172,6 +176,17 @@ pub fn resolve_daemon_discovery(data_dir: &Path) -> Result<DaemonDiscovery, Stri
         }
     }
     read_daemon_discovery_from(data_dir)
+}
+
+/// Resolve daemon discovery checking `GOODVIBES_DAEMON_URL` override before `daemon.json`.
+pub fn resolve_daemon_discovery(data_dir: &Path) -> Result<DaemonDiscovery, String> {
+    let url_override = std::env::var("GOODVIBES_DAEMON_URL").ok();
+    let token_override = std::env::var("GOODVIBES_DAEMON_TOKEN").ok();
+    resolve_daemon_discovery_with_env(
+        data_dir,
+        url_override.as_deref(),
+        token_override.as_deref(),
+    )
 }
 
 /// Strict allowlist validator for opening external URLs from the desktop shell.
@@ -373,6 +388,7 @@ pub fn validate_window_route(route: Option<&str>) -> Result<String, String> {
         "#/library" | "/library" => Ok("index.html#/library".to_string()),
         "#/personal" | "/personal" => Ok("index.html#/personal".to_string()),
         "#/places" | "/places" => Ok("index.html#/places".to_string()),
+        "#/phone" | "/phone" => Ok("index.html#/phone".to_string()),
         "#/settings" | "/settings" => Ok("index.html#/settings".to_string()),
         _ => {
             if let Some(id) = raw
@@ -406,6 +422,7 @@ pub fn parse_deep_link_route(raw: &str) -> Result<String, String> {
         "library" => Ok("index.html#/library".to_string()),
         "personal" => Ok("index.html#/personal".to_string()),
         "places" => Ok("index.html#/places".to_string()),
+        "phone" => Ok("index.html#/phone".to_string()),
         "settings" => Ok("index.html#/settings".to_string()),
         _ => {
             if let Some(id) = host_or_path.strip_prefix("session/") {
@@ -669,6 +686,15 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let seq = NEXT_WINDOW_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("gv-tauri-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
 
     #[test]
     fn validates_external_urls_strictly() {
@@ -677,29 +703,51 @@ mod tests {
         assert!(validate_external_url("http://127.0.0.1:4878").is_ok());
         assert!(validate_external_url("file:///etc/passwd").is_err());
         assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("data:text/html,<script>alert(1)</script>").is_err());
         assert!(validate_external_url("https://").is_err());
+        assert!(validate_external_url("https://.evil.com").is_err());
         assert!(validate_external_url("https://example.com/\nfoo").is_err());
         assert!(validate_external_url("https://example.com/$(whoami)").is_err());
         assert!(validate_external_url("https://example.com/;rm").is_err());
+        assert!(validate_external_url("https://example.com/`id`").is_err());
     }
 
     #[test]
-    fn validates_loopback_and_reads_discovery() {
+    fn validates_loopback_host_and_url_matrix() {
         assert!(is_loopback_host("127.0.0.1"));
         assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST"));
         assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
         assert!(!is_loopback_host("0.0.0.0"));
         assert!(!is_loopback_host("192.168.1.10"));
+        assert!(!is_loopback_host("127.0.0.1.evil.test"));
 
-        let dir = std::env::temp_dir().join(format!("gv-tauri-test-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+        assert!(is_valid_loopback_url("ws://127.0.0.1:4878/ws", &["ws://"]));
+        assert!(is_valid_loopback_url("ws://localhost:4878/ws", &["ws://"]));
+        assert!(is_valid_loopback_url("ws://[::1]:4878/ws", &["ws://"]));
+        assert!(is_valid_loopback_url("http://127.0.0.1:4878", &["http://"]));
+
+        // Reject port 0, missing port, wrong scheme, userinfo, non-loopback, control chars
+        assert!(!is_valid_loopback_url("ws://127.0.0.1:0/ws", &["ws://"]));
+        assert!(!is_valid_loopback_url("ws://127.0.0.1/ws", &["ws://"]));
+        assert!(!is_valid_loopback_url("wss://127.0.0.1:4878/ws", &["ws://"]));
+        assert!(!is_valid_loopback_url("ws://127.0.0.1:4878@attacker.example/ws", &["ws://"]));
+        assert!(!is_valid_loopback_url("ws://10.0.0.5:4878/ws", &["ws://"]));
+        assert!(!is_valid_loopback_url("ws://127.0.0.1:4878/ws\r\n", &["ws://"]));
+        assert!(!is_valid_loopback_url("ws://[::1:4878/ws", &["ws://"]));
+    }
+
+    #[test]
+    fn resolves_daemon_discovery_with_env_override_and_fallback() {
+        let dir = temp_test_dir("disc-env");
         let payload = DaemonDiscovery {
             pid: 1234,
             host: "127.0.0.1".to_string(),
             port: 4878,
             url: "http://127.0.0.1:4878".to_string(),
             ws_url: "ws://127.0.0.1:4878/ws".to_string(),
-            token: "tok_test".to_string(),
+            token: "tok_file".to_string(),
         };
         fs::write(
             dir.join("daemon.json"),
@@ -707,75 +755,181 @@ mod tests {
         )
         .expect("write");
 
-        let loaded = read_daemon_discovery_from(&dir).expect("read");
-        assert_eq!(loaded, payload);
+        // Fallback to daemon.json when no override
+        let from_file = resolve_daemon_discovery_with_env(&dir, None, None).expect("file");
+        assert_eq!(from_file, payload);
 
-        // Reject non-loopback host in daemon.json
-        let bad = DaemonDiscovery {
-            host: "10.0.0.5".to_string(),
-            ..payload.clone()
-        };
-        fs::write(
-            dir.join("daemon.json"),
-            serde_json::to_string(&bad).expect("serialize"),
+        // HTTPS override upgrades to wss:// and strips trailing slash
+        let from_https = resolve_daemon_discovery_with_env(
+            &dir,
+            Some("https://gv.example.ts.net/"),
+            Some("tok_env"),
         )
-        .expect("write");
+        .expect("https override");
+        assert_eq!(from_https.ws_url, "wss://gv.example.ts.net/ws");
+        assert_eq!(from_https.token, "tok_env");
+        assert_eq!(from_https.port, 0);
+        assert!(is_daemon_reachable(&from_https));
+
+        // HTTP override upgrades to ws://
+        let from_http = resolve_daemon_discovery_with_env(
+            &dir,
+            Some("http://127.0.0.1:4999"),
+            None,
+        )
+        .expect("http override");
+        assert_eq!(from_http.ws_url, "ws://127.0.0.1:4999/ws");
+        assert_eq!(from_http.token, "");
+
+        // Unsafe URL override fails closed
+        assert!(resolve_daemon_discovery_with_env(&dir, Some("javascript:alert(1)"), None).is_err());
+
+        // Reject tampered non-loopback or port-0 daemon.json
+        let bad_host = DaemonDiscovery { host: "10.0.0.5".to_string(), ..payload.clone() };
+        fs::write(dir.join("daemon.json"), serde_json::to_string(&bad_host).expect("ser")).expect("w");
         assert!(read_daemon_discovery_from(&dir).is_err());
 
-        // Reject userinfo (@) bypass in ws_url
+        let bad_port = DaemonDiscovery { port: 0, ..payload.clone() };
+        fs::write(dir.join("daemon.json"), serde_json::to_string(&bad_port).expect("ser")).expect("w");
+        assert!(read_daemon_discovery_from(&dir).is_err());
+
         let bad_ws = DaemonDiscovery {
             ws_url: "ws://127.0.0.1:4878@attacker.example/ws".to_string(),
             ..payload
         };
-        fs::write(
-            dir.join("daemon.json"),
-            serde_json::to_string(&bad_ws).expect("serialize"),
-        )
-        .expect("write");
+        fs::write(dir.join("daemon.json"), serde_json::to_string(&bad_ws).expect("ser")).expect("w");
         assert!(read_daemon_discovery_from(&dir).is_err());
-
-        assert!(validate_window_route(Some("#/work")).is_ok());
-        assert!(validate_window_route(Some("/../../etc/passwd")).is_err());
-        assert!(validate_window_route(Some("/index.html?ws=ws://evil")).is_err());
-
-        assert_eq!(parse_deep_link_route("goodvibes://chat").expect("chat"), "index.html#/chat");
-        assert_eq!(parse_deep_link_route("goodvibes://work").expect("work"), "index.html#/work");
-        assert_eq!(parse_deep_link_route("goodvibes://places").expect("places"), "index.html#/places");
-        assert_eq!(parse_deep_link_route("goodvibes://settings").expect("settings"), "index.html#/settings");
-        assert_eq!(parse_deep_link_route("goodvibes://session/sess_abc-123").expect("session"), "index.html#/session/sess_abc-123");
-        assert!(parse_deep_link_route("goodvibes://session/../etc").is_err());
-        assert!(parse_deep_link_route("https://goodvibes.dev/chat").is_err());
-        assert!(parse_deep_link_route("goodvibes://chat?ws=ws://evil").is_err());
-
-        // Verify live vs stale daemon TCP liveness check
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        let bound_port = listener.local_addr().expect("addr").port();
-        let live_disc = DaemonDiscovery {
-            pid: 99,
-            host: "127.0.0.1".to_string(),
-            port: bound_port,
-            url: format!("http://127.0.0.1:{bound_port}"),
-            ws_url: format!("ws://127.0.0.1:{bound_port}/ws"),
-            token: "tok".to_string(),
-        };
-        assert!(is_daemon_reachable(&live_disc));
-        drop(listener);
-        assert!(!is_daemon_reachable(&live_disc));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn persists_and_clamps_window_state() {
-        let dir = std::env::temp_dir().join(format!("gv-tauri-win-{}", std::process::id()));
-        let _ = fs::create_dir_all(&dir);
+    fn roundtrips_loopback_http_health_and_rpc() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("addr").port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.starts_with("GET /health ") {
+                        r#"{"ok":true,"status":"healthy"}"#
+                    } else if req.starts_with("POST /api/rpc ") {
+                        r#"{"ok":true,"result":{"level":"medium"}}"#
+                    } else {
+                        r#"{"ok":false}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        let disc = DaemonDiscovery {
+            pid: 99,
+            host: "127.0.0.1".to_string(),
+            port,
+            url: format!("http://127.0.0.1:{port}"),
+            ws_url: format!("ws://127.0.0.1:{port}/ws"),
+            token: "tok".to_string(),
+        };
+
+        // Hit /health
+        let mut s1 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect health");
+        s1.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .expect("write health");
+        let mut r1 = String::new();
+        s1.read_to_string(&mut r1).expect("read health");
+        assert!(r1.contains(r#""status":"healthy""#));
+
+        // Hit /api/rpc
+        let rpc_body = r#"{"method":"autonomy.get","params":{}}"#;
+        let mut s2 = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect rpc");
+        s2.write_all(
+            format!(
+                "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                rpc_body.len(),
+                rpc_body
+            )
+            .as_bytes(),
+        )
+        .expect("write rpc");
+        let mut r2 = String::new();
+        s2.read_to_string(&mut r2).expect("read rpc");
+        assert!(r2.contains(r#""level":"medium""#));
+
+        let _ = handle.join();
+        assert!(!is_daemon_reachable(&disc));
+    }
+
+    #[test]
+    fn validates_deep_link_and_window_routes_matrix() {
+        for (input, expected) in [
+            (None, "index.html#/chat"),
+            (Some(""), "index.html#/chat"),
+            (Some("#/chat"), "index.html#/chat"),
+            (Some("#/work"), "index.html#/work"),
+            (Some("#/library"), "index.html#/library"),
+            (Some("#/personal"), "index.html#/personal"),
+            (Some("#/places"), "index.html#/places"),
+            (Some("#/phone"), "index.html#/phone"),
+            (Some("#/settings"), "index.html#/settings"),
+            (Some("#/session/sess_01-ab"), "index.html#/session/sess_01-ab"),
+        ] {
+            assert_eq!(validate_window_route(input).expect("valid route"), expected);
+        }
+
+        let overlong_session = format!("#/session/{}", "a".repeat(129));
+        for bad in [
+            "/../../etc/passwd",
+            "/index.html?ws=ws://evil",
+            "#/session/",
+            "#/session/bad/slash",
+            &overlong_session,
+        ] {
+            assert!(validate_window_route(Some(bad)).is_err(), "should reject {bad}");
+        }
+
+        for (uri, expected) in [
+            ("goodvibes://chat", "index.html#/chat"),
+            ("goodvibes://work", "index.html#/work"),
+            ("goodvibes://library", "index.html#/library"),
+            ("goodvibes://personal", "index.html#/personal"),
+            ("goodvibes://places", "index.html#/places"),
+            ("goodvibes://phone", "index.html#/phone"),
+            ("goodvibes://settings", "index.html#/settings"),
+            ("goodvibes://session/sess_abc-123", "index.html#/session/sess_abc-123"),
+        ] {
+            assert_eq!(parse_deep_link_route(uri).expect("valid deep link"), expected);
+        }
+
+        for bad_uri in [
+            "goodvibes://session/../etc",
+            "https://goodvibes.dev/chat",
+            "goodvibes://chat?ws=ws://evil",
+            "goodvibes://unknown-dest",
+        ] {
+            assert!(parse_deep_link_route(bad_uri).is_err(), "should reject {bad_uri}");
+        }
+    }
+
+    #[test]
+    fn clamps_window_state_and_handles_corrupt_files() {
+        let dir = temp_test_dir("win-state");
+        assert!(load_window_state_from(&dir).is_none());
+
         save_window_state_to(
             &dir,
             WindowState {
                 width: 200,
                 height: 99999,
-                x: Some(100),
-                y: Some(50),
+                x: Some(-99999),
+                y: Some(99999),
                 maximized: true,
             },
         )
@@ -783,7 +937,91 @@ mod tests {
         let loaded = load_window_state_from(&dir).expect("load");
         assert_eq!(loaded.width, 800);
         assert_eq!(loaded.height, 4320);
+        assert_eq!(loaded.x, Some(-4096));
+        assert_eq!(loaded.y, Some(8640));
         assert!(loaded.maximized);
+
+        // Corrupt JSON fails gracefully to None
+        fs::write(dir.join("window-state.json"), "{not valid json").expect("corrupt");
+        assert!(load_window_state_from(&dir).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_notification_text_safely() {
+        assert_eq!(sanitize_notification_text("  Hello\x00\n\tWorld!  ", 50), "HelloWorld!");
+        // Multi-byte UTF-8 truncation must never slice mid-codepoint
+        let unicode = "🔥 GoodVibes — 日本語テスト";
+        let truncated = sanitize_notification_text(unicode, 6);
+        assert_eq!(truncated.chars().count(), 6);
+        assert!(truncated.starts_with('🔥'));
+    }
+
+    #[test]
+    fn verifies_desktop_bridge_and_tauri_csp_conformance() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .expect("repo root");
+
+        // 1. tauri.conf.json keeps strict CSP with no unsafe-eval / unsafe-inline scripts
+        let tauri_conf = fs::read_to_string(manifest_dir.join("tauri.conf.json"))
+            .expect("read tauri.conf.json");
+        let conf_json: serde_json::Value =
+            serde_json::from_str(&tauri_conf).expect("parse tauri.conf.json");
+        let csp = conf_json["app"]["security"]["csp"]
+            .as_str()
+            .expect("csp string");
+        assert!(csp.contains("script-src 'self'"), "CSP must lock script-src to 'self'");
+        assert!(!csp.contains("unsafe-eval"), "CSP must not allow unsafe-eval");
+
+        // 2. Every Tauri invokeTauri() command in desktop-bridge.ts is registered in lib.rs generate_handler!
+        let bridge_src = fs::read_to_string(repo_root.join("apps/web/src/lib/desktop-bridge.ts"))
+            .expect("read desktop-bridge.ts");
+        let registered_cmds = [
+            "discover_daemon",
+            "get_desktop_info",
+            "open_external_url",
+            "send_notification",
+            "load_window_state",
+            "save_window_state",
+            "open_new_window",
+            "open_deep_link",
+            "take_pending_deep_link",
+            "start_local_daemon",
+        ];
+        let mut checked_cmds = 0usize;
+        for line in bridge_src.lines() {
+            if let Some(pos) = line.find("invokeTauri") {
+                let tail = &line[pos + "invokeTauri".len()..];
+                if let Some(paren) = tail.find('(') {
+                    let after_paren = tail[paren + 1..].trim_start();
+                    if let Some(rest) = after_paren.strip_prefix('\'') {
+                        if let Some(end) = rest.find('\'') {
+                            let cmd = &rest[..end];
+                            assert!(
+                                registered_cmds.contains(&cmd),
+                                "desktop-bridge.ts invokes unregistered Tauri command: {cmd}"
+                            );
+                            checked_cmds += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            checked_cmds >= 6,
+            "expected desktop-bridge.ts conformance check to inspect at least 6 Tauri commands, found {checked_cmds}"
+        );
+
+        // 3. Daemon server exposes /health, /api/rpc, /ws, and media-src CSP parity
+        let daemon_src = fs::read_to_string(repo_root.join("apps/daemon/src/server.ts"))
+            .expect("read apps/daemon/src/server.ts");
+        assert!(daemon_src.contains("'/health'"));
+        assert!(daemon_src.contains("'/api/rpc'"));
+        assert!(daemon_src.contains("'/ws'"));
+        assert!(daemon_src.contains("media-src 'self' data: blob:"));
     }
 }

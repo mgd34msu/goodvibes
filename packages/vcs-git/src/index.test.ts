@@ -8,6 +8,7 @@ import {
   createWorktree,
   getGitDiff,
   getGitStatus,
+  listGitBranches,
   listWorktrees,
   removeWorktree,
   restoreHiddenCheckpoint,
@@ -86,6 +87,29 @@ describe('vcs-git', () => {
       expect(stagedDiff).toContain('+staged-hunk-line');
       await unstageHunkChanges(dir, stagedDiff);
       expect(await getGitDiff(dir, undefined, 'staged')).toBe('');
+
+      // Branch listing + baseRef..targetRef diff + unsafe ref rejection
+      await runContained(['git', 'checkout', '--', 'file.txt'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'checkout', '-b', 'feat/compare'], { cwd: dir, workspaceRoot: dir });
+      writeFileSync(join(dir, 'file.txt'), 'v1\nbranch-only-change\n', 'utf8');
+      await runContained(['git', 'add', 'file.txt'], { cwd: dir, workspaceRoot: dir });
+      await runContained(['git', 'commit', '-m', 'branch change'], { cwd: dir, workspaceRoot: dir });
+      const branchInfo = await listGitBranches(dir);
+      expect(branchInfo.branches).toContain('main');
+      expect(branchInfo.branches).toContain('feat/compare');
+      expect(branchInfo.current).toBe('feat/compare');
+
+      const branchDiff = await getGitDiff(dir, undefined, 'head', {
+        baseRef: 'main',
+        targetRef: 'feat/compare',
+      });
+      expect(branchDiff).toContain('+branch-only-change');
+      await expect(
+        getGitDiff(dir, undefined, 'head', { baseRef: '--output=/tmp/pwn', targetRef: 'main' }),
+      ).rejects.toThrow(/Invalid git baseRef/i);
+      await expect(
+        getGitDiff(dir, undefined, 'head', { baseRef: 'main..HEAD', targetRef: 'feat/compare' }),
+      ).rejects.toThrow(/Invalid git baseRef/i);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -1,0 +1,99 @@
+:root,
+[data-theme='dark'] {
+  --bg-canvas: #0b0e14;
+  --bg-surface: #111620;
+  --bg-elevated: #171d2a;
+  --bg-hover: #1f2738;
+  --border: #232c3d;
+  --border-strong: #33415a;
+  --text-primary: #e8edf5;
+  --text-secondary: #9aa7bd;
+  --text-muted: #6c7991;
+  --accent: #2dd4bf;
+  --accent-soft: rgba(45, 212, 191, 0.14);
+  --danger: #f87171;
+  --warning: #fbbf24;
+  --success: #34d399;
+  --tok-keyword: #c084fc;
+  --tok-string: #86efac;
+  --tok-number: #fdba74;
+  --tok-comment: #64748b;
+  --tok-type: #38bdf8;
+  --tok-fn: #60a5fa;
+  --tok-attr: #f472b6;
+  --tok-meta: #fbbf24;
+  --radius: 10px;
+  --pad-scale: 1;
+  --font-sans: 'Geist Sans', 'Inter', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Geist Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+}
+
+[data-theme='light'] {
+  --bg-canvas: #f8fafc;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f1f5f9;
+  --bg-hover: #e2e8f0;
+  --border: #cbd5e1;
+  --border-strong: #94a3b8;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent: #0d9488;
+  --accent-soft: rgba(13, 148, 136, 0.12);
+  --danger: #dc2626;
+  --warning: #d97706;
+  --success: #059669;
+  --tok-keyword: #7c3aed;
+  --tok-string: #15803d;
+  --tok-number: #c2410c;
+  --tok-comment: #94a3b8;
+  --tok-type: #0369a1;
+  --tok-fn: #2563eb;
+  --tok-attr: #db2777;
+  --tok-meta: #b45309;
+}
+
+[data-theme='neon'] {
+  --bg-canvas: #070510;
+  --bg-surface: #0e0a1e;
+  --bg-elevated: #171030;
+  --bg-hover: #24194a;
+  --border: #2f205e;
+  --border-strong: #5336a3;
+  --text-primary: #f5f3ff;
+  --text-secondary: #c4b5fd;
+  --text-muted: #8b7fc4;
+  --accent: #00f5d4;
+  --accent-soft: rgba(0, 245, 212, 0.16);
+  --danger: #ff4d6d;
+  --warning: #ffd166;
+  --success: #06d6a0;
+  --tok-keyword: #f472b6;
+  --tok-string: #5eead4;
+  --tok-number: #fde047;
+  --tok-comment: #7c6ca6;
+  --tok-type: #60a5fa;
+  --tok-fn: #38bdf8;
+  --tok-attr: #e879f9;
+  --tok-meta: #ffd166;
+}
+
+[data-density='compact'] {
+  --pad-scale: 0.78;
+}
+
+[data-reduced-motion='true'] *,
+[data-reduced-motion='true'] *::before,
+[data-reduced-motion='true'] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}

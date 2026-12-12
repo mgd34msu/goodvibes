@@ -3,6 +3,9 @@ import { BookOpen, Bookmark, Brain, Eye, FileText, Link2, Network, Plus, Sparkle
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { ConsolidationReceipts } from './ConsolidationReceipts.tsx';
+import { KnowledgeMap } from './KnowledgeMap.tsx';
+import { KnowledgePacketPanel } from './KnowledgePacketPanel.tsx';
 
 type LibraryTab = 'memory' | 'knowledge' | 'skills' | 'templates' | 'bookmarks';
 
@@ -30,6 +33,7 @@ export function LibraryView(props: {
   const { client, state, activeCwd, onNotify, onInsertPrompt } = props;
   const [tab, setTab] = useState<LibraryTab>('memory');
   const [disabledMod, setDisabledMod] = useState<string | null>(null);
+  const [readyTab, setReadyTab] = useState<LibraryTab | null>(null);
 
   const [memQuery, setMemQuery] = useState('');
   const [memories, setMemories] = useState<MemoryItem[]>([]);
@@ -37,6 +41,7 @@ export function LibraryView(props: {
   const [memContent, setMemContent] = useState('');
 
   const [nodes, setNodes] = useState<KnowledgeNode[]>([]);
+  const [knowledgeNonce, setKnowledgeNonce] = useState(0);
   const [nodeTitle, setNodeTitle] = useState('');
   const [nodeBody, setNodeBody] = useState('');
   const [linkFromId, setLinkFromId] = useState('');
@@ -59,25 +64,31 @@ export function LibraryView(props: {
   const loadActive = async (): Promise<void> => {
     if (!client) return;
     setDisabledMod(null);
+    setReadyTab(null);
     try {
       if (tab === 'memory') {
         const res = memQuery.trim()
           ? await client.call<{ memories: MemoryItem[] }>('memory.search', { query: memQuery.trim() })
           : await client.call<{ memories: MemoryItem[] }>('memory.list', {});
         setMemories(res.memories ?? []);
+        setReadyTab('memory');
       } else if (tab === 'knowledge') {
         const res = await client.call<{ nodes: KnowledgeNode[] }>('knowledge.search', { query: '' });
         setNodes(res.nodes ?? []);
+        setReadyTab('knowledge');
       } else if (tab === 'skills') {
         await client.call('skills.discover', { rootDir: activeCwd || '.' });
         const res = await client.call<{ skills: SkillItem[] }>('skills.list', {});
         setSkills(res.skills ?? []);
+        setReadyTab('skills');
       } else if (tab === 'templates') {
         const res = await client.call<{ templates: TemplateItem[] }>('templates.list', {});
         setTemplates(res.templates ?? []);
+        setReadyTab('templates');
       } else if (tab === 'bookmarks') {
         const res = await client.call<{ bookmarks: BookmarkItem[] }>('bookmarks.list', {});
         setBookmarks(res.bookmarks ?? []);
+        setReadyTab('bookmarks');
       }
     } catch (err) {
       if (isRpcNotFound(err)) setDisabledMod(TAB_MODULE[tab]);
@@ -201,6 +212,13 @@ export function LibraryView(props: {
                   </div>
                 ))}
               </div>
+              {readyTab === 'memory' && (
+                <ConsolidationReceipts
+                  client={client}
+                  onChanged={() => void loadActive()}
+                  onNotify={onNotify}
+                />
+              )}
             </div>
           )}
 
@@ -220,6 +238,7 @@ export function LibraryView(props: {
                       await client.call('knowledge.upsertNode', { title: nodeTitle.trim(), body: nodeBody.trim() });
                       setNodeTitle('');
                       setNodeBody('');
+                      setKnowledgeNonce((n) => n + 1);
                       await loadActive();
                       onNotify('Saved knowledge node', 'success');
                     } catch (err) {
@@ -250,6 +269,7 @@ export function LibraryView(props: {
                         if (!client) return;
                         try {
                           await client.call('knowledge.link', { fromId: linkFromId, toId: linkToId, relation: linkRelation.trim() });
+                          setKnowledgeNonce((n) => n + 1);
                           onNotify('Linked knowledge nodes', 'success');
                         } catch (err) { onNotify(errMsg(err), 'error'); }
                       }}
@@ -269,6 +289,7 @@ export function LibraryView(props: {
                       if (!client) return;
                       try {
                         const res = await client.call<{ merged: number }>('knowledge.consolidate', {});
+                        setKnowledgeNonce((n) => n + 1);
                         await loadActive();
                         onNotify(res.merged > 0 ? `Consolidated ${res.merged} duplicate node(s)` : 'No duplicate knowledge nodes found', 'info');
                       } catch (err) {
@@ -293,6 +314,7 @@ export function LibraryView(props: {
                             if (!client) return;
                             try {
                               await client.call('knowledge.deleteNode', { id: n.id });
+                              setKnowledgeNonce((n) => n + 1);
                               await loadActive();
                             } catch (err) { onNotify(errMsg(err), 'error'); }
                           }}
@@ -305,6 +327,20 @@ export function LibraryView(props: {
                   </div>
                 ))}
               </div>
+              {readyTab === 'knowledge' && (
+                <>
+                  <KnowledgeMap
+                    client={client}
+                    refreshNonce={knowledgeNonce}
+                    onNotify={onNotify}
+                  />
+                  <KnowledgePacketPanel
+                    client={client}
+                    onInsertPrompt={onInsertPrompt}
+                    onNotify={onNotify}
+                  />
+                </>
+              )}
             </div>
           )}
 

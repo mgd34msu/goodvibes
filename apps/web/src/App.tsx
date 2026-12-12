@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   BookOpen,
@@ -24,15 +24,16 @@ import {
   type ClientRuntimeState,
 } from '@goodvibes/client-runtime';
 import {
+  AUTONOMY_LEVELS,
   PERMISSION_MODES,
+  type AutonomyLevel,
   type PermissionMode,
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
-import { ArtifactsPanel } from './components/ArtifactsPanel.tsx';
+import { AutonomySlider } from './components/AutonomySlider.tsx';
 import { ChatView } from './components/ChatView.tsx';
-import { InspectorPanels, type InspectorTab } from './components/InspectorPanels.tsx';
-import { LibraryView } from './components/LibraryView.tsx';
+import type { InspectorTab } from './components/InspectorPanels.tsx';
 import {
   CommandPalette,
   ConfirmDialog,
@@ -43,10 +44,29 @@ import {
   type PaletteAction,
   type ToastItem,
 } from './components/Overlays.tsx';
-import { PersonalView } from './components/PersonalView.tsx';
-import { PlacesView } from './components/PlacesView.tsx';
-import { SettingsModal, type SettingsSection, type UiDensity, type UiTheme } from './components/SettingsModal.tsx';
-import { WorkView } from './components/WorkView.tsx';
+import type { SettingsSection, UiDensity, UiTheme } from './components/SettingsModal.tsx';
+
+const ArtifactsPanel = lazy(() =>
+  import('./components/ArtifactsPanel.tsx').then((m) => ({ default: m.ArtifactsPanel })),
+);
+const InspectorPanels = lazy(() =>
+  import('./components/InspectorPanels.tsx').then((m) => ({ default: m.InspectorPanels })),
+);
+const LibraryView = lazy(() =>
+  import('./components/LibraryView.tsx').then((m) => ({ default: m.LibraryView })),
+);
+const PersonalView = lazy(() =>
+  import('./components/PersonalView.tsx').then((m) => ({ default: m.PersonalView })),
+);
+const PlacesView = lazy(() =>
+  import('./components/PlacesView.tsx').then((m) => ({ default: m.PlacesView })),
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal.tsx').then((m) => ({ default: m.SettingsModal })),
+);
+const WorkView = lazy(() =>
+  import('./components/WorkView.tsx').then((m) => ({ default: m.WorkView })),
+);
 import {
   consumePairingFragment,
   isTauriDesktop,
@@ -61,6 +81,7 @@ type Destination = 'chat' | 'work' | 'library' | 'personal' | 'places';
 
 function readHashDestination(): Destination {
   const hash = window.location.hash.replace(/^#\/?/, '').split('?')[0];
+  if (hash === 'phone') return 'places';
   if (hash === 'work' || hash === 'library' || hash === 'personal' || hash === 'places') return hash;
   return 'chat';
 }
@@ -72,6 +93,9 @@ export function App() {
 
   const [state, setState] = useState<ClientRuntimeState>(createInitialClientState);
   const [destination, setDestination] = useState<Destination>(readHashDestination);
+  const [placesInitialTab, setPlacesInitialTab] = useState<'mcp' | 'phone' | undefined>(() =>
+    window.location.hash.replace(/^#\/?/, '').split('?')[0] === 'phone' ? 'phone' : undefined,
+  );
   const [activeSessionId, setActiveSessionId] = useState<string | undefined>(undefined);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -93,6 +117,7 @@ export function App() {
     try { return JSON.parse(window.localStorage.getItem('gv_archived_sessions') ?? '[]') as string[]; } catch { return []; }
   });
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [confirmYoloPending, setConfirmYoloPending] = useState(false);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameText, setRenameText] = useState('');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -172,7 +197,13 @@ export function App() {
         }
         return;
       }
+      if (clean === 'phone') {
+        setPlacesInitialTab('phone');
+        setDestination('places');
+        return;
+      }
       if (clean === 'work' || clean === 'library' || clean === 'personal' || clean === 'places' || clean === 'chat') {
+        if (clean === 'places') setPlacesInitialTab(undefined);
         navigate(clean);
       }
     };
@@ -184,7 +215,40 @@ export function App() {
     });
     const onHash = (): void => applyDeepLinkHash(window.location.hash);
     window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
+    // Reconcile SW push subscription rotations & notification click deep-links globally across all routes
+    const onSwMessage = (ev: MessageEvent): void => {
+      const data = ev.data as {
+        type?: string;
+        route?: string;
+        subscription?: { endpoint?: string; keys?: { p256dh?: string; auth?: string } } | null;
+      } | null;
+      if (data?.type === 'goodvibes-navigate' && typeof data.route === 'string') {
+        applyDeepLinkHash(data.route);
+        return;
+      }
+      if (data?.type === 'goodvibes-push-subscription-changed' && data.subscription?.endpoint && clientRef.current) {
+        let deviceId = '';
+        try { deviceId = window.localStorage.getItem('gv_push_device_id') ?? ''; } catch { /* ignore */ }
+        if (!deviceId) return;
+        const p256dh = data.subscription.keys?.p256dh;
+        const auth = data.subscription.keys?.auth;
+        void clientRef.current.call('remote.registerPush', {
+          deviceId,
+          endpoint: data.subscription.endpoint,
+          ...(p256dh && p256dh.length >= 16 ? { p256dh } : {}),
+          ...(auth && auth.length >= 8 ? { auth } : {}),
+        }).catch(() => {});
+      }
+    };
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+    }
+    return () => {
+      window.removeEventListener('hashchange', onHash);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
+    };
   }, [navigate, openSettingsTab]);
 
   const connectClient = useCallback((wsUrl: string, token?: string) => {
@@ -309,6 +373,25 @@ export function App() {
     }
   }, [activeProject?.id, navigate, notify, state.defaultDriver]);
 
+  const handleAutonomyChange = useCallback(async (level: AutonomyLevel): Promise<void> => {
+    const client = clientRef.current;
+    if (!client) return;
+    try {
+      await client.call('autonomy.set', { level });
+      notify(`Autonomy level set to ${level === 'yolo' ? 'YOLO!' : level}`, 'success');
+    } catch (err) {
+      notify(errMsg(err), 'error');
+    }
+  }, [notify]);
+
+  const requestAutonomyChange = useCallback((level: AutonomyLevel): void => {
+    if (level === 'yolo' && state.autonomyLevel !== 'yolo') {
+      setConfirmYoloPending(true);
+      return;
+    }
+    void handleAutonomyChange(level);
+  }, [handleAutonomyChange, state.autonomyLevel]);
+
   const handleSlashCommand = useCallback(async (raw: string): Promise<boolean> => {
     const [cmd, ...rest] = raw.trim().split(/\s+/);
     const arg = rest.join(' ').trim();
@@ -323,6 +406,19 @@ export function App() {
     if (cmd === '/terminal') { setInspectorTab('terminal'); setInspectorOpen(true); return true; }
     if (cmd === '/preview') { setInspectorTab('preview'); setInspectorOpen(true); return true; }
     if (cmd === '/fleet') { setInspectorTab('fleet'); setInspectorOpen(true); return true; }
+    if (cmd === '/autonomy') {
+      if (!arg) {
+        openSettingsTab('permissions');
+        notify(`Autonomy levels: ${AUTONOMY_LEVELS.join(', ')}`, 'info');
+        return true;
+      }
+      if (!AUTONOMY_LEVELS.includes(arg as AutonomyLevel)) {
+        notify(`Invalid autonomy level "${arg}". Expected one of: ${AUTONOMY_LEVELS.join(', ')}`, 'error');
+        return true;
+      }
+      requestAutonomyChange(arg as AutonomyLevel);
+      return true;
+    }
     if (cmd === '/mode') {
       if (!arg) {
         openSettingsTab('permissions');
@@ -354,7 +450,7 @@ export function App() {
       return true;
     }
     return false;
-  }, [activeSessionId, ensureSession, handleNewChat, navigate, notify, openSettingsTab]);
+  }, [activeSessionId, ensureSession, handleNewChat, navigate, notify, openSettingsTab, requestAutonomyChange]);
 
   // Global keyboard shortcuts (Ctrl/Cmd+K/P, Ctrl/Cmd+J, Alt+N, Ctrl/Cmd+B, Ctrl/Cmd+,, Esc, ?)
   useEffect(() => {
@@ -427,6 +523,12 @@ export function App() {
           .catch((err) => notify(errMsg(err), 'error'));
       },
     },
+    ...AUTONOMY_LEVELS.map((lvl) => ({
+      id: `autonomy-${lvl}`,
+      label: `Set Autonomy → ${lvl === 'yolo' ? 'YOLO!' : lvl}`,
+      group: 'Autonomy',
+      run: () => requestAutonomyChange(lvl),
+    })),
     ...PERMISSION_MODES.map((m) => ({
       id: `mode-${m}`,
       label: `Switch Permission Mode → ${m}`,
@@ -448,6 +550,7 @@ export function App() {
     { id: 'go-library', label: 'Go to Library (Memory, Knowledge, Skills)', group: 'Navigate', run: () => navigate('library') },
     { id: 'go-personal', label: 'Go to Personal Ops (Email, Calendar, Payments)', group: 'Navigate', run: () => navigate('personal') },
     { id: 'go-places', label: 'Go to Places & Infrastructure (MCP, Channels, Secrets)', group: 'Navigate', run: () => navigate('places') },
+    { id: 'go-phone', label: 'Go to Mobile / Phone Node (Web Push & Capabilities)', group: 'Navigate', run: () => { setPlacesInitialTab('phone'); setDestination('places'); window.history.replaceState(null, '', '#/phone'); } },
     { id: 'open-diff', label: 'Open Diff & Git Multibuffer', group: 'Cockpit', run: () => { setInspectorTab('git'); setInspectorOpen(true); } },
     { id: 'open-term', label: 'Open Integrated Terminal (PTY)', group: 'Cockpit', run: () => { setInspectorTab('terminal'); setInspectorOpen(true); } },
     { id: 'open-preview', label: 'Open Live Preview', group: 'Cockpit', run: () => { setInspectorTab('preview'); setInspectorOpen(true); } },
@@ -461,7 +564,7 @@ export function App() {
     { id: 'set-appearance', label: 'Settings: Theme & Density', group: 'Modals', run: () => openSettingsTab('appearance') },
     { id: 'set-migration', label: 'Settings: Import from GoodVibes v3', group: 'Modals', run: () => openSettingsTab('migration') },
     { id: 'open-shortcuts', label: 'Show Keyboard Shortcuts', group: 'App', shortcut: '?', run: () => setShortcutsOpen(true) },
-  ], [activeSessionId, handleNewChat, navigate, notify, openSettingsTab]);
+  ], [activeSessionId, handleNewChat, navigate, notify, openSettingsTab, requestAutonomyChange]);
 
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
@@ -695,16 +798,12 @@ export function App() {
               <button type="button" className="gv-btn" onClick={() => setPaletteOpen(true)} title="Command Palette (Ctrl+K)">
                 <Search size={13} /> Search <kbd className="gv-kbd">Ctrl+K</kbd>
               </button>
-              <select
-                aria-label="Permission mode"
-                className="gv-select"
-                value={state.permissionMode}
-                onChange={(e) => void clientRef.current?.call('permissions.setMode', { mode: e.target.value as PermissionMode }).catch((err) => notify(errMsg(err), 'error'))}
-              >
-                {PERMISSION_MODES.map((m) => (
-                  <option key={m} value={m}>Permissions: {m}</option>
-                ))}
-              </select>
+              <AutonomySlider
+                value={state.autonomyLevel}
+                variant="compact"
+                disabled={state.connection !== 'connected'}
+                onChange={handleAutonomyChange}
+              />
               <button
                 type="button"
                 className="gv-btn"
@@ -771,83 +870,97 @@ export function App() {
           )}
 
           {destination === 'work' && (
-            <WorkView
-              client={clientRef.current}
-              state={state}
-              activeProjectId={activeProject?.id}
-              activeCwd={activeCwd}
-              onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-              onNotify={notify}
-            />
+            <Suspense fallback={<div className="gv-lazy-fallback">Loading Work…</div>}>
+              <WorkView
+                client={clientRef.current}
+                state={state}
+                activeProjectId={activeProject?.id}
+                activeCwd={activeCwd}
+                onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+                onNotify={notify}
+              />
+            </Suspense>
           )}
 
           {destination === 'library' && (
-            <LibraryView
+            <Suspense fallback={<div className="gv-lazy-fallback">Loading Library…</div>}>
+              <LibraryView
+                client={clientRef.current}
+                state={state}
+                activeCwd={activeCwd}
+                onNotify={notify}
+                onInsertPrompt={(text) => {
+                  navigate('chat');
+                  void ensureSession().then((sid) => {
+                    if (sid) void clientRef.current?.call('turn.send', { sessionId: sid, content: text }).catch((err) => notify(errMsg(err), 'error'));
+                  });
+                }}
+              />
+            </Suspense>
+          )}
+
+          {destination === 'personal' && (
+            <Suspense fallback={<div className="gv-lazy-fallback">Loading Personal…</div>}>
+              <PersonalView client={clientRef.current} state={state} onNotify={notify} />
+            </Suspense>
+          )}
+
+          {destination === 'places' && (
+            <Suspense fallback={<div className="gv-lazy-fallback">Loading Places…</div>}>
+              <PlacesView client={clientRef.current} state={state} activeCwd={activeCwd} initialTab={placesInitialTab} onNotify={notify} />
+            </Suspense>
+          )}
+        </main>
+
+        {inspectorOpen && clientRef.current && (
+          <Suspense fallback={<aside className="gv-inspector"><div className="gv-lazy-fallback">Loading Cockpit…</div></aside>}>
+            <InspectorPanels
               client={clientRef.current}
               state={state}
+              activeTab={inspectorTab}
+              onSelectTab={setInspectorTab}
               activeCwd={activeCwd}
+              activeProjectId={activeProject?.id}
+              activeSessionId={activeSessionId}
+              onClose={() => setInspectorOpen(false)}
               onNotify={notify}
-              onInsertPrompt={(text) => {
+              onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
+              onSendToChat={(text) => {
                 navigate('chat');
                 void ensureSession().then((sid) => {
                   if (sid) void clientRef.current?.call('turn.send', { sessionId: sid, content: text }).catch((err) => notify(errMsg(err), 'error'));
                 });
               }}
             />
-          )}
-
-          {destination === 'personal' && (
-            <PersonalView client={clientRef.current} state={state} onNotify={notify} />
-          )}
-
-          {destination === 'places' && (
-            <PlacesView client={clientRef.current} state={state} activeCwd={activeCwd} onNotify={notify} />
-          )}
-        </main>
-
-        {inspectorOpen && clientRef.current && (
-          <InspectorPanels
-            client={clientRef.current}
-            state={state}
-            activeTab={inspectorTab}
-            onSelectTab={setInspectorTab}
-            activeCwd={activeCwd}
-            activeProjectId={activeProject?.id}
-            activeSessionId={activeSessionId}
-            onClose={() => setInspectorOpen(false)}
-            onNotify={notify}
-            onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
-            onSendToChat={(text) => {
-              navigate('chat');
-              void ensureSession().then((sid) => {
-                if (sid) void clientRef.current?.call('turn.send', { sessionId: sid, content: text }).catch((err) => notify(errMsg(err), 'error'));
-              });
-            }}
-          />
+          </Suspense>
         )}
       </div>
 
-      <SettingsModal
-        open={settingsOpen}
-        initialSection={settingsSection}
-        onClose={() => setSettingsOpen(false)}
-        client={clientRef.current}
-        state={state}
-        activeCwd={activeCwd}
-        activeSessionId={activeSessionId}
-        theme={theme}
-        density={density}
-        reducedMotion={reducedMotion}
-        reasoningEffort={reasoningEffort}
-        onChangeTheme={setTheme}
-        onChangeDensity={setDensity}
-        onChangeReducedMotion={setReducedMotion}
-        onChangeReasoningEffort={(eff) => {
-          setReasoningEffort(eff);
-          void clientRef.current?.call('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => notify(errMsg(err), 'error'));
-        }}
-        onNotify={notify}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            initialSection={settingsSection}
+            onClose={() => setSettingsOpen(false)}
+            client={clientRef.current}
+            state={state}
+            activeCwd={activeCwd}
+            activeSessionId={activeSessionId}
+            theme={theme}
+            density={density}
+            reducedMotion={reducedMotion}
+            reasoningEffort={reasoningEffort}
+            onChangeTheme={setTheme}
+            onChangeDensity={setDensity}
+            onChangeReducedMotion={setReducedMotion}
+            onChangeReasoningEffort={(eff) => {
+              setReasoningEffort(eff);
+              void clientRef.current?.call('settings.set', { key: 'model.reasoningEffort', value: eff }).catch((err) => notify(errMsg(err), 'error'));
+            }}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
 
       <CommandPalette
         open={paletteOpen}
@@ -858,12 +971,16 @@ export function App() {
         onSelectSession={(id) => { setActiveSessionId(id); navigate('chat'); }}
       />
 
-      <ArtifactsPanel
-        open={artifactsOpen}
-        messages={activeSessionId ? (state.messagesBySession[activeSessionId] ?? []) : []}
-        onClose={() => setArtifactsOpen(false)}
-        onNotify={notify}
-      />
+      {artifactsOpen && (
+        <Suspense fallback={null}>
+          <ArtifactsPanel
+            open={artifactsOpen}
+            messages={activeSessionId ? (state.messagesBySession[activeSessionId] ?? []) : []}
+            onClose={() => setArtifactsOpen(false)}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
 
       <ShortcutsModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
 
@@ -885,6 +1002,19 @@ export function App() {
           } catch (err) {
             notify(errMsg(err), 'error');
           }
+        }}
+      />
+
+      <ConfirmDialog
+        open={confirmYoloPending}
+        title="Enable YOLO! Autonomy Mode?"
+        message="YOLO! auto-approves tool execution without asking, keeping only your hard Never-Run rails, OS sandboxing, and payment-card containment active. Continue?"
+        confirmLabel="Enable YOLO!"
+        danger
+        onCancel={() => setConfirmYoloPending(false)}
+        onConfirm={() => {
+          setConfirmYoloPending(false);
+          void handleAutonomyChange('yolo');
         }}
       />
 

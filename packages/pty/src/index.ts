@@ -32,6 +32,7 @@ interface ActivePty {
   buffer: string;
   /** Bounded ephemeral overlap window (max 512 chars, cleared on exit/kill) for cross-chunk secret detection. */
   rawTail: string;
+  totalChars: number;
 }
 
 const ALLOWED_SHELL_BASENAMES = new Set(['sh', 'bash', 'zsh', 'fish', 'dash', 'ash', 'ksh', 'nu', 'pwsh']);
@@ -162,7 +163,8 @@ export class PtyManager {
         entry.buffer = entry.buffer.slice(-this.maxBufferChars);
       }
       if (emittedChunk) {
-        this.emitEvent?.({ type: 'pty.output', ptyId, chunk: emittedChunk });
+        entry.totalChars += emittedChunk.length;
+        this.emitEvent?.({ type: 'pty.output', ptyId, chunk: emittedChunk, offset: entry.totalChars });
       }
     };
 
@@ -191,6 +193,7 @@ export class PtyManager {
         terminal: term,
         buffer: '',
         rawTail: '',
+        totalChars: 0,
       };
     } catch {
       // Fallback to pipes on platforms without kernel PTY support
@@ -207,6 +210,7 @@ export class PtyManager {
         stdinPipe: proc.stdin,
         buffer: '',
         rawTail: '',
+        totalChars: 0,
       };
       const pump = async (stream: ReadableStream<Uint8Array>): Promise<void> => {
         const reader = stream.getReader();
@@ -260,6 +264,14 @@ export class PtyManager {
 
   readBuffer(ptyId: string): string {
     return redactLocalText(this.sessions.get(ptyId)?.buffer ?? '', this.secretValuesProvider?.());
+  }
+
+  readBufferSnapshot(ptyId: string): { readonly buffer: string; readonly totalChars: number } {
+    const entry = this.sessions.get(ptyId);
+    return {
+      buffer: redactLocalText(entry?.buffer ?? '', this.secretValuesProvider?.()),
+      totalChars: entry?.totalChars ?? 0,
+    };
   }
 
   list(): PtySessionInfo[] {
@@ -330,7 +342,7 @@ export function createPtyModule(manager: PtyManager): GoodVibesModule {
         riskClass: 'read',
         description: 'Read buffered terminal output',
         inputSchema: z.object({ ptyId: z.string().min(1) }),
-        handler: async (p) => ({ buffer: manager.readBuffer(p.ptyId) }),
+        handler: async (p) => manager.readBufferSnapshot(p.ptyId),
       });
       ctx.registerRpc({
         method: 'pty.list',

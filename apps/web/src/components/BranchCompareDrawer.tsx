@@ -1,0 +1,259 @@
+import { useEffect, useMemo, useState } from 'react';
+import { GitBranch, RefreshCw, X } from 'lucide-react';
+import type { GoodVibesClient } from '@goodvibes/client-runtime';
+import type { MessageRecord, SessionRecord } from '@goodvibes/contracts';
+import { parseUnifiedDiff } from '../lib/diff-parser.ts';
+import { computeLineDiff } from '../lib/line-diff.ts';
+import { errMsg } from '../lib/rpc-helpers.ts';
+
+export function BranchCompareDrawer(props: {
+  readonly open: boolean;
+  readonly initialMode?: 'chat' | 'git' | undefined;
+  readonly onClose: () => void;
+  readonly client: GoodVibesClient | null;
+  readonly activeCwd: string;
+  readonly activeSession?: SessionRecord | undefined;
+  readonly activeMessages?: readonly MessageRecord[] | undefined;
+  readonly branchSiblings?: readonly SessionRecord[] | undefined;
+  readonly onSelectSession?: ((sessionId: string) => void) | undefined;
+  readonly onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}) {
+  const {
+    open,
+    initialMode = 'chat',
+    onClose,
+    client,
+    activeCwd,
+    activeSession,
+    activeMessages = [],
+    branchSiblings = [],
+    onSelectSession,
+    onNotify,
+  } = props;
+
+  const [mode, setMode] = useState<'chat' | 'git'>(initialMode);
+  const [targetSessionId, setTargetSessionId] = useState<string>('');
+  const [targetMessages, setTargetMessages] = useState<MessageRecord[]>([]);
+
+  const [gitBranches, setGitBranches] = useState<string[]>([]);
+  const [currentGitBranch, setCurrentGitBranch] = useState('');
+  const [baseRef, setBaseRef] = useState('');
+  const [targetRef, setTargetRef] = useState('');
+  const [gitDiffText, setGitDiffText] = useState('');
+  const [loadingGit, setLoadingGit] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setMode(initialMode);
+    if (branchSiblings.length > 1) {
+      const other = branchSiblings.find((b) => b.id !== activeSession?.id) ?? branchSiblings[0];
+      if (other) setTargetSessionId(other.id);
+    }
+  }, [open, initialMode, branchSiblings, activeSession?.id]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [open, onClose]);
+
+  useEffect(() => {
+    if (!open || mode !== 'chat' || !client || !targetSessionId) {
+      setTargetMessages([]);
+      return;
+    }
+    let cancelled = false;
+    void client
+      .call<{ messages: MessageRecord[] }>('session.detail', { sessionId: targetSessionId })
+      .then((res) => {
+        if (!cancelled) setTargetMessages(res.messages ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setTargetMessages([]);
+      });
+    return () => { cancelled = true; };
+  }, [open, mode, client, targetSessionId]);
+
+  const loadGitBranches = async (): Promise<void> => {
+    if (!client || !activeCwd) return;
+    setLoadingGit(true);
+    try {
+      const res = await client.call<{ current: string; branches: string[] }>('git.branches', { cwd: activeCwd });
+      const list = res.branches ?? [];
+      setGitBranches(list);
+      setCurrentGitBranch(res.current || list[0] || 'HEAD');
+      const current = res.current || list[0] || 'HEAD';
+      const fallbackBase = list.find((b) => b !== current) ?? current;
+      setBaseRef((prev) => prev || fallbackBase);
+      setTargetRef((prev) => prev || current);
+    } catch (err) {
+      onNotify(errMsg(err), 'error');
+    } finally {
+      setLoadingGit(false);
+    }
+  };
+
+  useEffect(() => {
+    setBaseRef('');
+    setTargetRef('');
+    setGitDiffText('');
+    if (open && mode === 'git') {
+      void loadGitBranches();
+    }
+  }, [open, mode, activeCwd]);
+
+  useEffect(() => {
+    if (!open || mode !== 'git' || !client || !activeCwd || !baseRef || !targetRef) return;
+    let cancelled = false;
+    setLoadingGit(true);
+    void client
+      .call<{ diff: string }>('git.diff', { cwd: activeCwd, baseRef, targetRef })
+      .then((res) => {
+        if (!cancelled) setGitDiffText(res.diff ?? '');
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setGitDiffText('');
+          onNotify(errMsg(err), 'error');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingGit(false);
+      });
+    return () => { cancelled = true; };
+  }, [open, mode, client, activeCwd, baseRef, targetRef, onNotify]);
+
+  const chatDiff = useMemo(() => {
+    const format = (msgs: readonly MessageRecord[]): string =>
+      msgs.map((m) => `[${m.role.toUpperCase()}] ${m.content}`).join('\n\n');
+    return computeLineDiff(format(activeMessages), format(targetMessages));
+  }, [activeMessages, targetMessages]);
+
+  const parsedGitFiles = useMemo(() => parseUnifiedDiff(gitDiffText), [gitDiffText]);
+
+  if (!open) return null;
+
+  return (
+    <div className="gv-modal-backdrop" onClick={onClose}>
+      <div className="gv-modal gv-branch-drawer" role="dialog" aria-label="Branch Comparison" onClick={(e) => e.stopPropagation()}>
+        <div className="gv-row-between">
+          <h3><GitBranch size={16} /> Compare Branches</h3>
+          <div className="gv-row">
+            {branchSiblings.length > 1 && (
+              <button
+                type="button"
+                className={`gv-btn ${mode === 'chat' ? 'gv-btn-accent' : ''}`}
+                onClick={() => setMode('chat')}
+              >
+                Chat Branches
+              </button>
+            )}
+            <button
+              type="button"
+              className={`gv-btn ${mode === 'git' ? 'gv-btn-accent' : ''}`}
+              onClick={() => setMode('git')}
+            >
+              Git Branches
+            </button>
+            <button type="button" className="gv-icon-btn" aria-label="Close" onClick={onClose}>
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+
+        {mode === 'chat' ? (
+          <>
+            <div className="gv-row-between">
+              <span className="gv-muted" style={{ fontSize: 12 }}>
+                Current: <strong>{activeSession?.title ?? 'Session'}</strong> vs
+              </span>
+              <div className="gv-row">
+                <select
+                  className="gv-select"
+                  value={targetSessionId}
+                  onChange={(e) => setTargetSessionId(e.target.value)}
+                >
+                  {branchSiblings
+                    .filter((b) => b.id !== activeSession?.id)
+                    .map((b) => <option key={b.id} value={b.id}>{b.title}</option>)}
+                </select>
+                {targetSessionId && onSelectSession && (
+                  <button
+                    type="button"
+                    className="gv-btn"
+                    onClick={() => { onSelectSession(targetSessionId); onClose(); }}
+                  >
+                    Switch To Branch
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="gv-row" style={{ fontSize: 12 }}>
+              <span className="gv-text-success">+{chatDiff.additions} lines</span>
+              <span className="gv-text-danger">-{chatDiff.deletions} lines</span>
+              {chatDiff.truncated && <span className="gv-pill gv-pill-warn">simplified diff (large transcript)</span>}
+            </div>
+            <div className="gv-branch-diff-scroll">
+              {chatDiff.rows.length === 0 ? (
+                <div className="gv-muted" style={{ padding: 12 }}>Transcripts are identical.</div>
+              ) : (
+                chatDiff.rows.map((row, idx) => (
+                  <div key={idx} className={`gv-diff-line ${row.kind === 'add' ? 'add' : row.kind === 'del' ? 'del' : ''}`}>
+                    {row.kind === 'add' ? '+ ' : row.kind === 'del' ? '- ' : '  '}
+                    {row.text || ' '}
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="gv-row-wrap">
+              <select className="gv-select" aria-label="Base branch" value={baseRef} onChange={(e) => setBaseRef(e.target.value)}>
+                {gitBranches.map((b) => <option key={b} value={b}>Base: {b}</option>)}
+              </select>
+              <span className="gv-muted">→</span>
+              <select className="gv-select" aria-label="Target branch" value={targetRef} onChange={(e) => setTargetRef(e.target.value)}>
+                {gitBranches.map((b) => <option key={b} value={b}>Target: {b}{b === currentGitBranch ? ' (HEAD)' : ''}</option>)}
+              </select>
+              <button type="button" className="gv-btn" onClick={() => void loadGitBranches()}>
+                <RefreshCw size={12} /> Refresh
+              </button>
+            </div>
+            <div className="gv-branch-diff-scroll" style={{ padding: 8 }}>
+              {loadingGit ? (
+                <div className="gv-muted">Loading git diff…</div>
+              ) : parsedGitFiles.length === 0 ? (
+                <div className="gv-muted">No differences between <code>{baseRef}</code> and <code>{targetRef}</code>.</div>
+              ) : (
+                parsedGitFiles.map((file) => (
+                  <div key={file.path} className="gv-diff-file" style={{ marginBottom: 8 }}>
+                    <div className="gv-diff-file-head">
+                      <span className="gv-mono">{file.path}</span>
+                      <span>
+                        <span className="gv-text-success">+{file.additions}</span>{' '}
+                        <span className="gv-text-danger">-{file.deletions}</span>
+                      </span>
+                    </div>
+                    <div className="gv-diff-body">
+                      {file.lines.map((line, i) => (
+                        <div key={i} className={`gv-diff-line ${line.kind}`}>{line.text || ' '}</div>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

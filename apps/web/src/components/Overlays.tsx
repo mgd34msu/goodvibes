@@ -1,7 +1,11 @@
-import { Component, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
-import { Keyboard, Play, Search, X } from 'lucide-react';
+import { Component, Suspense, lazy, useEffect, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Camera, Keyboard, Play, Search, X } from 'lucide-react';
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import { discoverLocalDaemon, isTauriDesktop, parseSafeDaemonUrl, startLocalDaemon } from '../lib/desktop-bridge.ts';
+
+const PairingQrScanner = lazy(() =>
+  import('./PairingQrScanner.tsx').then((m) => ({ default: m.PairingQrScanner })),
+);
 
 export interface ToastItem {
   readonly id: string;
@@ -288,6 +292,8 @@ export function ConnectionGate(props: {
   const [pairCode, setPairCode] = useState(props.initialPairCode ?? '');
   const [deviceName, setDeviceName] = useState('Web Client');
   const [bootStatus, setBootStatus] = useState('');
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [qrCrossOriginWarning, setQrCrossOriginWarning] = useState(false);
 
   useEffect(() => {
     if (props.initialPairCode) {
@@ -338,7 +344,7 @@ export function ConnectionGate(props: {
 
   return (
     <div className="gv-conn-banner">
-      {props.crossOriginWarning && (
+      {(props.crossOriginWarning || qrCrossOriginWarning) && (
         <div className="gv-banner-warn" style={{ marginBottom: 8 }}>
           External daemon target detected from pairing link (<code>{wsUrl}</code>). Verify you trust this host before redeeming.
         </div>
@@ -423,6 +429,13 @@ export function ConnectionGate(props: {
               />
               <button
                 type="button"
+                className="gv-btn"
+                onClick={() => setScannerOpen(true)}
+              >
+                <Camera size={13} /> Scan QR
+              </button>
+              <button
+                type="button"
                 className="gv-btn gv-btn-accent"
                 disabled={!pairCode.trim()}
                 onClick={() => void redeemPairCode()}
@@ -433,6 +446,28 @@ export function ConnectionGate(props: {
           )}
         </div>
       </div>
+      {scannerOpen && (
+        <Suspense fallback={null}>
+          <PairingQrScanner
+            open={scannerOpen}
+            onClose={() => setScannerOpen(false)}
+            onDetected={(payload) => {
+              setScannerOpen(false);
+              setMode('pair');
+              setPairCode(payload.code);
+              setQrCrossOriginWarning(Boolean(payload.crossOriginWarning));
+              if (payload.daemonUrl) {
+                setWsUrl(defaultBrowserWsUrl(payload.daemonUrl));
+              }
+              setBootStatus(
+                payload.crossOriginWarning
+                  ? `Scanned cross-origin daemon ${payload.daemonUrl ?? ''} — verify the host before clicking Redeem & Connect.`
+                  : `Scanned pairing code ${payload.code} — click Redeem & Connect.`,
+              );
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

@@ -32,10 +32,24 @@ import {
   type ReasoningEffort,
   type SessionRecord,
 } from '@goodvibes/contracts';
+import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
 import { HighlightedCodeBlock } from '../lib/syntax.tsx';
+import {
+  DEFAULT_WAKE_PHRASES,
+  WakeWordController,
+  getStoredWakePhrase,
+  isWakeEnabledInStorage,
+  setWakeSettingsInStorage,
+  type WakeRuntimeState,
+} from '../lib/voice/wake-runtime.ts';
+import { BranchCompareDrawer } from './BranchCompareDrawer.tsx';
+import { CompactionRestoreCard } from './CompactionRestoreCard.tsx';
+import { MemoryProvenanceChip } from './MemoryProvenanceChip.tsx';
 import { ModelPicker } from './ModelPicker.tsx';
+import { TurnFailureRow } from './TurnFailureRow.tsx';
+import { WakeBanner, WakeChip } from './WakeIndicator.tsx';
 
 export interface ComposerAttachment {
   readonly id: string;
@@ -53,6 +67,7 @@ interface SlashCommandSuggestion {
 
 const SLASH_SUGGESTIONS: readonly SlashCommandSuggestion[] = [
   { command: '/new', description: 'Start a new chat session' },
+  { command: '/autonomy ', description: 'Set autonomy slider (off, low, medium, high, max, yolo)' },
   { command: '/model ', description: 'Set active model (e.g. anthropic/claude-sonnet-4)' },
   { command: '/mode ', description: 'Switch permission mode (ask, jev-decides, plan, just-vibes, yolo)' },
   { command: '/diff', description: 'Open Diff & Git inspector' },
@@ -165,8 +180,58 @@ export function ChatView(props: {
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [recording, setRecording] = useState(false);
   const [compareOpen, setCompareOpen] = useState(false);
-  const [compareTargetId, setCompareTargetId] = useState<string>('');
-  const [compareMessages, setCompareMessages] = useState<MessageRecord[]>([]);
+  const [lastFailureBySession, setLastFailureBySession] = useState<Record<string, string>>({});
+  const [showMemoryProvenance, setShowMemoryProvenance] = useState<boolean>(() => window.localStorage.getItem('gv_show_memory_provenance') === '1');
+  const [wakeEnabled, setWakeEnabled] = useState<boolean>(isWakeEnabledInStorage);
+  const [wakePhrase, setWakePhrase] = useState<string>(getStoredWakePhrase);
+  const [wakeState, setWakeState] = useState<WakeRuntimeState>('off');
+  const [wakeDetail, setWakeDetail] = useState<string | undefined>(undefined);
+
+  useEffect(() => {
+    const onWakeChanged = (): void => {
+      setWakeEnabled(isWakeEnabledInStorage());
+      setWakePhrase(getStoredWakePhrase());
+    };
+    window.addEventListener('gv-wake-settings-changed', onWakeChanged);
+    return () => window.removeEventListener('gv-wake-settings-changed', onWakeChanged);
+  }, []);
+
+  useEffect(() => {
+    if (!wakeEnabled || !client || state.connection !== 'connected') {
+      setWakeState('off');
+      setWakeDetail(undefined);
+      return;
+    }
+    const phrases = wakePhrase.trim()
+      ? [wakePhrase.trim(), ...DEFAULT_WAKE_PHRASES]
+      : DEFAULT_WAKE_PHRASES;
+    const ctrl = new WakeWordController({
+      phrases,
+      onStateChange: (next, detail) => {
+        setWakeState(next);
+        setWakeDetail(detail);
+      },
+      onTranscript: (text) => {
+        setComposer((prev) => (prev.trim() ? `${prev.trim()} ${text}` : text));
+        onNotify(`Wake voice captured: "${text.slice(0, 60)}"`, 'info');
+      },
+      transcribeAudio: async (audioBase64, mimeType) => {
+        const res = await client.call<{ text?: string }>('voice.transcribe', { audioBase64, mimeType });
+        return res.text ?? '';
+      },
+    });
+    void ctrl.start();
+    return () => ctrl.stop();
+  }, [wakeEnabled, wakePhrase, client, state.connection, onNotify]);
+
+  useEffect(() => {
+    const onToggle = (ev: Event): void => {
+      const detail = (ev as CustomEvent<boolean>).detail;
+      if (typeof detail === 'boolean') setShowMemoryProvenance(detail);
+    };
+    window.addEventListener('gv-memory-provenance-changed', onToggle);
+    return () => window.removeEventListener('gv-memory-provenance-changed', onToggle);
+  }, []);
 
   // Slash & @file popup keyboard navigation state
   const [slashIndex, setSlashIndex] = useState(0);
@@ -205,21 +270,25 @@ export function ChatView(props: {
     };
   }, []);
 
-  // Escape closes Branch Compare modal cleanly without cancelling active turns
+  // Track live turn.failed events per session for actionable TurnFailureRow
   useEffect(() => {
-    if (!compareOpen) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setCompareOpen(false);
+    if (!client) return;
+    return client.subscribeEvents((env) => {
+      const ev = env.event;
+      if (ev.type === 'turn.failed') {
+        setLastFailureBySession((prev) => ({ ...prev, [ev.sessionId]: ev.error }));
+      } else if (ev.type === 'turn.started' || ev.type === 'turn.completed') {
+        setLastFailureBySession((prev) => {
+          if (!(ev.sessionId in prev)) return prev;
+          const next = { ...prev };
+          delete next[ev.sessionId];
+          return next;
+        });
       }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [compareOpen]);
+    });
+  }, [client]);
 
-  // Ctrl+F opens in-chat search; capture-phase Escape closes search/compare without cancelling active turn
+  // Ctrl+F opens in-chat search; capture-phase Escape closes search without cancelling active turn
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
@@ -230,15 +299,11 @@ export function ChatView(props: {
         e.stopPropagation();
         setSearchOpen(false);
         setSearchQuery('');
-      } else if (e.key === 'Escape' && compareOpen) {
-        e.preventDefault();
-        e.stopPropagation();
-        setCompareOpen(false);
       }
     };
     window.addEventListener('keydown', onKey, true);
     return () => window.removeEventListener('keydown', onKey, true);
-  }, [searchOpen, compareOpen]);
+  }, [searchOpen]);
 
   const scrollContainerRef = useRef<HTMLElement | null>(null);
   const pinnedToBottomRef = useRef(true);
@@ -701,16 +766,6 @@ export function ChatView(props: {
     }
   };
 
-  useEffect(() => {
-    if (!compareOpen || !client || !compareTargetId) {
-      setCompareMessages([]);
-      return;
-    }
-    void client.call<{ messages: MessageRecord[] }>('session.detail', { sessionId: compareTargetId })
-      .then((res) => setCompareMessages(res.messages ?? []))
-      .catch(() => setCompareMessages([]));
-  }, [compareOpen, compareTargetId, client]);
-
   const handleRegenerate = async (assistantIndex: number): Promise<void> => {
     if (!client || !activeSessionId) return;
     // Find nearest preceding user message
@@ -778,11 +833,7 @@ export function ChatView(props: {
               <button
                 type="button"
                 className="gv-btn"
-                onClick={() => {
-                  const other = branchSiblings.find((b) => b.id !== activeSessionId) ?? branchSiblings[0];
-                  if (other) setCompareTargetId(other.id);
-                  setCompareOpen(true);
-                }}
+                onClick={() => setCompareOpen(true)}
               >
                 Compare Branches
               </button>
@@ -878,6 +929,18 @@ export function ChatView(props: {
           </div>
           );
         })}
+
+        <CompactionRestoreCard
+          client={client}
+          sessionId={activeSessionId}
+          messageCount={messages.length}
+          onRestored={() => {
+            if (activeSessionId && client) {
+              void client.loadSessionDetail(activeSessionId).catch(() => {});
+            }
+          }}
+          onNotify={onNotify}
+        />
 
         {messages.length === 0 ? (
           <div className="gv-empty-hero">
@@ -1031,7 +1094,7 @@ export function ChatView(props: {
                       </button>
                       {isExpanded && (t.detail || t.error) && (
                         <div className="gv-tool-detail">
-                          {t.detail && <pre className="gv-code">{t.detail}</pre>}
+                          {t.detail && <pre className="gv-code"><AnsiText text={t.detail} /></pre>}
                           {t.error && <div className="gv-text-danger">{t.error}</div>}
                         </div>
                       )}
@@ -1092,10 +1155,41 @@ export function ChatView(props: {
                     {m.deliveryState === 'streaming' && <span className="gv-streaming-cursor" />}
                   </div>
                 )}
+                {m.role === 'assistant' && m.deliveryState === 'sent' && (
+                  <MemoryProvenanceChip
+                    client={client}
+                    enabled={showMemoryProvenance}
+                    content={m.content}
+                    toolDetails={(m.tools ?? []).map((t) => t.detail ?? '')}
+                    onNotify={onNotify}
+                  />
+                )}
               </article>
             );
           })
         )}
+        {(() => {
+          const liveFailure = activeSessionId ? lastFailureBySession[activeSessionId] : undefined;
+          const trailingMsg = messages[messages.length - 1];
+          const failedTrailing = trailingMsg?.deliveryState === 'failed' ? trailingMsg : undefined;
+          const failureText = liveFailure ?? (failedTrailing ? failedTrailing.content || 'Turn failed' : undefined);
+          if (!failureText || isTurnActive) return null;
+          return (
+            <TurnFailureRow
+              errorText={failureText}
+              onRetry={() => {
+                const lastUserIdx = [...messages].reverse().findIndex((m) => m.role === 'user');
+                if (lastUserIdx >= 0) {
+                  const idx = messages.length - 1 - lastUserIdx;
+                  const target = messages[idx];
+                  if (target) void handleEditAndResend(idx, target.content);
+                }
+              }}
+              onSwitchModel={() => setModelPickerOpen(true)}
+              onSignIn={onOpenSettings}
+            />
+          );
+        })()}
         <div ref={scrollEndRef} />
       </section>
 
@@ -1166,6 +1260,12 @@ export function ChatView(props: {
       )}
 
       <footer className="gv-composer-wrap">
+        <WakeBanner
+          state={wakeState}
+          detail={wakeDetail}
+          phrase={wakePhrase}
+          onDisable={() => setWakeSettingsInStorage(false)}
+        />
         <div className="gv-composer">
           {slashMatches.length > 0 && (
             <div className="gv-slash-popup" role="listbox" aria-label="Slash commands">
@@ -1330,6 +1430,11 @@ export function ChatView(props: {
               >
                 {recording ? <MicOff size={15} /> : <Mic size={15} />}
               </button>
+              <WakeChip
+                state={wakeState}
+                phrase={wakePhrase}
+                onToggle={() => setWakeSettingsInStorage(!wakeEnabled, wakePhrase)}
+              />
               <button
                 type="button"
                 className="gv-icon-btn"
@@ -1440,109 +1545,18 @@ export function ChatView(props: {
         onChangeReasoningEffort={onChangeReasoningEffort}
       />
 
-      {compareOpen && (
-        <div className="gv-modal-backdrop" onClick={() => setCompareOpen(false)}>
-          <div
-            className="gv-modal"
-            role="dialog"
-            aria-label="Compare Conversation Branches"
-            style={{ maxWidth: 960, width: '92vw', maxHeight: '84vh', display: 'flex', flexDirection: 'column', gap: 12, padding: 18 }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="gv-row-between">
-              <div className="gv-row">
-                <GitBranch size={16} />
-                <strong>Branch Compare</strong>
-                <select
-                  aria-label="Compare against branch"
-                  className="gv-select"
-                  value={compareTargetId}
-                  onChange={(e) => setCompareTargetId(e.target.value)}
-                >
-                  {branchSiblings.map((b) => (
-                    <option key={b.id} value={b.id}>{b.title} ({b.id.slice(0, 8)})</option>
-                  ))}
-                </select>
-              </div>
-              <div className="gv-row">
-                {compareTargetId && compareTargetId !== activeSessionId && (
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-accent"
-                    onClick={() => {
-                      onSelectSession(compareTargetId);
-                      setCompareOpen(false);
-                    }}
-                  >
-                    Switch to Compared Branch
-                  </button>
-                )}
-                <button type="button" className="gv-icon-btn" onClick={() => setCompareOpen(false)}><X size={16} /></button>
-              </div>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, overflowY: 'auto', flex: 1 }}>
-              <div className="gv-card" style={{ gap: 8 }}>
-                <strong>Current: {activeSession?.title ?? 'Active'} ({messages.length} msgs)</strong>
-                {messages.map((m, i) => {
-                  const other = compareMessages[i];
-                  const diverges = !other || other.role !== m.role || other.content !== m.content;
-                  const otherLines = new Set((other?.content ?? '').split('\n'));
-                  return (
-                    <div
-                      key={m.id}
-                      style={{
-                        padding: 8,
-                        borderRadius: 6,
-                        border: `1px solid ${diverges ? 'var(--accent, #5ea0ff)' : 'var(--border)'}`,
-                        fontSize: 12,
-                      }}
-                    >
-                      <div className="gv-muted" style={{ fontSize: 11 }}>{m.role.toUpperCase()} #{i + 1}{diverges ? ' · differs' : ''}</div>
-                      <div style={{ whiteSpace: 'pre-wrap', maxHeight: 340, overflowY: 'auto', fontFamily: 'var(--font-mono, monospace)', fontSize: 11 }}>
-                        {m.content.split('\n').map((line, li) => (
-                          <div key={li} style={diverges && !otherLines.has(line) ? { background: 'rgba(94, 160, 255, 0.14)' } : undefined}>
-                            {line || ' '}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-              <div className="gv-card" style={{ gap: 8 }}>
-                <strong>
-                  Compared: {branchSiblings.find((b) => b.id === compareTargetId)?.title ?? 'Target'} ({compareMessages.length} msgs)
-                </strong>
-                {compareMessages.map((m, i) => {
-                  const cur = messages[i];
-                  const diverges = !cur || cur.role !== m.role || cur.content !== m.content;
-                  const curLines = new Set((cur?.content ?? '').split('\n'));
-                  return (
-                    <div
-                      key={m.id}
-                      style={{
-                        padding: 8,
-                        borderRadius: 6,
-                        border: `1px solid ${diverges ? 'var(--accent, #5ea0ff)' : 'var(--border)'}`,
-                        fontSize: 12,
-                      }}
-                    >
-                      <div className="gv-muted" style={{ fontSize: 11 }}>{m.role.toUpperCase()} #{i + 1}{diverges ? ' · differs' : ''}</div>
-                      <div style={{ whiteSpace: 'pre-wrap', maxHeight: 340, overflowY: 'auto', fontFamily: 'var(--font-mono, monospace)', fontSize: 11 }}>
-                        {m.content.split('\n').map((line, li) => (
-                          <div key={li} style={diverges && !curLines.has(line) ? { background: 'rgba(80, 200, 120, 0.14)' } : undefined}>
-                            {line || ' '}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <BranchCompareDrawer
+        open={compareOpen}
+        initialMode="chat"
+        onClose={() => setCompareOpen(false)}
+        client={client}
+        activeCwd={activeCwd}
+        activeSession={activeSession}
+        activeMessages={messages}
+        branchSiblings={branchSiblings}
+        onSelectSession={onSelectSession}
+        onNotify={onNotify}
+      />
     </div>
   );
 }

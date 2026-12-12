@@ -1,5 +1,6 @@
 import type {
   ApprovalRecord,
+  AutonomyLevel,
   CheckpointRecord,
   DriverId,
   DriverStatusRecord,
@@ -20,6 +21,7 @@ import type {
   WsServerFrame,
 } from '@goodvibes/contracts';
 import {
+  permissionModeToAutonomyLevel,
   WEBSOCKET_CHUNK_CHARS,
   WEBSOCKET_MAX_MESSAGE_CHARS,
   WsChunkFrameSchema,
@@ -31,6 +33,7 @@ export interface ClientRuntimeState {
   readonly connection: ConnectionState;
   readonly cursor: number;
   readonly permissionMode: PermissionMode;
+  readonly autonomyLevel: AutonomyLevel;
   readonly defaultDriver: DriverId;
   readonly providerDrivers: Readonly<Record<string, DriverId>>;
   readonly drivers: readonly DriverStatusRecord[];
@@ -54,6 +57,7 @@ export function createInitialClientState(): ClientRuntimeState {
     connection: 'disconnected',
     cursor: 0,
     permissionMode: 'jev-decides',
+    autonomyLevel: 'medium',
     defaultDriver: 'native',
     providerDrivers: {},
     drivers: [],
@@ -77,6 +81,7 @@ export function applyShellSnapshot(state: ClientRuntimeState, snap: ShellSnapsho
     ...state,
     cursor: snap.cursor,
     permissionMode: snap.permissionMode,
+    autonomyLevel: snap.autonomyLevel ?? permissionModeToAutonomyLevel(snap.permissionMode),
     defaultDriver: snap.defaultDriver,
     providerDrivers: snap.providerDrivers,
     drivers: snap.drivers,
@@ -377,6 +382,7 @@ export function applySessionEvent(state: ClientRuntimeState, ev: SessionEvent, i
       return {
         ...state,
         permissionMode: ev.permissionMode,
+        autonomyLevel: ev.autonomyLevel ?? permissionModeToAutonomyLevel(ev.permissionMode),
         defaultDriver: ev.defaultDriver,
         providerDrivers: ev.providerDrivers,
       };

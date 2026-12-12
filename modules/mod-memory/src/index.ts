@@ -16,6 +16,26 @@ export interface MemoryRecord {
   readonly updatedAt: number;
 }
 
+export interface MemoryConsolidationReceipt {
+  readonly id: string;
+  readonly createdAt: number;
+  readonly scope: string;
+  readonly scanned: number;
+  readonly merged: number;
+  readonly archived: number;
+  readonly proposalsCreated: number;
+}
+
+export interface MemoryConsolidationProposal {
+  readonly id: string;
+  readonly kind: 'duplicate' | 'contradiction' | 'stale';
+  readonly status: 'pending' | 'merged' | 'deleted' | 'kept';
+  readonly primaryId: string;
+  readonly secondaryId?: string | undefined;
+  readonly summary: string;
+  readonly createdAt: number;
+}
+
 export class MemoryStore {
   constructor(private readonly db: Database) {
     this.db.exec(`
@@ -27,6 +47,24 @@ export class MemoryStore {
         content TEXT NOT NULL,
         tags_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_memory_consolidation_runs (
+        id TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL,
+        scope TEXT NOT NULL,
+        scanned INTEGER NOT NULL,
+        merged INTEGER NOT NULL,
+        archived INTEGER NOT NULL,
+        proposals_created INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mod_memory_consolidation_proposals (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        primary_id TEXT NOT NULL,
+        secondary_id TEXT,
+        summary TEXT NOT NULL,
+        created_at INTEGER NOT NULL
       );
       CREATE VIRTUAL TABLE IF NOT EXISTS mod_memories_fts USING fts5(
         title,
@@ -163,9 +201,202 @@ export class MemoryStore {
       .map((x) => x.m);
   }
 
+  get(id: string): MemoryRecord | null {
+    const r = this.db.query<
+      { id: string; scope: string; scope_id: string | null; title: string; content: string; tags_json: string; updated_at: number },
+      [string]
+    >('SELECT * FROM mod_memories WHERE id = ?').get(id);
+    if (!r) return null;
+    return {
+      id: r.id,
+      scope: r.scope as MemoryRecord['scope'],
+      ...(r.scope_id ? { scopeId: r.scope_id } : {}),
+      title: r.title,
+      content: r.content,
+      tags: JSON.parse(r.tags_json) as string[],
+      updatedAt: r.updated_at,
+    };
+  }
+
   delete(id: string): boolean {
     const res = this.db.query('DELETE FROM mod_memories WHERE id = ?').run(id);
     return res.changes > 0;
+  }
+
+  consolidate(opts?: { readonly scope?: 'global' | 'project' | 'session' | undefined; readonly dryRun?: boolean | undefined }): {
+    readonly receipt: MemoryConsolidationReceipt;
+    readonly proposals: readonly MemoryConsolidationProposal[];
+  } {
+    const items = this.list(opts?.scope, undefined, 1000);
+    const now = Date.now();
+    const staleThresholdMs = 90 * 24 * 60 * 60 * 1000;
+    const byTitle = new Map<string, MemoryRecord[]>();
+    for (const item of items) {
+      const k = `${item.scope}::${item.title.trim().toLowerCase()}`;
+      const bucket = byTitle.get(k) ?? [];
+      bucket.push(item);
+      byTitle.set(k, bucket);
+    }
+
+    const proposals: MemoryConsolidationProposal[] = [];
+    for (const bucket of byTitle.values()) {
+      if (bucket.length < 2) continue;
+      const [primary, ...rest] = bucket;
+      for (const dup of rest) {
+        const isExact = primary!.content.trim().toLowerCase() === dup.content.trim().toLowerCase();
+        proposals.push({
+          id: `prop_${randomUUID().slice(0, 10)}`,
+          kind: isExact ? 'duplicate' : 'contradiction',
+          status: 'pending',
+          primaryId: primary!.id,
+          secondaryId: dup.id,
+          summary: isExact
+            ? `Exact duplicate of "${primary!.title}" (${primary!.id} vs ${dup.id})`
+            : `Divergent entries sharing title "${primary!.title}" (${primary!.id} vs ${dup.id})`,
+          createdAt: now,
+        });
+      }
+    }
+    for (const item of items) {
+      if (now - item.updatedAt > staleThresholdMs) {
+        proposals.push({
+          id: `prop_${randomUUID().slice(0, 10)}`,
+          kind: 'stale',
+          status: 'pending',
+          primaryId: item.id,
+          summary: `Stale memory "${item.title}" (>90 days since last update)`,
+          createdAt: now,
+        });
+      }
+    }
+
+    const receipt: MemoryConsolidationReceipt = {
+      id: `cons_${randomUUID().slice(0, 10)}`,
+      createdAt: now,
+      scope: opts?.scope ?? 'all',
+      scanned: items.length,
+      merged: 0,
+      archived: 0,
+      proposalsCreated: proposals.length,
+    };
+
+    if (!opts?.dryRun) {
+      const existingPending = this.db.query<
+        { kind: string; primary_id: string; secondary_id: string | null },
+        []
+      >("SELECT kind, primary_id, secondary_id FROM mod_memory_consolidation_proposals WHERE status = 'pending'").all();
+      const pendingKeys = new Set(
+        existingPending.map((r) => `${r.kind}::${r.primary_id}::${r.secondary_id ?? ''}`),
+      );
+      const freshProposals = proposals.filter((p) => {
+        const key = `${p.kind}::${p.primaryId}::${p.secondaryId ?? ''}`;
+        if (pendingKeys.has(key)) return false;
+        pendingKeys.add(key);
+        return true;
+      });
+      const persistedReceipt: MemoryConsolidationReceipt = {
+        ...receipt,
+        proposalsCreated: freshProposals.length,
+      };
+      this.db.query(
+        'INSERT INTO mod_memory_consolidation_runs (id, created_at, scope, scanned, merged, archived, proposals_created) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).run(
+        persistedReceipt.id,
+        persistedReceipt.createdAt,
+        persistedReceipt.scope,
+        persistedReceipt.scanned,
+        persistedReceipt.merged,
+        persistedReceipt.archived,
+        persistedReceipt.proposalsCreated,
+      );
+      for (const p of freshProposals) {
+        this.db.query(
+          'INSERT INTO mod_memory_consolidation_proposals (id, kind, status, primary_id, secondary_id, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        ).run(p.id, p.kind, p.status, p.primaryId, p.secondaryId ?? null, p.summary, p.createdAt);
+      }
+      return { receipt: persistedReceipt, proposals: freshProposals };
+    }
+    return { receipt, proposals };
+  }
+
+  listConsolidationReceipts(limit = 20): {
+    readonly receipts: readonly MemoryConsolidationReceipt[];
+    readonly pendingProposals: readonly MemoryConsolidationProposal[];
+  } {
+    const runRows = this.db.query<
+      { id: string; created_at: number; scope: string; scanned: number; merged: number; archived: number; proposals_created: number },
+      [number]
+    >('SELECT * FROM mod_memory_consolidation_runs ORDER BY created_at DESC LIMIT ?').all(limit);
+    const propRows = this.db.query<
+      { id: string; kind: string; status: string; primary_id: string; secondary_id: string | null; summary: string; created_at: number },
+      []
+    >("SELECT * FROM mod_memory_consolidation_proposals WHERE status = 'pending' ORDER BY created_at DESC LIMIT 100").all();
+    return {
+      receipts: runRows.map((r) => ({
+        id: r.id,
+        createdAt: r.created_at,
+        scope: r.scope,
+        scanned: r.scanned,
+        merged: r.merged,
+        archived: r.archived,
+        proposalsCreated: r.proposals_created,
+      })),
+      pendingProposals: propRows.map((p) => ({
+        id: p.id,
+        kind: p.kind as MemoryConsolidationProposal['kind'],
+        status: p.status as MemoryConsolidationProposal['status'],
+        primaryId: p.primary_id,
+        ...(p.secondary_id ? { secondaryId: p.secondary_id } : {}),
+        summary: p.summary,
+        createdAt: p.created_at,
+      })),
+    };
+  }
+
+  decideProposal(proposalId: string, action: 'merge' | 'delete' | 'keep'): { readonly ok: boolean; readonly status: string } {
+    const prop = this.db.query<
+      { id: string; primary_id: string; secondary_id: string | null; status: string },
+      [string]
+    >('SELECT id, primary_id, secondary_id, status FROM mod_memory_consolidation_proposals WHERE id = ?').get(proposalId);
+    if (!prop) throw new Error(`Consolidation proposal not found: ${proposalId}`);
+    if (prop.status !== 'pending') {
+      throw new Error(`Consolidation proposal "${proposalId}" is already ${prop.status}`);
+    }
+    if (action === 'merge' && prop.secondary_id) {
+      const primary = this.get(prop.primary_id);
+      const secondary = this.get(prop.secondary_id);
+      if (primary && secondary) {
+        const mergedContent = primary.content.includes(secondary.content)
+          ? primary.content
+          : `${primary.content}\n\n${secondary.content}`;
+        this.save({
+          id: primary.id,
+          scope: primary.scope,
+          scopeId: primary.scopeId,
+          title: primary.title,
+          content: mergedContent,
+          tags: [...primary.tags, ...secondary.tags],
+        });
+        this.delete(secondary.id);
+      }
+      this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'merged' WHERE id = ?").run(proposalId);
+      // Dismiss any other pending proposals referencing the deleted secondary memory
+      this.db.query(
+        "UPDATE mod_memory_consolidation_proposals SET status = 'merged' WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
+      ).run(prop.secondary_id, prop.secondary_id);
+      return { ok: true, status: 'merged' };
+    }
+    if (action === 'delete') {
+      const deletedId = prop.secondary_id ?? prop.primary_id;
+      this.delete(deletedId);
+      this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'deleted' WHERE id = ?").run(proposalId);
+      this.db.query(
+        "UPDATE mod_memory_consolidation_proposals SET status = 'deleted' WHERE status = 'pending' AND (primary_id = ? OR secondary_id = ?)",
+      ).run(deletedId, deletedId);
+      return { ok: true, status: 'deleted' };
+    }
+    this.db.query("UPDATE mod_memory_consolidation_proposals SET status = 'kept' WHERE id = ?").run(proposalId);
+    return { ok: true, status: 'kept' };
   }
 }
 
@@ -185,7 +416,16 @@ export function createMemoryModule(
       version: '4.0.0-alpha.1',
       kind: 'tool-pack',
       description: 'Cross-session operator & project memory store with redacted persistence',
-      capabilities: ['memory.save', 'memory.search', 'memory.list', 'memory.delete'],
+      capabilities: [
+        'memory.save',
+        'memory.get',
+        'memory.search',
+        'memory.list',
+        'memory.delete',
+        'memory.consolidate',
+        'memory.consolidation.receipts',
+        'memory.consolidation.decide',
+      ],
     },
     setup(ctx) {
       getStore();
@@ -225,11 +465,45 @@ export function createMemoryModule(
         handler: async (p) => ({ memories: getStore().list(p?.scope, p?.scopeId) }),
       });
       ctx.registerRpc({
+        method: 'memory.get',
+        riskClass: 'read',
+        description: 'Fetch a single memory record by ID',
+        inputSchema: z.object({ id: z.string().min(1) }),
+        handler: async (p) => ({ record: getStore().get(p.id) }),
+      });
+      ctx.registerRpc({
         method: 'memory.delete',
         riskClass: 'write',
         description: 'Delete a memory entry',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getStore().delete(p.id) }),
+      });
+      ctx.registerRpc({
+        method: 'memory.consolidate',
+        riskClass: 'write',
+        description: 'Run memory consolidation pass and record receipt + review proposals',
+        inputSchema: z.object({
+          scope: z.enum(['global', 'project', 'session']).optional(),
+          dryRun: z.boolean().optional(),
+        }).optional(),
+        handler: async (p) => getStore().consolidate(p),
+      });
+      ctx.registerRpc({
+        method: 'memory.consolidation.receipts',
+        riskClass: 'read',
+        description: 'List memory consolidation run receipts and pending proposals',
+        inputSchema: z.object({ limit: z.number().int().positive().max(100).optional() }).optional(),
+        handler: async (p) => getStore().listConsolidationReceipts(p?.limit ?? 20),
+      });
+      ctx.registerRpc({
+        method: 'memory.consolidation.decide',
+        riskClass: 'write',
+        description: 'Approve merge, delete, or keep for a pending memory consolidation proposal',
+        inputSchema: z.object({
+          proposalId: z.string().min(1),
+          action: z.enum(['merge', 'delete', 'keep']),
+        }),
+        handler: async (p) => getStore().decideProposal(p.proposalId, p.action),
       });
       ctx.registerRpc({
         method: 'memory.curate',

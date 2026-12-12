@@ -11,5 +11,32 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     sourcemap: true,
+    rolldownOptions: {
+      output: {
+        manualChunks(id: string): string | undefined {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/')) {
+            return 'react';
+          }
+          if (id.includes('/@xterm/')) return 'xterm';
+          if (id.includes('/highlight.js/')) return 'highlight';
+          if (id.includes('/jsqr/')) return 'qr-decoder';
+          if (id.includes('/lucide-react/')) return 'icons';
+          if (
+            id.includes('/react-markdown/')
+            || id.includes('/remark-')
+            || id.includes('/mdast-')
+            || id.includes('/micromark')
+            || id.includes('/hast-')
+            || id.includes('/unified/')
+            || id.includes('/unist-')
+            || id.includes('/vfile/')
+          ) {
+            return 'markdown';
+          }
+          return 'vendor';
+        },
+      },
+    },
   },
 });

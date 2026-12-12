@@ -80,14 +80,46 @@ export async function getGitStatus(cwd: string): Promise<GitStatusSummary> {
   };
 }
 
+export async function listGitBranches(cwd: string): Promise<{ readonly current: string; readonly branches: readonly string[] }> {
+  const [curRes, listRes] = await Promise.all([
+    git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    git(cwd, ['for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes']),
+  ]);
+  const current = curRes.ok ? curRes.stdout.trim() : '';
+  const branches = listRes.ok
+    ? [...new Set(listRes.stdout.split('\n').map((s) => s.trim()).filter((s) => Boolean(s) && !s.endsWith('/HEAD')))]
+    : [];
+  return { current, branches };
+}
+
+const SAFE_GIT_REF_RE = /^[A-Za-z0-9._/@~^-]{1,200}$/;
+
+function assertSafeGitRef(ref: string, label: string): string {
+  const trimmed = assertSafeGitArg(ref, label);
+  if (!SAFE_GIT_REF_RE.test(trimmed) || trimmed.includes('..') || trimmed.includes('@{')) {
+    throw new Error(`Invalid git ${label}: "${ref}"`);
+  }
+  return trimmed;
+}
+
 export async function getGitDiff(
   cwd: string,
   filePath?: string,
   mode: 'head' | 'unstaged' | 'staged' = 'head',
+  refs?: { readonly baseRef?: string | undefined; readonly targetRef?: string | undefined },
 ): Promise<string> {
   const args = ['diff', '--no-color', '--src-prefix=a/', '--dst-prefix=b/'];
-  if (mode === 'staged') args.push('--cached');
-  else if (mode === 'head') args.push('HEAD');
+  if (refs?.baseRef && refs?.targetRef) {
+    const base = assertSafeGitRef(refs.baseRef, 'baseRef');
+    const target = assertSafeGitRef(refs.targetRef, 'targetRef');
+    args.push(`${base}...${target}`);
+  } else if (refs?.baseRef) {
+    args.push(assertSafeGitRef(refs.baseRef, 'baseRef'));
+  } else if (mode === 'staged') {
+    args.push('--cached');
+  } else if (mode === 'head') {
+    args.push('HEAD');
+  }
   if (filePath) args.push('--', filePath);
   const res = await git(cwd, args);
   return res.stdout;
@@ -400,6 +432,7 @@ export function createVcsGitModule(options?: {
       description: 'Git status, unified diffs, per-thread worktrees, and hidden-ref checkpoints',
       capabilities: [
         'git.status',
+        'git.branches',
         'git.diff',
         'git.stage',
         'git.unstage',
@@ -424,15 +457,29 @@ export function createVcsGitModule(options?: {
         handler: async (input) => getGitStatus(input.cwd),
       });
       ctx.registerRpc({
+        method: 'git.branches',
+        riskClass: 'read',
+        description: 'List local and remote git branches and current HEAD ref',
+        inputSchema: z.object({ cwd: z.string().min(1) }),
+        handler: async (input) => listGitBranches(input.cwd),
+      });
+      ctx.registerRpc({
         method: 'git.diff',
         riskClass: 'read',
-        description: 'Return unified git diff (head, unstaged, or staged)',
+        description: 'Return unified git diff (head, unstaged, staged, or baseRef...targetRef)',
         inputSchema: z.object({
           cwd: z.string().min(1),
           filePath: z.string().optional(),
           mode: z.enum(['head', 'unstaged', 'staged']).optional(),
+          baseRef: z.string().min(1).optional(),
+          targetRef: z.string().min(1).optional(),
         }),
-        handler: async (input) => ({ diff: await getGitDiff(input.cwd, input.filePath, input.mode) }),
+        handler: async (input) => ({
+          diff: await getGitDiff(input.cwd, input.filePath, input.mode, {
+            baseRef: input.baseRef,
+            targetRef: input.targetRef,
+          }),
+        }),
       });
       ctx.registerRpc({
         method: 'git.worktree.list',

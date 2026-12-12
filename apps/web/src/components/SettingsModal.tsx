@@ -11,6 +11,12 @@ import {
 } from '@goodvibes/contracts';
 import { getDesktopInfo, type DesktopInfo } from '../lib/desktop-bridge.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import {
+  getStoredWakePhrase,
+  isWakeEnabledInStorage,
+  setWakeSettingsInStorage,
+} from '../lib/voice/wake-runtime.ts';
+import { AutonomySlider } from './AutonomySlider.tsx';
 
 export type UiTheme = 'dark' | 'light' | 'auto' | 'neon';
 export type UiDensity = 'comfortable' | 'compact';
@@ -143,6 +149,9 @@ export function SettingsModal(props: {
   const [voiceProviders, setVoiceProviders] = useState<Array<{ id: string; supportsStt: boolean; supportsTts: boolean; available: boolean }>>([]);
   const [voicePrefProvider, setVoicePrefProvider] = useState('');
   const [voicePrefName, setVoicePrefName] = useState('alloy');
+  const [wakeWordEnabled, setWakeWordEnabled] = useState<boolean>(isWakeEnabledInStorage);
+  const [wakeWordPhrase, setWakeWordPhrase] = useState<string>(getStoredWakePhrase);
+  const [showMemProvenance, setShowMemProvenance] = useState<boolean>(() => window.localStorage.getItem('gv_show_memory_provenance') === '1');
   const [copilotFlow, setCopilotFlow] = useState<{ deviceCode: string; userCode: string; verificationUri: string } | null>(null);
   const [pairCode, setPairCode] = useState('');
   const [pairQrSvg, setPairQrSvg] = useState('');
@@ -298,6 +307,19 @@ export function SettingsModal(props: {
                     <label className="gv-check-label">
                       <input type="checkbox" checked={reducedMotion} onChange={(e) => onChangeReducedMotion(e.target.checked)} />
                       Reduced motion
+                    </label>
+                    <label className="gv-check-label">
+                      <input
+                        type="checkbox"
+                        checked={showMemProvenance}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setShowMemProvenance(next);
+                          window.localStorage.setItem('gv_show_memory_provenance', next ? '1' : '0');
+                          window.dispatchEvent(new CustomEvent('gv-memory-provenance-changed', { detail: next }));
+                        }}
+                      />
+                      Show Memory Provenance chips in chat (opt-in)
                     </label>
                   </div>
                 </div>
@@ -496,14 +518,30 @@ export function SettingsModal(props: {
             {section === 'permissions' && (
               <div className="gv-dest-stack">
                 <div className="gv-card">
-                  <strong>Active Permission Mode</strong>
-                  <select
-                    className="gv-select"
-                    value={state.permissionMode}
-                    onChange={(e) => void client?.call('permissions.setMode', { mode: e.target.value as PermissionMode }).catch((err) => onNotify(errMsg(err), 'error'))}
-                  >
-                    {PERMISSION_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
-                  </select>
+                  <AutonomySlider
+                    value={state.autonomyLevel}
+                    variant="full"
+                    disabled={state.connection !== 'connected'}
+                    onChange={async (level) => {
+                      if (!client) return;
+                      try {
+                        await client.call('autonomy.set', { level });
+                        onNotify(`Autonomy level set to ${level === 'yolo' ? 'YOLO!' : level}`, 'success');
+                      } catch (err) {
+                        onNotify(errMsg(err), 'error');
+                      }
+                    }}
+                  />
+                  <div className="gv-row-between" style={{ marginTop: 4 }}>
+                    <span className="gv-muted" style={{ fontSize: 12 }}>Underlying Permission Mode</span>
+                    <select
+                      className="gv-select"
+                      value={state.permissionMode}
+                      onChange={(e) => void client?.call('permissions.setMode', { mode: e.target.value as PermissionMode }).catch((err) => onNotify(errMsg(err), 'error'))}
+                    >
+                      {PERMISSION_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
+                    </select>
+                  </div>
                 </div>
                 <div className="gv-card">
                   <strong>Decisions System (Jev / Local System One Model)</strong>
@@ -842,6 +880,44 @@ export function SettingsModal(props: {
                     </button>
                   </div>
                 </div>
+                <div className="gv-card">
+                  <strong>Hands-Free Wake Word (Opt-In)</strong>
+                  <div className="gv-muted" style={{ fontSize: 12 }}>
+                    Off by default. Uses single-tab Web Locks + local speech detection + VAD before sending audio to your configured STT provider.
+                  </div>
+                  <label className="gv-check-label">
+                    <input
+                      type="checkbox"
+                      checked={wakeWordEnabled}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setWakeWordEnabled(next);
+                        setWakeSettingsInStorage(next, wakeWordPhrase);
+                        void client?.call('settings.set', { key: 'voice.wake.enabled', value: next }).catch(() => {});
+                      }}
+                    />
+                    Enable wake-word listening in this browser
+                  </label>
+                  <div className="gv-row">
+                    <input
+                      className="gv-input"
+                      style={{ flex: 1 }}
+                      placeholder="Wake phrase (e.g. hey goodvibes)"
+                      value={wakeWordPhrase}
+                      onChange={(e) => setWakeWordPhrase(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={() => {
+                        setWakeSettingsInStorage(wakeWordEnabled, wakeWordPhrase);
+                        onNotify(`Updated wake phrase to "${wakeWordPhrase.trim() || 'hey goodvibes'}"`, 'success');
+                      }}
+                    >
+                      Save Phrase
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
 
@@ -852,26 +928,38 @@ export function SettingsModal(props: {
                   <div className="gv-muted" style={{ fontSize: 12 }}>
                     Generate a single-use 5-minute pairing code &amp; scannable ISO 18004 QR handoff link for mobile or remote browsers.
                   </div>
-                  <button
-                    type="button"
-                    className="gv-btn gv-btn-accent"
-                    onClick={async () => {
-                      if (!client) return;
-                      try {
-                        const baseOrigin = window.location.origin.startsWith('http') ? window.location.origin : 'http://127.0.0.1:4878';
-                        const qr = await client.call<{ code: string; url: string; svg: string }>('remote.pairingQr', {
-                          baseUrl: baseOrigin,
-                          ttlMs: 300_000,
-                        });
-                        setPairCode(qr.code);
-                        setPairUrl(qr.url);
-                        setPairQrSvg(qr.svg);
-                        onNotify('Generated pairing QR code', 'success');
-                      } catch (err) { onNotify(errMsg(err), 'error'); }
-                    }}
-                  >
-                    <QrCode size={13} /> Generate Pairing QR
-                  </button>
+                  <div className="gv-row-wrap">
+                    <button
+                      type="button"
+                      className="gv-btn gv-btn-accent"
+                      onClick={async () => {
+                        if (!client) return;
+                        try {
+                          const baseOrigin = window.location.origin.startsWith('http') ? window.location.origin : 'http://127.0.0.1:4878';
+                          const qr = await client.call<{ code: string; url: string; svg: string }>('remote.pairingQr', {
+                            baseUrl: baseOrigin,
+                            ttlMs: 300_000,
+                          });
+                          setPairCode(qr.code);
+                          setPairUrl(qr.url);
+                          setPairQrSvg(qr.svg);
+                          onNotify('Generated pairing QR code', 'success');
+                        } catch (err) { onNotify(errMsg(err), 'error'); }
+                      }}
+                    >
+                      <QrCode size={13} /> Generate Pairing QR
+                    </button>
+                    <button
+                      type="button"
+                      className="gv-btn"
+                      onClick={() => {
+                        window.location.hash = '#/phone';
+                        onClose();
+                      }}
+                    >
+                      Open Mobile / Phone Node (#/phone)
+                    </button>
+                  </div>
                   {pairCode && (
                     <div className="gv-dest-stack" style={{ alignItems: 'center' }}>
                       <pre className="gv-code" style={{ fontSize: 18, letterSpacing: '0.15em', textAlign: 'center', width: '100%' }}>{pairCode}</pre>

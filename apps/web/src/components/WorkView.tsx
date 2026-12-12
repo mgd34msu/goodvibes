@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Award, Briefcase, Download, Plus, ShieldAlert, TrendingUp } from 'lucide-react';
+import { Briefcase, Download, Plus, ShieldAlert, TrendingUp } from 'lucide-react';
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { errMsg, isRpcNotFound } from '../lib/rpc-helpers.ts';
+import { AttemptComparison } from './AttemptComparison.tsx';
 import { AutomationView } from './AutomationView.tsx';
 
 interface ContractRow {
@@ -60,8 +61,6 @@ export function WorkView(props: {
   const [newGoal, setNewGoal] = useState('');
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [newTaskDep, setNewTaskDep] = useState('');
-  const [compareLeftId, setCompareLeftId] = useState('');
-  const [compareRightId, setCompareRightId] = useState('');
   const [bestOfCount, setBestOfCount] = useState<number>(2);
   const [bestOfDrivers, setBestOfDrivers] = useState<string[]>(['native', 'native', 'native', 'native']);
   const [usage, setUsage] = useState<UsageSummaryView | null>(null);
@@ -112,8 +111,6 @@ export function WorkView(props: {
   }, [subTab, state.connection]);
 
   useEffect(() => {
-    setCompareLeftId('');
-    setCompareRightId('');
     if (selectedContractId && contractsEnabled) void loadContractDetail(selectedContractId);
   }, [selectedContractId, contractsEnabled]);
 
@@ -386,75 +383,18 @@ export function WorkView(props: {
                   ))}
 
                   <div className="gv-section-label">Best-of-N Attempts ({attempts.length})</div>
-                  {attempts.length >= 2 && (() => {
-                    const leftAttempt = attempts.find((a) => a.id === compareLeftId) ?? attempts[0]!;
-                    const rightAttempt = attempts.find((a) => a.id === compareRightId) ?? attempts[1]!;
-                    return (
-                      <div className="gv-card" style={{ gap: 8 }}>
-                        <div className="gv-row-between">
-                          <strong>Side-by-Side Attempt Comparison</strong>
-                          <div className="gv-row">
-                            <select className="gv-select" value={leftAttempt.id} onChange={(e) => setCompareLeftId(e.target.value)}>
-                              {attempts.map((a) => <option key={a.id} value={a.id}>{a.label} ({a.driverId})</option>)}
-                            </select>
-                            <span className="gv-muted">vs</span>
-                            <select className="gv-select" value={rightAttempt.id} onChange={(e) => setCompareRightId(e.target.value)}>
-                              {attempts.map((a) => <option key={a.id} value={a.id}>{a.label} ({a.driverId})</option>)}
-                            </select>
-                          </div>
-                        </div>
-                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                          {[leftAttempt, rightAttempt].map((att, idx) => (
-                            <div key={`${att.id}-${idx}`} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, fontSize: 12 }}>
-                              <div className="gv-row-between">
-                                <strong>{att.label}</strong>
-                                <span className="gv-pill">{att.driverId}{att.score !== undefined ? ` · ${att.score}` : ''}</span>
-                              </div>
-                              <pre className="gv-code" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>{att.summary}</pre>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    );
-                  })()}
-                  {attempts.length === 0 ? (
-                    <div className="gv-muted" style={{ fontSize: 12 }}>No candidate attempts recorded yet.</div>
-                  ) : (
-                    attempts.map((att) => (
-                      <div key={att.id} className="gv-card">
-                        <div className="gv-row-between" style={{ fontSize: 12 }}>
-                          <span>
-                            <strong>{att.label}</strong> · {att.driverId}
-                            {att.score !== undefined ? ` (score ${att.score})` : ''}
-                          </span>
-                          {att.winner ? (
-                            <span className="gv-pill gv-pill-ok"><Award size={12} /> Winner</span>
-                          ) : (
-                            <button
-                              type="button"
-                              className="gv-btn"
-                              onClick={async () => {
-                                if (!client) return;
-                                try {
-                                  await client.call('contracts.attempts.pickWinner', {
-                                    contractId: selectedContractId,
-                                    attemptId: att.id,
-                                  });
-                                  await loadContractDetail(selectedContractId);
-                                  onNotify('Selected winning attempt', 'success');
-                                } catch (err) {
-                                  onNotify(errMsg(err), 'error');
-                                }
-                              }}
-                            >
-                              Select Winner
-                            </button>
-                          )}
-                        </div>
-                        <div className="gv-muted" style={{ fontSize: 12 }}>{att.summary}</div>
-                      </div>
-                    ))
-                  )}
+                  <AttemptComparison
+                    key={selectedContractId}
+                    client={client}
+                    contractId={selectedContractId}
+                    contractGoal={contracts.find((c) => c.id === selectedContractId)?.goal ?? ''}
+                    attempts={attempts}
+                    onWinnerPicked={async () => {
+                      await loadContractDetail(selectedContractId);
+                      await loadContracts();
+                    }}
+                    onNotify={onNotify}
+                  />
                 </>
               ) : (
                 <div className="gv-muted">Select or create a work contract to manage tasks and attempts.</div>

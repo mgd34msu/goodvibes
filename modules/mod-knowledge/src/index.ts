@@ -132,6 +132,67 @@ export class KnowledgeGraphStore {
     return { id, fromId, toId, relation: rel, createdAt };
   }
 
+  getGraph(opts?: { readonly space?: string | undefined; readonly query?: string | undefined; readonly limit?: number | undefined }): {
+    readonly nodes: readonly KnowledgeNode[];
+    readonly edges: readonly KnowledgeEdge[];
+    readonly totalNodeCount: number;
+    readonly totalEdgeCount: number;
+  } {
+    const limit = Math.max(1, Math.min(200, opts?.limit ?? 60));
+    const totalNodeCount = (this.db.query<{ c: number }, [string | null, string | null]>(
+      'SELECT COUNT(*) as c FROM mod_knowledge_nodes WHERE (? IS NULL OR space = ?)',
+    ).get(opts?.space ?? null, opts?.space ?? null)?.c) ?? 0;
+    const nodes = this.search(opts?.query ?? '', opts?.space, limit);
+    const idSet = new Set(nodes.map((n) => n.id));
+    const allEdges = this.db.query<
+      { id: string; from_id: string; to_id: string; relation: string; created_at: number },
+      []
+    >('SELECT * FROM mod_knowledge_edges ORDER BY created_at DESC LIMIT 1000').all();
+    const edges: KnowledgeEdge[] = [];
+    for (const e of allEdges) {
+      if (idSet.has(e.from_id) && idSet.has(e.to_id)) {
+        edges.push({ id: e.id, fromId: e.from_id, toId: e.to_id, relation: e.relation, createdAt: e.created_at });
+      }
+    }
+    const totalEdgeCount = (this.db.query<{ c: number }, []>('SELECT COUNT(*) as c FROM mod_knowledge_edges').get()?.c) ?? 0;
+    return { nodes, edges, totalNodeCount, totalEdgeCount };
+  }
+
+  buildPacket(opts: {
+    readonly task: string;
+    readonly space?: string | undefined;
+    readonly budgetTokens?: number | undefined;
+  }): {
+    readonly items: readonly { readonly id: string; readonly space: string; readonly slug: string; readonly title: string; readonly snippet: string; readonly estimatedTokens: number }[];
+    readonly estimatedTokens: number;
+    readonly truncated: boolean;
+    readonly totalCandidates: number;
+    readonly droppedCount: number;
+  } {
+    const budget = Math.max(128, Math.min(32_000, opts.budgetTokens ?? 2_000));
+    const candidates = this.search(opts.task, opts.space, 80);
+    const items: Array<{ readonly id: string; readonly space: string; readonly slug: string; readonly title: string; readonly snippet: string; readonly estimatedTokens: number }> = [];
+    let usedTokens = 0;
+    let droppedCount = 0;
+    for (const node of candidates) {
+      const snippet = node.body.slice(0, 1200);
+      const est = Math.max(1, Math.ceil((node.title.length + snippet.length) / 4));
+      if (usedTokens + est > budget) {
+        droppedCount += 1;
+        continue;
+      }
+      usedTokens += est;
+      items.push({ id: node.id, space: node.space, slug: node.slug, title: node.title, snippet, estimatedTokens: est });
+    }
+    return {
+      items,
+      estimatedTokens: usedTokens,
+      truncated: droppedCount > 0,
+      totalCandidates: candidates.length,
+      droppedCount,
+    };
+  }
+
   getNode(id: string): { node: KnowledgeNode; edges: KnowledgeEdge[] } | undefined {
     const r = this.db.query<
       { id: string; space: string; slug: string; title: string; body: string; source_uri: string | null; revision: number; updated_at: number },
@@ -294,6 +355,28 @@ export function createKnowledgeModule(
         description: 'Read a knowledge node and its graph edges',
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => getStore().getNode(p.id) ?? null,
+      });
+      ctx.registerRpc({
+        method: 'knowledge.graph',
+        riskClass: 'read',
+        description: 'Return knowledge graph nodes and edges for visual map rendering',
+        inputSchema: z.object({
+          space: z.string().optional(),
+          query: z.string().optional(),
+          limit: z.number().int().positive().max(200).optional(),
+        }).optional(),
+        handler: async (p) => getStore().getGraph(p),
+      });
+      ctx.registerRpc({
+        method: 'knowledge.packet',
+        riskClass: 'read',
+        description: 'Pack budget-bounded knowledge snippets for a task with honest truncation metadata',
+        inputSchema: z.object({
+          task: z.string().trim().min(1),
+          space: z.string().optional(),
+          budgetTokens: z.number().int().min(128).max(32_000).optional(),
+        }),
+        handler: async (p) => getStore().buildPacket(p),
       });
       ctx.registerRpc({
         method: 'knowledge.search',

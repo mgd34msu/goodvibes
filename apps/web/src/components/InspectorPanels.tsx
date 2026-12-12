@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
+  GitBranch,
   GitCommitHorizontal,
   GitPullRequest,
   History,
@@ -20,10 +21,14 @@ import {
 import type { ClientRuntimeState, GoodVibesClient } from '@goodvibes/client-runtime';
 import { DRIVER_IDS, type DriverId } from '@goodvibes/contracts';
 import { openExternalUrl } from '../lib/desktop-bridge.ts';
-import { AnsiText } from '../lib/ansi-renderer.tsx';
 import { parseUnifiedDiff, type ParsedDiffHunk } from '../lib/diff-parser.ts';
 import { errMsg } from '../lib/rpc-helpers.ts';
+import { BranchCompareDrawer } from './BranchCompareDrawer.tsx';
 import { ConfirmDialog } from './Overlays.tsx';
+
+const XtermTerminal = lazy(() =>
+  import('./XtermTerminal.tsx').then((m) => ({ default: m.XtermTerminal })),
+);
 
 export type InspectorTab = 'fleet' | 'git' | 'terminal' | 'preview';
 
@@ -115,18 +120,11 @@ export function InspectorPanels(props: {
   const [prHead, setPrHead] = useState('');
   const [prBase, setPrBase] = useState('main');
   const [ghChecks, setGhChecks] = useState<Array<{ name: string; status: string; conclusion?: string }>>([]);
+  const [branchCompareOpen, setBranchCompareOpen] = useState(false);
 
   // Multi-tab PTY terminal state
   const [ptyTabs, setPtyTabs] = useState<PtyTabEntry[]>([]);
   const [activePtyId, setActivePtyId] = useState<string | null>(null);
-  const [hydratedBuffers, setHydratedBuffers] = useState<Record<string, { readonly buffer: string; readonly snapshotTotalLen: number }>>({});
-  const latestPtyTotalRef = useRef(state.ptyTotalLenById);
-  latestPtyTotalRef.current = state.ptyTotalLenById;
-  const [ptyInput, setPtyInput] = useState('');
-  const [cmdHistory, setCmdHistory] = useState<string[]>([]);
-  const [historyIdx, setHistoryIdx] = useState(-1);
-  const [ptyCols, setPtyCols] = useState(110);
-  const [ptyRows, setPtyRows] = useState(28);
 
   // Live Preview state
   const [selectedPreviewUrl, setSelectedPreviewUrl] = useState<string>('');
@@ -164,36 +162,13 @@ export function InspectorPanels(props: {
             isNativePty: s.isNativePty,
           }));
           setPtyTabs(mapped);
-          if (!activePtyId && mapped[0]) setActivePtyId(mapped[0].ptyId);
+          setActivePtyId((prev) =>
+            prev && mapped.some((t) => t.ptyId === prev) ? prev : (mapped[0]?.ptyId ?? null),
+          );
         })
         .catch(() => {});
     }
   }, [activeTab, activeCwd, state.connection]);
-
-  useEffect(() => {
-    if (activeTab !== 'terminal' || !activePtyId || state.connection !== 'connected') return;
-    let cancelled = false;
-    void client.call<{ buffer: string }>('pty.buffer', { ptyId: activePtyId })
-      .then((res) => {
-        if (cancelled || typeof res.buffer !== 'string') return;
-        const snapshotTotalLen = latestPtyTotalRef.current[activePtyId] ?? 0;
-        setHydratedBuffers((prev) => ({ ...prev, [activePtyId]: { buffer: res.buffer, snapshotTotalLen } }));
-      })
-      .catch(() => {});
-    return () => { cancelled = true; };
-  }, [activeTab, activePtyId, state.connection, client]);
-
-  const activePtyOutput = useMemo(() => {
-    if (!activePtyId) return '';
-    const live = state.ptyOutputById[activePtyId] ?? '';
-    const currentTotal = state.ptyTotalLenById[activePtyId] ?? live.length;
-    const hydrated = hydratedBuffers[activePtyId];
-    if (!hydrated) return live;
-    const delta = Math.max(0, currentTotal - hydrated.snapshotTotalLen);
-    if (delta === 0) return hydrated.buffer.slice(-64 * 1024);
-    if (delta >= live.length) return live;
-    return `${hydrated.buffer}${live.slice(live.length - delta)}`.slice(-64 * 1024);
-  }, [activePtyId, state.ptyOutputById, state.ptyTotalLenById, hydratedBuffers]);
 
   const parsedDiffFiles = useMemo(() => parseUnifiedDiff(gitDiff), [gitDiff]);
   const visibleFleet = showBgServices ? state.fleet : state.fleet.filter((n) => !n.isBackgroundService);
@@ -205,8 +180,8 @@ export function InspectorPanels(props: {
     try {
       const res = await client.call<{ ptyId: string; isNativePty: boolean }>('pty.create', {
         cwd: activeCwd || '.',
-        cols: ptyCols,
-        rows: ptyRows,
+        cols: 100,
+        rows: 28,
       });
       const next: PtyTabEntry = {
         ptyId: res.ptyId,
@@ -432,6 +407,9 @@ export function InspectorPanels(props: {
                   }}
                 >
                   <History size={13} /> Save Checkpoint
+                </button>
+                <button type="button" className="gv-btn" onClick={() => setBranchCompareOpen(true)}>
+                  <GitBranch size={13} /> Compare Branches
                 </button>
                 <button type="button" className="gv-btn" onClick={() => void refreshGit()}>
                   <RefreshCw size={13} /> Refresh
@@ -881,122 +859,33 @@ export function InspectorPanels(props: {
               <button type="button" className="gv-btn gv-btn-accent" onClick={() => void createPtyTab()}>
                 <TerminalIcon size={13} /> New Tab
               </button>
-              {activePtyId && (
-                <>
-                  {([
-                    ['Ctrl+C', '\u0003'],
-                    ['Ctrl+D', '\u0004'],
-                    ['Ctrl+L', '\u000c'],
-                    ['Tab', '\t'],
-                    ['Esc', '\u001b'],
-                  ] as const).map(([label, seq]) => (
-                    <button
-                      key={label}
-                      type="button"
-                      className="gv-btn"
-                      title={`Send ${label}`}
-                      onClick={() => void client.call('pty.write', { ptyId: activePtyId, data: seq }).catch((e) => onNotify(errMsg(e), 'error'))}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                  <button
-                    type="button"
-                    className="gv-btn"
-                    title="Resize PTY"
-                    onClick={() => {
-                      const nextCols = ptyCols === 110 ? 140 : 110;
-                      setPtyCols(nextCols);
-                      setPtyRows(28);
-                      void client.call('pty.resize', { ptyId: activePtyId, cols: nextCols, rows: 28 }).catch((e) => onNotify(errMsg(e), 'error'));
-                    }}
-                  >
-                    {ptyCols}×{ptyRows}
-                  </button>
-                  {onSendToChat && (
-                    <button
-                      type="button"
-                      className="gv-btn"
-                      onClick={() => {
-                        const out = activePtyOutput.slice(-2000);
-                        if (out) onSendToChat(`Terminal output:\n\`\`\`\n${out}\n\`\`\``);
-                      }}
-                    >
-                      Send to Chat
-                    </button>
-                  )}
-                  <button type="button" className="gv-btn gv-btn-danger" onClick={() => void killPtyTab(activePtyId)}>
-                    Kill
-                  </button>
-                </>
-              )}
+              {ptyTabs.map((t) => (
+                <button
+                  key={t.ptyId}
+                  type="button"
+                  className={`gv-pill ${t.ptyId === activePtyId ? 'active' : ''}`}
+                  onClick={() => setActivePtyId(t.ptyId)}
+                >
+                  {t.label} {t.isNativePty ? '(PTY)' : ''}
+                </button>
+              ))}
             </div>
 
-            {ptyTabs.length > 0 && (
-              <div className="gv-row-wrap">
-                {ptyTabs.map((t) => (
-                  <button
-                    key={t.ptyId}
-                    type="button"
-                    className={`gv-pill ${t.ptyId === activePtyId ? 'active' : ''}`}
-                    onClick={() => setActivePtyId(t.ptyId)}
-                  >
-                    {t.label} {t.isNativePty ? '(PTY)' : ''}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <pre className="gv-code gv-terminal-out">
-              {activePtyId
-                ? (
-                  <AnsiText
-                    text={activePtyOutput || 'Shell started — type a command below...'}
-                  />
-                )
-                : 'Click "New Tab" to open a real kernel PTY terminal.'}
-            </pre>
-
-            {activePtyId && (
-              <form
-                className="gv-row"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  const cmd = ptyInput;
-                  try {
-                    await client.call('pty.write', { ptyId: activePtyId, data: `${cmd}\n` });
-                    if (cmd.trim()) {
-                      setCmdHistory((prev) => [cmd, ...prev.slice(0, 49)]);
-                      setHistoryIdx(-1);
-                    }
-                    setPtyInput('');
-                  } catch (err) {
-                    onNotify(errMsg(err), 'error');
-                  }
-                }}
-              >
-                <input
-                  className="gv-input gv-mono"
-                  style={{ flex: 1 }}
-                  placeholder="$ command (Up/Down history)..."
-                  value={ptyInput}
-                  onChange={(e) => setPtyInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'ArrowUp' && cmdHistory.length > 0) {
-                      e.preventDefault();
-                      const next = Math.min(cmdHistory.length - 1, historyIdx + 1);
-                      setHistoryIdx(next);
-                      setPtyInput(cmdHistory[next] ?? '');
-                    } else if (e.key === 'ArrowDown') {
-                      e.preventDefault();
-                      const next = historyIdx - 1;
-                      setHistoryIdx(next);
-                      setPtyInput(next >= 0 ? (cmdHistory[next] ?? '') : '');
-                    }
-                  }}
+            {activePtyId ? (
+              <Suspense fallback={<div className="gv-lazy-fallback">Loading VT100 terminal…</div>}>
+                <XtermTerminal
+                  key={activePtyId}
+                  client={client}
+                  ptyId={activePtyId}
+                  onNotify={onNotify}
+                  onSendToChat={onSendToChat}
+                  onKill={(id) => void killPtyTab(id)}
                 />
-                <button type="submit" className="gv-btn">Run</button>
-              </form>
+              </Suspense>
+            ) : (
+              <div className="gv-card gv-muted">
+                Click &ldquo;New Tab&rdquo; to open a real VT100 kernel PTY terminal (supports interactive apps like vim, htop, and less).
+              </div>
             )}
           </>
         )}
@@ -1118,6 +1007,14 @@ export function InspectorPanels(props: {
             onNotify(errMsg(err), 'error');
           }
         }}
+      />
+      <BranchCompareDrawer
+        open={branchCompareOpen}
+        initialMode="git"
+        onClose={() => setBranchCompareOpen(false)}
+        client={client}
+        activeCwd={activeCwd}
+        onNotify={onNotify}
       />
     </aside>
   );

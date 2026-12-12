@@ -434,11 +434,12 @@ export const SessionEventSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('fleet.upserted'), node: FleetNodeRecordSchema }),
   z.object({ type: z.literal('fleet.removed'), nodeId: z.string() }),
   z.object({ type: z.literal('preview.updated'), targets: z.array(PreviewTargetRecordSchema) }),
-  z.object({ type: z.literal('pty.output'), ptyId: z.string(), chunk: z.string() }),
+  z.object({ type: z.literal('pty.output'), ptyId: z.string(), chunk: z.string(), offset: z.number().int().nonnegative().optional() }),
   z.object({ type: z.literal('pty.exited'), ptyId: z.string(), exitCode: z.number().int() }),
   z.object({
     type: z.literal('settings.updated'),
     permissionMode: PermissionModeSchema,
+    autonomyLevel: AutonomyLevelSchema.optional(),
     defaultDriver: DriverIdSchema,
     providerDrivers: z.record(z.string(), DriverIdSchema),
   }),
@@ -461,6 +462,7 @@ export type EventEnvelope = z.infer<typeof EventEnvelopeSchema>;
 export const ShellSnapshotSchema = z.object({
   cursor: z.number().int().nonnegative(),
   permissionMode: PermissionModeSchema,
+  autonomyLevel: AutonomyLevelSchema.optional(),
   defaultDriver: DriverIdSchema,
   providerDrivers: z.record(z.string(), DriverIdSchema),
   drivers: z.array(DriverStatusRecordSchema),

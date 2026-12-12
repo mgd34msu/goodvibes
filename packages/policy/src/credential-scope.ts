@@ -117,6 +117,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
 
   // Active namespaced prefixes
   { key: 'mcp.', match: 'prefix', scope: 'daemon-needed', why: 'MCP server headers/env credentials are stored and resolved by the daemon.' },
+  { key: 'GOODVIBES_MCP_OAUTH_', match: 'prefix', scope: 'daemon-needed', why: 'MCP OAuth 2.1 access and rotating refresh tokens are stored and refreshed by the daemon.' },
 ];
 
 export function classifyCredentialScope(key: string): CredentialScopeDeclaration | undefined {

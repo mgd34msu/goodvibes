@@ -1,0 +1,251 @@
+import { assertSafeServiceBaseUrlResolved } from '@goodvibes/sandbox';
+import { CODE_VECTOR_DIMS, normalizeVector } from './sqlite-vec-loader.ts';
+
+/**
+ * Shared 384-dim embedding provider registry with deterministic hashed fallback and HTTP batch
+ * providers (OpenAI, OpenAI-compatible/LM Studio, Gemini, Mistral, Ollama),
+ * lifted from `main@0793f5bee:platform/state/memory-embeddings.ts`.
+ */
+
+export const EMBEDDING_REQUEST_TIMEOUT_MS = 30_000;
+const RATE_LIMIT_ATTEMPTS = 4;
+
+export interface EmbeddingProvider {
+  readonly id: string;
+  readonly model: string;
+  readonly dimensions: number;
+  /** True for real semantic neural embedding models; false for deterministic lexical hash fallback. */
+  readonly semanticRetrievalAvailable: boolean;
+  embedBatch(texts: readonly string[], signal?: AbortSignal): Promise<readonly (readonly number[])[]>;
+}
+
+export function embeddingSpaceKey(provider: Pick<EmbeddingProvider, 'id' | 'model' | 'dimensions'>): string {
+  return `${provider.id}:${provider.model}:${provider.dimensions}`;
+}
+
+function fnv1a32(str: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function addHashedFeature(vec: number[], feature: string, weight: number): void {
+  const h = fnv1a32(feature);
+  const idx = h % vec.length;
+  const sign = (h & 0x8000_0000) === 0 ? 1 : -1;
+  vec[idx] = (vec[idx] ?? 0) + sign * weight;
+}
+
+/**
+ * Deterministic 384-dim hashed embedding provider (tokens `1.2`, sub-parts `0.8`, bigrams `0.9`,
+ * character trigrams `0.35`). Sets `semanticRetrievalAvailable: false` so callers honestly label hits `'lexical'`.
+ */
+export const HASHED_EMBEDDING_PROVIDER: EmbeddingProvider = {
+  id: 'hashed',
+  model: 'fnv1a-384',
+  dimensions: CODE_VECTOR_DIMS,
+  semanticRetrievalAvailable: false,
+  async embedBatch(texts) {
+    return texts.map((text) => {
+      const vec = new Array<number>(CODE_VECTOR_DIMS).fill(0);
+      const rawTokens = text.split(/[^A-Za-z0-9_]+/).filter((t) => t.length > 0);
+      const normTokens: string[] = [];
+      for (const tok of rawTokens) {
+        const lower = tok.toLowerCase();
+        normTokens.push(lower);
+        addHashedFeature(vec, `t:${lower}`, 1.2);
+        // CamelCase / snake_case sub-parts
+        const parts = tok
+          .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+          .toLowerCase()
+          .split('_')
+          .filter((p) => p.length > 1);
+        for (const part of parts) {
+          addHashedFeature(vec, `p:${part}`, 0.8);
+        }
+        // Character trigrams
+        if (lower.length >= 3) {
+          const capped = lower.slice(0, 32);
+          for (let i = 0; i <= capped.length - 3; i += 1) {
+            addHashedFeature(vec, `g:${capped.slice(i, i + 3)}`, 0.35);
+          }
+        }
+      }
+      for (let i = 0; i < normTokens.length - 1; i += 1) {
+        addHashedFeature(vec, `b:${normTokens[i]}_${normTokens[i + 1]}`, 0.9);
+      }
+      return normalizeVector(vec, CODE_VECTOR_DIMS);
+    });
+  },
+};
+
+export interface HttpEmbeddingProviderConfig {
+  readonly id: 'openai' | 'openai-compatible' | 'gemini' | 'mistral' | 'ollama';
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKey?: string | undefined;
+  readonly dimensions?: number | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+}
+
+function projectToDimensions(vec: readonly number[], dims: number): number[] {
+  if (vec.length === dims) return normalizeVector(vec, dims);
+  const out = new Array<number>(dims).fill(0);
+  for (let i = 0; i < vec.length; i += 1) {
+    out[i % dims] = (out[i % dims] ?? 0) + vec[i]!;
+  }
+  return normalizeVector(out, dims);
+}
+
+/**
+ * Create an SSRF-hardened HTTP batch embedding provider (OpenAI, OpenAI-compatible/LM Studio,
+ * Gemini, Mistral, or Ollama) with 30s timeout and bounded 429 retry handling.
+ */
+export function createHttpEmbeddingProvider(cfg: HttpEmbeddingProviderConfig): EmbeddingProvider {
+  const dims = cfg.dimensions ?? CODE_VECTOR_DIMS;
+  const fetcher = cfg.fetchImpl ?? fetch;
+  const cleanBase = cfg.baseUrl.replace(/\/+$/, '');
+
+  return {
+    id: cfg.id,
+    model: cfg.model,
+    dimensions: dims,
+    semanticRetrievalAvailable: true,
+    async embedBatch(texts, signal) {
+      if (texts.length === 0) return [];
+      const endpoint =
+        cfg.id === 'ollama'
+          ? `${cleanBase}/api/embed`
+          : cfg.id === 'gemini'
+            ? `${cleanBase}/v1beta/models/${encodeURIComponent(cfg.model)}:batchEmbedContents`
+            : `${cleanBase}/embeddings`;
+
+      await assertSafeServiceBaseUrlResolved(endpoint, 'embedding provider URL');
+
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (cfg.apiKey) {
+        if (cfg.id === 'gemini') headers['x-goog-api-key'] = cfg.apiKey;
+        else headers['Authorization'] = `Bearer ${cfg.apiKey}`;
+      }
+
+      const body =
+        cfg.id === 'ollama'
+          ? JSON.stringify({ model: cfg.model, input: texts })
+          : cfg.id === 'gemini'
+            ? JSON.stringify({
+                requests: texts.map((t) => ({
+                  model: `models/${cfg.model}`,
+                  content: { parts: [{ text: t }] },
+                  outputDimensionality: dims,
+                })),
+              })
+            : JSON.stringify({
+                model: cfg.model,
+                input: texts,
+                ...(cfg.id === 'openai' ? { dimensions: dims } : {}),
+              });
+
+      let lastErr: Error | undefined;
+      for (let attempt = 0; attempt < RATE_LIMIT_ATTEMPTS; attempt += 1) {
+        if (signal?.aborted) {
+          throw new Error('Embedding request aborted');
+        }
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(new Error('Embedding request timed out')), EMBEDDING_REQUEST_TIMEOUT_MS);
+        if (typeof timer.unref === 'function') timer.unref();
+        const onOuterAbort = (): void => ac.abort(signal?.reason);
+        signal?.addEventListener('abort', onOuterAbort, { once: true });
+        let retryable = false;
+        let retryAfterMs = 0;
+        try {
+          const res = await fetcher(endpoint, { method: 'POST', headers, body, signal: ac.signal, redirect: 'error' });
+          if ((res.status === 429 || res.status >= 500) && attempt + 1 < RATE_LIMIT_ATTEMPTS) {
+            retryable = true;
+            const ra = Number(res.headers.get('retry-after'));
+            retryAfterMs = Number.isFinite(ra) && ra > 0 ? Math.min(5_000, ra * 1_000) : Math.min(2_000, 100 * 2 ** attempt);
+            lastErr = new Error(`Embedding provider transient HTTP ${res.status}`);
+          } else if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            throw new Error(`Embedding HTTP ${res.status}: ${errText.slice(0, 240)}`);
+          } else {
+            const json = (await res.json()) as Record<string, unknown>;
+            let rawVectors: number[][] = [];
+            if (cfg.id === 'ollama' && Array.isArray(json['embeddings'])) {
+              rawVectors = json['embeddings'] as number[][];
+            } else if (cfg.id === 'gemini' && Array.isArray(json['embeddings'])) {
+              rawVectors = (json['embeddings'] as Array<{ values?: number[] }>).map((e) => e.values ?? []);
+            } else if (Array.isArray(json['data'])) {
+              const items = [...(json['data'] as Array<{ index?: number; embedding?: number[] }>)];
+              items.sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
+              rawVectors = items.map((item) => item.embedding ?? []);
+            }
+            if (rawVectors.length !== texts.length) {
+              throw new Error(`Embedding response count mismatch: expected ${texts.length}, got ${rawVectors.length}`);
+            }
+            return rawVectors.map((v) => projectToDimensions(v, dims));
+          }
+        } catch (err) {
+          const error = err instanceof Error ? err : new Error(String(err));
+          lastErr = error;
+          // Do not retry deterministic HTTP 4xx or response-shape errors
+          if (error.message.startsWith('Embedding HTTP ') || error.message.startsWith('Embedding response count mismatch') || signal?.aborted) {
+            throw error;
+          }
+          retryable = attempt + 1 < RATE_LIMIT_ATTEMPTS;
+          retryAfterMs = Math.min(2_000, 100 * 2 ** attempt);
+        } finally {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onOuterAbort);
+        }
+        if (retryable && retryAfterMs > 0) {
+          if (signal?.aborted) throw new Error('Embedding request aborted');
+          await new Promise<void>((resolveWait) => {
+            const onWaitAbort = (): void => {
+              clearTimeout(wt);
+              resolveWait();
+            };
+            const wt = setTimeout(() => {
+              signal?.removeEventListener('abort', onWaitAbort);
+              resolveWait();
+            }, retryAfterMs);
+            (wt as unknown as { unref?: () => void }).unref?.();
+            signal?.addEventListener('abort', onWaitAbort, { once: true });
+          });
+          if (signal?.aborted) throw new Error('Embedding request aborted');
+        }
+      }
+      throw lastErr ?? new Error('Embedding batch request failed');
+    },
+  };
+}
+
+export class EmbeddingProviderRegistry {
+  private readonly providers = new Map<string, EmbeddingProvider>();
+  private activeId: string;
+
+  constructor(defaultProvider: EmbeddingProvider = HASHED_EMBEDDING_PROVIDER) {
+    this.providers.set(defaultProvider.id, defaultProvider);
+    this.activeId = defaultProvider.id;
+  }
+
+  register(provider: EmbeddingProvider, makeActive = false): void {
+    this.providers.set(provider.id, provider);
+    if (makeActive) this.activeId = provider.id;
+  }
+
+  setActive(id: string): void {
+    if (!this.providers.has(id)) throw new Error(`Unknown embedding provider "${id}"`);
+    this.activeId = id;
+  }
+
+  getActive(): EmbeddingProvider {
+    return this.providers.get(this.activeId) ?? HASHED_EMBEDDING_PROVIDER;
+  }
+
+  list(): EmbeddingProvider[] {
+    return [...this.providers.values()];
+  }
+}

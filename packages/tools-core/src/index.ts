@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ModuleToolRegistration, RiskClass } from '@goodvibes/contracts';
+import type { JudgmentPort } from '@goodvibes/judgment';
 import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
@@ -18,9 +19,29 @@ import {
   wrapContainedCommand,
 } from '@goodvibes/sandbox';
 import { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
+import { computeSingleEdit, resolveEditText, type EditHints, type EditMatchMode, type EditOccurrence } from './edit-match.ts';
+import { repairToolCall, type AutoRepairResult } from './auto-repair.ts';
+import { formatExecResult, type ExecVerbosity } from './exec-format.ts';
+import { createReplTool } from './repl/index.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 export * from './batteries.ts';
+export * from './edit-match.ts';
+export * from './auto-repair.ts';
+export * from './exec-format.ts';
+export * from './repl/index.ts';
+export * from './codemode/index.ts';
+export * from './code-index/sqlite-vec-loader.ts';
+export * from './code-index/embeddings.ts';
+export * from './code-index/chunking.ts';
+export * from './code-index/store.ts';
+export * from './mcp/protocol.ts';
+export * from './mcp/oauth-discovery.ts';
+export * from './mcp/elicitation.ts';
+export * from './mcp/tool-pinning.ts';
+export * from './plugins/trust.ts';
+export * from './plugins/bundles.ts';
+export * from './plugins/sandbox-worker.ts';
 export {
   assertSafePublicHttpUrl,
   assertSafePublicHttpUrlResolved,
@@ -29,8 +50,38 @@ export {
   isRestrictedHost,
   readBoundedTextStream,
 } from '@goodvibes/sandbox';
-export { McpHttpClient, McpStdioPluginClient, type McpServerConfig } from './mcp-clients.ts';
-export { McpStdioServer, type McpServerPolicyCheck, type McpStdioServerOptions } from './mcp-server.ts';
+export {
+  DEFAULT_MAX_SSE_EVENT_BYTES,
+  MAX_JSON_RESPONSE_BYTES,
+  MAX_POST_SSE_RESUME_ATTEMPTS,
+  MAX_STDIO_LINE_BYTES,
+  McpHttpClient,
+  McpHttpRedirectError,
+  McpHttpSseClient,
+  McpStdioPluginClient,
+  McpUnauthorizedError,
+  validateSseEndpointUrl,
+  type McpServerConfig,
+} from './mcp-clients.ts';
+export {
+  createUniversalHttpMcpHandler,
+  DEFAULT_MAX_MCP_LINE_CHARS,
+  MAX_HTTP_MCP_BATCH_SIZE,
+  MAX_HTTP_MCP_BODY_BYTES,
+  McpStdioServer,
+  OperatorMcpServer,
+  serveOperatorMcp,
+  type JsonRpcResponse,
+  type McpPromptDefinition,
+  type McpRequestContext,
+  type McpResourceDefinition,
+  type McpResourceTemplate,
+  type McpServerPolicyCheck,
+  type McpStdioServerOptions,
+  type OperatorMcpServerOptions,
+  type UniversalHttpMcpHandler,
+  type UniversalHttpMcpOptions,
+} from './mcp-server.ts';
 
 const MAX_READ_OUTPUT_CHARS = 48 * 1024;
 const MAX_EXEC_OUTPUT_CHARS = 32 * 1024;
@@ -128,6 +179,7 @@ export interface ToolExecutionContext {
   readonly exposure?: ExposureTracker | undefined;
   readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  readonly judgmentPort?: JudgmentPort | undefined;
 }
 
 export interface ToolRunOutput {
@@ -353,18 +405,40 @@ export function createBuiltinCoreTools(options?: {
   const editTool: CoreToolDefinition<{
     path: string;
     target?: string | undefined;
-    replacement: string;
+    find_base64?: string | undefined;
+    replacement?: string | undefined;
+    replace_base64?: string | undefined;
     replaceAll?: boolean | undefined;
+    occurrence?: EditOccurrence | undefined;
+    mode?: EditMatchMode | undefined;
+    caseSensitive?: boolean | undefined;
+    whitespaceSensitive?: boolean | undefined;
+    multiline?: boolean | undefined;
+    hints?: EditHints | undefined;
     cellIndex?: number | undefined;
   }> = {
     name: 'edit',
     riskClass: 'write',
-    description: 'Replace exact text in an existing workspace file (or edit a cell in a .ipynb Jupyter notebook by cellIndex or target).',
+    description: 'Edit a workspace file using exact, whitespace-normalized, fuzzy, regex, AST-symbol, or ast_pattern matching (or edit a .ipynb cell).',
     inputSchema: z.object({
       path: z.string().min(1).describe('File path inside workspace'),
-      target: z.string().min(1).optional().describe('Exact existing text to find (optional when cellIndex is provided for .ipynb)'),
-      replacement: z.string().describe('Replacement text'),
+      target: z.string().min(1).optional().describe('Existing text/pattern to find (optional when find_base64 or cellIndex is provided)'),
+      find_base64: z.string().optional().describe('Base64-encoded find text (wins over target; refused if both are given and disagree)'),
+      replacement: z.string().optional().describe('Replacement text (defaults to empty string to delete match)'),
+      replace_base64: z.string().optional().describe('Base64-encoded replacement text'),
       replaceAll: z.boolean().optional().describe('Set true to replace all occurrences when target appears multiple times'),
+      occurrence: z.union([z.enum(['first', 'last', 'all']), z.number().int().positive()]).optional().describe('Target occurrence selector'),
+      mode: z.enum(['exact', 'fuzzy', 'regex', 'ast', 'ast_pattern']).optional().describe('Match mode (default exact with whitespace fallback)'),
+      caseSensitive: z.boolean().optional().describe('Case sensitivity (default true)'),
+      whitespaceSensitive: z.boolean().optional().describe('Whitespace sensitivity (default true)'),
+      multiline: z.boolean().optional().describe('Enable multiline/dotAll for regex mode'),
+      hints: z.object({
+        near_line: z.number().int().positive().optional(),
+        in_function: z.string().optional(),
+        in_class: z.string().optional(),
+        after: z.string().optional(),
+        before: z.string().optional(),
+      }).optional().describe('Location hints to disambiguate matches'),
       cellIndex: z.number().int().nonnegative().optional().describe('0-based cell index for .ipynb Jupyter notebook edits'),
     }),
     describeActivity(input) {
@@ -381,37 +455,59 @@ export function createBuiltinCoreTools(options?: {
               const cell = nb.cells[input.cellIndex];
               if (!cell) return { ok: false, output: '', error: `Notebook cell ${input.cellIndex} out of range (0..${nb.cells.length - 1})` };
               const cellSrc = Array.isArray(cell.source) ? cell.source.join('') : (cell.source ?? '');
+              const hasTarget = input.target !== undefined || input.find_base64 !== undefined;
+              const resolvedTexts = resolveEditText({
+                find: hasTarget ? input.target : '__FULL_CELL__',
+                find_base64: hasTarget ? input.find_base64 : undefined,
+                replace: input.replacement,
+                replace_base64: input.replace_base64,
+              });
+              if (!resolvedTexts.ok) {
+                return { ok: false, output: '', error: resolvedTexts.error };
+              }
+              const replacementText = resolvedTexts.replace;
               let nextSrc: string;
-              if (input.target) {
-                const segs = cellSrc.split(input.target);
+              if (hasTarget) {
+                const segs = cellSrc.split(resolvedTexts.find);
                 if (segs.length === 1) return { ok: false, output: '', error: `Target not found in notebook cell ${input.cellIndex}` };
                 if (segs.length > 2 && !input.replaceAll) return { ok: false, output: '', error: `Ambiguous target in cell ${input.cellIndex}` };
-                nextSrc = input.replaceAll ? segs.join(input.replacement) : cellSrc.replace(input.target, () => input.replacement);
+                nextSrc = input.replaceAll ? segs.join(replacementText) : cellSrc.replace(resolvedTexts.find, () => replacementText);
               } else {
-                nextSrc = input.replacement;
+                nextSrc = replacementText;
               }
               pushUndo(ctx.sessionId, full);
               cell.source = nextSrc.split(/(?<=\n)/);
               writeFileSync(full, `${JSON.stringify(nb, null, 1)}\n`, 'utf8');
               return { ok: true, output: `Updated notebook ${input.path} cell ${input.cellIndex}`, summary: `${input.path}[${input.cellIndex}]` };
             }
-            if (input.target) {
+            if (input.target || input.find_base64) {
+              const resolvedNb = resolveEditText({
+                find: input.target,
+                find_base64: input.find_base64,
+                replace: input.replacement,
+                replace_base64: input.replace_base64,
+              });
+              if (!resolvedNb.ok) {
+                return { ok: false, output: '', error: resolvedNb.error };
+              }
+              const nbFind = resolvedNb.find;
+              const nbReplace = resolvedNb.replace;
               let matchedIdx = -1;
               let matchCount = 0;
               for (let idx = 0; idx < nb.cells.length; idx += 1) {
                 const c = nb.cells[idx]!;
                 const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
-                if (src.includes(input.target)) {
+                if (src.includes(nbFind)) {
                   matchedIdx = idx;
-                  matchCount += src.split(input.target).length - 1;
+                  matchCount += src.split(nbFind).length - 1;
                 }
               }
               if (matchCount === 1 || (matchCount > 1 && input.replaceAll)) {
                 pushUndo(ctx.sessionId, full);
                 for (const c of nb.cells) {
                   const src = Array.isArray(c.source) ? c.source.join('') : (c.source ?? '');
-                  if (!src.includes(input.target)) continue;
-                  const updatedSrc = input.replaceAll ? src.split(input.target).join(input.replacement) : src.replace(input.target, () => input.replacement);
+                  if (!src.includes(nbFind)) continue;
+                  const updatedSrc = input.replaceAll ? src.split(nbFind).join(nbReplace) : src.replace(nbFind, () => nbReplace);
                   c.source = updatedSrc.split(/(?<=\n)/);
                   if (!input.replaceAll) break;
                 }
@@ -427,31 +523,39 @@ export function createBuiltinCoreTools(options?: {
           // Fall through to plain text edit if notebook JSON is malformed
         }
       }
-      if (!input.target) {
-        return { ok: false, output: '', error: 'target is required for non-notebook edits' };
+      if (!input.target && !input.find_base64) {
+        return { ok: false, output: '', error: 'target or find_base64 is required for non-notebook edits' };
       }
-      const parts = original.split(input.target);
-      const count = parts.length - 1;
-      if (count === 0) {
-        return {
-          ok: false,
-          output: '',
-          error: `Target text not found in ${input.path}. Re-read the relevant line range with \`read\` to verify exact indentation and whitespace before retrying.`,
-        };
-      }
-      if (count > 1 && !input.replaceAll) {
-        return {
-          ok: false,
-          output: '',
-          error: `Ambiguous edit: target matched ${count} occurrences in ${input.path}. Include more surrounding context or pass replaceAll: true.`,
-        };
+      const computed = await computeSingleEdit(
+        original,
+        {
+          path: input.path,
+          find: input.target,
+          find_base64: input.find_base64,
+          replace: input.replacement,
+          replace_base64: input.replace_base64,
+          occurrence: input.occurrence ?? (input.replaceAll ? 'all' : undefined),
+          hints: input.hints,
+          match: {
+            mode: input.mode,
+            case_sensitive: input.caseSensitive,
+            whitespace_sensitive: input.whitespaceSensitive,
+            multiline: input.multiline,
+          },
+        },
+        { judgmentPort: ctx.judgmentPort },
+      );
+      if (computed.status !== 'applied' || computed.updatedContent === undefined) {
+        return { ok: false, output: '', error: computed.error ?? `Edit failed (${computed.status}) in ${input.path}` };
       }
       pushUndo(ctx.sessionId, full);
-      const updated = input.replaceAll
-        ? parts.join(input.replacement)
-        : original.replace(input.target, () => input.replacement);
-      writeFileSync(full, updated, 'utf8');
-      return { ok: true, output: `Updated ${input.path} (${count} replacement${count === 1 ? '' : 's'})`, summary: input.path };
+      writeFileSync(full, computed.updatedContent, 'utf8');
+      const warnSuffix = computed.warnings.length > 0 ? `\nWarnings:\n- ${computed.warnings.join('\n- ')}` : '';
+      return {
+        ok: true,
+        output: `Updated ${input.path} (${computed.replacements} replacement${computed.replacements === 1 ? '' : 's'})${warnSuffix}`,
+        summary: input.path,
+      };
     },
   };
 
@@ -526,15 +630,22 @@ export function createBuiltinCoreTools(options?: {
     },
   };
 
-  const execTool: CoreToolDefinition<{ command: string; cwd?: string | undefined; timeoutMs?: number | undefined; requireSandbox?: boolean | undefined }> = {
+  const execTool: CoreToolDefinition<{
+    command: string;
+    cwd?: string | undefined;
+    timeoutMs?: number | undefined;
+    requireSandbox?: boolean | undefined;
+    verbosity?: ExecVerbosity | undefined;
+  }> = {
     name: 'exec',
     riskClass: 'exec',
-    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS).',
+    description: 'Execute a shell command inside the workspace through the OS sandbox (bwrap on Linux, Seatbelt on macOS) with 4-level stream shaping.',
     inputSchema: z.object({
       command: z.string().min(1).describe('Shell command to execute'),
       cwd: z.string().optional().describe('Optional working directory inside workspace'),
       timeoutMs: z.number().int().positive().max(600_000).optional().describe('Timeout in milliseconds (default 60000)'),
       requireSandbox: z.boolean().optional().describe('Fail closed if no OS sandbox backend is available'),
+      verbosity: z.enum(['count_only', 'minimal', 'standard', 'verbose']).optional().describe('Stream output shaping level (default standard)'),
     }),
     describeActivity(input) {
       const clean = redactLocalText(input.command.replace(/\s+/g, ' ').trim());
@@ -546,6 +657,7 @@ export function createBuiltinCoreTools(options?: {
         Boolean(input.requireSandbox)
         || (Boolean(ctx.exposure?.isExposed(ctx.sessionId)) && Boolean(detectBubblewrapPath() || detectSeatbeltPath()));
       const timeoutMs = input.timeoutMs ?? 60_000;
+      const startedAt = Date.now();
       const res = await runContained(['sh', '-c', input.command], {
         cwd,
         workspaceRoot: ctx.workspaceRoot,
@@ -554,24 +666,48 @@ export function createBuiltinCoreTools(options?: {
         timeoutMs,
         signal: ctx.signal,
       });
+      const durationMs = Date.now() - startedAt;
       const extraSecrets = ctx.secretValuesProvider?.();
-      const rawCombined = [
-        res.stdout ? redactLocalText(res.stdout, extraSecrets) : '',
-        res.stderr ? `[stderr]\n${redactLocalText(res.stderr, extraSecrets)}` : '',
-      ].filter(Boolean).join('\n');
-      const capped = truncateHeadTail(rawCombined, MAX_EXEC_OUTPUT_CHARS);
-      const combined = capped.text;
+      const rawOut = res.stdout ? redactLocalText(res.stdout, extraSecrets) : '';
+      const rawErr = res.stderr ? redactLocalText(res.stderr, extraSecrets) : '';
+      const cappedOut = truncateHeadTail(rawOut, MAX_EXEC_OUTPUT_CHARS);
+      const cappedErr = truncateHeadTail(rawErr, MAX_EXEC_OUTPUT_CHARS);
+      const verbosity: ExecVerbosity = input.verbosity ?? 'standard';
+      const formatted = formatExecResult(
+        {
+          cmd: input.command,
+          exit_code: res.exitCode,
+          success: res.exitCode === 0 && !res.timedOut,
+          stdout: cappedOut.text,
+          stderr: cappedErr.text,
+          ...(cappedOut.truncated ? { stdout_truncated: true } : {}),
+          ...(cappedErr.truncated ? { stderr_truncated: true } : {}),
+          duration_ms: durationMs,
+          cwd,
+          sandboxed: res.sandboxedWithBwrap || (res.sandboxBackend !== undefined && res.sandboxBackend !== 'none'),
+          sandbox_boundary: res.sandboxBackend ?? (res.sandboxedWithBwrap ? 'bwrap' : 'none'),
+          ...(res.timedOut ? { timed_out: true } : {}),
+        },
+        verbosity,
+      );
+      const rendered =
+        verbosity === 'verbose'
+          ? JSON.stringify(formatted, null, 2)
+          : [
+              formatted.stdout ?? '',
+              formatted.stderr ? `[stderr]\n${formatted.stderr}` : '',
+            ].filter(Boolean).join('\n');
       if (res.exitCode !== 0 || res.timedOut) {
         return {
           ok: false,
-          output: combined,
+          output: rendered,
           error: res.timedOut
             ? `Command timed out after ${Math.round(timeoutMs / 1000)}s. Increase \`timeoutMs\` or use \`bg_exec\` for long-running processes.`
             : `Exited with code ${res.exitCode}`,
           summary: `exit ${res.exitCode}`,
         };
       }
-      return { ok: true, output: combined || '(no output)', summary: 'exit 0' };
+      return { ok: true, output: rendered || '(no output)', summary: 'exit 0' };
     },
   };
 
@@ -1191,6 +1327,7 @@ export function createBuiltinCoreTools(options?: {
     todoTool as CoreToolDefinition,
     artifactsTool as CoreToolDefinition,
     bgExecTool as CoreToolDefinition,
+    createReplTool(),
     delegateTool as CoreToolDefinition,
     delegateWaitTool as CoreToolDefinition,
   ];
@@ -1244,6 +1381,17 @@ export class ToolRegistry {
 
   list(): CoreToolDefinition[] {
     return [...this.tools.values()];
+  }
+
+  /** Run 2-phase argument auto-repair + unknown-parameter typo hints against a registered tool's schema. */
+  async prepareArguments(
+    name: string,
+    rawArgs: Record<string, unknown>,
+    options?: { readonly judgmentPort?: JudgmentPort | undefined },
+  ): Promise<AutoRepairResult> {
+    const tool = this.tools.get(name);
+    if (!tool) return { args: rawArgs, repairs: [], warnings: [], unknownParamHints: [] };
+    return repairToolCall(name, rawArgs, getToolJsonSchema(tool), options);
   }
 }
 

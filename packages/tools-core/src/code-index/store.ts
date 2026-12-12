@@ -1,0 +1,1084 @@
+import { createHash } from 'node:crypto';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
+import { Database } from 'bun:sqlite';
+import { z } from 'zod';
+import type { JudgmentPort } from '@goodvibes/judgment';
+import { assertWithinWorkspace } from '@goodvibes/sandbox';
+import { codeSearchRerankBattery } from '../batteries.ts';
+import type { CoreToolDefinition } from '../index.ts';
+import { chunkCodeFile } from './chunking.ts';
+import {
+  EmbeddingProviderRegistry,
+  embeddingSpaceKey,
+  HASHED_EMBEDDING_PROVIDER,
+  type EmbeddingProvider,
+} from './embeddings.ts';
+import {
+  CODE_VECTOR_DIMS,
+  distanceToSimilarity,
+  encodeEmbeddingBlob,
+  loadSqliteVecOrFallback,
+  topKCosineSearch,
+  type VectorBackend,
+} from './sqlite-vec-loader.ts';
+
+/**
+ * SQLite (`sqlite-vec` `vec0` + automatic `pure-ts-cosine` fallback) Semantic Code Index,
+ * incremental SHA-256 reindex scheduler, nested `.gitignore` walker, and honest provider-space
+ * mismatch lexical/System-One fallback, lifted from `main@0793f5bee:platform/state/code-index-*.ts`.
+ */
+
+export const CODE_INDEX_SCHEMA_VERSION = 5;
+export const CODE_INDEX_MAX_FILES = 50_000;
+export const CODE_INDEX_MAX_FILE_BYTES = 1024 * 1024;
+export const CODE_INDEX_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+export const EMBED_BATCH_SIZE = 64;
+export const MAX_CONSECUTIVE_INDEX_FAILURES = 5;
+export const DEFAULT_REINDEX_DEBOUNCE_MS = 300;
+const STALE_MTIME_TOLERANCE_MS = 1;
+const MAX_LEXICAL_SOURCE_BYTES = 1024 * 1024;
+const MAX_RERANK_CHUNK_CHARS = 24_000;
+const RERANK_OVERLAP_CHARS = 1_000;
+
+const ALWAYS_IGNORE_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-types', 'target', '.next', '.turbo', '.goodvibes']);
+
+export class CodeSourceChangedError extends Error {
+  constructor(relPath: string) {
+    super(`File "${relPath}" changed during embedding; skipping stale write.`);
+    this.name = 'CodeSourceChangedError';
+  }
+}
+
+export interface CodeIndexSkipReport {
+  tooLarge: number;
+  overFileCap: number;
+  overTotalBytes: number;
+  binary: number;
+  ignoredByGitignore: number;
+  readErrors: number;
+  chunkedByWindow: number;
+}
+
+export interface CodeIndexBuildReport {
+  readonly indexedFiles: number;
+  readonly skippedUnchanged: number;
+  readonly removedFiles: number;
+  readonly totalChunks: number;
+  readonly vectorBackend: VectorBackend;
+  readonly embeddingSpace: string;
+  readonly skipped: CodeIndexSkipReport;
+  readonly durationMs: number;
+  readonly aborted: boolean;
+}
+
+export interface CodeIndexSearchHit {
+  readonly chunkId: string;
+  readonly path: string;
+  readonly lang: string;
+  readonly symbol: string;
+  readonly kind: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly score: number;
+  readonly retrieval: 'semantic' | 'lexical';
+  readonly snippet?: string | undefined;
+}
+
+export interface CodeIndexStatus {
+  readonly dbPath: string;
+  readonly schemaVersion: number;
+  readonly vectorBackend: VectorBackend;
+  readonly storedEmbeddingSpace: string | null;
+  readonly activeEmbeddingSpace: string;
+  readonly semanticReady: boolean;
+  readonly fileCount: number;
+  readonly chunkCount: number;
+  readonly keepCurrent: boolean;
+  readonly lastBuild?: CodeIndexBuildReport | undefined;
+}
+
+interface GitignoreRule {
+  readonly baseDir: string;
+  readonly negated: boolean;
+  readonly dirOnly: boolean;
+  readonly re: RegExp;
+}
+
+function compileGitignorePattern(pattern: string): RegExp {
+  const anchored = pattern.startsWith('/');
+  const clean = anchored ? pattern.slice(1) : pattern;
+  let rx = anchored ? '^' : '(?:^|/)';
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i]!;
+    if (ch === '*' && clean[i + 1] === '*') {
+      rx += '.*';
+      i += 1;
+      if (clean[i + 1] === '/') i += 1;
+    } else if (ch === '*') {
+      rx += '[^/]*';
+    } else if (ch === '?') {
+      rx += '[^/]';
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      rx += `\\${ch}`;
+    } else {
+      rx += ch;
+    }
+  }
+  rx += '(?:/|$)';
+  return new RegExp(rx);
+}
+
+function loadGitignoreRules(dir: string, workspaceRoot: string): GitignoreRule[] {
+  const giPath = join(dir, '.gitignore');
+  let raw: string;
+  try {
+    raw = readFileSync(giPath, 'utf8');
+  } catch {
+    return [];
+  }
+  const baseDir = relative(workspaceRoot, dir).replace(/\\/g, '/');
+  const rules: GitignoreRule[] = [];
+  for (const rawLine of raw.split('\n')) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const negated = line.startsWith('!');
+    let body = negated ? line.slice(1) : line;
+    const dirOnly = body.endsWith('/');
+    if (dirOnly) body = body.slice(0, -1);
+    if (!body) continue;
+    rules.push({ baseDir, negated, dirOnly, re: compileGitignorePattern(body) });
+  }
+  return rules;
+}
+
+function isIgnoredByRules(relPosix: string, isDir: boolean, rules: readonly GitignoreRule[]): boolean {
+  let ignored = false;
+  for (const rule of rules) {
+    let target = relPosix;
+    if (rule.baseDir) {
+      if (relPosix !== rule.baseDir && !relPosix.startsWith(`${rule.baseDir}/`)) continue;
+      target = relPosix.slice(rule.baseDir.length + 1);
+    }
+    if (rule.dirOnly && !isDir) {
+      // Directory-only rule only ignores files INSIDE a matching directory (never a regular file sharing the dir name)
+      const parts = target.split('/');
+      let matchedAncestor = false;
+      for (let i = 1; i < parts.length; i += 1) {
+        const dirPrefix = parts.slice(0, i).join('/');
+        if (rule.re.test(dirPrefix)) {
+          matchedAncestor = true;
+          break;
+        }
+      }
+      if (matchedAncestor) {
+        ignored = !rule.negated;
+      }
+      continue;
+    }
+    if (rule.re.test(target)) {
+      ignored = !rule.negated;
+    }
+  }
+  return ignored;
+}
+
+interface ReadCodeFileResult {
+  readonly kind: 'ok' | 'binary' | 'too-large' | 'error';
+  readonly content?: string | undefined;
+  readonly bytes?: number | undefined;
+  readonly revision?: string | undefined;
+  readonly mtimeMs?: number | undefined;
+  readonly statIdentity?: string | undefined;
+}
+
+function statIdentityOf(st: ReturnType<typeof fstatSync>): string {
+  return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+}
+
+function readCodeIndexFile(fullPath: string, maxBytes: number): ReadCodeFileResult {
+  let fd: number;
+  try {
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+    fd = openSync(fullPath, flags);
+  } catch {
+    return { kind: 'error' };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return { kind: 'error' };
+    if (st.size > maxBytes) return { kind: 'too-large', bytes: st.size };
+    const buf = Buffer.allocUnsafe(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = readSync(fd, buf, offset, st.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const slice = buf.subarray(0, offset);
+    const probeLen = Math.min(8_192, slice.length);
+    for (let i = 0; i < probeLen; i += 1) {
+      if (slice[i] === 0) return { kind: 'binary', bytes: offset };
+    }
+    const revision = createHash('sha256').update(slice).digest('hex');
+    return {
+      kind: 'ok',
+      content: slice.toString('utf8'),
+      bytes: offset,
+      revision,
+      mtimeMs: Math.floor(st.mtimeMs),
+      statIdentity: statIdentityOf(st),
+    };
+  } catch {
+    return { kind: 'error' };
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
+export interface CodeIndexStoreOptions {
+  readonly workspaceRoot: string;
+  readonly dbPath: string;
+  readonly embeddings?: EmbeddingProviderRegistry | undefined;
+  readonly maxFiles?: number | undefined;
+  readonly maxFileBytes?: number | undefined;
+  readonly maxTotalBytes?: number | undefined;
+  readonly keepCurrent?: boolean | undefined;
+}
+
+export class CodeIndexStore {
+  readonly workspaceRoot: string;
+  readonly dbPath: string;
+  readonly embeddings: EmbeddingProviderRegistry;
+  private readonly maxFiles: number;
+  private readonly maxFileBytes: number;
+  private readonly maxTotalBytes: number;
+  private db: Database | null = null;
+  private vectorBackend: VectorBackend = 'pure-ts-cosine';
+  private epoch = 0;
+  private activeBuild: Promise<CodeIndexBuildReport> | null = null;
+  private lastBuild?: CodeIndexBuildReport | undefined;
+  private keepCurrentFlag: boolean;
+
+  constructor(opts: CodeIndexStoreOptions) {
+    this.workspaceRoot = resolve(opts.workspaceRoot);
+    this.dbPath = opts.dbPath === ':memory:' ? ':memory:' : resolve(opts.dbPath);
+    this.embeddings = opts.embeddings ?? new EmbeddingProviderRegistry(HASHED_EMBEDDING_PROVIDER);
+    this.maxFiles = opts.maxFiles ?? CODE_INDEX_MAX_FILES;
+    this.maxFileBytes = opts.maxFileBytes ?? CODE_INDEX_MAX_FILE_BYTES;
+    this.maxTotalBytes = opts.maxTotalBytes ?? CODE_INDEX_MAX_TOTAL_BYTES;
+    this.keepCurrentFlag = opts.keepCurrent ?? false;
+    this.open();
+  }
+
+  private open(): void {
+    if (this.dbPath !== ':memory:') {
+      mkdirSync(dirname(this.dbPath), { recursive: true, mode: 0o700 });
+    }
+    const db = new Database(this.dbPath, { create: true });
+    db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+    this.vectorBackend = loadSqliteVecOrFallback(db);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS code_chunks (
+        rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+        chunk_id TEXT NOT NULL UNIQUE,
+        path TEXT NOT NULL,
+        lang TEXT NOT NULL,
+        symbol TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT '',
+        start_line INTEGER NOT NULL,
+        end_line INTEGER NOT NULL,
+        mtime INTEGER NOT NULL,
+        file_revision TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS code_chunks_path_idx ON code_chunks(path);
+      CREATE TABLE IF NOT EXISTS code_index_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      PRAGMA user_version = ${CODE_INDEX_SCHEMA_VERSION};
+    `);
+
+    if (this.vectorBackend === 'sqlite-vec') {
+      try {
+        db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS code_vectors USING vec0(embedding float[${CODE_VECTOR_DIMS}]);`);
+      } catch {
+        this.vectorBackend = 'pure-ts-cosine';
+      }
+    }
+    if (this.vectorBackend === 'pure-ts-cosine') {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS code_vectors_fallback (
+          rowid INTEGER PRIMARY KEY,
+          embedding BLOB NOT NULL
+        );
+      `);
+    }
+
+    // Reconcile vector backend switches: auto-clear stale chunks when backend changed
+    const storedBackend = this.readMeta(db, 'vector_backend');
+    if (storedBackend && storedBackend !== this.vectorBackend) {
+      db.exec('DELETE FROM code_chunks;');
+      if (this.vectorBackend === 'sqlite-vec') {
+        try { db.exec('DELETE FROM code_vectors;'); } catch { /* ignore */ }
+      } else {
+        try { db.exec('DELETE FROM code_vectors_fallback;'); } catch { /* ignore */ }
+      }
+      db.query('DELETE FROM code_index_meta WHERE key = ?').run('embedding_space');
+    }
+    this.writeMeta(db, 'vector_backend', this.vectorBackend);
+    this.db = db;
+  }
+
+  private requireDb(): Database {
+    if (!this.db) throw new Error('CodeIndexStore is closed.');
+    return this.db;
+  }
+
+  private readMeta(db: Database, key: string): string | null {
+    const row = db.query('SELECT value FROM code_index_meta WHERE key = ?').get(key) as { value?: string } | null;
+    return typeof row?.value === 'string' ? row.value : null;
+  }
+
+  private writeMeta(db: Database, key: string, value: string): void {
+    db.query('INSERT INTO code_index_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, value);
+  }
+
+  getVectorBackend(): VectorBackend {
+    return this.vectorBackend;
+  }
+
+  setKeepCurrent(enabled: boolean): void {
+    this.keepCurrentFlag = enabled;
+  }
+
+  isKeepCurrent(): boolean {
+    return this.keepCurrentFlag;
+  }
+
+  close(): void {
+    this.epoch += 1;
+    if (this.db) {
+      this.db.close();
+      this.db = null;
+    }
+  }
+
+  status(): CodeIndexStatus {
+    const db = this.requireDb();
+    const provider = this.embeddings.getActive();
+    const activeSpace = embeddingSpaceKey(provider);
+    const storedSpace = this.readMeta(db, 'embedding_space');
+    const counts = db.query('SELECT COUNT(*) AS chunks, COUNT(DISTINCT path) AS files FROM code_chunks').get() as { chunks: number; files: number };
+    const semanticReady =
+      provider.semanticRetrievalAvailable
+      && storedSpace === activeSpace
+      && counts.chunks > 0;
+    return {
+      dbPath: this.dbPath,
+      schemaVersion: CODE_INDEX_SCHEMA_VERSION,
+      vectorBackend: this.vectorBackend,
+      storedEmbeddingSpace: storedSpace,
+      activeEmbeddingSpace: activeSpace,
+      semanticReady,
+      fileCount: counts.files,
+      chunkCount: counts.chunks,
+      keepCurrent: this.keepCurrentFlag,
+      ...(this.lastBuild ? { lastBuild: this.lastBuild } : {}),
+    };
+  }
+
+  private replaceFileChunks(
+    db: Database,
+    relPath: string,
+    mtime: number,
+    revision: string,
+    chunks: ReadonlyArray<{
+      readonly chunkId: string;
+      readonly lang: string;
+      readonly symbol: string;
+      readonly kind: string;
+      readonly startLine: number;
+      readonly endLine: number;
+      readonly vector: readonly number[];
+    }>,
+  ): void {
+    const tx = db.transaction(() => {
+      const existing = db.query('SELECT rowid FROM code_chunks WHERE path = ?').all(relPath) as Array<{ rowid: number }>;
+      if (existing.length > 0) {
+        for (const { rowid } of existing) {
+          if (this.vectorBackend === 'sqlite-vec') {
+            db.query('DELETE FROM code_vectors WHERE rowid = ?').run(rowid);
+          } else {
+            db.query('DELETE FROM code_vectors_fallback WHERE rowid = ?').run(rowid);
+          }
+        }
+        db.query('DELETE FROM code_chunks WHERE path = ?').run(relPath);
+      }
+
+      const insertChunk = db.query(`
+        INSERT INTO code_chunks (chunk_id, path, lang, symbol, kind, start_line, end_line, mtime, file_revision)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const c of chunks) {
+        const res = insertChunk.run(c.chunkId, relPath, c.lang, c.symbol, c.kind, c.startLine, c.endLine, mtime, revision);
+        const rowid = Number(res.lastInsertRowid);
+        const blob = encodeEmbeddingBlob(c.vector, CODE_VECTOR_DIMS);
+        if (this.vectorBackend === 'sqlite-vec') {
+          db.query('INSERT INTO code_vectors (rowid, embedding) VALUES (?, ?)').run(rowid, blob);
+        } else {
+          db.query('INSERT INTO code_vectors_fallback (rowid, embedding) VALUES (?, ?)').run(rowid, blob);
+        }
+      }
+    });
+    tx();
+  }
+
+  private removeFileChunks(db: Database, relPath: string): void {
+    const tx = db.transaction(() => {
+      const existing = db.query('SELECT rowid FROM code_chunks WHERE path = ?').all(relPath) as Array<{ rowid: number }>;
+      for (const { rowid } of existing) {
+        if (this.vectorBackend === 'sqlite-vec') {
+          db.query('DELETE FROM code_vectors WHERE rowid = ?').run(rowid);
+        } else {
+          db.query('DELETE FROM code_vectors_fallback WHERE rowid = ?').run(rowid);
+        }
+      }
+      db.query('DELETE FROM code_chunks WHERE path = ?').run(relPath);
+    });
+    tx();
+  }
+
+  /**
+   * Re-index a single workspace-relative file (atomic per-file transaction with concurrent-edit verification).
+   */
+  async indexSingleFile(relPathRaw: string, options?: { readonly forceReembed?: boolean | undefined; readonly signal?: AbortSignal | undefined }): Promise<'indexed' | 'unchanged' | 'removed' | 'skipped'> {
+    const startEpoch = this.epoch;
+    const db = this.requireDb();
+    const relPath = relPathRaw.replace(/\\/g, '/').replace(/^\.\//, '');
+    let fullPath: string;
+    try {
+      fullPath = assertWithinWorkspace(this.workspaceRoot, relPath);
+    } catch {
+      return 'skipped';
+    }
+
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(fullPath);
+    } catch {
+      this.removeFileChunks(db, relPath);
+      return 'removed';
+    }
+    if (st.isSymbolicLink() || !st.isFile()) return 'skipped';
+
+    const read = readCodeIndexFile(fullPath, this.maxFileBytes);
+    if (read.kind !== 'ok' || read.content === undefined || read.revision === undefined || read.mtimeMs === undefined) {
+      return 'skipped';
+    }
+
+    const provider = this.embeddings.getActive();
+    const activeSpace = embeddingSpaceKey(provider);
+    const storedSpace = this.readMeta(db, 'embedding_space');
+    if (storedSpace !== null && storedSpace !== activeSpace) {
+      // Never mix vectors from incompatible embedding spaces inside a single index; require full rebuild
+      return 'skipped';
+    }
+    const force = options?.forceReembed === true;
+
+    if (!force) {
+      const existing = db.query('SELECT file_revision FROM code_chunks WHERE path = ? LIMIT 1').get(relPath) as { file_revision?: string } | null;
+      if (existing?.file_revision === read.revision) return 'unchanged';
+    }
+
+    const chunked = await chunkCodeFile(relPath, read.content);
+    if (chunked.mode === 'empty' || chunked.chunks.length === 0) {
+      this.removeFileChunks(db, relPath);
+      return 'removed';
+    }
+
+    const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), options?.signal);
+    if (this.epoch !== startEpoch || !this.db) return 'skipped';
+
+    // Re-check file physical stat identity after embedding to prevent stale writes on concurrent edit
+    try {
+      const postFd = openSync(fullPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      try {
+        const postStat = fstatSync(postFd);
+        if (statIdentityOf(postStat) !== read.statIdentity) {
+          throw new CodeSourceChangedError(relPath);
+        }
+      } finally {
+        closeSync(postFd);
+      }
+    } catch (err) {
+      if (err instanceof CodeSourceChangedError) throw err;
+      return 'skipped';
+    }
+
+    const hadRows = (db.query('SELECT COUNT(*) AS n FROM code_chunks').get() as { n: number }).n > 0;
+    this.replaceFileChunks(
+      db,
+      relPath,
+      read.mtimeMs,
+      read.revision,
+      chunked.chunks.map((c, idx) => ({ ...c, vector: vectors[idx]! })),
+    );
+    if (!hadRows && !storedSpace) {
+      this.writeMeta(db, 'embedding_space', activeSpace);
+    }
+    return 'indexed';
+  }
+
+  private async embedTextsBatched(
+    provider: EmbeddingProvider,
+    texts: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<readonly (readonly number[])[]> {
+    const out: Array<readonly number[]> = [];
+    for (let i = 0; i < texts.length; i += EMBED_BATCH_SIZE) {
+      const batch = texts.slice(i, i + EMBED_BATCH_SIZE);
+      const vecs = await provider.embedBatch(batch, signal);
+      out.push(...vecs);
+    }
+    return out;
+  }
+
+  /**
+   * Single-flight full workspace build respecting nested `.gitignore` files, byte/file caps,
+   * SHA-256 skip of unchanged files, and monotonic close-epoch cancellation.
+   */
+  buildFull(signal?: AbortSignal): Promise<CodeIndexBuildReport> {
+    if (this.activeBuild) return this.activeBuild;
+    const run = this.runBuildFull(signal).finally(() => {
+      this.activeBuild = null;
+    });
+    this.activeBuild = run;
+    return run;
+  }
+
+  private async runBuildFull(signal?: AbortSignal): Promise<CodeIndexBuildReport> {
+    const startedAt = Date.now();
+    const startEpoch = this.epoch;
+    const db = this.requireDb();
+    const provider = this.embeddings.getActive();
+    const activeSpace = embeddingSpaceKey(provider);
+    const storedSpace = this.readMeta(db, 'embedding_space');
+    const existingCount = (db.query('SELECT COUNT(*) AS n FROM code_chunks').get() as { n: number }).n;
+    const forceReembed = existingCount > 0 && storedSpace !== activeSpace;
+
+    const skipped: CodeIndexSkipReport = {
+      tooLarge: 0,
+      overFileCap: 0,
+      overTotalBytes: 0,
+      binary: 0,
+      ignoredByGitignore: 0,
+      readErrors: 0,
+      chunkedByWindow: 0,
+    };
+
+    const discovered: string[] = [];
+    const walk = (dir: string, inheritedRules: readonly GitignoreRule[]): void => {
+      const localRules = [...inheritedRules, ...loadGitignoreRules(dir, this.workspaceRoot)];
+      let entries: string[];
+      try {
+        entries = readdirSync(dir);
+      } catch {
+        skipped.readErrors += 1;
+        return;
+      }
+      entries.sort();
+      for (const name of entries) {
+        const full = join(dir, name);
+        const rel = relative(this.workspaceRoot, full).replace(/\\/g, '/');
+        let st: ReturnType<typeof lstatSync>;
+        try {
+          st = lstatSync(full);
+        } catch {
+          skipped.readErrors += 1;
+          continue;
+        }
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) {
+          if (ALWAYS_IGNORE_DIRS.has(name)) continue;
+          if (isIgnoredByRules(rel, true, localRules)) {
+            skipped.ignoredByGitignore += 1;
+            continue;
+          }
+          walk(full, localRules);
+        } else if (st.isFile()) {
+          if (isIgnoredByRules(rel, false, localRules)) {
+            skipped.ignoredByGitignore += 1;
+            continue;
+          }
+          if (discovered.length >= this.maxFiles) {
+            skipped.overFileCap += 1;
+            continue;
+          }
+          discovered.push(rel);
+        }
+      }
+    };
+    walk(this.workspaceRoot, []);
+
+    const existingRows = db.query('SELECT DISTINCT path, file_revision FROM code_chunks').all() as Array<{ path: string; file_revision: string }>;
+    const existingByPath = new Map<string, string>(existingRows.map((r) => [r.path, r.file_revision]));
+    const discoveredSet = new Set(discovered);
+
+    let indexedFiles = 0;
+    let skippedUnchanged = 0;
+    let totalBytes = 0;
+    let consecutiveFailures = 0;
+    let aborted = false;
+
+    for (let idx = 0; idx < discovered.length; idx += 1) {
+      if (signal?.aborted || this.epoch !== startEpoch || !this.db) {
+        aborted = true;
+        break;
+      }
+      const rel = discovered[idx]!;
+      const full = join(this.workspaceRoot, rel);
+      const read = readCodeIndexFile(full, this.maxFileBytes);
+      if (read.kind === 'too-large') { skipped.tooLarge += 1; continue; }
+      if (read.kind === 'binary') { skipped.binary += 1; continue; }
+      if (read.kind !== 'ok' || read.content === undefined || read.revision === undefined || read.mtimeMs === undefined) {
+        skipped.readErrors += 1;
+        continue;
+      }
+      totalBytes += read.bytes ?? 0;
+      if (totalBytes > this.maxTotalBytes) {
+        skipped.overTotalBytes += 1;
+        continue;
+      }
+      if (!forceReembed && existingByPath.get(rel) === read.revision) {
+        skippedUnchanged += 1;
+        continue;
+      }
+
+      try {
+        const chunked = await chunkCodeFile(rel, read.content);
+        if (chunked.mode === 'window') skipped.chunkedByWindow += 1;
+        if (chunked.mode === 'empty' || chunked.chunks.length === 0) {
+          this.removeFileChunks(db, rel);
+        } else {
+          const vectors = await this.embedTextsBatched(provider, chunked.chunks.map((c) => c.embedText), signal);
+          if (this.epoch !== startEpoch || !this.db) { aborted = true; break; }
+          this.replaceFileChunks(
+            db,
+            rel,
+            read.mtimeMs,
+            read.revision,
+            chunked.chunks.map((c, ci) => ({ ...c, vector: vectors[ci]! })),
+          );
+          indexedFiles += 1;
+        }
+        consecutiveFailures = 0;
+      } catch {
+        skipped.readErrors += 1;
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= MAX_CONSECUTIVE_INDEX_FAILURES) {
+          aborted = true;
+          break;
+        }
+      }
+
+      if ((idx + 1) % 20 === 0) {
+        await Promise.resolve();
+      }
+    }
+
+    let removedFiles = 0;
+    if (!aborted && this.epoch === startEpoch && this.db) {
+      for (const oldPath of existingByPath.keys()) {
+        if (!discoveredSet.has(oldPath)) {
+          this.removeFileChunks(db, oldPath);
+          removedFiles += 1;
+        }
+      }
+      this.writeMeta(db, 'embedding_space', activeSpace);
+    }
+
+    const totalChunks = this.db
+      ? (this.db.query('SELECT COUNT(*) AS n FROM code_chunks').get() as { n: number }).n
+      : 0;
+    const report: CodeIndexBuildReport = {
+      indexedFiles,
+      skippedUnchanged,
+      removedFiles,
+      totalChunks,
+      vectorBackend: this.vectorBackend,
+      embeddingSpace: activeSpace,
+      skipped,
+      durationMs: Date.now() - startedAt,
+      aborted,
+    };
+    if (!aborted && this.epoch === startEpoch) {
+      this.lastBuild = report;
+    }
+    return report;
+  }
+
+  /**
+   * Search the semantic code index.
+   * Honors provider-space mismatch honesty: if stored `embedding_space !== activeSpace` or active
+   * provider is non-semantic (`hashed`), degrades honestly to lexical + optional System One rerank
+   * and labels hits `'lexical'`.
+   */
+  async search(
+    query: string,
+    options?: {
+      readonly limit?: number | undefined;
+      readonly judgmentPort?: JudgmentPort | undefined;
+      readonly signal?: AbortSignal | undefined;
+    },
+  ): Promise<{
+    readonly hits: readonly CodeIndexSearchHit[];
+    readonly retrieval: 'semantic' | 'lexical';
+    readonly reason?: string | undefined;
+  }> {
+    const db = this.requireDb();
+    const limit = Math.max(1, Math.min(50, options?.limit ?? 10));
+    const provider = this.embeddings.getActive();
+    const activeSpace = embeddingSpaceKey(provider);
+    const storedSpace = this.readMeta(db, 'embedding_space');
+
+    if (storedSpace !== activeSpace) {
+      const lexical = await this.searchLexical(query, limit, options?.judgmentPort);
+      return {
+        hits: lexical,
+        retrieval: 'lexical',
+        reason: storedSpace
+          ? `Embedding space mismatch (index=${storedSpace}, active=${activeSpace}); degraded to lexical search.`
+          : 'Code index has no stamped embedding space yet; degraded to lexical search.',
+      };
+    }
+
+    const [queryVec] = await provider.embedBatch([query], options?.signal);
+    if (!queryVec) {
+      return { hits: [], retrieval: provider.semanticRetrievalAvailable ? 'semantic' : 'lexical' };
+    }
+
+    let vectorMatches: Array<{ readonly rowid: number; readonly distance: number; readonly similarity: number }> = [];
+    if (this.vectorBackend === 'sqlite-vec') {
+      const qBlob = encodeEmbeddingBlob(queryVec, CODE_VECTOR_DIMS);
+      const rows = db
+        .query('SELECT rowid, distance FROM code_vectors WHERE embedding MATCH ? AND k = ? ORDER BY distance')
+        .all(qBlob, limit) as Array<{ rowid: number; distance: number }>;
+      vectorMatches = rows.map((r) => ({ rowid: r.rowid, distance: r.distance, similarity: distanceToSimilarity(r.distance) }));
+    } else {
+      const allVecs = db.query('SELECT rowid, embedding FROM code_vectors_fallback').all() as Array<{ rowid: number; embedding: Uint8Array }>;
+      vectorMatches = topKCosineSearch(queryVec, allVecs, limit);
+    }
+
+    const retrievalMode: 'semantic' | 'lexical' = provider.semanticRetrievalAvailable ? 'semantic' : 'lexical';
+    const hits: CodeIndexSearchHit[] = [];
+    const byRowId = db.query('SELECT chunk_id, path, lang, symbol, kind, start_line, end_line FROM code_chunks WHERE rowid = ?');
+    for (const m of vectorMatches) {
+      const row = byRowId.get(m.rowid) as {
+        chunk_id: string;
+        path: string;
+        lang: string;
+        symbol: string;
+        kind: string;
+        start_line: number;
+        end_line: number;
+      } | null;
+      if (!row) continue;
+      hits.push({
+        chunkId: row.chunk_id,
+        path: row.path,
+        lang: row.lang,
+        symbol: row.symbol,
+        kind: row.kind,
+        startLine: row.start_line,
+        endLine: row.end_line,
+        score: m.similarity,
+        retrieval: retrievalMode,
+        snippet: this.readChunkSnippet(row.path, row.start_line, row.end_line),
+      });
+    }
+    return { hits, retrieval: retrievalMode };
+  }
+
+  private readChunkSnippet(
+    relPath: string,
+    startLine: number,
+    endLine: number,
+    expectedMtime?: number,
+    maxChars = 600,
+  ): string | undefined {
+    let full: string;
+    try {
+      full = assertWithinWorkspace(this.workspaceRoot, relPath);
+    } catch {
+      return undefined;
+    }
+    let fd: number | undefined;
+    try {
+      fd = openSync(full, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size > MAX_LEXICAL_SOURCE_BYTES) return undefined;
+      if (expectedMtime !== undefined && Math.abs(Math.floor(st.mtimeMs) - expectedMtime) > STALE_MTIME_TOLERANCE_MS) {
+        return undefined;
+      }
+      const lines = readFileSync(fd, 'utf8').split('\n');
+      return lines.slice(Math.max(0, startLine - 1), endLine).join('\n').slice(0, maxChars);
+    } catch {
+      return undefined;
+    } finally {
+      if (fd !== undefined) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  }
+
+  private async searchLexical(
+    query: string,
+    limit: number,
+    judgmentPort?: JudgmentPort,
+  ): Promise<CodeIndexSearchHit[]> {
+    const db = this.requireDb();
+    const terms = query
+      .toLowerCase()
+      .split(/[^a-z0-9_.-]+/)
+      .filter((t) => t.length > 1);
+    const maxCandidates = limit * 5;
+    let candidates: Array<{
+      chunk_id: string;
+      path: string;
+      lang: string;
+      symbol: string;
+      kind: string;
+      start_line: number;
+      end_line: number;
+      mtime: number;
+    }>;
+    if (terms.length > 0) {
+      const clauses = terms.map(() => '(lower(symbol) LIKE ? OR lower(path) LIKE ?)').join(' OR ');
+      const params: Array<string | number> = [];
+      for (const t of terms) {
+        params.push(`%${t}%`, `%${t}%`);
+      }
+      params.push(maxCandidates);
+      candidates = db
+        .query(`SELECT chunk_id, path, lang, symbol, kind, start_line, end_line, mtime FROM code_chunks WHERE ${clauses} LIMIT ?`)
+        .all(...params) as typeof candidates;
+      if (candidates.length === 0) {
+        candidates = db
+          .query('SELECT chunk_id, path, lang, symbol, kind, start_line, end_line, mtime FROM code_chunks LIMIT ?')
+          .all(maxCandidates) as typeof candidates;
+      }
+    } else {
+      candidates = db
+        .query('SELECT chunk_id, path, lang, symbol, kind, start_line, end_line, mtime FROM code_chunks LIMIT ?')
+        .all(maxCandidates) as typeof candidates;
+    }
+
+    const scored: CodeIndexSearchHit[] = [];
+    for (const c of candidates) {
+      const fullSnippet =
+        this.readChunkSnippet(c.path, c.start_line, c.end_line, c.mtime, MAX_LEXICAL_SOURCE_BYTES) ?? `${c.path}:${c.symbol}`;
+      const snippet = fullSnippet.slice(0, 600);
+      const hay = `${c.path} ${c.symbol} ${fullSnippet}`.toLowerCase();
+      let overlap = 0;
+      for (const t of terms) {
+        if (hay.includes(t)) overlap += 1;
+      }
+      let score = terms.length > 0 ? overlap / terms.length : 0.5;
+      if (judgmentPort) {
+        // Split very large chunks with overlap so System One rerank sees bounded context
+        const slices: string[] = [];
+        for (let off = 0; off < fullSnippet.length; off += MAX_RERANK_CHUNK_CHARS - RERANK_OVERLAP_CHARS) {
+          slices.push(fullSnippet.slice(off, off + MAX_RERANK_CHUNK_CHARS));
+          if (off + MAX_RERANK_CHUNK_CHARS >= fullSnippet.length) break;
+        }
+        let maxProb = 0;
+        for (const sl of slices) {
+          try {
+            const run = await codeSearchRerankBattery.run(judgmentPort, { query, path: c.path, snippet: sl });
+            if (run.readings.relevant.probability > maxProb) maxProb = run.readings.relevant.probability;
+          } catch {
+            // Fall back to lexical overlap on judgment error
+          }
+        }
+        if (maxProb > 0) score = maxProb;
+      }
+      scored.push({
+        chunkId: c.chunk_id,
+        path: c.path,
+        lang: c.lang,
+        symbol: c.symbol,
+        kind: c.kind,
+        startLine: c.start_line,
+        endLine: c.end_line,
+        score,
+        retrieval: 'lexical',
+        snippet,
+      });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, limit);
+  }
+}
+
+/**
+ * Extract modified workspace paths from `write` / `edit` / `multi_edit` tool inputs for lazy reindexing.
+ */
+export function extractReindexPaths(toolInput: unknown): string[] {
+  if (typeof toolInput !== 'object' || toolInput === null) return [];
+  const obj = toolInput as Record<string, unknown>;
+  const out = new Set<string>();
+  const add = (v: unknown): void => {
+    if (typeof v === 'string' && v.trim().length > 0) out.add(v.trim());
+  };
+  add(obj['path']);
+  add(obj['file_path']);
+  if (Array.isArray(obj['files'])) {
+    for (const f of obj['files']) {
+      if (typeof f === 'object' && f !== null) add((f as Record<string, unknown>)['path']);
+    }
+  }
+  if (Array.isArray(obj['edits'])) {
+    for (const e of obj['edits']) {
+      if (typeof e === 'object' && e !== null) add((e as Record<string, unknown>)['path']);
+    }
+  }
+  if (typeof obj['notebook_operations'] === 'object' && obj['notebook_operations'] !== null) {
+    add((obj['notebook_operations'] as Record<string, unknown>)['path']);
+  }
+  return [...out];
+}
+
+/**
+ * Lazy tool-site debounced incremental reindex scheduler (`300ms` per-path debounce, `unref`'d timers,
+ * tracks `missedEdits` while paused and runs incremental build on `resume()`).
+ */
+export class CodeIndexReindexScheduler {
+  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly missedEdits = new Set<string>();
+  private paused = false;
+
+  constructor(
+    private readonly store: CodeIndexStore,
+    private readonly debounceMs = DEFAULT_REINDEX_DEBOUNCE_MS,
+  ) {}
+
+  pause(): void {
+    this.paused = true;
+    for (const t of this.timers.values()) clearTimeout(t);
+    this.timers.clear();
+  }
+
+  resume(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    if (this.missedEdits.size > 0) {
+      this.missedEdits.clear();
+      void this.store.buildFull().catch(() => {});
+    }
+  }
+
+  notifyToolWrite(toolInput: unknown): void {
+    if (!this.store.isKeepCurrent()) return;
+    const paths = extractReindexPaths(toolInput);
+    for (const p of paths) {
+      if (this.paused) {
+        this.missedEdits.add(p);
+        continue;
+      }
+      const prev = this.timers.get(p);
+      if (prev) clearTimeout(prev);
+      const timer = setTimeout(() => {
+        this.timers.delete(p);
+        void this.store.indexSingleFile(p).catch(() => {});
+      }, this.debounceMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      this.timers.set(p, timer);
+    }
+  }
+
+  dispose(): void {
+    for (const t of this.timers.values()) clearTimeout(t);
+    this.timers.clear();
+    this.missedEdits.clear();
+  }
+}
+
+export function createCodebaseTools(
+  storeOrResolver: CodeIndexStore | ((workspaceRoot: string) => CodeIndexStore),
+): CoreToolDefinition[] {
+  const resolveStore = (workspaceRoot: string): CodeIndexStore =>
+    typeof storeOrResolver === 'function' ? storeOrResolver(workspaceRoot) : storeOrResolver;
+
+  const statusTool: CoreToolDefinition<Record<string, never>> = {
+    name: 'codebase_status',
+    riskClass: 'read',
+    description: 'Inspect the semantic code index status (vector backend, embedding space, indexed file/chunk counts, keep-current state).',
+    inputSchema: z.object({}),
+    describeActivity: () => ({ label: 'Checking codebase index status' }),
+    async execute(_input, ctx) {
+      const st = resolveStore(ctx.workspaceRoot).status();
+      return { ok: true, output: JSON.stringify(st, null, 2), summary: `${st.fileCount} files / ${st.chunkCount} chunks (${st.vectorBackend})` };
+    },
+  };
+
+  const buildTool: CoreToolDefinition<Record<string, never>> = {
+    name: 'codebase_build',
+    riskClass: 'write',
+    description: 'Build or incrementally refresh the workspace semantic code index (SHA-256 skip unchanged, nested .gitignore aware).',
+    inputSchema: z.object({}),
+    describeActivity: () => ({ label: 'Building codebase semantic index' }),
+    async execute(_input, ctx) {
+      const rep = await resolveStore(ctx.workspaceRoot).buildFull(ctx.signal);
+      return {
+        ok: !rep.aborted,
+        output: JSON.stringify(rep, null, 2),
+        summary: `${rep.indexedFiles} indexed, ${rep.skippedUnchanged} unchanged (${rep.vectorBackend})`,
+      };
+    },
+  };
+
+  const searchTool: CoreToolDefinition<{ query: string; limit?: number | undefined }> = {
+    name: 'codebase_search',
+    riskClass: 'read',
+    description: 'Search the workspace semantic code index (sqlite-vec / cosine similarity with honest lexical fallback on provider mismatch).',
+    inputSchema: z.object({
+      query: z.string().min(1).describe('Natural language or symbol query'),
+      limit: z.number().int().positive().max(50).optional().describe('Maximum results (default 10)'),
+    }),
+    describeActivity: (input) => ({ label: `Searching codebase: ${input.query.slice(0, 48)}` }),
+    async execute(input, ctx) {
+      const res = await resolveStore(ctx.workspaceRoot).search(input.query, {
+        limit: input.limit,
+        judgmentPort: ctx.judgmentPort,
+        signal: ctx.signal,
+      });
+      return {
+        ok: true,
+        output: JSON.stringify(res, null, 2),
+        summary: `${res.hits.length} ${res.retrieval} hit${res.hits.length === 1 ? '' : 's'}`,
+      };
+    },
+  };
+
+  const keepCurrentTool: CoreToolDefinition<{ enabled: boolean }> = {
+    name: 'codebase_keep_current',
+    riskClass: 'write',
+    description: 'Enable or disable automatic incremental semantic code re-indexing on file writes/edits.',
+    inputSchema: z.object({ enabled: z.boolean() }),
+    describeActivity: (input) => ({ label: `Setting codebase keep-current=${input.enabled}` }),
+    async execute(input, ctx) {
+      const st = resolveStore(ctx.workspaceRoot);
+      st.setKeepCurrent(input.enabled);
+      return { ok: true, output: JSON.stringify({ keepCurrent: st.isKeepCurrent() }) };
+    },
+  };
+
+  return [
+    statusTool as CoreToolDefinition,
+    buildTool as CoreToolDefinition,
+    searchTool as CoreToolDefinition,
+    keepCurrentTool as CoreToolDefinition,
+  ];
+}

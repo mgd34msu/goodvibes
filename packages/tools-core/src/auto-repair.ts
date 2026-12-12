@@ -1,0 +1,480 @@
+import type { JudgmentPort } from '@goodvibes/judgment';
+import type { JsonSchemaObject } from './json-schema.ts';
+import { booleanValueBattery, paramFillBattery } from './batteries.ts';
+
+/**
+ * Two-phase tool-argument auto-repair + unknown-parameter Levenshtein typo hints,
+ * lifted from `main@0793f5bee:platform/tools/auto-repair.ts`.
+ */
+
+const ALIAS_FAMILIES: readonly (readonly string[])[] = [
+  ['working_dir', 'cwd', 'working_directory', 'workdir'],
+  ['stop_on_error', 'fail_fast'],
+  ['max_results', 'limit', 'page_size'],
+  ['tool', 'tool_name'],
+  ['command', 'cli_command', 'command_name'],
+  ['session_id', 'session'],
+];
+
+const PLAIN_DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
+
+export interface AutoRepairResult {
+  readonly args: Record<string, unknown>;
+  readonly repairs: readonly string[];
+  readonly warnings: readonly string[];
+  readonly unknownParamHints: readonly string[];
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function toSnakeCase(key: string): string {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[-\s]+/g, '_')
+    .toLowerCase();
+}
+
+function toCamelCase(key: string): string {
+  return key.replace(/[-_\s]+([a-zA-Z0-9])/g, (_m, ch: string) => ch.toUpperCase());
+}
+
+function normalizeEnumSpelling(s: string): string {
+  return s.trim().toLowerCase().replace(/[-\s]+/g, '_');
+}
+
+function getProperties(schema: JsonSchemaObject | undefined): Record<string, JsonSchemaObject> | undefined {
+  if (!schema || !isPlainObject(schema['properties'])) return undefined;
+  return schema['properties'] as Record<string, JsonSchemaObject>;
+}
+
+function getRequired(schema: JsonSchemaObject | undefined): string[] {
+  if (!schema || !Array.isArray(schema['required'])) return [];
+  return schema['required'].filter((x): x is string => typeof x === 'string');
+}
+
+function getEnumValues(schema: JsonSchemaObject | undefined): string[] | undefined {
+  if (!schema || !Array.isArray(schema['enum'])) return undefined;
+  const strings = schema['enum'].filter((x): x is string => typeof x === 'string');
+  return strings.length > 0 ? strings : undefined;
+}
+
+function getSchemaType(schema: JsonSchemaObject | undefined): string | undefined {
+  if (!schema) return undefined;
+  if (typeof schema['type'] === 'string') return schema['type'];
+  if (isPlainObject(schema['properties'])) return 'object';
+  return undefined;
+}
+
+export function editDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j += 1) dp[j] = j;
+  for (let i = 1; i <= m; i += 1) {
+    let prev = dp[0]!;
+    dp[0] = i;
+    for (let j = 1; j <= n; j += 1) {
+      const tmp = dp[j]!;
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + cost);
+      prev = tmp;
+    }
+  }
+  return dp[n]!;
+}
+
+interface PendingBooleanString {
+  readonly target: Record<string, unknown>;
+  readonly key: string;
+  readonly raw: string;
+}
+
+function renameCaseAndAliases(
+  obj: Record<string, unknown>,
+  schema: JsonSchemaObject | undefined,
+  repairs: string[],
+): void {
+  const props = getProperties(schema);
+  if (!props) return;
+  const declared = Object.keys(props);
+  const declaredSet = new Set(declared);
+
+  // Rule 6: snake_case / camelCase variants
+  for (const key of Object.keys(obj)) {
+    if (declaredSet.has(key)) continue;
+    const snake = toSnakeCase(key);
+    const camel = toCamelCase(key);
+    const target = declaredSet.has(snake) ? snake : (declaredSet.has(camel) ? camel : undefined);
+    if (target && obj[target] === undefined) {
+      obj[target] = obj[key];
+      delete obj[key];
+      repairs.push(`Renamed '${key}' -> '${target}'`);
+    }
+  }
+
+  // Rule 7: cross-tool alias families (only when schema declares exactly one member of the family)
+  for (const key of Object.keys(obj)) {
+    if (declaredSet.has(key)) continue;
+    const normKey = toSnakeCase(key);
+    for (const family of ALIAS_FAMILIES) {
+      if (!family.includes(normKey)) continue;
+      const matchingDeclared = declared.filter((d) => family.includes(toSnakeCase(d)));
+      if (matchingDeclared.length === 1) {
+        const target = matchingDeclared[0]!;
+        if (obj[target] === undefined) {
+          obj[target] = obj[key];
+          delete obj[key];
+          repairs.push(`Aliased '${key}' -> '${target}'`);
+        }
+      }
+      break;
+    }
+  }
+
+  // Recurse into nested objects and array items
+  for (const [k, propSchema] of Object.entries(props)) {
+    const val = obj[k];
+    if (isPlainObject(val)) {
+      renameCaseAndAliases(val, propSchema, repairs);
+    } else if (Array.isArray(val) && isPlainObject(propSchema['items'])) {
+      const itemSchema = propSchema['items'] as JsonSchemaObject;
+      for (const item of val) {
+        if (isPlainObject(item)) renameCaseAndAliases(item, itemSchema, repairs);
+      }
+    }
+  }
+}
+
+function relocateVerbosity(
+  obj: Record<string, unknown>,
+  schema: JsonSchemaObject | undefined,
+  repairs: string[],
+): void {
+  const props = getProperties(schema);
+  if (!props) return;
+
+  const outputSchema = props['output'];
+  const outputProps = getProperties(outputSchema);
+  const outputFormatEnum = getEnumValues(outputProps?.['format']);
+  const topVerbosityEnum = getEnumValues(props['verbosity']);
+
+  // Misplaced top-level `verbosity | view | detail` when schema expects `output.format`
+  if (outputFormatEnum) {
+    for (const srcKey of ['verbosity', 'view', 'detail'] as const) {
+      if (srcKey in props) continue;
+      const raw = obj[srcKey];
+      if (typeof raw !== 'string') continue;
+      const norm = normalizeEnumSpelling(raw);
+      const hits = outputFormatEnum.filter((v) => normalizeEnumSpelling(v) === norm);
+      if (hits.length === 1) {
+        const outObj = isPlainObject(obj['output']) ? (obj['output'] as Record<string, unknown>) : {};
+        if (outObj['format'] === undefined) {
+          outObj['format'] = hits[0]!;
+          obj['output'] = outObj;
+          delete obj[srcKey];
+          repairs.push(`Relocated '${srcKey}' -> 'output.format'`);
+        }
+      }
+    }
+  }
+
+  // Misplaced `output.format` when schema expects top-level `verbosity`
+  if (topVerbosityEnum && !('output' in props) && isPlainObject(obj['output']) && typeof obj['output']['format'] === 'string') {
+    const norm = normalizeEnumSpelling(obj['output']['format']);
+    const hits = topVerbosityEnum.filter((v) => normalizeEnumSpelling(v) === norm);
+    if (hits.length === 1 && obj['verbosity'] === undefined) {
+      obj['verbosity'] = hits[0]!;
+      delete obj['output'];
+      repairs.push(`Relocated 'output.format' -> 'verbosity'`);
+    }
+  }
+}
+
+function repairShapesAndScalars(
+  obj: Record<string, unknown>,
+  schema: JsonSchemaObject | undefined,
+  repairs: string[],
+  pendingBooleans: PendingBooleanString[],
+): void {
+  const props = getProperties(schema);
+  if (!props) return;
+
+  for (const [k, propSchema] of Object.entries(props)) {
+    const val = obj[k];
+    if (val === undefined || val === null) continue;
+    const expected = getSchemaType(propSchema);
+
+    // Rule 8: object & array shape coercion
+    if (expected === 'object' && typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (isPlainObject(parsed)) {
+            obj[k] = parsed;
+            repairs.push(`Parsed JSON object string for '${k}'`);
+          }
+        } catch {
+          // Leave untouched if invalid JSON
+        }
+      } else {
+        const subProps = getProperties(propSchema);
+        if (subProps) {
+          const req = getRequired(propSchema);
+          const stringFields = Object.entries(subProps)
+            .filter(([, s]) => getSchemaType(s) === 'string')
+            .map(([name]) => name);
+          const wrapField =
+            req.length === 1 && stringFields.includes(req[0]!)
+              ? req[0]!
+              : (req.length === 0 && stringFields.length > 0 ? stringFields[0]! : undefined);
+          if (wrapField) {
+            obj[k] = { [wrapField]: val };
+            repairs.push(`Wrapped string for '${k}' into { ${wrapField} }`);
+          }
+        }
+      }
+    } else if (expected === 'array' && !Array.isArray(val)) {
+      if (typeof val === 'string' && val.trim().startsWith('[')) {
+        try {
+          const parsed: unknown = JSON.parse(val.trim());
+          if (Array.isArray(parsed)) {
+            obj[k] = parsed;
+            repairs.push(`Parsed JSON array string for '${k}'`);
+          } else {
+            obj[k] = [val];
+            repairs.push(`Wrapped scalar '${k}' into single-element array`);
+          }
+        } catch {
+          obj[k] = [val];
+          repairs.push(`Wrapped scalar '${k}' into single-element array`);
+        }
+      } else {
+        obj[k] = [val];
+        repairs.push(`Wrapped scalar '${k}' into single-element array`);
+      }
+    }
+
+    const cur = obj[k];
+
+    // Rule 3: strict plain-decimal number/integer coercion (refuses hex `0x10`, scientific `1e3`, `Infinity`)
+    if ((expected === 'number' || expected === 'integer') && typeof cur === 'string') {
+      const trimmed = cur.trim();
+      if (PLAIN_DECIMAL_RE.test(trimmed)) {
+        const num = Number(trimmed);
+        if (Number.isFinite(num) && (expected === 'number' || Number.isInteger(num))) {
+          obj[k] = num;
+          repairs.push(`Coerced decimal string '${k}' -> ${num}`);
+        }
+      }
+    }
+
+    // Rule 4: literal boolean coercion (`'true'`/`'false'`; other strings queued for Phase 2 System One reading)
+    if (expected === 'boolean' && typeof cur === 'string') {
+      const trimmed = cur.trim();
+      if (trimmed === 'true') {
+        obj[k] = true;
+        repairs.push(`Coerced '${k}' -> true`);
+      } else if (trimmed === 'false') {
+        obj[k] = false;
+        repairs.push(`Coerced '${k}' -> false`);
+      } else if (trimmed.length > 0) {
+        pendingBooleans.push({ target: obj, key: k, raw: trimmed });
+      }
+    }
+
+    // Rule 5: enum normalization (case-insensitive, then normalized kebab/snake/space)
+    const enumVals = getEnumValues(propSchema);
+    if (enumVals && typeof cur === 'string' && !enumVals.includes(cur)) {
+      const lower = cur.toLowerCase();
+      const ciMatch = enumVals.find((e) => e.toLowerCase() === lower);
+      if (ciMatch) {
+        obj[k] = ciMatch;
+        repairs.push(`Normalized enum '${k}': '${cur}' -> '${ciMatch}'`);
+      } else {
+        const norm = normalizeEnumSpelling(cur);
+        const normMatches = enumVals.filter((e) => normalizeEnumSpelling(e) === norm);
+        if (normMatches.length === 1) {
+          obj[k] = normMatches[0]!;
+          repairs.push(`Normalized enum '${k}': '${cur}' -> '${normMatches[0]!}'`);
+        }
+      }
+    }
+
+    // Recurse into nested objects / array items
+    const after = obj[k];
+    if (isPlainObject(after)) {
+      repairShapesAndScalars(after, propSchema, repairs, pendingBooleans);
+    } else if (Array.isArray(after) && isPlainObject(propSchema['items'])) {
+      const itemSchema = propSchema['items'] as JsonSchemaObject;
+      for (const item of after) {
+        if (isPlainObject(item)) repairShapesAndScalars(item, itemSchema, repairs, pendingBooleans);
+      }
+    }
+  }
+}
+
+/**
+ * Phase 3: collect unknown-parameter Levenshtein typo hints recursively on closed schemas.
+ */
+export function collectUnknownParameters(
+  toolName: string,
+  args: Record<string, unknown>,
+  schema: JsonSchemaObject | undefined,
+  prefix = '',
+): string[] {
+  const hints: string[] = [];
+  if (!schema) return hints;
+  const props = getProperties(schema);
+  if (!props) return hints;
+  const declared = Object.keys(props);
+  const additional = schema['additionalProperties'];
+  const isClosed = additional === false || (additional === undefined && declared.length > 0);
+  const hostArgs = Array.isArray(schema['hostArguments'])
+    ? new Set(schema['hostArguments'].filter((x): x is string => typeof x === 'string'))
+    : new Set<string>();
+
+  if (isClosed) {
+    for (const key of Object.keys(args)) {
+      if (key in props || hostArgs.has(key)) continue;
+      let closest: string | undefined;
+      let closestDist = Number.POSITIVE_INFINITY;
+      for (const name of declared) {
+        const d = editDistance(key.toLowerCase(), name.toLowerCase());
+        const threshold = Math.max(1, Math.floor(Math.min(key.length, name.length) / 3));
+        if (d <= threshold && d < closestDist) {
+          closest = name;
+          closestDist = d;
+        }
+      }
+      const fullKey = `${prefix}${key}`;
+      if (closest) {
+        hints.push(`Unknown parameter '${fullKey}' for ${toolName}: it is not in the tool's schema and is likely ignored. Did you mean '${prefix}${closest}'?`);
+      } else {
+        hints.push(`Unknown parameter '${fullKey}' for ${toolName}: it is not in the tool's schema and is likely ignored. Accepted here: ${declared.join(', ')}.`);
+      }
+    }
+  }
+
+  for (const [k, propSchema] of Object.entries(props)) {
+    const val = args[k];
+    if (isPlainObject(val)) {
+      hints.push(...collectUnknownParameters(toolName, val, propSchema, `${prefix}${k}.`));
+    } else if (Array.isArray(val) && isPlainObject(propSchema['items'])) {
+      const itemSchema = propSchema['items'] as JsonSchemaObject;
+      if ('oneOf' in itemSchema || 'anyOf' in itemSchema || 'allOf' in itemSchema || '$ref' in itemSchema) {
+        continue;
+      }
+      for (let i = 0; i < val.length; i += 1) {
+        const item = val[i];
+        if (isPlainObject(item)) {
+          hints.push(...collectUnknownParameters(toolName, item, itemSchema, `${prefix}${k}[${i}].`));
+        }
+      }
+    }
+  }
+
+  return hints;
+}
+
+/**
+ * Pure synchronous Phase 1 format repairs (`formatRepairs`).
+ */
+export function formatRepairs(
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+  schema: JsonSchemaObject | undefined,
+): { readonly args: Record<string, unknown>; readonly repairs: string[]; readonly pendingBooleans: PendingBooleanString[] } {
+  const args = structuredClone(rawArgs);
+  const repairs: string[] = [];
+  const pendingBooleans: PendingBooleanString[] = [];
+
+  // Rule 1: `agent` mode inference
+  if (toolName === 'agent' && args['mode'] === undefined) {
+    const task = args['task'];
+    const template = args['template'];
+    if ((typeof task === 'string' && task.trim().length > 0) || typeof template === 'string') {
+      args['mode'] = 'spawn';
+      repairs.push("Inferred agent mode='spawn'");
+    }
+  }
+
+  renameCaseAndAliases(args, schema, repairs);
+  relocateVerbosity(args, schema, repairs);
+  repairShapesAndScalars(args, schema, repairs, pendingBooleans);
+
+  return { args, repairs, pendingBooleans };
+}
+
+/**
+ * Full 2-phase tool-argument repair + Phase 3 Levenshtein typo hints.
+ */
+export async function repairToolCall(
+  toolName: string,
+  rawArgs: Record<string, unknown>,
+  schema: JsonSchemaObject | undefined,
+  options?: { readonly judgmentPort?: JudgmentPort | undefined },
+): Promise<AutoRepairResult> {
+  const phase1 = formatRepairs(toolName, rawArgs, schema);
+  const args = phase1.args;
+  const repairs = [...phase1.repairs];
+  const warnings: string[] = [];
+
+  // Phase 2: optional System One readings for non-literal booleans and missing required string params
+  if (phase1.pendingBooleans.length > 0) {
+    if (!options?.judgmentPort) {
+      warnings.push(`Skipped semantic boolean coercion for ${phase1.pendingBooleans.map((b) => b.key).join(', ')} (no decision port configured).`);
+    } else {
+      for (const item of phase1.pendingBooleans) {
+        try {
+          const run = await booleanValueBattery.run(options.judgmentPort, {
+            tool: toolName,
+            param: item.key,
+            raw: item.raw,
+          });
+          const reading = run.readings.value;
+          if (reading.outcome === 'act' && (reading.choice === 'true' || reading.choice === 'false')) {
+            item.target[item.key] = reading.choice === 'true';
+            repairs.push(`Semantically coerced '${item.key}' ('${item.raw}') -> ${reading.choice}`);
+          }
+        } catch {
+          warnings.push(`Decision reading failed for boolean param '${item.key}'.`);
+        }
+      }
+    }
+  }
+
+  // Missing required string params with spare unknown string args
+  const props = getProperties(schema);
+  if (props && options?.judgmentPort) {
+    const required = getRequired(schema);
+    const missingReqStrings = required.filter((r) => args[r] === undefined && getSchemaType(props[r]) === 'string');
+    const spareStrings = Object.keys(args).filter((k) => !(k in props) && typeof args[k] === 'string');
+    if (missingReqStrings.length === 1 && spareStrings.length === 1) {
+      const targetKey = missingReqStrings[0]!;
+      const spareKey = spareStrings[0]!;
+      const candidate = structuredClone(args);
+      candidate[targetKey] = candidate[spareKey];
+      delete candidate[spareKey];
+      try {
+        const run = await paramFillBattery.run(options.judgmentPort, {
+          tool: toolName,
+          original: JSON.stringify(rawArgs),
+          repaired: JSON.stringify(candidate),
+        });
+        if (run.readings.preserves_intent.outcome === 'act' && run.readings.preserves_intent.verdict === 'yes') {
+          args[targetKey] = args[spareKey];
+          delete args[spareKey];
+          repairs.push(`Mapped spare string '${spareKey}' -> required '${targetKey}'`);
+        }
+      } catch {
+        warnings.push(`Decision reading failed while mapping '${spareKey}' -> '${targetKey}'.`);
+      }
+    }
+  }
+
+  const unknownParamHints = collectUnknownParameters(toolName, args, schema);
+  return { args, repairs, warnings, unknownParamHints };
+}

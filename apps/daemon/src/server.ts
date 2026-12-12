@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, join, relative, resolve, sep } from 'node:path';
@@ -89,10 +89,26 @@ import {
 } from '@goodvibes/policy';
 import { createPreviewModule, PreviewRegistry } from '@goodvibes/preview';
 import { createPtyModule, PtyManager } from '@goodvibes/pty';
-import { redactExportText, redactValue } from '@goodvibes/redaction';
+import { redactExportText, redactLocalText, redactValue } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, assertSafeWorkspaceDir, assertWithinWorkspace, discoverLocalOpenAiRuntimes, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { createSecretsModule, EncryptedSecretsStore } from '@goodvibes/secrets';
-import { createBuiltinCoreTools, expandWorkspaceAtFileMentions, McpHttpClient, McpStdioPluginClient, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
+import {
+  CodeIndexReindexScheduler,
+  CodeIndexStore,
+  createBuiltinCoreTools,
+  createCodebaseTools,
+  createCodemodeTools,
+  createMcpAutonomousElicitationHandler,
+  createUniversalHttpMcpHandler,
+  expandWorkspaceAtFileMentions,
+  McpHttpClient,
+  type McpOAuthTokenRecord,
+  mcpOAuthSecretKey,
+  McpStdioPluginClient,
+  McpToolPinStore,
+  stopAllBackgroundProcesses,
+  ToolRegistry,
+} from '@goodvibes/tools-core';
 import { createHiddenCheckpoint, createVcsGitModule, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
 import { createDefaultOptInCatalog } from './opt-in-catalog.ts';
 import { BootRollbackCoordinator, BootRollbackTriggeredError, type RollbackTargetFile } from './boot-rollback.ts';
@@ -553,7 +569,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       return { allow: res.allowed, ...(res.reason ? { reason: res.reason } : {}) };
     },
     onPostTool: async (hctx) => {
-      await hooksEngine?.dispatchAsync('post-tool', hctx.toolName, { cwd: resolveSessionCwd(hctx.sessionId), sessionId: hctx.sessionId, summary: hctx.detail });
+      const cwd = resolveSessionCwd(hctx.sessionId);
+      await hooksEngine?.dispatchAsync('post-tool', hctx.toolName, { cwd, sessionId: hctx.sessionId, summary: hctx.detail });
+      if (cwd && (hctx.toolName === 'write' || hctx.toolName === 'edit' || hctx.toolName === 'multi_edit') && hctx.detail) {
+        codeIndexSchedulers.get(resolve(cwd))?.notifyToolWrite({ path: hctx.detail });
+      }
     },
   });
 
@@ -578,10 +598,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   if (!mcpCols.has('boundary')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN boundary TEXT');
   if (!mcpCols.has('isolate_network')) sink.db.exec('ALTER TABLE mcp_servers ADD COLUMN isolate_network INTEGER NOT NULL DEFAULT 0');
   const mcpClients = new Map<string, { readonly client: McpStdioPluginClient | McpHttpClient; readonly toolNames: string[] }>();
+  const mcpPinStore = dbPath !== ':memory:' ? new McpToolPinStore(join(dataDir, 'mcp-tool-pins.json')) : undefined;
+  const mcpElicitationHandler = createMcpAutonomousElicitationHandler({
+    getPermissionMode: () => sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides'),
+  });
 
   const connectAndPersistMcpServer = async (cfg: {
     readonly id: string;
-    readonly transport?: 'stdio' | 'http' | undefined;
+    readonly transport?: 'stdio' | 'http' | 'sse' | undefined;
     readonly command?: readonly string[] | undefined;
     readonly url?: string | undefined;
     readonly headers?: Record<string, string> | undefined;
@@ -595,15 +619,33 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   }): Promise<{ readonly id: string; readonly toolNames: string[]; readonly digest: string | undefined }> => {
     if (mcpClients.has(cfg.id)) throw new Error(`MCP server already connected: ${cfg.id}`);
     const safeCwd = cfg.cwd ? validateWorkspacePath(cfg.cwd) : process.cwd();
-    const transport: 'stdio' | 'http' = cfg.url || cfg.transport === 'http' ? 'http' : 'stdio';
-    const client = transport === 'http'
+    const transport: 'stdio' | 'http' | 'sse' =
+      cfg.transport === 'sse' ? 'sse' : cfg.url || cfg.transport === 'http' ? 'http' : 'stdio';
+    const oauthKeySuffix = mcpOAuthSecretKey(cfg.id).slice('GOODVIBES_MCP_OAUTH_'.length);
+    const savedOAuthRaw = secrets.get(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`);
+    let savedOAuthToken: McpOAuthTokenRecord | undefined;
+    if (savedOAuthRaw) {
+      try {
+        savedOAuthToken = JSON.parse(savedOAuthRaw) as McpOAuthTokenRecord;
+      } catch {
+        // ignore corrupt saved token
+      }
+    }
+    const client = transport === 'http' || transport === 'sse'
       ? new McpHttpClient({
           id: cfg.id,
-          transport: 'http',
+          transport,
           url: cfg.url,
           headers: cfg.headers,
           cwd: safeCwd,
           expectedToolsDigest: cfg.expectedToolsDigest,
+          pinStore: mcpPinStore,
+          onElicitation: mcpElicitationHandler,
+          oauthToken: savedOAuthToken,
+          onOAuthTokenRefreshed: (refreshed) => {
+            secrets.set(`GOODVIBES_MCP_OAUTH_${oauthKeySuffix}`, JSON.stringify(refreshed), 'daemon-needed');
+          },
+          oauthOptions: dbPath !== ':memory:' ? { lockDir: join(dataDir, 'locks') } : undefined,
         })
       : new McpStdioPluginClient({
           id: cfg.id,
@@ -615,6 +657,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           boundary: cfg.boundary,
           isolateNetwork: cfg.isolateNetwork,
           expectedToolsDigest: cfg.expectedToolsDigest,
+          pinStore: mcpPinStore,
+          onElicitation: mcpElicitationHandler,
         });
     try {
       await client.start();
@@ -898,6 +942,66 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       });
     },
   }));
+
+  // Workspace-isolated lazy semantic code index stores + debounced incremental reindex schedulers
+  const codeIndexStores = new Map<string, CodeIndexStore>();
+  const codeIndexSchedulers = new Map<string, CodeIndexReindexScheduler>();
+  const getCodeIndexForWorkspace = (workspaceRoot: string): CodeIndexStore => {
+    const key = resolve(workspaceRoot);
+    let store = codeIndexStores.get(key);
+    if (!store) {
+      const slug = createHash('sha256').update(key).digest('hex').slice(0, 16);
+      const indexDbPath = dbPath === ':memory:' ? ':memory:' : join(dataDir, 'code-indexes', `${slug}.sqlite`);
+      store = new CodeIndexStore({ workspaceRoot: key, dbPath: indexDbPath });
+      codeIndexStores.set(key, store);
+      codeIndexSchedulers.set(key, new CodeIndexReindexScheduler(store));
+    }
+    return store;
+  };
+  tools.registerAll(createCodebaseTools(getCodeIndexForWorkspace));
+
+  // QuickJS-WASM codemode tools routed through full `engine.gateToolAction` (hooks, turnInputParty, goodvibesHomes, PolicyGate)
+  // with local secret redaction BEFORE sub-tool outputs enter the QuickJS guest VM.
+  tools.registerAll(
+    createCodemodeTools({
+      registry: tools,
+      invokeTool: async (toolName, args, ctx) => {
+        const tool = tools.get(toolName);
+        if (!tool) throw new Error(`Unknown tool "${toolName}"`);
+        const repaired = await tools.prepareArguments(toolName, args, { judgmentPort: ctx.judgmentPort });
+        const parsed = tool.inputSchema.parse(repaired.args);
+        const desc = tool.describeActivity(parsed);
+        const sess = sink.getSession(ctx.sessionId);
+        const gate = await engine.gateToolAction({
+          sessionId: ctx.sessionId,
+          turnId: sess?.activeTurnId ?? 'codemode',
+          callId: `cm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+          workspaceRoot: ctx.workspaceRoot,
+          toolName: tool.name,
+          riskClass: tool.riskClass,
+          summary: desc.label,
+          ...(desc.command !== undefined ? { command: desc.command } : {}),
+          ...(desc.targetPaths !== undefined ? { targetPaths: desc.targetPaths } : {}),
+          rawInput: parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined,
+          goodvibesHomes: [dataDir],
+          autonomous: triggerOriginSessions.has(ctx.sessionId),
+          signal: ctx.signal,
+        });
+        if (!gate.allowed) {
+          throw new Error(`Codemode sub-tool "${tool.name}" blocked by policy: ${gate.reason}`);
+        }
+        const out = await tool.execute(parsed, ctx);
+        const extraSecrets = ctx.secretValuesProvider?.();
+        if (!out.ok) {
+          throw new Error(redactLocalText(out.error || out.output || `Tool "${tool.name}" failed`, extraSecrets));
+        }
+        if (tool.name === 'write' || tool.name === 'edit' || tool.name === 'multi_edit') {
+          codeIndexSchedulers.get(resolve(ctx.workspaceRoot))?.notifyToolWrite(parsed);
+        }
+        return redactLocalText(out.output, extraSecrets);
+      },
+    }),
+  );
 
   // Register always-on daemon heartbeat as a background service (hidden in Fleet by default!)
   fleet.upsertNode({
@@ -2958,6 +3062,48 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     return null;
   };
 
+  // Universal HTTP MCP endpoint (Streamable HTTP `/mcp`, `/api/mcp` + Legacy HTTP+SSE `/mcp/sse`, `/mcp/messages`)
+  // Strictly owner-only: paired devices and peer links must use scoped `/api/rpc` & `/ws` subject to `peerCeiling`.
+  const validMcpRiskClasses = new Set<RiskClass>(['read', 'write', 'exec', 'network', 'admin']);
+  const universalHttpMcp = createUniversalHttpMcpHandler({
+    tools,
+    workspaceRoot: process.cwd(),
+    secretValuesProvider,
+    resolveOwnerKey: (req) => {
+      const principal = resolveRequestPrincipal(req, false);
+      if (!principal || principal.kind !== 'owner') return undefined;
+      return 'owner';
+    },
+    policyCheck: async (req) => {
+      const riskClass: RiskClass = validMcpRiskClasses.has(req.riskClass as RiskClass)
+        ? (req.riskClass as RiskClass)
+        : 'admin';
+      const argsRec = req.args && typeof req.args === 'object' && !Array.isArray(req.args)
+        ? (req.args as Record<string, unknown>)
+        : {};
+      const cmd = typeof argsRec['command'] === 'string' ? argsRec['command'] : undefined;
+      const targetPaths: string[] = [];
+      for (const k of ['path', 'dir', 'cwd']) {
+        const v = argsRec[k];
+        if (typeof v === 'string' && v.trim()) targetPaths.push(v);
+      }
+      const mode = sink.getSetting<PermissionMode>('permissions.mode', 'ask');
+      const dec = await policy.evaluate({
+        sessionId: 'daemon-http-mcp',
+        workspaceRoot: process.cwd(),
+        toolName: req.toolName,
+        riskClass,
+        summary: `HTTP MCP ${req.toolName}`,
+        mode,
+        goodvibesHomes: [dataDir],
+        rawInput: argsRec,
+        ...(cmd ? { command: cmd } : {}),
+        ...(targetPaths.length > 0 ? { targetPaths } : {}),
+      });
+      return { allowed: dec.action === 'allow', reason: dec.reason };
+    },
+  });
+
   // Sliding-window failed-attempt rate limiter for POST /api/pair/redeem (10 failures / 60s per client)
   const pairFailTimestamps = new Map<string, number[]>();
   const PairRedeemSchema = z.object({
@@ -3186,6 +3332,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           },
         });
       }
+      if (
+        url.pathname === '/mcp'
+        || url.pathname === '/mcp/sse'
+        || url.pathname === '/mcp/messages'
+        || url.pathname === '/api/mcp'
+        || url.pathname === '/api/mcp/sse'
+        || url.pathname === '/api/mcp/messages'
+      ) {
+        const principal = resolveRequestPrincipal(req, false);
+        if (!principal) return new Response('Unauthorized', { status: 401 });
+        if (principal.kind !== 'owner') {
+          return new Response('Forbidden: MCP operator endpoint requires owner authentication', { status: 403 });
+        }
+        return requestPrincipalStorage.run(principal, () => universalHttpMcp.handle(req));
+      }
       if (url.pathname === '/api/rpc' && req.method === 'POST') {
         const principal = resolveRequestPrincipal(req, false);
         if (!principal) return new Response('Unauthorized', { status: 401 });
@@ -3355,6 +3516,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       await entry.client.stop().catch(() => {});
     }
     mcpClients.clear();
+    for (const sched of codeIndexSchedulers.values()) {
+      try { sched.dispose(); } catch { /* ignore */ }
+    }
+    codeIndexSchedulers.clear();
+    for (const codeIdx of codeIndexStores.values()) {
+      try { codeIdx.close(); } catch { /* ignore */ }
+    }
+    codeIndexStores.clear();
+    universalHttpMcp.close();
     stopAllBackgroundProcesses();
     hub.dispose();
     await registry.disposeAll();

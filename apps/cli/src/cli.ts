@@ -36,6 +36,7 @@ import {
   type SlashCommandDef,
 } from './commands.ts';
 import { generateServiceConfig, handleExtendedSubcommand, handleServiceSubcommand } from './subcommands.ts';
+import { handlePluginSubcommand } from './plugin-command.ts';
 import { ComposerBuffer, createPasteBurstGuard, openExternalEditor, trackPasteFloodGuard, wordWrapLine } from './tui/composer.ts';
 import { buildScreenFrame, diffFramesToAnsi, TerminalInputDecoder, TuiCompositor } from './tui/compositor.ts';
 import { filterPickerItems, fuzzyScore, runInteractivePicker, type PickerItem } from './tui/palette.ts';
@@ -139,6 +140,7 @@ export type CliCommand =
   | 'browser'
   | 'ci'
   | 'support-bundle'
+  | 'plugin'
   | 'import-v3'
   | 'completion'
   | 'version'
@@ -185,6 +187,8 @@ const SUBCOMMAND_ALIASES: Readonly<Record<string, CliCommand>> = {
   browser: 'browser',
   ci: 'ci',
   'support-bundle': 'support-bundle',
+  plugin: 'plugin',
+  plugins: 'plugin',
   'import-v3': 'import-v3',
   completion: 'completion',
   version: 'version',
@@ -328,6 +332,17 @@ const COMMAND_HELP_DOCS: Readonly<Record<string, string>> = {
   'support-bundle': [
     'goodvibes support-bundle [export [path]|inspect <path>|import <path>] — Export or inspect redacted diagnostic bundles',
   ].join('\n'),
+  plugin: [
+    'goodvibes plugin <bundles|init|validate|sign|verify|trust> — Manage signed SHA-256 capability bundles and plugin trust',
+    '  goodvibes plugin bundles browse <index-url-or-file>',
+    '  goodvibes plugin bundles install <ref> --sha256 <pin> [--ref <git-ref>] [--yes]',
+    '  goodvibes plugin bundles list | uninstall <id>',
+    '  goodvibes plugin init --id <id> [--kind plugin|skill|hook-pack|policy-pack] [--out <dir>]',
+    '  goodvibes plugin validate --manifest <path> | --index <path>',
+    '  goodvibes plugin sign --dir <dir> --key <ed25519.pem>',
+    '  goodvibes plugin verify --dir <dir> --pubkey <ed25519.pub.pem> [--require-code-digests]',
+    '  goodvibes plugin trust <id> <untrusted|limited|trusted> [--dir <pluginDir>]',
+  ].join('\n'),
 };
 
 export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, dataDir?: string): ParsedCliArgs {
@@ -405,6 +420,12 @@ export function parseCliArgs(argv: readonly string[], defaultAgentPane = false, 
       return { command: 'version', subArgs: [], output, standalone, agentPane };
     }
     if (!raw.startsWith('-')) {
+      positional.push(raw);
+      continue;
+    }
+
+    // Forward plugin-specific flags directly into subArgs (keep global --json and --cwd handled below)
+    if ((positional[0] === 'plugin' || positional[0] === 'plugins') && raw !== '--json' && raw !== '--cwd' && !raw.startsWith('--cwd=')) {
       positional.push(raw);
       continue;
     }
@@ -844,6 +865,17 @@ export async function runCli(options: CliRunOptions): Promise<number> {
 
   if (parsed.command === 'service') {
     return handleServiceSubcommand(parsed.subArgs, cwd, out, errOut);
+  }
+
+  if (parsed.command === 'plugin') {
+    return handlePluginSubcommand({
+      subArgs: parsed.subArgs,
+      cwd,
+      dataDir,
+      output: parsed.output,
+      out,
+      errOut,
+    });
   }
 
   if (parsed.command === 'open') {

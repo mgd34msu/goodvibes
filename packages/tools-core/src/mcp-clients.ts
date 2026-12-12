@@ -6,10 +6,35 @@ import { z } from 'zod';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrlResolved, buildSanitizedEnv, readBoundedTextStream, wrapContainedCommand } from '@goodvibes/sandbox';
 import type { CoreToolDefinition } from './index.ts';
+import {
+  buildMcpRequestHeaders,
+  buildStatelessClientMeta,
+  DEFAULT_LEGACY_HANDSHAKE_VERSION,
+  isSupportedMcpProtocolVersion,
+  LATEST_MCP_PROTOCOL_VERSION,
+  MCP_ERROR_CODES,
+  type McpProtocolVersion,
+  supportsProtocolVersionHeader,
+  validateMcpSessionId,
+} from './mcp/protocol.ts';
+import {
+  type BearerChallenge,
+  type McpOAuthTokenRecord,
+  type OAuthFetchOptions,
+  oauthTokenMatchesServerUrl,
+  parseWwwAuthenticateBearer,
+  refreshMcpOAuthTokens,
+} from './mcp/oauth-discovery.ts';
+import {
+  type ElicitationHandler,
+  parseElicitationParams,
+  validateElicitationContent,
+} from './mcp/elicitation.ts';
+import { canonicalToolSchemaHash, type McpToolPinStore, type PinnableMcpTool } from './mcp/tool-pinning.ts';
 
 export interface McpServerConfig {
   readonly id: string;
-  readonly transport?: 'stdio' | 'http' | undefined;
+  readonly transport?: 'stdio' | 'http' | 'sse' | undefined;
   readonly command?: readonly string[] | undefined;
   readonly url?: string | undefined;
   readonly headers?: Record<string, string> | undefined;
@@ -21,6 +46,18 @@ export interface McpServerConfig {
   readonly isolateNetwork?: boolean | undefined;
   /** Optional pinned SHA-256 hash of discovered tools to detect rug-pull schema mutations. */
   readonly expectedToolsDigest?: string | undefined;
+  /** Optional persistent per-tool schema pin store (`mcp-tool-pins.json`). */
+  readonly pinStore?: McpToolPinStore | undefined;
+  /** Optional elicitation handler; `{ elicitation: {} }` capability is advertised only when set. */
+  readonly onElicitation?: ElicitationHandler | undefined;
+  /** Optional OAuth 2.1 Bearer token record bound to this server URL. */
+  readonly oauthToken?: McpOAuthTokenRecord | undefined;
+  readonly onOAuthTokenRefreshed?: ((token: McpOAuthTokenRecord) => Promise<void> | void) | undefined;
+  readonly oauthOptions?: (OAuthFetchOptions & { readonly lockDir?: string | undefined }) | undefined;
+  /** Optional preferred MCP protocol version (defaults to auto-negotiation starting at `2026-07-28`). */
+  readonly preferredProtocolVersion?: McpProtocolVersion | undefined;
+  /** Optional standalone GET SSE stream enablement after stateful Streamable HTTP initialize. */
+  readonly enableStandaloneSse?: boolean | undefined;
 }
 
 interface PendingRpc {
@@ -28,18 +65,308 @@ interface PendingRpc {
   readonly reject: (err: Error) => void;
 }
 
-const MAX_STDIO_LINE_BYTES = 2 * 1024 * 1024;
+interface RawMcpTool {
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly inputSchema?: Record<string, unknown> | undefined;
+  readonly annotations?: unknown;
+  readonly outputSchema?: unknown;
+  readonly title?: string | undefined;
+  readonly _meta?: unknown;
+}
 
-function computeToolsDigest(tools: ReadonlyArray<{ name: string; description?: string; inputSchema?: unknown }>): string {
+interface JsonRpcMessage {
+  readonly jsonrpc?: string | undefined;
+  readonly id?: string | number | null | undefined;
+  readonly method?: string | undefined;
+  readonly params?: unknown;
+  readonly result?: unknown;
+  readonly error?: { readonly code?: number | undefined; readonly message?: string | undefined; readonly data?: unknown } | undefined;
+}
+
+export class McpHttpRedirectError extends Error {
+  readonly status: number;
+  readonly location: string | undefined;
+
+  constructor(serverId: string, status: number, location: string | undefined) {
+    super(`MCP HTTP "${serverId}" refused redirect HTTP ${status}${location ? ` -> ${location}` : ''}`);
+    this.name = 'McpHttpRedirectError';
+    this.status = status;
+    this.location = location;
+  }
+}
+
+export class McpUnauthorizedError extends Error {
+  readonly status = 401;
+  readonly challenge: BearerChallenge | undefined;
+
+  constructor(serverId: string, challenge: BearerChallenge | undefined) {
+    super(
+      `MCP HTTP "${serverId}" requires authorization (HTTP 401)${challenge?.error ? `: ${challenge.error}` : ''}`,
+    );
+    this.name = 'McpUnauthorizedError';
+    this.challenge = challenge;
+  }
+}
+
+export const MAX_STDIO_LINE_BYTES = 16 * 1024 * 1024;
+export const MAX_JSON_RESPONSE_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_SSE_EVENT_BYTES = 16 * 1024 * 1024;
+export const MAX_POST_SSE_RESUME_ATTEMPTS = 2;
+
+const CLIENT_INFO = { name: 'GoodVibes', version: '4.0.0' } as const;
+
+function computeToolsDigest(tools: ReadonlyArray<PinnableMcpTool>): string {
   const canonical = [...tools]
     .sort((a, b) => a.name.localeCompare(b.name))
-    .map((t) => ({ name: t.name, description: t.description ?? '', inputSchema: t.inputSchema ?? {} }));
+    .map((t) => ({ name: t.name, hash: canonicalToolSchemaHash(t) }));
   return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+function verifyToolPins(
+  serverId: string,
+  endpoint: string,
+  rawTools: readonly RawMcpTool[],
+  pinnedDigest: string | undefined,
+  pinStore: McpToolPinStore | undefined,
+): string {
+  if (pinStore) {
+    const check = pinStore.verifyOrAutoPin(serverId, endpoint, rawTools);
+    if (check.status === 'drifted') {
+      const summary = check.drifted
+        .map((d) => `${d.toolName} (${d.expectedHash.slice(0, 12)} != ${d.actualHash.slice(0, 12)})`)
+        .join(', ');
+      throw new Error(`MCP rug-pull protection: server "${serverId}" tool schema drift detected: ${summary}`);
+    }
+  }
+  const digest = computeToolsDigest(rawTools);
+  if (pinnedDigest && pinnedDigest !== digest) {
+    throw new Error(
+      `MCP rug-pull protection: server "${serverId}" changed tool schemas unexpectedly (expected ${pinnedDigest.slice(0, 12)}, got ${digest.slice(0, 12)})`,
+    );
+  }
+  return digest;
+}
+
+async function handleServerInitiatedRequest(
+  serverId: string,
+  msg: JsonRpcMessage,
+  onElicitation: ElicitationHandler | undefined,
+): Promise<Record<string, unknown> | undefined> {
+  if (msg.id === undefined || msg.id === null || typeof msg.method !== 'string') return undefined;
+  if (msg.method !== 'elicitation/create') {
+    return {
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: MCP_ERROR_CODES.METHOD_NOT_FOUND, message: `Unsupported server request method: ${msg.method}` },
+    };
+  }
+  if (!onElicitation) {
+    return {
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: MCP_ERROR_CODES.METHOD_NOT_FOUND, message: 'Client does not support elicitation' },
+    };
+  }
+  const parsed = parseElicitationParams(msg.id, serverId, msg.params);
+  if (!parsed.ok) {
+    return {
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: parsed.error },
+    };
+  }
+  try {
+    const res = await onElicitation(parsed.request);
+    if (res.action === 'accept') {
+      const validated = validateElicitationContent(parsed.request.requestedSchema, res.content ?? {});
+      if (!validated.ok) {
+        return {
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { action: 'decline' },
+        };
+      }
+      return {
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { action: 'accept', content: validated.content },
+      };
+    }
+    return {
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { action: res.action },
+    };
+  } catch (err) {
+    return {
+      jsonrpc: '2.0',
+      id: msg.id,
+      error: {
+        code: MCP_ERROR_CODES.INTERNAL_ERROR,
+        message: redactLocalText(err instanceof Error ? err.message : String(err)),
+      },
+    };
+  }
+}
+
+function buildCoreTools(
+  serverId: string,
+  riskClass: 'exec' | 'network',
+  rawTools: readonly RawMcpTool[],
+  callTool: (name: string, args: unknown) => Promise<{
+    readonly content?: ReadonlyArray<{ readonly type: string; readonly text?: string | undefined }> | undefined;
+    readonly isError?: boolean | undefined;
+  }>,
+): CoreToolDefinition[] {
+  return rawTools.map((t): CoreToolDefinition => ({
+    name: `mcp:${serverId}:${t.name}`,
+    riskClass,
+    description: t.description ?? `MCP tool ${t.name} from ${serverId}`,
+    inputSchema: z.record(z.string(), z.unknown()),
+    ...(t.inputSchema ? { rawJsonSchema: t.inputSchema } : {}),
+    describeActivity: () => ({ label: `MCP ${serverId}:${t.name}`, detail: t.name }),
+    execute: async (input, ctx) => {
+      // Record untrusted MCP exposure BEFORE awaiting response so errors returned to history still taint the session
+      ctx.exposure?.record(ctx.sessionId, 'mcp', serverId);
+      const callRes = await callTool(t.name, input);
+      const text = (callRes.content ?? []).map((c) => c.text ?? '').filter(Boolean).join('\n');
+      const safeText = redactLocalText(text, ctx.secretValuesProvider?.());
+      ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', serverId, safeText);
+      return {
+        ok: !callRes.isError,
+        output: safeText,
+        ...(callRes.isError ? { error: safeText || 'MCP tool failed' } : {}),
+      };
+    },
+  }));
+}
+
+interface ParsedSseEvent {
+  readonly event: string;
+  readonly data: string;
+  readonly id?: string | undefined;
+  readonly retryMs?: number | undefined;
+}
+
+class SseFrameParser {
+  private buf = '';
+  private eventName = 'message';
+  private dataLines: string[] = [];
+  private lastId: string | undefined;
+  private retryMs: number | undefined;
+  private eventBytes = 0;
+
+  constructor(private readonly maxEventBytes = DEFAULT_MAX_SSE_EVENT_BYTES) {}
+
+  push(chunk: string): ParsedSseEvent[] {
+    this.buf += chunk;
+    if (Buffer.byteLength(this.buf, 'utf8') > this.maxEventBytes) {
+      this.buf = '';
+      throw new Error(`MCP SSE stream line exceeded ${this.maxEventBytes} byte cap`);
+    }
+    const out: ParsedSseEvent[] = [];
+    while (true) {
+      const idx = this.buf.indexOf('\n');
+      if (idx === -1) break;
+      const line = this.buf.slice(0, idx).replace(/\r$/, '');
+      this.buf = this.buf.slice(idx + 1);
+      const evt = this.processLine(line);
+      if (evt) out.push(evt);
+    }
+    return out;
+  }
+
+  flush(): ParsedSseEvent[] {
+    const out: ParsedSseEvent[] = [];
+    if (this.buf.length > 0) {
+      const evt = this.processLine(this.buf.replace(/\r$/, ''));
+      this.buf = '';
+      if (evt) out.push(evt);
+    }
+    const final = this.emitCurrent();
+    if (final) out.push(final);
+    return out;
+  }
+
+  private processLine(line: string): ParsedSseEvent | undefined {
+    if (line === '') {
+      return this.emitCurrent();
+    }
+    if (line.startsWith(':')) return undefined;
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? '' : line.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') {
+      this.eventName = value || 'message';
+    } else if (field === 'data') {
+      this.eventBytes += Buffer.byteLength(value, 'utf8') + 1;
+      if (this.eventBytes > this.maxEventBytes) {
+        throw new Error(`MCP SSE event exceeded ${this.maxEventBytes} byte cap`);
+      }
+      this.dataLines.push(value);
+    } else if (field === 'id') {
+      if (!value.includes('\0')) this.lastId = value;
+    } else if (field === 'retry') {
+      if (/^\d+$/.test(value)) {
+        this.retryMs = Math.min(60_000, Number(value));
+      }
+    }
+    return undefined;
+  }
+
+  private emitCurrent(): ParsedSseEvent | undefined {
+    if (this.dataLines.length === 0 && this.lastId === undefined && this.retryMs === undefined) {
+      this.eventName = 'message';
+      this.eventBytes = 0;
+      return undefined;
+    }
+    const evt: ParsedSseEvent = {
+      event: this.eventName,
+      data: this.dataLines.join('\n'),
+      ...(this.lastId !== undefined ? { id: this.lastId } : {}),
+      ...(this.retryMs !== undefined ? { retryMs: this.retryMs } : {}),
+    };
+    this.eventName = 'message';
+    this.dataLines = [];
+    this.eventBytes = 0;
+    this.retryMs = undefined;
+    return evt;
+  }
+}
+
+/**
+ * Validate a legacy `2024-11-05` HTTP+SSE `event: endpoint` URL: must resolve to the exact
+ * same origin as the SSE endpoint and pass canonical SSRF validation.
+ */
+export async function validateSseEndpointUrl(
+  baseSseUrl: string,
+  advertisedEndpoint: string,
+  skipDnsLookup = false,
+): Promise<string> {
+  const base = new URL(baseSseUrl);
+  let resolved: URL;
+  try {
+    resolved = new URL(advertisedEndpoint.trim(), base);
+  } catch {
+    throw new Error(`Invalid SSE endpoint URL: "${advertisedEndpoint}"`);
+  }
+  if (resolved.origin !== base.origin) {
+    throw new Error(
+      `Refused cross-origin MCP SSE endpoint "${resolved.toString()}" (expected origin "${base.origin}")`,
+    );
+  }
+  return assertSafeServiceBaseUrlResolved(resolved.toString(), 'MCP SSE message endpoint', {
+    allowQuery: true,
+    preserveTrailingSlash: true,
+    ...(skipDnsLookup ? { dnsLookupFn: async () => [] } : {}),
+  });
 }
 
 /**
  * Crash-isolated out-of-process MCP client / plugin host speaking JSON-RPC 2.0
- * over stdio, with bounded line buffering and SHA-256 tool-pinning rug-pull protection.
+ * over stdio, with bounded line buffering, elicitation dispatch, and SHA-256 tool pinning.
  */
 export class McpStdioPluginClient {
   private proc?: Bun.Subprocess<'pipe', 'pipe', 'pipe'> | undefined;
@@ -90,9 +417,9 @@ export class McpStdioPluginClient {
     void this.readLoop(proc, proc.stdout);
     try {
       await this.request('initialize', {
-        protocolVersion: '2024-11-05',
-        clientInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
-        capabilities: {},
+        protocolVersion: this.config.preferredProtocolVersion ?? DEFAULT_LEGACY_HANDSHAKE_VERSION,
+        clientInfo: CLIENT_INFO,
+        capabilities: this.config.onElicitation ? { elicitation: {} } : {},
       });
       this.notify('notifications/initialized', {});
     } catch (err) {
@@ -135,7 +462,15 @@ export class McpStdioPluginClient {
           buf = buf.slice(idx + 1);
           if (!line) continue;
           try {
-            const msg = JSON.parse(line) as { id?: number; result?: unknown; error?: { message?: string } };
+            const msg = JSON.parse(line) as JsonRpcMessage;
+            if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
+              void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation).then((reply) => {
+                if (reply && this.proc === proc && !this.closed) {
+                  proc.stdin.write(`${JSON.stringify(reply)}\n`);
+                }
+              });
+              continue;
+            }
             if (typeof msg.id === 'number') {
               const p = this.pending.get(msg.id);
               if (p) {
@@ -188,42 +523,16 @@ export class McpStdioPluginClient {
   }
 
   async listTools(): Promise<CoreToolDefinition[]> {
-    const res = (await this.request('tools/list', {})) as {
-      tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
-    };
+    const res = (await this.request('tools/list', {})) as { tools?: RawMcpTool[] };
     const rawTools = res.tools ?? [];
-    const digest = computeToolsDigest(rawTools);
-    if (this.pinnedDigest && this.pinnedDigest !== digest) {
-      throw new Error(
-        `MCP rug-pull protection: server "${this.config.id}" changed tool schemas unexpectedly (expected ${this.pinnedDigest.slice(0, 12)}, got ${digest.slice(0, 12)})`,
-      );
-    }
-    this.pinnedDigest = digest;
-
-    return rawTools.map((t): CoreToolDefinition => ({
-      name: `mcp:${this.config.id}:${t.name}`,
-      riskClass: 'exec',
-      description: t.description ?? `MCP tool ${t.name} from ${this.config.id}`,
-      inputSchema: z.record(z.string(), z.unknown()),
-      ...(t.inputSchema ? { rawJsonSchema: t.inputSchema } : {}),
-      describeActivity: () => ({ label: `MCP ${this.config.id}:${t.name}`, detail: t.name }),
-      execute: async (input, ctx) => {
-        // Record untrusted MCP exposure BEFORE awaiting response so error messages returned to LLM history also taint the session
-        ctx.exposure?.record(ctx.sessionId, 'mcp', this.config.id);
-        const callRes = (await this.request('tools/call', { name: t.name, arguments: input })) as {
-          content?: Array<{ type: string; text?: string }>;
-          isError?: boolean;
-        };
-        const text = (callRes.content ?? []).map((c) => c.text ?? '').filter(Boolean).join('\n');
-        const safeText = redactLocalText(text, ctx.secretValuesProvider?.());
-        ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', this.config.id, safeText);
-        return {
-          ok: !callRes.isError,
-          output: safeText,
-          ...(callRes.isError ? { error: safeText || 'MCP tool failed' } : {}),
-        };
-      },
-    }));
+    const endpoint = `stdio:${(this.config.command ?? []).join(' ')}`;
+    this.pinnedDigest = verifyToolPins(this.config.id, endpoint, rawTools, this.pinnedDigest, this.config.pinStore);
+    return buildCoreTools(this.config.id, 'exec', rawTools, (name, args) =>
+      this.request('tools/call', { name, arguments: args }) as Promise<{
+        content?: ReadonlyArray<{ type: string; text?: string }>;
+        isError?: boolean;
+      }>,
+    );
   }
 
   async stop(): Promise<void> {
@@ -241,23 +550,333 @@ export class McpStdioPluginClient {
 }
 
 /**
- * HTTP JSON-RPC MCP client (Streamable HTTP / JSON-RPC endpoint) with tool pinning
- * and bounded response reading.
+ * Legacy MCP `2024-11-05` HTTP+SSE client:
+ * opens `GET` (`Accept: text/event-stream`), receives same-origin validated `event: endpoint`,
+ * POSTs JSON-RPC requests to that endpoint, and matches replies from the SSE stream or inline 200 JSON.
  */
-export class McpHttpClient {
+export class McpHttpSseClient {
   private nextId = 1;
   private pinnedDigest?: string | undefined;
-  private mcpSessionId?: string | undefined;
+  private sseUrl?: string | undefined;
+  private messageEndpoint?: string | undefined;
+  private sseAbort?: AbortController | undefined;
+  private readonly pending = new Map<number, PendingRpc>();
+  private closed = false;
+  private oauthToken?: McpOAuthTokenRecord | undefined;
 
   constructor(
     readonly config: McpServerConfig,
     private readonly fetchImpl: typeof fetch = fetch,
   ) {
     this.pinnedDigest = config.expectedToolsDigest;
+    this.oauthToken = config.oauthToken;
   }
 
   getToolsDigest(): string | undefined {
     return this.pinnedDigest;
+  }
+
+  getMessageEndpoint(): string | undefined {
+    return this.messageEndpoint;
+  }
+
+  private buildAuthHeaders(serverUrl: string): Record<string, string> {
+    const base: Record<string, string> = { ...(this.config.headers ?? {}) };
+    if (this.oauthToken && oauthTokenMatchesServerUrl(this.oauthToken.resource, serverUrl)) {
+      base['Authorization'] = `${this.oauthToken.tokenType || 'Bearer'} ${this.oauthToken.accessToken}`;
+    }
+    return base;
+  }
+
+  async start(): Promise<void> {
+    if (this.messageEndpoint) return;
+    this.closed = false;
+    const raw = this.config.url?.trim();
+    if (!raw) throw new Error(`MCP HTTP+SSE server "${this.config.id}" url is empty`);
+    const url = await assertSafeServiceBaseUrlResolved(raw, `MCP HTTP+SSE server "${this.config.id}" URL`, {
+      allowQuery: true,
+      preserveTrailingSlash: true,
+      ...(this.fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+    });
+    this.sseUrl = url;
+    const abort = new AbortController();
+    this.sseAbort = abort;
+
+    const resp = await this.fetchImpl(url, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        Accept: 'text/event-stream',
+        ...this.buildAuthHeaders(url),
+      },
+      signal: abort.signal,
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new McpHttpRedirectError(this.config.id, resp.status, resp.headers.get('location') ?? undefined);
+    }
+    if (resp.status === 401) {
+      const challenge = parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? '');
+      throw new McpUnauthorizedError(this.config.id, challenge);
+    }
+    if (!resp.ok || !resp.body) {
+      throw new Error(`MCP HTTP+SSE "${this.config.id}" stream open failed: HTTP ${resp.status}`);
+    }
+
+    const endpointReady = new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`MCP HTTP+SSE "${this.config.id}" timed out waiting for endpoint event`)), 15_000);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      void this.consumeSse(
+        resp.body!,
+        (ep) => {
+          clearTimeout(timer);
+          resolve(ep);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      );
+    });
+
+    const advertised = await endpointReady;
+    this.messageEndpoint = await validateSseEndpointUrl(url, advertised, this.fetchImpl !== fetch);
+
+    await this.request('initialize', {
+      protocolVersion: '2024-11-05',
+      clientInfo: CLIENT_INFO,
+      capabilities: this.config.onElicitation ? { elicitation: {} } : {},
+    });
+    await this.notify('notifications/initialized', {});
+  }
+
+  private async consumeSse(
+    body: ReadableStream<Uint8Array>,
+    onEndpoint: (endpoint: string) => void,
+    onEndpointError: (err: Error) => void,
+  ): Promise<void> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    const parser = new SseFrameParser(DEFAULT_MAX_SSE_EVENT_BYTES);
+    let resolvedEndpoint = false;
+    try {
+      while (!this.closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        const events = parser.push(decoder.decode(value, { stream: true }));
+        for (const evt of events) {
+          if (evt.event === 'endpoint' && !resolvedEndpoint) {
+            resolvedEndpoint = true;
+            onEndpoint(evt.data.trim());
+            continue;
+          }
+          this.handleSsePayload(evt.data);
+        }
+      }
+      for (const evt of parser.flush()) {
+        if (evt.event === 'endpoint' && !resolvedEndpoint) {
+          resolvedEndpoint = true;
+          onEndpoint(evt.data.trim());
+          continue;
+        }
+        this.handleSsePayload(evt.data);
+      }
+      if (!resolvedEndpoint) {
+        onEndpointError(new Error(`MCP HTTP+SSE "${this.config.id}" closed before sending endpoint event`));
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      if (!resolvedEndpoint) onEndpointError(error);
+    } finally {
+      reader.releaseLock();
+      for (const p of this.pending.values()) {
+        p.reject(new Error(`MCP HTTP+SSE "${this.config.id}" stream closed`));
+      }
+      this.pending.clear();
+    }
+  }
+
+  private handleSsePayload(rawData: string): void {
+    const trimmed = rawData.trim();
+    if (!trimmed || trimmed === '[DONE]') return;
+    let msg: JsonRpcMessage;
+    try {
+      msg = JSON.parse(trimmed) as JsonRpcMessage;
+    } catch {
+      return;
+    }
+    if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
+      void handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation).then((reply) => {
+        if (reply && this.messageEndpoint && !this.closed) {
+          void this.postRaw(reply).catch(() => {});
+        }
+      });
+      return;
+    }
+    if (typeof msg.id === 'number') {
+      const p = this.pending.get(msg.id);
+      if (p) {
+        this.pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(redactLocalText(msg.error.message ?? 'MCP HTTP+SSE error')));
+        else p.resolve(msg.result);
+      }
+    }
+  }
+
+  private async postRaw(payload: unknown): Promise<Response> {
+    if (!this.messageEndpoint) throw new Error(`MCP HTTP+SSE "${this.config.id}" is not started`);
+    const resp = await this.fetchImpl(this.messageEndpoint, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        ...this.buildAuthHeaders(this.messageEndpoint),
+      },
+      signal: AbortSignal.timeout(30_000),
+      body: JSON.stringify(payload),
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new McpHttpRedirectError(this.config.id, resp.status, resp.headers.get('location') ?? undefined);
+    }
+    if (resp.status === 401) {
+      throw new McpUnauthorizedError(this.config.id, parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? ''));
+    }
+    return resp;
+  }
+
+  private async notify(method: string, params: unknown): Promise<void> {
+    await this.postRaw({ jsonrpc: '2.0', method, params });
+  }
+
+  async request(method: string, params: unknown, timeoutMs = 30_000): Promise<unknown> {
+    if (!this.messageEndpoint) throw new Error(`MCP HTTP+SSE "${this.config.id}" is not started`);
+    const id = this.nextId++;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waitPromise = new Promise<unknown>((resolve, reject) => {
+      timer = setTimeout(() => {
+        if (this.pending.delete(id)) {
+          reject(new Error(`MCP HTTP+SSE "${this.config.id}" request "${method}" timed out after ${timeoutMs}ms`));
+        }
+      }, timeoutMs);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      this.pending.set(id, {
+        resolve: (v) => { if (timer) clearTimeout(timer); resolve(v); },
+        reject: (e) => { if (timer) clearTimeout(timer); reject(e); },
+      });
+    });
+    // Suppress unhandled rejection if postRaw fails before waitPromise is awaited
+    waitPromise.catch(() => {});
+
+    let resp: Response;
+    try {
+      resp = await this.postRaw({ jsonrpc: '2.0', id, method, params });
+    } catch (err) {
+      this.pending.delete(id);
+      if (timer) clearTimeout(timer);
+      throw err;
+    }
+    if (!resp.ok) {
+      this.pending.delete(id);
+      if (timer) clearTimeout(timer);
+      throw new Error(`MCP HTTP+SSE "${this.config.id}" POST failed: HTTP ${resp.status}`);
+    }
+    const ct = (resp.headers.get('content-type') ?? '').toLowerCase();
+    if (resp.status === 200 && ct.includes('application/json')) {
+      try {
+        const body = await readBoundedTextStream(resp, MAX_JSON_RESPONSE_BYTES);
+        const parsed = JSON.parse(body.text || '{}') as JsonRpcMessage;
+        if (parsed.result !== undefined || parsed.error !== undefined) {
+          const p = this.pending.get(id);
+          if (p) {
+            this.pending.delete(id);
+            if (parsed.error) p.reject(new Error(redactLocalText(parsed.error.message ?? 'MCP HTTP+SSE error')));
+            else p.resolve(parsed.result);
+          }
+        }
+      } catch (err) {
+        this.pending.delete(id);
+        if (timer) clearTimeout(timer);
+        throw err;
+      }
+    }
+    return waitPromise;
+  }
+
+  async listTools(): Promise<CoreToolDefinition[]> {
+    const res = (await this.request('tools/list', {})) as { tools?: RawMcpTool[] };
+    const rawTools = res.tools ?? [];
+    this.pinnedDigest = verifyToolPins(
+      this.config.id,
+      this.sseUrl ?? this.config.url ?? '',
+      rawTools,
+      this.pinnedDigest,
+      this.config.pinStore,
+    );
+    return buildCoreTools(this.config.id, 'network', rawTools, (name, args) =>
+      this.request('tools/call', { name, arguments: args }) as Promise<{
+        content?: ReadonlyArray<{ type: string; text?: string }>;
+        isError?: boolean;
+      }>,
+    );
+  }
+
+  async stop(): Promise<void> {
+    this.closed = true;
+    this.sseAbort?.abort();
+    this.sseAbort = undefined;
+    this.messageEndpoint = undefined;
+    for (const p of this.pending.values()) {
+      p.reject(new Error(`MCP HTTP+SSE "${this.config.id}" stopped`));
+    }
+    this.pending.clear();
+  }
+}
+
+/**
+ * Full Streamable HTTP MCP client supporting:
+ * - Auto-negotiation: `2026-07-28` (`server/discover`) -> `2025-11-25` (`initialize`) -> `2024-11-05` HTTP+SSE fallback on 404/405
+ * - `Mcp-Session-Id` validation, non-overwrite guard, single-flight 404 session renewal, and `DELETE` close
+ * - POST SSE `Last-Event-ID` resumption (up to 2 attempts) + optional standalone GET SSE stream
+ * - OAuth 2.1 Bearer header injection + 401 single-flight refresh & retry
+ * - Elicitation capability advertisement & server-initiated `elicitation/create` dispatch
+ * - Canonical SHA-256 tool schema pinning
+ */
+export class McpHttpClient {
+  private nextId = 1;
+  private pinnedDigest?: string | undefined;
+  private mcpSessionId?: string | undefined;
+  private negotiatedVersion: McpProtocolVersion;
+  private legacySseDelegate?: McpHttpSseClient | undefined;
+  private oauthToken?: McpOAuthTokenRecord | undefined;
+  private renewInFlight?: Promise<void> | undefined;
+  private standaloneSseStatus: 'idle' | 'open' | 'unsupported' | 'closed' = 'idle';
+  private standaloneSseAbort?: AbortController | undefined;
+  private closed = false;
+
+  constructor(
+    readonly config: McpServerConfig,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {
+    this.pinnedDigest = config.expectedToolsDigest;
+    this.oauthToken = config.oauthToken;
+    this.negotiatedVersion = config.preferredProtocolVersion ?? DEFAULT_LEGACY_HANDSHAKE_VERSION;
+  }
+
+  getToolsDigest(): string | undefined {
+    return this.legacySseDelegate?.getToolsDigest() ?? this.pinnedDigest;
+  }
+
+  getProtocolVersion(): McpProtocolVersion {
+    return this.legacySseDelegate ? '2024-11-05' : this.negotiatedVersion;
+  }
+
+  getSessionId(): string | undefined {
+    return this.mcpSessionId;
+  }
+
+  getStandaloneSseStatus(): 'idle' | 'open' | 'unsupported' | 'closed' {
+    return this.standaloneSseStatus;
   }
 
   private async getUrl(): Promise<string> {
@@ -270,137 +889,483 @@ export class McpHttpClient {
     });
   }
 
-  async request(method: string, params: unknown): Promise<unknown> {
+  private buildHeaders(
+    url: string,
+    method: string,
+    extra?: { readonly name?: string | undefined; readonly acceptSse?: boolean | undefined },
+  ): Record<string, string> {
+    const extraHeaders: Record<string, string> = { ...(this.config.headers ?? {}) };
+    if (this.oauthToken && oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) {
+      extraHeaders['Authorization'] = `${this.oauthToken.tokenType || 'Bearer'} ${this.oauthToken.accessToken}`;
+    }
+    return buildMcpRequestHeaders({
+      protocolVersion: this.negotiatedVersion,
+      method,
+      name: extra?.name,
+      sessionId: this.mcpSessionId,
+      acceptSse: extra?.acceptSse,
+      extraHeaders,
+    });
+  }
+
+  private applySessionHeader(resp: Response, isInitialize: boolean): void {
+    const rawHeader = resp.headers.get('mcp-session-id');
+    if (rawHeader === null) return;
+    const valid = validateMcpSessionId(rawHeader);
+    if (!valid) {
+      throw new Error(`MCP HTTP "${this.config.id}" returned invalid Mcp-Session-Id header`);
+    }
+    if (this.mcpSessionId && this.mcpSessionId !== valid && !isInitialize) {
+      throw new Error(`MCP HTTP "${this.config.id}" attempted to overwrite active Mcp-Session-Id outside initialize`);
+    }
+    this.mcpSessionId = valid;
+  }
+
+  private async tryRefreshOAuthOn401(url: string): Promise<boolean> {
+    if (!this.oauthToken?.refreshToken) return false;
+    if (!oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) return false;
+    const refreshed = await refreshMcpOAuthTokens(this.oauthToken, url, {
+      ...this.config.oauthOptions,
+      fetchImpl: this.config.oauthOptions?.fetchImpl ?? this.fetchImpl,
+    });
+    this.oauthToken = refreshed;
+    await this.config.onOAuthTokenRefreshed?.(refreshed);
+    return true;
+  }
+
+  private async renewSession(): Promise<void> {
+    if (this.renewInFlight) return this.renewInFlight;
+    this.renewInFlight = (async () => {
+      this.mcpSessionId = undefined;
+      await this.performLegacyInitialize();
+    })().finally(() => {
+      this.renewInFlight = undefined;
+    });
+    return this.renewInFlight;
+  }
+
+  private async postJsonRpcResponse(url: string, responsePayload: Record<string, unknown>): Promise<void> {
+    await this.fetchImpl(url, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: this.buildHeaders(url, 'response', { acceptSse: false }),
+      signal: AbortSignal.timeout(15_000),
+      body: JSON.stringify(responsePayload),
+    });
+  }
+
+  private async readPostSseForId(
+    url: string,
+    resp: Response,
+    targetId: number,
+  ): Promise<{ readonly matched?: JsonRpcMessage | undefined; readonly lastEventId?: string | undefined }> {
+    if (!resp.body) return {};
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    const parser = new SseFrameParser(DEFAULT_MAX_SSE_EVENT_BYTES);
+    let matched: JsonRpcMessage | undefined;
+    let lastEventId: string | undefined;
+
+    const inspectEvent = async (evt: ParsedSseEvent): Promise<void> => {
+      if (evt.id !== undefined) lastEventId = evt.id;
+      const payload = evt.data.trim();
+      if (!payload || payload === '[DONE]') return;
+      let msg: JsonRpcMessage;
+      try {
+        msg = JSON.parse(payload) as JsonRpcMessage;
+      } catch {
+        return;
+      }
+      if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
+        const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
+        if (reply) await this.postJsonRpcResponse(url, reply).catch(() => {});
+        return;
+      }
+      if (msg.id === targetId || (msg.id === undefined && matched === undefined && (msg.result !== undefined || msg.error !== undefined))) {
+        matched = msg;
+      }
+    };
+
+    try {
+      while (!matched) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        for (const evt of parser.push(decoder.decode(value, { stream: true }))) {
+          await inspectEvent(evt);
+          if (matched) break;
+        }
+      }
+      if (!matched) {
+        for (const evt of parser.flush()) {
+          await inspectEvent(evt);
+          if (matched) break;
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+    return { matched, lastEventId };
+  }
+
+  private async resumePostSse(url: string, targetId: number, initialLastEventId: string): Promise<JsonRpcMessage | undefined> {
+    let lastEventId = initialLastEventId;
+    for (let attempt = 0; attempt < MAX_POST_SSE_RESUME_ATTEMPTS; attempt += 1) {
+      const headers: Record<string, string> = {
+        Accept: 'text/event-stream',
+        'Last-Event-ID': lastEventId,
+        ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
+        ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
+        ...(this.config.headers ?? {}),
+      };
+      if (this.oauthToken && oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) {
+        headers['Authorization'] = `${this.oauthToken.tokenType || 'Bearer'} ${this.oauthToken.accessToken}`;
+      }
+      const resp = await this.fetchImpl(url, {
+        method: 'GET',
+        redirect: 'manual',
+        headers,
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        throw new McpHttpRedirectError(this.config.id, resp.status, resp.headers.get('location') ?? undefined);
+      }
+      if (!resp.ok || !(resp.headers.get('content-type') ?? '').toLowerCase().includes('text/event-stream')) {
+        return undefined;
+      }
+      const res = await this.readPostSseForId(url, resp, targetId);
+      if (res.matched) return res.matched;
+      if (!res.lastEventId) return undefined;
+      lastEventId = res.lastEventId;
+    }
+    return undefined;
+  }
+
+  async request(
+    method: string,
+    params: unknown,
+    internalOpts?: { readonly allowSessionRenew?: boolean | undefined; readonly allowOAuthRetry?: boolean | undefined; readonly isInitialize?: boolean | undefined },
+  ): Promise<unknown> {
+    if (this.legacySseDelegate) {
+      return this.legacySseDelegate.request(method, params);
+    }
     const url = await this.getUrl();
     const id = this.nextId++;
+    const isInit = internalOpts?.isInitialize ?? method === 'initialize';
+    const toolName =
+      method === 'tools/call' && params && typeof params === 'object' && typeof (params as Record<string, unknown>)['name'] === 'string'
+        ? ((params as Record<string, unknown>)['name'] as string)
+        : undefined;
+
+    const payloadParams =
+      this.negotiatedVersion === LATEST_MCP_PROTOCOL_VERSION && params && typeof params === 'object' && !Array.isArray(params)
+        ? {
+            ...(params as Record<string, unknown>),
+            _meta: {
+              ...(((params as Record<string, unknown>)['_meta'] as Record<string, unknown> | undefined) ?? {}),
+              ...buildStatelessClientMeta({
+                protocolVersion: LATEST_MCP_PROTOCOL_VERSION,
+                clientInfo: CLIENT_INFO,
+                clientCapabilities: this.config.onElicitation ? { elicitation: {} } : {},
+              }),
+            },
+          }
+        : params;
+
     const resp = await this.fetchImpl(url, {
       method: 'POST',
-      redirect: 'error',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-        ...(this.mcpSessionId ? { 'mcp-session-id': this.mcpSessionId } : {}),
-        ...(this.config.headers ?? {}),
-      },
+      redirect: 'manual',
+      headers: this.buildHeaders(url, method, { name: toolName }),
       signal: AbortSignal.timeout(30_000),
-      body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      body: JSON.stringify({ jsonrpc: '2.0', id, method, params: payloadParams }),
     });
-    if (!resp.ok) throw new Error(`MCP HTTP "${this.config.id}" failed: HTTP ${resp.status}`);
-    const newSessionId = resp.headers.get('mcp-session-id')?.trim();
-    if (newSessionId) this.mcpSessionId = newSessionId;
+
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new McpHttpRedirectError(this.config.id, resp.status, resp.headers.get('location') ?? undefined);
+    }
+
+    if (resp.status === 401) {
+      if (internalOpts?.allowOAuthRetry !== false && (await this.tryRefreshOAuthOn401(url))) {
+        return this.request(method, params, { ...internalOpts, allowOAuthRetry: false });
+      }
+      throw new McpUnauthorizedError(this.config.id, parseWwwAuthenticateBearer(resp.headers.get('www-authenticate') ?? ''));
+    }
+
+    if (resp.status === 404 && this.mcpSessionId && !isInit && internalOpts?.allowSessionRenew !== false) {
+      await this.renewSession();
+      return this.request(method, params, { ...internalOpts, allowSessionRenew: false });
+    }
+
+    if (!resp.ok) {
+      const err = new Error(`MCP HTTP "${this.config.id}" failed: HTTP ${resp.status}`) as Error & { status?: number };
+      err.status = resp.status;
+      throw err;
+    }
+
+    this.applySessionHeader(resp, isInit);
+
     const contentType = (resp.headers.get('content-type') ?? '').toLowerCase();
     if (contentType.includes('text/event-stream') && resp.body) {
-      // Stream SSE lines incrementally so keep-alive Streamable HTTP streams return immediately on matching response ID
+      const first = await this.readPostSseForId(url, resp, id);
+      let matched = first.matched;
+      if (!matched && first.lastEventId) {
+        matched = await this.resumePostSse(url, id, first.lastEventId);
+      }
+      if (!matched) return {};
+      if (matched.error) {
+        const err = new Error(redactLocalText(matched.error.message ?? 'MCP HTTP SSE error')) as Error & { code?: number };
+        if (matched.error.code !== undefined) err.code = matched.error.code;
+        throw err;
+      }
+      return matched.result;
+    }
+
+    const body = await readBoundedTextStream(resp, MAX_JSON_RESPONSE_BYTES);
+    const parsed = JSON.parse(body.text || '{}') as JsonRpcMessage;
+    if (parsed.error) {
+      const err = new Error(redactLocalText(parsed.error.message ?? 'MCP HTTP error')) as Error & { code?: number };
+      if (parsed.error.code !== undefined) err.code = parsed.error.code;
+      throw err;
+    }
+    return parsed.result;
+  }
+
+  private async notify(method: string, params: unknown): Promise<void> {
+    const url = await this.getUrl();
+    const resp = await this.fetchImpl(url, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: this.buildHeaders(url, method, { acceptSse: false }),
+      signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({ jsonrpc: '2.0', method, params }),
+    });
+    if (resp.status >= 300 && resp.status < 400) {
+      throw new McpHttpRedirectError(this.config.id, resp.status, resp.headers.get('location') ?? undefined);
+    }
+  }
+
+  private async performLegacyInitialize(): Promise<void> {
+    this.negotiatedVersion =
+      this.config.preferredProtocolVersion && this.config.preferredProtocolVersion !== LATEST_MCP_PROTOCOL_VERSION
+        ? this.config.preferredProtocolVersion
+        : DEFAULT_LEGACY_HANDSHAKE_VERSION;
+    const initRes = (await this.request(
+      'initialize',
+      {
+        protocolVersion: this.negotiatedVersion,
+        clientInfo: CLIENT_INFO,
+        capabilities: this.config.onElicitation ? { elicitation: {} } : {},
+      },
+      { isInitialize: true, allowSessionRenew: false },
+    )) as { protocolVersion?: string } | undefined;
+    if (initRes?.protocolVersion && isSupportedMcpProtocolVersion(initRes.protocolVersion)) {
+      this.negotiatedVersion = initRes.protocolVersion;
+    }
+    await this.notify('notifications/initialized', {}).catch(() => {});
+  }
+
+  async start(): Promise<void> {
+    this.closed = false;
+    if (this.config.transport === 'sse') {
+      const sse = new McpHttpSseClient(this.config, this.fetchImpl);
+      await sse.start();
+      this.legacySseDelegate = sse;
+      return;
+    }
+
+    // Step 1: Try modern stateless 2026-07-28 `server/discover` unless caller pinned an older version
+    if (!this.config.preferredProtocolVersion || this.config.preferredProtocolVersion === LATEST_MCP_PROTOCOL_VERSION) {
+      this.negotiatedVersion = LATEST_MCP_PROTOCOL_VERSION;
+      try {
+        const discovered = (await this.request('server/discover', {}, { allowSessionRenew: false })) as {
+          protocolVersion?: string;
+        } | undefined;
+        if (discovered && (!discovered.protocolVersion || discovered.protocolVersion === LATEST_MCP_PROTOCOL_VERSION)) {
+          return;
+        }
+      } catch (err) {
+        if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError) throw err;
+        // Fall through to legacy Streamable HTTP handshake
+      }
+    }
+
+    // Step 2: Try stateful Streamable HTTP `initialize` (2025-11-25)
+    try {
+      await this.performLegacyInitialize();
+      if (this.config.enableStandaloneSse && this.mcpSessionId) {
+        void this.openStandaloneSseStream();
+      }
+      return;
+    } catch (err) {
+      if (err instanceof McpHttpRedirectError || err instanceof McpUnauthorizedError) throw err;
+      const status = (err as { status?: number }).status;
+      if (status === 404 || status === 405) {
+        // Step 3: Auto-fallback to legacy 2024-11-05 HTTP+SSE
+        const sse = new McpHttpSseClient(this.config, this.fetchImpl);
+        await sse.start();
+        this.legacySseDelegate = sse;
+        return;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Open optional standalone GET SSE stream for stateful Streamable HTTP servers, with bounded reconnect backoff.
+   */
+  async openStandaloneSseStream(): Promise<void> {
+    if (this.closed || !this.mcpSessionId) return;
+    const url = await this.getUrl();
+    const abort = new AbortController();
+    this.standaloneSseAbort = abort;
+
+    let consecutive = 0;
+    let delayMs = 100;
+    let lastEventId: string | undefined;
+    const reconnectTimestamps: number[] = [];
+
+    while (!this.closed && !abort.signal.aborted) {
+      const headers: Record<string, string> = {
+        Accept: 'text/event-stream',
+        ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
+        ...(this.mcpSessionId ? { 'Mcp-Session-Id': this.mcpSessionId } : {}),
+        ...(lastEventId ? { 'Last-Event-ID': lastEventId } : {}),
+        ...(this.config.headers ?? {}),
+      };
+      if (this.oauthToken && oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) {
+        headers['Authorization'] = `${this.oauthToken.tokenType || 'Bearer'} ${this.oauthToken.accessToken}`;
+      }
+      let resp: Response;
+      try {
+        resp = await this.fetchImpl(url, { method: 'GET', redirect: 'manual', headers, signal: abort.signal });
+      } catch {
+        break;
+      }
+      if (resp.status === 405) {
+        this.standaloneSseStatus = 'unsupported';
+        return;
+      }
+      if (!resp.ok || !resp.body) {
+        this.standaloneSseStatus = 'closed';
+        return;
+      }
+      this.standaloneSseStatus = 'open';
+      const openedAt = Date.now();
+      let receivedAnyEvent = false;
+      let serverRetryMs: number | undefined;
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
-      let buf = '';
-      let totalBytes = 0;
-      let matched: { id?: number; result?: unknown; error?: { message?: string } } | undefined;
+      const parser = new SseFrameParser(DEFAULT_MAX_SSE_EVENT_BYTES);
       try {
-        while (!matched) {
+        while (!this.closed && !abort.signal.aborted) {
           const { value, done } = await reader.read();
           if (done) break;
           if (!value) continue;
-          totalBytes += value.byteLength;
-          if (totalBytes > MAX_STDIO_LINE_BYTES) {
-            throw new Error(`MCP HTTP SSE "${this.config.id}" exceeded ${MAX_STDIO_LINE_BYTES} byte limit`);
-          }
-          buf += decoder.decode(value, { stream: true });
-          while (true) {
-            const idx = buf.indexOf('\n');
-            if (idx === -1) break;
-            const line = buf.slice(0, idx).replace(/\r$/, '').trim();
-            buf = buf.slice(idx + 1);
-            if (!line.startsWith('data:')) continue;
-            const payload = line.slice(5).trim();
-            if (!payload || payload === '[DONE]') continue;
+          for (const evt of parser.push(decoder.decode(value, { stream: true }))) {
+            receivedAnyEvent = true;
+            if (evt.id !== undefined) lastEventId = evt.id;
+            if (evt.retryMs !== undefined) serverRetryMs = evt.retryMs;
+            const trimmed = evt.data.trim();
+            if (!trimmed) continue;
             try {
-              const msg = JSON.parse(payload) as { id?: number; result?: unknown; error?: { message?: string } };
-              if (msg.id === id) {
-                matched = msg;
-                break;
-              }
-              if (msg.id === undefined && matched === undefined && (msg.result !== undefined || msg.error !== undefined)) {
-                matched = msg;
-                break;
-              }
-            } catch {
-              // ignore non-JSON SSE diagnostic data
-            }
-          }
-        }
-        // Flush any final non-newline-terminated line on clean EOF
-        if (!matched && buf.trim().startsWith('data:')) {
-          const payload = buf.trim().slice(5).trim();
-          if (payload && payload !== '[DONE]') {
-            try {
-              const msg = JSON.parse(payload) as { id?: number; result?: unknown; error?: { message?: string } };
-              if (msg.id === id || (msg.id === undefined && (msg.result !== undefined || msg.error !== undefined))) {
-                matched = msg;
+              const msg = JSON.parse(trimmed) as JsonRpcMessage;
+              if (typeof msg.method === 'string' && msg.id !== undefined && msg.id !== null) {
+                const reply = await handleServerInitiatedRequest(this.config.id, msg, this.config.onElicitation);
+                if (reply) await this.postJsonRpcResponse(url, reply).catch(() => {});
               }
             } catch { /* ignore */ }
           }
         }
+      } catch {
+        // Do not retry read errors
+        this.standaloneSseStatus = 'closed';
+        return;
       } finally {
-        await reader.cancel().catch(() => {});
         reader.releaseLock();
       }
-      if (!matched) return {};
-      if (matched.error) throw new Error(redactLocalText(matched.error.message ?? 'MCP HTTP SSE error'));
-      return matched.result;
+      // Do not retry 0-event streams
+      if (!receivedAnyEvent || this.closed || abort.signal.aborted) {
+        this.standaloneSseStatus = 'closed';
+        return;
+      }
+      if (Date.now() - openedAt >= 30_000) {
+        consecutive = 0;
+        delayMs = 100;
+      }
+      consecutive += 1;
+      const now = Date.now();
+      while (reconnectTimestamps.length > 0 && now - reconnectTimestamps[0]! > 60_000) {
+        reconnectTimestamps.shift();
+      }
+      reconnectTimestamps.push(now);
+      if (consecutive > 10 || reconnectTimestamps.length > 10) {
+        this.standaloneSseStatus = 'closed';
+        return;
+      }
+      const waitMs = serverRetryMs !== undefined ? Math.min(60_000, serverRetryMs) : Math.min(30_000, delayMs);
+      delayMs = Math.min(30_000, delayMs * 2);
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, waitMs);
+        (t as unknown as { unref?: () => void }).unref?.();
+        abort.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+      });
     }
-    const body = await readBoundedTextStream(resp, MAX_STDIO_LINE_BYTES);
-    const parsed = JSON.parse(body.text || '{}') as { result?: unknown; error?: { message?: string } };
-    if (parsed.error) throw new Error(redactLocalText(parsed.error.message ?? 'MCP HTTP error'));
-    return parsed.result;
-  }
-
-  async start(): Promise<void> {
-    await this.request('initialize', {
-      protocolVersion: '2024-11-05',
-      clientInfo: { name: 'GoodVibes', version: '4.0.0-alpha.1' },
-      capabilities: {},
-    });
+    this.standaloneSseStatus = 'closed';
   }
 
   async listTools(): Promise<CoreToolDefinition[]> {
-    const res = (await this.request('tools/list', {})) as {
-      tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
-    };
-    const rawTools = res.tools ?? [];
-    const digest = computeToolsDigest(rawTools);
-    if (this.pinnedDigest && this.pinnedDigest !== digest) {
-      throw new Error(`MCP rug-pull protection: server "${this.config.id}" changed tool schemas unexpectedly`);
+    if (this.legacySseDelegate) {
+      return this.legacySseDelegate.listTools();
     }
-    this.pinnedDigest = digest;
-
-    return rawTools.map((t): CoreToolDefinition => ({
-      name: `mcp:${this.config.id}:${t.name}`,
-      riskClass: 'network',
-      description: t.description ?? `MCP HTTP tool ${t.name} from ${this.config.id}`,
-      inputSchema: z.record(z.string(), z.unknown()),
-      ...(t.inputSchema ? { rawJsonSchema: t.inputSchema } : {}),
-      describeActivity: () => ({ label: `MCP ${this.config.id}:${t.name}`, detail: t.name }),
-      execute: async (input, ctx) => {
-        // Record untrusted MCP exposure BEFORE awaiting response so error messages returned to LLM history also taint the session
-        ctx.exposure?.record(ctx.sessionId, 'mcp', this.config.id);
-        const callRes = (await this.request('tools/call', { name: t.name, arguments: input })) as {
-          content?: Array<{ type: string; text?: string }>;
-          isError?: boolean;
-        };
-        const text = (callRes.content ?? []).map((c) => c.text ?? '').filter(Boolean).join('\n');
-        const safeText = redactLocalText(text, ctx.secretValuesProvider?.());
-        ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', this.config.id, safeText);
-        return {
-          ok: !callRes.isError,
-          output: safeText,
-          ...(callRes.isError ? { error: safeText || 'MCP tool failed' } : {}),
-        };
-      },
-    }));
+    const res = (await this.request('tools/list', {})) as { tools?: RawMcpTool[] };
+    const rawTools = res.tools ?? [];
+    this.pinnedDigest = verifyToolPins(
+      this.config.id,
+      this.config.url ?? '',
+      rawTools,
+      this.pinnedDigest,
+      this.config.pinStore,
+    );
+    return buildCoreTools(this.config.id, 'network', rawTools, (name, args) =>
+      this.request('tools/call', { name, arguments: args }) as Promise<{
+        content?: ReadonlyArray<{ type: string; text?: string }>;
+        isError?: boolean;
+      }>,
+    );
   }
 
   async stop(): Promise<void> {
-    // Stateless HTTP transport
+    this.closed = true;
+    this.standaloneSseAbort?.abort();
+    this.standaloneSseAbort = undefined;
+    if (this.legacySseDelegate) {
+      await this.legacySseDelegate.stop();
+      this.legacySseDelegate = undefined;
+      return;
+    }
+    if (this.mcpSessionId && this.config.url) {
+      const sessionId = this.mcpSessionId;
+      this.mcpSessionId = undefined;
+      try {
+        const url = await this.getUrl();
+        const delHeaders: Record<string, string> = {
+          'Mcp-Session-Id': sessionId,
+          ...(supportsProtocolVersionHeader(this.negotiatedVersion) ? { 'MCP-Protocol-Version': this.negotiatedVersion } : {}),
+          ...(this.config.headers ?? {}),
+        };
+        if (this.oauthToken && oauthTokenMatchesServerUrl(this.oauthToken.resource, url)) {
+          delHeaders['Authorization'] = `${this.oauthToken.tokenType || 'Bearer'} ${this.oauthToken.accessToken}`;
+        }
+        await this.fetchImpl(url, {
+          method: 'DELETE',
+          redirect: 'manual',
+          headers: delHeaders,
+          signal: AbortSignal.timeout(5_000),
+        });
+      } catch {
+        // Best-effort session DELETE on close
+      }
+    }
   }
 }

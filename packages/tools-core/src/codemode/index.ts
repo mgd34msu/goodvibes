@@ -1,0 +1,421 @@
+import { randomUUID } from 'node:crypto';
+import { unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { z } from 'zod';
+import { redactLocalText } from '@goodvibes/redaction';
+import { codemodeClassifyBattery } from '../batteries.ts';
+import type { CoreToolDefinition, ToolExecutionContext, ToolRegistry } from '../index.ts';
+import { getToolJsonSchema } from '../index.ts';
+import {
+  CODEMODE_INTERRUPT_ABORTED,
+  CODEMODE_INTERRUPT_RUNNING,
+  CODEMODE_INTERRUPT_TIMEOUT,
+  executeCodemodeInQuickJS,
+  type CodemodeExecutionResult,
+  type CodemodeToolCaller,
+  type CodemodeToolDescriptor,
+} from './sandbox-worker.ts';
+
+/**
+ * QuickJS-WASM `codemode` tool + nested `codemode_classify` / `codemode_generate_images` tools,
+ * lifted from `main@0793f5bee:platform/tools/codemode/**`.
+ */
+
+export interface CodemodeSettings {
+  readonly enabled?: boolean | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly maxMemoryMb?: number | undefined;
+  readonly maxOutputTokens?: number | undefined;
+}
+
+const DEFAULT_CODEMODE_TIMEOUT_MS = 120_000;
+const DEFAULT_CODEMODE_MAX_MEMORY_MB = 256;
+const DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS = 8_000;
+const MAX_SPILL_FILES = 64;
+const SPILL_TTL_MS = 60 * 60 * 1_000;
+
+const spillRegistry: Array<{ readonly path: string; readonly createdAt: number }> = [];
+let spillCleanupRegistered = false;
+
+function registerSpillCleanup(): void {
+  if (spillCleanupRegistered) return;
+  spillCleanupRegistered = true;
+  process.once('exit', () => {
+    for (const entry of spillRegistry) {
+      try { unlinkSync(entry.path); } catch { /* ignore */ }
+    }
+    spillRegistry.length = 0;
+  });
+}
+
+function spillOverflowOutput(fullText: string, maxChars: number): { readonly text: string; readonly spillPath?: string | undefined } {
+  if (fullText.length <= maxChars) return { text: fullText };
+  registerSpillCleanup();
+  const now = Date.now();
+  while (spillRegistry.length > 0 && (spillRegistry.length >= MAX_SPILL_FILES || now - spillRegistry[0]!.createdAt > SPILL_TTL_MS)) {
+    const oldest = spillRegistry.shift()!;
+    try { unlinkSync(oldest.path); } catch { /* ignore */ }
+  }
+  const spillPath = join(tmpdir(), `goodvibes-codemode-${randomUUID()}.txt`);
+  try {
+    writeFileSync(spillPath, fullText, { mode: 0o600, flag: 'wx' });
+    spillRegistry.push({ path: spillPath, createdAt: now });
+  } catch {
+    // Fall back to head/tail truncation without spill file if tmpdir write fails
+    const headLen = Math.floor(maxChars * 0.75);
+    const tailLen = Math.floor(maxChars * 0.15);
+    return {
+      text: `${fullText.slice(0, headLen)}\n\n... [${fullText.length - headLen - tailLen} chars truncated] ...\n\n${fullText.slice(fullText.length - tailLen)}`,
+    };
+  }
+  const headLen = Math.floor(maxChars * 0.75);
+  const tailLen = Math.floor(maxChars * 0.15);
+  return {
+    text: `${fullText.slice(0, headLen)}\n\n... [${fullText.length - headLen - tailLen} chars omitted; full output saved to ${spillPath}] ...\n\n${fullText.slice(fullText.length - tailLen)}`,
+    spillPath,
+  };
+}
+
+/**
+ * Transpile TypeScript codemode source into an async IIFE while rejecting any `import` or `export` declarations.
+ */
+export function transpileCodemodeTypeScript(source: string): string {
+  const wrapped = `async function __codemode_main__() {\n${source}\n}\n__codemode_main__();\n`;
+  const transpiler = new Bun.Transpiler({ loader: 'ts', target: 'browser', macro: {} });
+  const scanned = transpiler.scan(wrapped);
+  if (scanned.imports.length > 0 || scanned.exports.length > 0) {
+    throw new Error('Codemode scripts cannot contain import or export declarations.');
+  }
+  return transpiler.transformSync(wrapped);
+}
+
+/**
+ * Run transpiled JS in an isolated Worker thread backed by `SharedArrayBuffer` Atomics interrupt
+ * (falling back cleanly to current-thread QuickJS-WASM when running inside compiled `/$bunfs/` binaries).
+ */
+export async function runCodemodeSandbox(options: {
+  readonly code: string;
+  readonly toolDescriptors: readonly CodemodeToolDescriptor[];
+  readonly initialStore?: Readonly<Record<string, unknown>> | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly maxMemoryMb?: number | undefined;
+  readonly signal?: AbortSignal | undefined;
+  readonly callTool: CodemodeToolCaller;
+  readonly useWorker?: boolean | undefined;
+}): Promise<CodemodeExecutionResult> {
+  const jsCode = transpileCodemodeTypeScript(options.code);
+  const timeoutMs = Math.max(50, options.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_MS);
+  const maxMemoryMb = options.maxMemoryMb ?? DEFAULT_CODEMODE_MAX_MEMORY_MB;
+  const initialStore = options.initialStore ?? {};
+
+  const inBunfs = import.meta.url.includes('/$bunfs/') || import.meta.url.includes('/~BUN/');
+  const shouldUseWorker = options.useWorker !== false && !inBunfs && typeof Worker === 'function';
+
+  if (!shouldUseWorker) {
+    const interruptBuf = new SharedArrayBuffer(8);
+    const interruptView = new Int32Array(interruptBuf);
+    Atomics.store(interruptView, 0, options.signal?.aborted ? CODEMODE_INTERRUPT_ABORTED : CODEMODE_INTERRUPT_RUNNING);
+    const onAbort = (): void => {
+      Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_ABORTED);
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await executeCodemodeInQuickJS({
+        jsCode,
+        toolDescriptors: options.toolDescriptors,
+        initialStore,
+        timeoutMs,
+        maxMemoryMb,
+        interruptBuf,
+        callTool: options.callTool,
+      });
+    } finally {
+      options.signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  const interruptBuf = new SharedArrayBuffer(8);
+  const interruptView = new Int32Array(interruptBuf);
+  Atomics.store(interruptView, 0, CODEMODE_INTERRUPT_RUNNING);
+
+  return new Promise<CodemodeExecutionResult>((resolve) => {
+    const workerUrl = new URL('./sandbox-worker.ts', import.meta.url);
+    const worker = new Worker(workerUrl.href, { type: 'module' });
+    let settled = false;
+
+    const finish = (result: CodemodeExecutionResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      options.signal?.removeEventListener('abort', onAbort);
+      worker.terminate();
+      resolve(result);
+    };
+
+    const forceStop = (code: number, message: string, timedOut: boolean, aborted: boolean): void => {
+      Atomics.store(interruptView, 0, code);
+      // Grace period for clean QuickJS interrupt before forced worker termination
+      const grace = setTimeout(() => {
+        finish({
+          ok: false,
+          consoleLines: [],
+          textOutputs: [],
+          images: [],
+          storeUpdates: {},
+          error: message,
+          ...(timedOut ? { timedOut: true } : {}),
+          ...(aborted ? { aborted: true } : {}),
+        });
+      }, 150);
+      if (typeof grace.unref === 'function') grace.unref();
+    };
+
+    const hardTimer = setTimeout(() => {
+      forceStop(CODEMODE_INTERRUPT_TIMEOUT, `codemode execution timed out after ${timeoutMs}ms`, true, false);
+    }, timeoutMs + 250);
+    if (typeof hardTimer.unref === 'function') hardTimer.unref();
+
+    const onAbort = (): void => {
+      forceStop(CODEMODE_INTERRUPT_ABORTED, 'codemode execution aborted', false, true);
+    };
+    if (options.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    worker.onerror = (ev) => {
+      finish({
+        ok: false,
+        consoleLines: [],
+        textOutputs: [],
+        images: [],
+        storeUpdates: {},
+        error: `codemode worker error: ${ev.message || 'unknown error'}`,
+      });
+    };
+
+    worker.onmessage = (ev: MessageEvent) => {
+      const msg = ev.data as
+        | { type: 'done'; result: CodemodeExecutionResult }
+        | { type: 'tool-call'; callId: number; name: string; args: Record<string, unknown> };
+
+      if (msg.type === 'done') {
+        finish(msg.result);
+        return;
+      }
+      if (msg.type === 'tool-call') {
+        void Promise.resolve()
+          .then(() => options.callTool(msg.name, msg.args))
+          .then(
+            (value) => { if (!settled) worker.postMessage({ type: 'tool-result', callId: msg.callId, ok: true, value }); },
+            (err: unknown) => {
+              if (!settled) {
+                worker.postMessage({
+                  type: 'tool-result',
+                  callId: msg.callId,
+                  ok: false,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            },
+          );
+      }
+    };
+
+    worker.postMessage({
+      type: 'run',
+      jsCode,
+      toolDescriptors: options.toolDescriptors,
+      initialStore,
+      timeoutMs,
+      maxMemoryMb,
+      interruptBuf,
+    });
+  });
+}
+
+export interface CodemodeHostOptions {
+  readonly registry: ToolRegistry;
+  readonly settings?: CodemodeSettings | undefined;
+  readonly invokeTool?: ((name: string, args: Record<string, unknown>, ctx: ToolExecutionContext) => Promise<unknown>) | undefined;
+  readonly generateImages?: ((input: { readonly prompt: string; readonly providerId?: string | undefined; readonly modelId?: string | undefined; readonly size?: string | undefined; readonly aspectRatio?: string | undefined }) => Promise<unknown>) | undefined;
+}
+
+/**
+ * Create `codemode`, `codemode_classify`, and `codemode_generate_images` core tools.
+ */
+export function createCodemodeTools(host: CodemodeHostOptions): CoreToolDefinition[] {
+  const sessionStores = new Map<string, Record<string, unknown>>();
+  const maxTimeoutMs = host.settings?.timeoutMs ?? DEFAULT_CODEMODE_TIMEOUT_MS;
+  const maxMemoryMb = host.settings?.maxMemoryMb ?? DEFAULT_CODEMODE_MAX_MEMORY_MB;
+  const maxOutputTokensDefault = host.settings?.maxOutputTokens ?? DEFAULT_CODEMODE_MAX_OUTPUT_TOKENS;
+
+  const classifyTool: CoreToolDefinition<{ prompt: string; labels: string[] }> = {
+    name: 'codemode_classify',
+    riskClass: 'read',
+    description: 'Nested codemode delegate tool classifying a prompt against candidate labels via System One.',
+    inputSchema: z.object({
+      prompt: z.string().min(1),
+      labels: z.array(z.string().min(1)).min(1).max(32),
+    }),
+    describeActivity(input) {
+      return { label: `Classifying (${input.labels.length} labels)` };
+    },
+    async execute(input, ctx) {
+      if (!ctx.judgmentPort) {
+        // Deterministic fallback scoring when no System One port is configured
+        const pLower = input.prompt.toLowerCase();
+        const hit = input.labels.find((l) => pLower.includes(l.toLowerCase())) ?? input.labels[0]!;
+        return { ok: true, output: JSON.stringify({ label: hit, method: 'lexical-fallback' }), summary: hit };
+      }
+      let bestLabel = input.labels[0]!;
+      let bestProb = -1;
+      for (const label of input.labels) {
+        const run = await codemodeClassifyBattery.run(ctx.judgmentPort, { prompt: input.prompt, label });
+        const prob = run.readings.matches.probability;
+        if (prob > bestProb) {
+          bestProb = prob;
+          bestLabel = label;
+        }
+      }
+      return {
+        ok: true,
+        output: JSON.stringify({ label: bestLabel, probability: bestProb }),
+        summary: bestLabel,
+      };
+    },
+  };
+
+  const generateImagesTool: CoreToolDefinition<{
+    prompt: string;
+    providerId?: string | undefined;
+    modelId?: string | undefined;
+    size?: string | undefined;
+    aspectRatio?: string | undefined;
+  }> = {
+    name: 'codemode_generate_images',
+    riskClass: 'network',
+    description: 'Nested codemode delegate tool for image generation.',
+    inputSchema: z.object({
+      prompt: z.string().min(1),
+      providerId: z.string().optional(),
+      modelId: z.string().optional(),
+      size: z.string().optional(),
+      aspectRatio: z.string().optional(),
+    }),
+    describeActivity(input) {
+      return { label: `Generating image: ${input.prompt.slice(0, 48)}` };
+    },
+    async execute(input) {
+      if (!host.generateImages) {
+        return { ok: false, output: '', error: 'Image generation backend is not configured.' };
+      }
+      const res = await host.generateImages(input);
+      return { ok: true, output: typeof res === 'string' ? res : JSON.stringify(res) };
+    },
+  };
+
+  const codemodeTool: CoreToolDefinition<{
+    code: string;
+    timeout_ms?: number | undefined;
+    max_output_tokens?: number | undefined;
+  }> = {
+    name: 'codemode',
+    riskClass: 'exec',
+    description: 'Execute TypeScript/JavaScript orchestration code inside an isolated QuickJS-WASM sandbox with access to workspace tools, BM25 searchTools, and branch-scoped KV store.',
+    inputSchema: z.object({
+      code: z.string().min(1).describe('TypeScript/JavaScript body executed inside async QuickJS sandbox (no imports/exports)'),
+      timeout_ms: z.number().int().positive().optional().describe('Execution timeout in ms (clamped to [1000, settings.timeoutMs])'),
+      max_output_tokens: z.number().int().positive().optional().describe('Output token budget (clamped to [500, settings.maxOutputTokens])'),
+    }),
+    describeActivity(input) {
+      const firstLine = input.code.trim().split('\n', 1)[0]?.slice(0, 60) ?? 'script';
+      return { label: `Codemode: ${firstLine}` };
+    },
+    async execute(input, ctx) {
+      if (host.settings?.enabled === false) {
+        return { ok: false, output: '', error: 'codemode is disabled by settings.' };
+      }
+      const effectiveTimeout = Math.max(1_000, Math.min(maxTimeoutMs, input.timeout_ms ?? maxTimeoutMs));
+      const effectiveMaxTokens = Math.max(500, Math.min(maxOutputTokensDefault, input.max_output_tokens ?? maxOutputTokensDefault));
+      const maxChars = Math.max(2_000, effectiveMaxTokens * 4);
+
+      const descriptors: CodemodeToolDescriptor[] = host.registry
+        .list()
+        .filter((t) => t.name !== 'codemode' && t.name !== 'codemode_classify' && t.name !== 'codemode_generate_images')
+        .map((t) => ({
+          name: t.name,
+          description: t.description,
+          schema: getToolJsonSchema(t),
+        }));
+
+      const sessionStore = sessionStores.get(ctx.sessionId) ?? (Object.create(null) as Record<string, unknown>);
+      sessionStores.set(ctx.sessionId, sessionStore);
+
+      const callTool: CodemodeToolCaller = async (name, args) => {
+        if (name === 'codemode') throw new Error('Recursive codemode invocation is forbidden.');
+        if (host.invokeTool) {
+          return host.invokeTool(name, args, ctx);
+        }
+        const tool = host.registry.get(name);
+        if (!tool) throw new Error(`Unknown tool "${name}"`);
+        const parsed = tool.inputSchema.parse(args);
+        const res = await tool.execute(parsed, ctx);
+        if (!res.ok) throw new Error(res.error || res.output || `Tool "${name}" failed`);
+        return res.output;
+      };
+
+      let result: CodemodeExecutionResult;
+      try {
+        result = await runCodemodeSandbox({
+          code: input.code,
+          toolDescriptors: descriptors,
+          initialStore: sessionStore,
+          timeoutMs: effectiveTimeout,
+          maxMemoryMb,
+          signal: ctx.signal,
+          callTool,
+        });
+      } catch (err) {
+        return { ok: false, output: '', error: err instanceof Error ? err.message : String(err) };
+      }
+
+      for (const [k, v] of Object.entries(result.storeUpdates)) {
+        sessionStore[k] = v;
+      }
+
+      const sections: string[] = [];
+      if (result.consoleLines.length > 0) sections.push(result.consoleLines.join('\n'));
+      if (result.textOutputs.length > 0) sections.push(result.textOutputs.join('\n'));
+      if (result.returnValue !== undefined) {
+        sections.push(typeof result.returnValue === 'string' ? result.returnValue : JSON.stringify(result.returnValue, null, 2));
+      }
+      const extraSecrets = ctx.secretValuesProvider?.();
+      const rawCombined = redactLocalText(sections.join('\n\n'), extraSecrets);
+      const spilled = spillOverflowOutput(rawCombined, maxChars);
+
+      if (!result.ok) {
+        return {
+          ok: false,
+          output: spilled.text,
+          error: redactLocalText(result.error ?? 'codemode execution failed', extraSecrets),
+          ...(result.images.length > 0 ? { images: result.images } : {}),
+        };
+      }
+      return {
+        ok: true,
+        output: spilled.text || '(no output)',
+        ...(result.images.length > 0 ? { images: result.images } : {}),
+        summary: `codemode ok${spilled.spillPath ? ' (spilled)' : ''}`,
+      };
+    },
+  };
+
+  return [
+    codemodeTool as CoreToolDefinition,
+    classifyTool as CoreToolDefinition,
+    generateImagesTool as CoreToolDefinition,
+  ];
+}

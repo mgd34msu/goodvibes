@@ -2573,6 +2573,7 @@ export class NativeAgentDriver implements AgentDriver {
                   readonly tool: CoreToolDefinition;
                   readonly data: unknown;
                   readonly desc: ReturnType<CoreToolDefinition['describeActivity']>;
+                  readonly unknownParamHints: readonly string[];
                 };
             const preparedCalls: PreparedCall[] = [];
             for (const call of res.toolCalls) {
@@ -2589,9 +2590,18 @@ export class NativeAgentDriver implements AgentDriver {
                 preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
                 continue;
               }
-              const parsed = tool.inputSchema.safeParse(call.args);
+              const resolvedJudgment =
+                typeof this.options.judgmentPort === 'function' ? this.options.judgmentPort() : this.options.judgmentPort;
+              const repaired = await this.options.tools.prepareArguments(call.name, call.args, {
+                judgmentPort: resolvedJudgment,
+              });
+              const parsed = tool.inputSchema.safeParse(repaired.args);
               if (!parsed.success) {
-                const errMsg = `Invalid arguments for ${call.name}: ${parsed.error.message}`;
+                const hintSuffix =
+                  repaired.unknownParamHints.length > 0
+                    ? `\nHints: ${repaired.unknownParamHints.join(' ')}`
+                    : '';
+                const errMsg = `Invalid arguments for ${call.name}: ${parsed.error.message}${hintSuffix}`;
                 callbacks.onToolCall({ callId: call.id, toolName: call.name, label: `Invalid ${call.name} input`, status: 'error', error: errMsg, startedAt: Date.now() });
                 preparedCalls.push({ kind: 'error', callId: call.id, toolName: call.name, errMsg });
                 continue;
@@ -2605,7 +2615,7 @@ export class NativeAgentDriver implements AgentDriver {
                 status: 'running',
                 startedAt: Date.now(),
               });
-              preparedCalls.push({ kind: 'ready', callId: call.id, tool, data: parsed.data, desc });
+              preparedCalls.push({ kind: 'ready', callId: call.id, tool, data: parsed.data, desc, unknownParamHints: repaired.unknownParamHints });
             }
 
             // Wave-planned parallel execution for read-only & non-overlapping write tool calls
@@ -2703,6 +2713,10 @@ export class NativeAgentDriver implements AgentDriver {
                             signal: localAbort.signal,
                             exposure: this.options.exposure,
                             taintLedger: this.options.taintLedger,
+                            judgmentPort:
+                              typeof this.options.judgmentPort === 'function'
+                                ? this.options.judgmentPort()
+                                : this.options.judgmentPort,
                             secretValuesProvider: this.options.secretValuesProvider,
                           });
                           for (const p of desc.targetPaths ?? []) {
@@ -2720,9 +2734,13 @@ export class NativeAgentDriver implements AgentDriver {
                             safeDetail,
                             safeError,
                           );
-                          const rawToolContent = toolOut.ok
+                          const baseToolContent = toolOut.ok
                             ? toolOut.output
                             : `Error: ${toolOut.error ?? 'failed'}\n${toolOut.output}`;
+                          const rawToolContent =
+                            item.unknownParamHints.length > 0
+                              ? `${baseToolContent}\n[Parameter hints: ${item.unknownParamHints.join(' ')}]`
+                              : baseToolContent;
                           toolResultsByIndex[origIdx] = {
                             role: 'tool',
                             toolCallId: item.callId,

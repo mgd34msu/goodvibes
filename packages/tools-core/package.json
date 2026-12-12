@@ -9,11 +9,16 @@
     }
   },
   "dependencies": {
+    "@ast-grep/napi": "0.42.1",
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/judgment": "workspace:*",
     "@goodvibes/policy": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",
+    "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "graphql": "16.13.2",
+    "quickjs-emscripten-core": "0.32.0",
+    "sqlite-vec": "0.1.9",
     "zod": "^3.24.2"
   }
 }

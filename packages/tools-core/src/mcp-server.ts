@@ -1,11 +1,51 @@
+import { randomBytes } from 'node:crypto';
 import { redactLocalText } from '@goodvibes/redaction';
 import { getToolJsonSchema, type ToolRegistry } from './index.ts';
+import {
+  allowsMcpBatchRequests,
+  decodeMcpRoutingHeaderValue,
+  DEFAULT_LEGACY_HANDSHAKE_VERSION,
+  isSupportedMcpProtocolVersion,
+  LATEST_MCP_PROTOCOL_VERSION,
+  MCP_ERROR_CODES,
+  MCP_PROTOCOL_VERSIONS,
+  type McpProtocolVersion,
+  validateMcpSessionId,
+} from './mcp/protocol.ts';
+
+export const DEFAULT_MAX_MCP_LINE_CHARS = 16 * 1024 * 1024;
+export const MAX_HTTP_MCP_BODY_BYTES = 1024 * 1024;
+export const MAX_HTTP_MCP_BATCH_SIZE = 64;
 
 export interface McpServerPolicyCheck {
-  (input: { readonly toolName: string; readonly riskClass: string; readonly args: unknown }): Promise<{ readonly allowed: boolean; readonly reason?: string }> | { readonly allowed: boolean; readonly reason?: string };
+  (input: { readonly toolName: string; readonly riskClass: string; readonly args: unknown }):
+    | Promise<{ readonly allowed: boolean; readonly reason?: string }>
+    | { readonly allowed: boolean; readonly reason?: string };
 }
 
-export interface McpStdioServerOptions {
+export interface McpPromptDefinition {
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly arguments?: ReadonlyArray<{ readonly name: string; readonly description?: string; readonly required?: boolean }> | undefined;
+  get(args: Record<string, string>): Promise<{ readonly description?: string; readonly messages: ReadonlyArray<{ readonly role: string; readonly content: { readonly type: 'text'; readonly text: string } }> }>;
+}
+
+export interface McpResourceDefinition {
+  readonly uri: string;
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly mimeType?: string | undefined;
+  read(): Promise<{ readonly uri: string; readonly mimeType?: string; readonly text: string }>;
+}
+
+export interface McpResourceTemplate {
+  readonly uriTemplate: string;
+  readonly name: string;
+  readonly description?: string | undefined;
+  readonly mimeType?: string | undefined;
+}
+
+export interface OperatorMcpServerOptions {
   readonly tools: ToolRegistry;
   readonly workspaceRoot: string;
   readonly sessionId?: string | undefined;
@@ -13,7 +53,14 @@ export interface McpStdioServerOptions {
   readonly serverVersion?: string | undefined;
   readonly policyCheck?: McpServerPolicyCheck | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  readonly prompts?: readonly McpPromptDefinition[] | undefined;
+  readonly resources?: readonly McpResourceDefinition[] | undefined;
+  readonly resourceTemplates?: readonly McpResourceTemplate[] | undefined;
+}
+
+export interface McpStdioServerOptions extends OperatorMcpServerOptions {
   readonly writeLine: (line: string) => void;
+  readonly maxLineChars?: number | undefined;
 }
 
 interface JsonRpcRequest {
@@ -23,76 +70,228 @@ interface JsonRpcRequest {
   readonly params?: unknown;
 }
 
+export interface JsonRpcResponse {
+  readonly jsonrpc: '2.0';
+  readonly id: string | number | null;
+  readonly result?: unknown;
+  readonly error?: { readonly code: number; readonly message: string; readonly data?: unknown };
+}
+
+export interface McpRequestContext {
+  readonly sessionId?: string | undefined;
+  readonly protocolVersionHeader?: string | undefined;
+  readonly routingMethodHeader?: string | undefined;
+  readonly routingNameHeader?: string | undefined;
+}
+
 /**
- * MCP (Model Context Protocol) JSON-RPC 2.0 stdio server exposing GoodVibes tools
- * (`initialize`, `ping`, `tools/list`, `tools/call`, `resources/list`, `prompts/list`)
- * with policy gating and local secret redaction.
+ * Shared protocol core for GoodVibes MCP servers (stdio, Streamable HTTP, and Legacy HTTP+SSE).
+ * Handles all 5 MCP revisions, `initialize`, `server/discover`, `notifications/initialized`,
+ * `notifications/cancelled`, `ping`, `tools/{list,call}`, `prompts/{list,get}`, and
+ * `resources/{list,templates/list,read}` with policy gating and secret redaction.
  */
-export class McpStdioServer {
-  private readonly serverName: string;
-  private readonly serverVersion: string;
-  private readonly sessionId: string;
+export class OperatorMcpServer {
+  readonly serverName: string;
+  readonly serverVersion: string;
+  private readonly defaultSessionId: string;
+  private readonly inFlightCalls = new Map<string, AbortController>();
+  private readonly promptsByName = new Map<string, McpPromptDefinition>();
+  private readonly resourcesByUri = new Map<string, McpResourceDefinition>();
 
-  constructor(private readonly options: McpStdioServerOptions) {
+  constructor(private readonly options: OperatorMcpServerOptions) {
     this.serverName = options.serverName ?? 'goodvibes-mcp-server';
-    this.serverVersion = options.serverVersion ?? '4.0.0-alpha.1';
-    this.sessionId = options.sessionId ?? 'mcp-server';
+    this.serverVersion = options.serverVersion ?? '4.0.0';
+    this.defaultSessionId = options.sessionId ?? 'mcp-server';
+    for (const p of options.prompts ?? []) this.promptsByName.set(p.name, p);
+    for (const r of options.resources ?? []) this.resourcesByUri.set(r.uri, r);
   }
 
-  private reply(id: string | number | null | undefined, result: unknown): void {
-    if (id === undefined) return;
-    this.options.writeLine(JSON.stringify({ jsonrpc: '2.0', id, result }));
+  private capabilitiesPayload(): Record<string, unknown> {
+    return {
+      tools: { listChanged: false },
+      resources: { listChanged: false },
+      prompts: { listChanged: false },
+    };
   }
 
-  private replyError(id: string | number | null | undefined, code: number, message: string): void {
-    if (id === undefined) return;
-    this.options.writeLine(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }));
+  private serverInfoPayload(): { readonly name: string; readonly version: string } {
+    return { name: this.serverName, version: this.serverVersion };
   }
 
-  async handleLine(rawLine: string): Promise<void> {
-    const line = rawLine.trim();
-    if (!line) return;
-    let req: JsonRpcRequest;
-    try {
-      req = JSON.parse(line) as JsonRpcRequest;
-    } catch {
-      this.replyError(null, -32700, 'Parse error');
-      return;
+  private ok(id: string | number | null | undefined, result: unknown): JsonRpcResponse | undefined {
+    if (id === undefined) return undefined;
+    return { jsonrpc: '2.0', id, result };
+  }
+
+  private fail(
+    id: string | number | null | undefined,
+    code: number,
+    message: string,
+    data?: unknown,
+  ): JsonRpcResponse | undefined {
+    if (id === undefined) return undefined;
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code, message, ...(data !== undefined ? { data } : {}) },
+    };
+  }
+
+  async handleMessage(
+    raw: unknown,
+    ctx?: McpRequestContext,
+  ): Promise<JsonRpcResponse | undefined> {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return this.fail(null, MCP_ERROR_CODES.INVALID_REQUEST, 'Invalid Request');
     }
-    if (!req || typeof req !== 'object' || typeof req.method !== 'string') {
-      this.replyError(req?.id ?? null, -32600, 'Invalid Request');
-      return;
+    const req = raw as JsonRpcRequest;
+    if (typeof req.method !== 'string' || !req.method) {
+      return this.fail(req.id ?? null, MCP_ERROR_CODES.INVALID_REQUEST, 'Invalid Request');
     }
 
     const { id, method, params } = req;
-    if (method === 'notifications/initialized') return;
+
+    // Validate optional MCP HTTP routing headers when present
+    if (ctx?.protocolVersionHeader && !isSupportedMcpProtocolVersion(ctx.protocolVersionHeader)) {
+      return this.fail(
+        id ?? null,
+        MCP_ERROR_CODES.UNSUPPORTED_PROTOCOL_VERSION,
+        `Unsupported MCP-Protocol-Version header: ${ctx.protocolVersionHeader}`,
+        { supported: MCP_PROTOCOL_VERSIONS },
+      );
+    }
+    if (ctx?.routingMethodHeader) {
+      const decodedMethod = decodeMcpRoutingHeaderValue(ctx.routingMethodHeader);
+      if (decodedMethod !== method) {
+        return this.fail(
+          id ?? null,
+          MCP_ERROR_CODES.HEADER_MISMATCH,
+          `Mcp-Method header "${decodedMethod}" does not match JSON-RPC method "${method}"`,
+        );
+      }
+    }
+    if (ctx?.routingNameHeader && method === 'tools/call') {
+      const rec = (params && typeof params === 'object' ? params : {}) as { name?: unknown };
+      const decodedName = decodeMcpRoutingHeaderValue(ctx.routingNameHeader);
+      if (typeof rec.name === 'string' && decodedName !== rec.name) {
+        return this.fail(
+          id ?? null,
+          MCP_ERROR_CODES.HEADER_MISMATCH,
+          `Mcp-Name header "${decodedName}" does not match tool name "${rec.name}"`,
+        );
+      }
+    }
+
+    if (method === 'notifications/initialized') {
+      return undefined;
+    }
+
+    if (method === 'notifications/cancelled') {
+      const rec = (params && typeof params === 'object' ? params : {}) as { requestId?: unknown };
+      if (rec.requestId !== undefined && rec.requestId !== null) {
+        const key = `${ctx?.sessionId ?? this.defaultSessionId}::${String(rec.requestId)}`;
+        const controller = this.inFlightCalls.get(key);
+        if (controller) {
+          controller.abort();
+          this.inFlightCalls.delete(key);
+        }
+      }
+      return undefined;
+    }
+
+    if (method === 'server/discover') {
+      return this.ok(id, {
+        protocolVersion: LATEST_MCP_PROTOCOL_VERSION,
+        supportedProtocolVersions: MCP_PROTOCOL_VERSIONS,
+        capabilities: this.capabilitiesPayload(),
+        serverInfo: this.serverInfoPayload(),
+      });
+    }
 
     if (method === 'initialize') {
-      this.reply(id, {
-        protocolVersion: '2024-11-05',
-        capabilities: {
-          tools: { listChanged: false },
-          resources: { listChanged: false },
-          prompts: { listChanged: false },
-        },
-        serverInfo: { name: this.serverName, version: this.serverVersion },
+      const rec = (params && typeof params === 'object' ? params : {}) as { protocolVersion?: unknown };
+      const requested = typeof rec.protocolVersion === 'string' ? rec.protocolVersion : DEFAULT_LEGACY_HANDSHAKE_VERSION;
+      let negotiated: McpProtocolVersion = DEFAULT_LEGACY_HANDSHAKE_VERSION;
+      if (isSupportedMcpProtocolVersion(requested)) {
+        negotiated = requested;
+      } else if (typeof rec.protocolVersion === 'string') {
+        // Negotiate back to our latest legacy handshake version (per MCP spec) unless clearly invalid empty string
+        if (!requested.trim()) {
+          return this.fail(id, MCP_ERROR_CODES.UNSUPPORTED_PROTOCOL_VERSION, 'Empty protocolVersion', {
+            supported: MCP_PROTOCOL_VERSIONS,
+          });
+        }
+        negotiated = DEFAULT_LEGACY_HANDSHAKE_VERSION;
+      }
+      return this.ok(id, {
+        protocolVersion: negotiated,
+        capabilities: this.capabilitiesPayload(),
+        serverInfo: this.serverInfoPayload(),
       });
-      return;
     }
 
     if (method === 'ping') {
-      this.reply(id, {});
-      return;
-    }
-
-    if (method === 'resources/list') {
-      this.reply(id, { resources: [] });
-      return;
+      return this.ok(id, {});
     }
 
     if (method === 'prompts/list') {
-      this.reply(id, { prompts: [] });
-      return;
+      const prompts = [...this.promptsByName.values()].map((p) => ({
+        name: p.name,
+        ...(p.description ? { description: p.description } : {}),
+        ...(p.arguments ? { arguments: p.arguments } : {}),
+      }));
+      return this.ok(id, { prompts });
+    }
+
+    if (method === 'prompts/get') {
+      const rec = (params && typeof params === 'object' ? params : {}) as { name?: unknown; arguments?: unknown };
+      const name = typeof rec.name === 'string' ? rec.name.trim() : '';
+      const prompt = name ? this.promptsByName.get(name) : undefined;
+      if (!prompt) {
+        return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Unknown prompt: ${name}`);
+      }
+      const args: Record<string, string> = {};
+      if (rec.arguments && typeof rec.arguments === 'object' && !Array.isArray(rec.arguments)) {
+        for (const [k, v] of Object.entries(rec.arguments as Record<string, unknown>)) {
+          if (typeof v === 'string') args[k] = v;
+        }
+      }
+      const res = await prompt.get(args);
+      return this.ok(id, res);
+    }
+
+    if (method === 'resources/list') {
+      const resources = [...this.resourcesByUri.values()].map((r) => ({
+        uri: r.uri,
+        name: r.name,
+        ...(r.description ? { description: r.description } : {}),
+        ...(r.mimeType ? { mimeType: r.mimeType } : {}),
+      }));
+      return this.ok(id, { resources });
+    }
+
+    if (method === 'resources/templates/list') {
+      return this.ok(id, { resourceTemplates: [...(this.options.resourceTemplates ?? [])] });
+    }
+
+    if (method === 'resources/read') {
+      const rec = (params && typeof params === 'object' ? params : {}) as { uri?: unknown };
+      const uri = typeof rec.uri === 'string' ? rec.uri.trim() : '';
+      const resource = uri ? this.resourcesByUri.get(uri) : undefined;
+      if (!resource) {
+        return this.fail(id, MCP_ERROR_CODES.RESOURCE_NOT_FOUND, `Resource not found: ${uri}`, { uri });
+      }
+      const extraSecrets = this.options.secretValuesProvider?.();
+      const loaded = await resource.read();
+      return this.ok(id, {
+        contents: [
+          {
+            uri: loaded.uri,
+            ...(loaded.mimeType ? { mimeType: loaded.mimeType } : {}),
+            text: redactLocalText(loaded.text, extraSecrets),
+          },
+        ],
+      });
     }
 
     if (method === 'tools/list') {
@@ -101,8 +300,7 @@ export class McpStdioServer {
         description: t.description,
         inputSchema: getToolJsonSchema(t),
       }));
-      this.reply(id, { tools });
-      return;
+      return this.ok(id, { tools });
     }
 
     if (method === 'tools/call') {
@@ -110,13 +308,11 @@ export class McpStdioServer {
       const toolName = typeof rec.name === 'string' ? rec.name.trim() : '';
       const tool = toolName ? this.options.tools.get(toolName) : undefined;
       if (!tool) {
-        this.replyError(id, -32602, `Unknown tool: ${toolName}`);
-        return;
+        return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Unknown tool: ${toolName}`);
       }
       const parsed = tool.inputSchema.safeParse(rec.arguments ?? {});
       if (!parsed.success) {
-        this.replyError(id, -32602, `Invalid arguments for ${tool.name}: ${parsed.error.message}`);
-        return;
+        return this.fail(id, MCP_ERROR_CODES.INVALID_PARAMS, `Invalid arguments for ${tool.name}: ${parsed.error.message}`);
       }
       const extraSecrets = this.options.secretValuesProvider?.();
       if (this.options.policyCheck) {
@@ -128,25 +324,27 @@ export class McpStdioServer {
           });
           if (!decision.allowed) {
             const safeReason = redactLocalText(decision.reason ?? `Tool "${tool.name}" denied by policy`, extraSecrets);
-            this.reply(id, {
+            return this.ok(id, {
               content: [{ type: 'text', text: safeReason }],
               isError: true,
             });
-            return;
           }
         } catch (err) {
           const safeMsg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
-          this.reply(id, {
+          return this.ok(id, {
             content: [{ type: 'text', text: `Policy check failed: ${safeMsg}` }],
             isError: true,
           });
-          return;
         }
       }
+
+      const sessionId = ctx?.sessionId ?? this.defaultSessionId;
+      const callKey = id !== undefined && id !== null ? `${sessionId}::${String(id)}` : undefined;
+      const controller = new AbortController();
+      if (callKey) this.inFlightCalls.set(callKey, controller);
       try {
-        const controller = new AbortController();
         const out = await tool.execute(parsed.data, {
-          sessionId: this.sessionId,
+          sessionId,
           workspaceRoot: this.options.workspaceRoot,
           signal: controller.signal,
           secretValuesProvider: this.options.secretValuesProvider,
@@ -159,14 +357,635 @@ export class McpStdioServer {
             content.push({ type: 'image', data: img.dataBase64, mimeType: img.mimeType });
           }
         }
-        this.reply(id, { content, isError: !out.ok });
+        return this.ok(id, { content, isError: !out.ok });
       } catch (err) {
         const msg = redactLocalText(err instanceof Error ? err.message : String(err), extraSecrets);
-        this.reply(id, { content: [{ type: 'text', text: msg }], isError: true });
+        return this.ok(id, { content: [{ type: 'text', text: msg }], isError: true });
+      } finally {
+        if (callKey) this.inFlightCalls.delete(callKey);
       }
-      return;
     }
 
-    this.replyError(id, -32601, `Method not found: ${method}`);
+    return this.fail(id, MCP_ERROR_CODES.METHOD_NOT_FOUND, `Method not found: ${method}`);
   }
+}
+
+/**
+ * Newline-delimited JSON-RPC 2.0 MCP stdio server backed by `OperatorMcpServer`.
+ */
+export class McpStdioServer {
+  readonly core: OperatorMcpServer;
+  private readonly maxLineChars: number;
+
+  constructor(private readonly options: McpStdioServerOptions) {
+    this.core = new OperatorMcpServer(options);
+    this.maxLineChars = options.maxLineChars ?? DEFAULT_MAX_MCP_LINE_CHARS;
+  }
+
+  async handleLine(rawLine: string): Promise<void> {
+    if (rawLine.length > this.maxLineChars) {
+      this.options.writeLine(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: `Line exceeds ${this.maxLineChars} character limit` },
+        }),
+      );
+      return;
+    }
+    const line = rawLine.trim();
+    if (!line) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      this.options.writeLine(
+        JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }),
+      );
+      return;
+    }
+    const res = await this.core.handleMessage(parsed);
+    if (res) {
+      this.options.writeLine(JSON.stringify(res));
+    }
+  }
+}
+
+/**
+ * Serve newline-delimited JSON-RPC over a ReadableStream with concurrent line dispatch.
+ */
+export async function serveOperatorMcp(
+  input: ReadableStream<Uint8Array>,
+  options: McpStdioServerOptions,
+): Promise<void> {
+  const server = new McpStdioServer(options);
+  const maxChars = options.maxLineChars ?? DEFAULT_MAX_MCP_LINE_CHARS;
+  const reader = input.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let discardUntilNewline = false;
+  const pending = new Set<Promise<void>>();
+
+  const dispatch = (line: string): void => {
+    const p = server.handleLine(line).finally(() => pending.delete(p));
+    pending.add(p);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      buf += decoder.decode(value, { stream: true });
+      while (true) {
+        if (discardUntilNewline) {
+          const nl = buf.indexOf('\n');
+          if (nl === -1) {
+            buf = '';
+            break;
+          }
+          buf = buf.slice(nl + 1);
+          discardUntilNewline = false;
+        }
+        const idx = buf.indexOf('\n');
+        if (idx === -1) {
+          if (buf.length > maxChars) {
+            dispatch('x'.repeat(maxChars + 1));
+            buf = '';
+            discardUntilNewline = true;
+          }
+          break;
+        }
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 1);
+        dispatch(line);
+      }
+    }
+    if (!discardUntilNewline && buf.trim()) dispatch(buf);
+    await Promise.allSettled([...pending]);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export interface UniversalHttpMcpOptions extends OperatorMcpServerOptions {
+  /** Allowed Host header values (without port) or full `host:port`; defaults to loopback hosts. */
+  readonly allowedHosts?: readonly string[] | undefined;
+  /** Allowed Origin header values (e.g. `http://localhost:3000`); defaults to loopback origins when Origin is present. */
+  readonly allowedOrigins?: readonly string[] | undefined;
+  /** Optional owner-key resolver for multi-user/auth session isolation (return undefined -> 401). */
+  readonly resolveOwnerKey?: ((req: Request) => Promise<string | undefined> | string | undefined) | undefined;
+  readonly maxBodyBytes?: number | undefined;
+  readonly maxBatchSize?: number | undefined;
+  readonly maxSessions?: number | undefined;
+  readonly maxStreams?: number | undefined;
+  readonly maxStreamsPerSession?: number | undefined;
+  readonly sessionTtlMs?: number | undefined;
+  readonly maxReplayEvents?: number | undefined;
+  readonly sseHighWaterMark?: number | undefined;
+  readonly keepaliveIntervalMs?: number | undefined;
+}
+
+interface SseStreamHandle {
+  readonly prefix: string;
+  readonly enqueue: (frame: string) => boolean;
+  readonly close: () => void;
+}
+
+interface ReplayEvent {
+  readonly id: string;
+  readonly frame: string;
+}
+
+interface HttpMcpSession {
+  readonly id: string;
+  readonly ownerKey: string;
+  protocolVersion: McpProtocolVersion;
+  lastActiveAt: number;
+  readonly streams: Set<SseStreamHandle>;
+  readonly replayByPrefix: Map<string, ReplayEvent[]>;
+  nextEventSeq: number;
+}
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+function parseHostWithoutPort(hostHeader: string): string {
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const close = trimmed.indexOf(']');
+    return close === -1 ? trimmed : trimmed.slice(0, close + 1);
+  }
+  const colon = trimmed.indexOf(':');
+  return colon === -1 ? trimmed : trimmed.slice(0, colon);
+}
+
+function isAllowedHost(hostHeader: string | null, allowedHosts?: readonly string[]): boolean {
+  if (!hostHeader) return false;
+  const hostOnly = parseHostWithoutPort(hostHeader);
+  if (allowedHosts && allowedHosts.length > 0) {
+    return allowedHosts.some((h) => h.toLowerCase() === hostHeader.toLowerCase() || h.toLowerCase() === hostOnly);
+  }
+  return LOOPBACK_HOSTS.has(hostOnly);
+}
+
+function isAllowedOrigin(originHeader: string | null, allowedOrigins?: readonly string[]): boolean {
+  if (originHeader === null) return true;
+  const trimmed = originHeader.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return false;
+  if (allowedOrigins && allowedOrigins.length > 0) {
+    return allowedOrigins.includes(trimmed);
+  }
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+    const hostname = u.hostname.toLowerCase();
+    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1';
+  } catch {
+    return false;
+  }
+}
+
+function acceptPrefersSse(acceptHeader: string | null): boolean {
+  if (!acceptHeader) return false;
+  let sseQ = -1;
+  let jsonQ = -1;
+  for (const part of acceptHeader.split(',')) {
+    const pieces = part.trim().split(';').map((s) => s.trim());
+    const media = (pieces[0] ?? '').toLowerCase();
+    let q = 1;
+    for (const p of pieces.slice(1)) {
+      if (p.startsWith('q=')) {
+        const parsed = Number(p.slice(2));
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (media === 'text/event-stream') sseQ = Math.max(sseQ, q);
+    else if (media === 'application/json') jsonQ = Math.max(jsonQ, q);
+  }
+  return sseQ > 0 && sseQ > jsonQ;
+}
+
+function acceptAllowsSse(acceptHeader: string | null): boolean {
+  if (!acceptHeader) return false;
+  for (const part of acceptHeader.split(',')) {
+    const pieces = part.trim().split(';').map((s) => s.trim());
+    const media = (pieces[0] ?? '').toLowerCase();
+    let q = 1;
+    for (const p of pieces.slice(1)) {
+      if (p.startsWith('q=')) {
+        const parsed = Number(p.slice(2));
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (media === 'text/event-stream' && q > 0) return true;
+  }
+  return false;
+}
+
+async function readBoundedRequestBody(req: Request, maxBytes: number): Promise<string | undefined> {
+  const lenHeader = req.headers.get('content-length');
+  if (lenHeader && Number(lenHeader) > maxBytes) return undefined;
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return undefined;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+export interface UniversalHttpMcpHandler {
+  readonly core: OperatorMcpServer;
+  handle(req: Request): Promise<Response>;
+  close(): void;
+  getActiveSessionCount(): number;
+}
+
+/**
+ * Universal HTTP MCP handler serving both:
+ * - Streamable HTTP (`/mcp`, `/api/mcp`) with `POST`, `GET` standalone SSE + `Last-Event-ID` replay, and `DELETE`
+ * - Legacy `2024-11-05` HTTP+SSE (`/mcp/sse` + `/mcp/messages`, `/api/mcp/sse` + `/api/mcp/messages`)
+ * with DNS-rebinding (`Host`/`Origin`) defense, optional owner-key isolation, 192-bit session IDs, and strict caps.
+ */
+export function createUniversalHttpMcpHandler(options: UniversalHttpMcpOptions): UniversalHttpMcpHandler {
+  const core = new OperatorMcpServer(options);
+  const maxBodyBytes = options.maxBodyBytes ?? MAX_HTTP_MCP_BODY_BYTES;
+  const maxBatchSize = options.maxBatchSize ?? MAX_HTTP_MCP_BATCH_SIZE;
+  const maxSessions = options.maxSessions ?? 256;
+  const maxStreams = options.maxStreams ?? 256;
+  const maxStreamsPerSession = options.maxStreamsPerSession ?? 4;
+  const sessionTtlMs = options.sessionTtlMs ?? 30 * 60_000;
+  const maxReplayEvents = options.maxReplayEvents ?? 128;
+  const sseHighWaterMark = options.sseHighWaterMark ?? 64;
+  const keepaliveIntervalMs = options.keepaliveIntervalMs ?? 30_000;
+
+  const sessions = new Map<string, HttpMcpSession>();
+  const allStreams = new Set<SseStreamHandle>();
+  const encoder = new TextEncoder();
+
+  const evictExpiredSessions = (): void => {
+    const now = Date.now();
+    for (const [id, session] of sessions.entries()) {
+      if (now - session.lastActiveAt > sessionTtlMs) {
+        for (const s of [...session.streams]) s.close();
+        sessions.delete(id);
+      }
+    }
+  };
+
+  const createSession = (ownerKey: string, protocolVersion: McpProtocolVersion): HttpMcpSession | undefined => {
+    evictExpiredSessions();
+    if (sessions.size >= maxSessions) return undefined;
+    const id = randomBytes(24).toString('base64url');
+    const session: HttpMcpSession = {
+      id,
+      ownerKey,
+      protocolVersion,
+      lastActiveAt: Date.now(),
+      streams: new Set(),
+      replayByPrefix: new Map(),
+      nextEventSeq: 1,
+    };
+    sessions.set(id, session);
+    return session;
+  };
+
+  const recordReplayEvent = (session: HttpMcpSession, prefix: string, frame: string, eventId: string): void => {
+    let list = session.replayByPrefix.get(prefix);
+    if (!list) {
+      list = [];
+      session.replayByPrefix.set(prefix, list);
+    }
+    list.push({ id: eventId, frame });
+    if (list.length > maxReplayEvents) {
+      list.splice(0, list.length - maxReplayEvents);
+    }
+  };
+
+  const openSseResponse = (
+    session: HttpMcpSession,
+    prefix: string,
+    initialFrames: readonly string[],
+    extraHeaders?: Record<string, string>,
+  ): Response | undefined => {
+    if (allStreams.size >= maxStreams || session.streams.size >= maxStreamsPerSession) {
+      return undefined;
+    }
+    let controllerRef: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+    let closed = false;
+
+    const handle: SseStreamHandle = {
+      prefix,
+      enqueue: (frame: string): boolean => {
+        if (closed || !controllerRef) return false;
+        if ((controllerRef.desiredSize ?? 1) <= 0) {
+          handle.close();
+          return false;
+        }
+        try {
+          controllerRef.enqueue(encoder.encode(frame));
+          return true;
+        } catch {
+          handle.close();
+          return false;
+        }
+      },
+      close: (): void => {
+        if (closed) return;
+        closed = true;
+        if (keepaliveTimer) clearInterval(keepaliveTimer);
+        session.streams.delete(handle);
+        allStreams.delete(handle);
+        try { controllerRef?.close(); } catch { /* already closed */ }
+      },
+    };
+
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          controllerRef = controller;
+          session.streams.add(handle);
+          allStreams.add(handle);
+          for (const frame of initialFrames) {
+            if (!handle.enqueue(frame)) break;
+          }
+          if (closed) return;
+          keepaliveTimer = setInterval(() => {
+            handle.enqueue(': keepalive\n\n');
+          }, keepaliveIntervalMs);
+          (keepaliveTimer as unknown as { unref?: () => void }).unref?.();
+        },
+        cancel: () => {
+          handle.close();
+        },
+      },
+      new CountQueuingStrategy({ highWaterMark: sseHighWaterMark }),
+    );
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'Mcp-Session-Id': session.id,
+        ...(extraHeaders ?? {}),
+      },
+    });
+  };
+
+  const handle = async (req: Request): Promise<Response> => {
+    // DNS-rebinding defense: Host & Origin checks
+    const url = new URL(req.url);
+    const hostHeader = req.headers.get('host') ?? url.host;
+    if (!isAllowedHost(hostHeader, options.allowedHosts)) {
+      return new Response('Forbidden host', { status: 403 });
+    }
+    if (!isAllowedOrigin(req.headers.get('origin'), options.allowedOrigins)) {
+      return new Response('Forbidden origin', { status: 403 });
+    }
+
+    let ownerKey = 'default';
+    if (options.resolveOwnerKey) {
+      const resolved = await options.resolveOwnerKey(req);
+      if (!resolved) return new Response('Unauthorized', { status: 401 });
+      ownerKey = resolved;
+    }
+
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+    const isLegacySse = pathname.endsWith('/sse');
+    const isLegacyMessages = pathname.endsWith('/messages');
+
+    // Legacy 2024-11-05 HTTP+SSE: GET .../sse
+    if (isLegacySse) {
+      if (req.method !== 'GET') return new Response('Method Not Allowed', { status: 405 });
+      const session = createSession(ownerKey, '2024-11-05');
+      if (!session) return new Response('Too Many Sessions', { status: 503 });
+      const messagesPath = `${pathname.slice(0, -4)}/messages?sessionId=${encodeURIComponent(session.id)}`;
+      const sseResp = openSseResponse(session, 'legacy', [`event: endpoint\ndata: ${messagesPath}\n\n`]);
+      if (!sseResp) {
+        sessions.delete(session.id);
+        return new Response('Too Many Streams', { status: 503 });
+      }
+      return sseResp;
+    }
+
+    // Legacy 2024-11-05 HTTP+SSE: POST .../messages?sessionId=<id>
+    if (isLegacyMessages) {
+      if (req.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
+      const sid = validateMcpSessionId(url.searchParams.get('sessionId'));
+      const session = sid ? sessions.get(sid) : undefined;
+      if (!session || session.ownerKey !== ownerKey) {
+        return new Response('Unknown session', { status: 404 });
+      }
+      session.lastActiveAt = Date.now();
+      const bodyText = await readBoundedRequestBody(req, maxBodyBytes);
+      if (bodyText === undefined) return new Response('Payload Too Large', { status: 413 });
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(bodyText);
+      } catch {
+        return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, { status: 400 });
+      }
+      const reply = await core.handleMessage(parsed, { sessionId: session.id });
+      if (reply) {
+        const frame = `event: message\ndata: ${JSON.stringify(reply)}\n\n`;
+        for (const stream of [...session.streams]) {
+          stream.enqueue(frame);
+        }
+      }
+      return new Response(null, { status: 202 });
+    }
+
+    // Streamable HTTP: DELETE
+    if (req.method === 'DELETE') {
+      const sid = validateMcpSessionId(req.headers.get('mcp-session-id'));
+      const session = sid ? sessions.get(sid) : undefined;
+      if (!session || session.ownerKey !== ownerKey) {
+        return new Response('Session Not Found', { status: 404 });
+      }
+      for (const s of [...session.streams]) s.close();
+      sessions.delete(session.id);
+      return new Response(null, { status: 204 });
+    }
+
+    // Streamable HTTP: GET (standalone SSE + Last-Event-ID replay)
+    if (req.method === 'GET') {
+      if (!acceptAllowsSse(req.headers.get('accept'))) {
+        return new Response('Accept header must include text/event-stream', { status: 405 });
+      }
+      const sid = validateMcpSessionId(req.headers.get('mcp-session-id'));
+      const session = sid ? sessions.get(sid) : undefined;
+      if (!session || session.ownerKey !== ownerKey) {
+        return new Response('Session Not Found', { status: 404 });
+      }
+      session.lastActiveAt = Date.now();
+      const lastEventId = req.headers.get('last-event-id')?.trim();
+      let prefix = 'standalone';
+      const initialFrames: string[] = [];
+      if (lastEventId) {
+        const colonIdx = lastEventId.lastIndexOf(':');
+        if (colonIdx > 0) {
+          prefix = lastEventId.slice(0, colonIdx);
+        }
+        const history = session.replayByPrefix.get(prefix) ?? [];
+        const startIdx = history.findIndex((e) => e.id === lastEventId);
+        if (startIdx !== -1) {
+          for (const evt of history.slice(startIdx + 1)) {
+            initialFrames.push(evt.frame);
+          }
+        }
+      } else {
+        initialFrames.push(`id: ${prefix}:0\n\n`);
+      }
+      const resp = openSseResponse(session, prefix, initialFrames);
+      if (!resp) return new Response('Too Many Streams', { status: 503 });
+      return resp;
+    }
+
+    // Streamable HTTP: POST
+    if (req.method !== 'POST') {
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+
+    const bodyText = await readBoundedRequestBody(req, maxBodyBytes);
+    if (bodyText === undefined) {
+      return new Response('Payload Too Large', { status: 413 });
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch {
+      return Response.json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, { status: 400 });
+    }
+
+    const versionHeader = req.headers.get('mcp-protocol-version')?.trim() || undefined;
+    const routingMethodHeader = req.headers.get('mcp-method')?.trim() || undefined;
+    const routingNameHeader = req.headers.get('mcp-name')?.trim() || undefined;
+    const rawSessionId = req.headers.get('mcp-session-id');
+
+    let session: HttpMcpSession | undefined;
+    if (rawSessionId !== null) {
+      const validSid = validateMcpSessionId(rawSessionId);
+      if (!validSid) return new Response('Invalid Mcp-Session-Id', { status: 400 });
+      session = sessions.get(validSid);
+      if (!session || session.ownerKey !== ownerKey) {
+        return new Response('Session Not Found', { status: 404 });
+      }
+      session.lastActiveAt = Date.now();
+    }
+
+    const effectiveVersion: McpProtocolVersion =
+      versionHeader && isSupportedMcpProtocolVersion(versionHeader)
+        ? versionHeader
+        : session?.protocolVersion ?? DEFAULT_LEGACY_HANDSHAKE_VERSION;
+
+    if (Array.isArray(parsed)) {
+      if (!allowsMcpBatchRequests(effectiveVersion)) {
+        return Response.json(
+          { jsonrpc: '2.0', id: null, error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: `Batch requests are not permitted in MCP ${effectiveVersion}` } },
+          { status: 400 },
+        );
+      }
+      if (parsed.length === 0 || parsed.length > maxBatchSize) {
+        return Response.json(
+          { jsonrpc: '2.0', id: null, error: { code: MCP_ERROR_CODES.INVALID_REQUEST, message: `Batch size must be between 1 and ${maxBatchSize}` } },
+          { status: 400 },
+        );
+      }
+      const replies: JsonRpcResponse[] = [];
+      for (const item of parsed) {
+        const res = await core.handleMessage(item, {
+          sessionId: session?.id,
+          protocolVersionHeader: versionHeader,
+        });
+        if (res) replies.push(res);
+      }
+      if (replies.length === 0) return new Response(null, { status: 202 });
+      return Response.json(replies, {
+        status: 200,
+        ...(session ? { headers: { 'Mcp-Session-Id': session.id } } : {}),
+      });
+    }
+
+    const isInit =
+      parsed && typeof parsed === 'object' && (parsed as { method?: unknown }).method === 'initialize';
+    if (isInit && !session) {
+      session = createSession(ownerKey, effectiveVersion);
+      if (!session) return new Response('Too Many Sessions', { status: 503 });
+    }
+
+    const reply = await core.handleMessage(parsed, {
+      sessionId: session?.id,
+      protocolVersionHeader: versionHeader,
+      routingMethodHeader,
+      routingNameHeader,
+    });
+
+    if (isInit && session && reply?.result && typeof reply.result === 'object') {
+      const negotiated = (reply.result as { protocolVersion?: unknown }).protocolVersion;
+      if (typeof negotiated === 'string' && isSupportedMcpProtocolVersion(negotiated)) {
+        session.protocolVersion = negotiated;
+      }
+    }
+
+    if (!reply) {
+      return new Response(null, {
+        status: 202,
+        ...(session ? { headers: { 'Mcp-Session-Id': session.id } } : {}),
+      });
+    }
+
+    if (acceptPrefersSse(req.headers.get('accept'))) {
+      const postPrefix = `post-${randomBytes(6).toString('hex')}`;
+      const eventId = `${postPrefix}:${session ? session.nextEventSeq++ : 1}`;
+      const frame = `id: ${eventId}\nevent: message\ndata: ${JSON.stringify(reply)}\n\n`;
+      if (session) {
+        recordReplayEvent(session, postPrefix, frame, eventId);
+      }
+      return new Response(frame, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          ...(session ? { 'Mcp-Session-Id': session.id } : {}),
+        },
+      });
+    }
+
+    return Response.json(reply, {
+      status: 200,
+      ...(session ? { headers: { 'Mcp-Session-Id': session.id } } : {}),
+    });
+  };
+
+  return {
+    core,
+    handle,
+    close: () => {
+      for (const s of [...allStreams]) s.close();
+      sessions.clear();
+    },
+    getActiveSessionCount: () => sessions.size,
+  };
 }

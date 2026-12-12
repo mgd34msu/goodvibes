@@ -1,0 +1,748 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { closeSync, mkdirSync, openSync, statSync, unlinkSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import {
+  assertSafePublicHttpUrlResolved,
+  assertSafeServiceBaseUrlResolved,
+  isCloudMetadataHost,
+  isRestrictedHost,
+  readBoundedTextStream,
+} from '@goodvibes/sandbox';
+
+/**
+ * MCP OAuth 2.1 discovery (RFC 9728 PRM, RFC 8414 / OIDC AS), CIMD validation, PKCE S256,
+ * RFC 7591 Dynamic Client Registration, RFC 8707/9207 token exchange, and single-flight +
+ * file-locked rotating refresh-token renewal, lifted from `main@0793f5bee:platform/mcp/oauth-discovery.ts`.
+ */
+
+export const MAX_OAUTH_METADATA_BYTES = 1024 * 1024;
+export const OAUTH_FETCH_TIMEOUT_MS = 10_000;
+
+export interface BearerChallenge {
+  readonly resourceMetadata?: string | undefined;
+  readonly scope?: string | undefined;
+  readonly realm?: string | undefined;
+  readonly error?: string | undefined;
+  readonly errorDescription?: string | undefined;
+}
+
+export interface ProtectedResourceMetadata {
+  readonly resource: string;
+  readonly authorization_servers: readonly string[];
+  readonly scopes_supported?: readonly string[] | undefined;
+  readonly bearer_methods_supported?: readonly string[] | undefined;
+}
+
+export interface AuthorizationServerMetadata {
+  readonly issuer: string;
+  readonly authorization_endpoint: string;
+  readonly token_endpoint: string;
+  readonly registration_endpoint?: string | undefined;
+  readonly scopes_supported?: readonly string[] | undefined;
+  readonly response_types_supported?: readonly string[] | undefined;
+  readonly grant_types_supported?: readonly string[] | undefined;
+  readonly token_endpoint_auth_methods_supported?: readonly string[] | undefined;
+  readonly code_challenge_methods_supported?: readonly string[] | undefined;
+  readonly authorization_response_iss_parameter_supported?: boolean | undefined;
+  readonly pkceSupported: boolean;
+}
+
+export interface McpOAuthClientRegistration {
+  readonly clientId: string;
+  readonly clientSecret?: string | undefined;
+  readonly clientSecretExpiresAt?: number | undefined;
+  readonly tokenEndpointAuthMethod: 'none' | 'client_secret_basic' | 'client_secret_post';
+  readonly redirectUris: readonly string[];
+}
+
+export interface McpOAuthTokenRecord {
+  readonly accessToken: string;
+  readonly tokenType: string;
+  readonly refreshToken?: string | undefined;
+  readonly expiresAt?: number | undefined;
+  readonly scope?: string | undefined;
+  readonly resource: string;
+  readonly issuer: string;
+  readonly clientId: string;
+  readonly clientSecret?: string | undefined;
+  readonly clientSecretExpiresAt?: number | undefined;
+  readonly tokenEndpoint: string;
+  readonly tokenEndpointAuthMethod: 'none' | 'client_secret_basic' | 'client_secret_post';
+}
+
+export interface OAuthFetchOptions {
+  readonly allowHttp?: boolean | undefined;
+  readonly approvedPrivateHosts?: ReadonlySet<string> | undefined;
+  readonly fetchImpl?: typeof fetch | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/**
+ * Derive the daemon-scoped SecretStore key for an MCP server's OAuth token record:
+ * `GOODVIBES_MCP_OAUTH_<NAME>` (with 12-hex SHA-256 suffix when `serverName` contains non-alphanumerics).
+ */
+export function mcpOAuthSecretKey(serverName: string): string {
+  const clean = serverName.trim();
+  if (/^[A-Za-z0-9_]+$/.test(clean)) {
+    return `GOODVIBES_MCP_OAUTH_${clean.toUpperCase()}`;
+  }
+  const slug = clean.replace(/[^A-Za-z0-9]+/g, '_').replace(/^_+|_+$/g, '').toUpperCase() || 'SERVER';
+  const suffix = createHash('sha256').update(clean).digest('hex').slice(0, 12).toUpperCase();
+  return `GOODVIBES_MCP_OAUTH_${slug}_${suffix}`;
+}
+
+/**
+ * Parse a `WWW-Authenticate: Bearer ...` challenge header, stopping cleanly before any second scheme
+ * (e.g. `, Basic realm=...`).
+ */
+export function parseWwwAuthenticateBearer(headerValue: string): BearerChallenge | undefined {
+  const m = /\bBearer\b(?:\s+|$)/i.exec(headerValue);
+  if (!m) return undefined;
+  const rest = headerValue.slice(m.index + m[0].length);
+  const out: Record<string, string> = {};
+  let i = 0;
+  while (i < rest.length) {
+    while (i < rest.length && (rest[i] === ' ' || rest[i] === '\t' || rest[i] === ',')) i += 1;
+    if (i >= rest.length) break;
+    const keyStart = i;
+    while (i < rest.length && /[A-Za-z0-9_-]/.test(rest[i]!)) i += 1;
+    const key = rest.slice(keyStart, i).toLowerCase();
+    while (i < rest.length && (rest[i] === ' ' || rest[i] === '\t')) i += 1;
+    if (rest[i] !== '=') {
+      // Hit a second auth scheme (e.g. `Basic realm=...`): stop parsing Bearer params!
+      break;
+    }
+    i += 1;
+    while (i < rest.length && (rest[i] === ' ' || rest[i] === '\t')) i += 1;
+    let val = '';
+    if (rest[i] === '"') {
+      i += 1;
+      while (i < rest.length && rest[i] !== '"') {
+        if (rest[i] === '\\' && i + 1 < rest.length) {
+          val += rest[i + 1]!;
+          i += 2;
+        } else {
+          val += rest[i]!;
+          i += 1;
+        }
+      }
+      if (rest[i] === '"') i += 1;
+    } else {
+      const valStart = i;
+      while (i < rest.length && rest[i] !== ',' && rest[i] !== ' ') i += 1;
+      val = rest.slice(valStart, i);
+    }
+    if (key) out[key] = val;
+  }
+  return {
+    ...(out['resource_metadata'] ? { resourceMetadata: out['resource_metadata'] } : {}),
+    ...(out['scope'] ? { scope: out['scope'] } : {}),
+    ...(out['realm'] ? { realm: out['realm'] } : {}),
+    ...(out['error'] ? { error: out['error'] } : {}),
+    ...(out['error_description'] ? { errorDescription: out['error_description'] } : {}),
+  };
+}
+
+/**
+ * Validate an OAuth URL through `@goodvibes/sandbox`'s canonical SSRF/metadata boundary.
+ */
+export async function assertSafeOAuthUrl(rawUrl: string, opts?: OAuthFetchOptions): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid OAuth URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== 'https:' && !(opts?.allowHttp && parsed.protocol === 'http:')) {
+    throw new Error(`Refused non-HTTPS OAuth URL "${rawUrl}" (set allowHttp only for trusted local endpoints)`);
+  }
+  if (isCloudMetadataHost(parsed.hostname)) {
+    throw new Error(`Refused cloud metadata OAuth URL "${rawUrl}"`);
+  }
+  if (opts?.approvedPrivateHosts?.has(parsed.hostname.toLowerCase())) {
+    await assertSafeServiceBaseUrlResolved(rawUrl, 'MCP OAuth URL');
+    return parsed;
+  }
+  if (opts?.allowHttp && (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1' || parsed.hostname === '[::1]')) {
+    await assertSafeServiceBaseUrlResolved(rawUrl, 'MCP OAuth loopback URL');
+    return parsed;
+  }
+  await assertSafePublicHttpUrlResolved(rawUrl);
+  return parsed;
+}
+
+/**
+ * Validate a Client ID Metadata Document (CIMD) URL: `https://`, non-empty path, no dot segments,
+ * no fragment, no userinfo, no IP literal, no loopback, no single-label host.
+ */
+export function validateClientIdMetadataUrl(rawUrl: string): URL {
+  if (/[\u0000-\u0020\u007f]/.test(rawUrl)) {
+    throw new Error('CIMD URL must not contain control characters or whitespace');
+  }
+  if (rawUrl.includes('\\')) {
+    throw new Error('CIMD URL must not contain backslashes');
+  }
+  if (rawUrl.includes('#')) {
+    throw new Error('CIMD URL must not include a fragment');
+  }
+  if (!/^https:\/\/[^/?#@\\]+\//i.test(rawUrl)) {
+    throw new Error('CIMD URL must use https:// with an explicit host, no userinfo, and a non-empty path');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid CIMD URL: "${rawUrl}"`);
+  }
+  if (parsed.protocol !== 'https:') throw new Error('CIMD URL must use https://');
+  if (!parsed.pathname || parsed.pathname === '/') throw new Error('CIMD URL must have a non-empty path');
+  if (parsed.hash) throw new Error('CIMD URL must not include a fragment');
+  if (parsed.username || parsed.password) throw new Error('CIMD URL must not include userinfo');
+
+  const rawPath = rawUrl.replace(/^https:\/\/[^/?#@\\]+/i, '').split('?', 1)[0] ?? '';
+  if (rawPath !== parsed.pathname) {
+    throw new Error('CIMD URL path must already be normalized (no dot segments or parser rewrites)');
+  }
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(rawPath);
+  } catch {
+    throw new Error('CIMD URL contains invalid percent-encoding');
+  }
+  const hasDotOrBackslash = (p: string): boolean =>
+    p.includes('\\') || p.includes('/./') || p.includes('/../') || p.endsWith('/.') || p.endsWith('/..');
+  if (hasDotOrBackslash(rawPath) || hasDotOrBackslash(decodedPath)) {
+    throw new Error('CIMD URL must not contain dot segments or backslashes');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const labels = host.replace(/\.$/, '').split('.');
+  if (
+    labels.length < 2
+    || labels.some((l) => l.length === 0)
+    || /^\d+\.\d+\.\d+\.\d+$/.test(host)
+    || host.includes(':')
+    || isRestrictedHost(host)
+  ) {
+    throw new Error(`CIMD host "${host}" must be a public multi-label domain`);
+  }
+  return parsed;
+}
+
+export async function fetchSafeOAuthJson(
+  rawUrl: string,
+  opts?: OAuthFetchOptions & { readonly method?: 'GET' | 'POST' | undefined; readonly headers?: Record<string, string> | undefined; readonly body?: string | undefined },
+): Promise<{ readonly status: number; readonly json: Record<string, unknown> }> {
+  await assertSafeOAuthUrl(rawUrl, opts);
+  const fetcher = opts?.fetchImpl ?? fetch;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error('OAuth metadata request timed out')), OAUTH_FETCH_TIMEOUT_MS);
+  if (typeof timer.unref === 'function') timer.unref();
+  const onAbort = (): void => ac.abort(opts?.signal?.reason);
+  opts?.signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const res = await fetcher(rawUrl, {
+      method: opts?.method ?? 'GET',
+      headers: { Accept: 'application/json', ...(opts?.headers ?? {}) },
+      ...(opts?.body !== undefined ? { body: opts.body } : {}),
+      redirect: 'manual',
+      signal: ac.signal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error(`Refused HTTP ${res.status} redirect while fetching OAuth endpoint "${rawUrl}"`);
+    }
+    const bounded = await readBoundedTextStream(res, MAX_OAUTH_METADATA_BYTES);
+    if (bounded.truncated || Buffer.byteLength(bounded.text, 'utf8') > MAX_OAUTH_METADATA_BYTES) {
+      throw new Error(`OAuth response from "${rawUrl}" exceeded ${MAX_OAUTH_METADATA_BYTES} bytes`);
+    }
+    const text = bounded.text;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error(`OAuth endpoint "${rawUrl}" returned non-JSON body (HTTP ${res.status})`);
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      throw new Error(`OAuth endpoint "${rawUrl}" returned non-object JSON`);
+    }
+    return { status: res.status, json: parsed as Record<string, unknown> };
+  } finally {
+    clearTimeout(timer);
+    opts?.signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+export function canonicalizeResourceUrl(rawUrl: string): string {
+  const u = new URL(rawUrl);
+  u.hash = '';
+  const path = u.pathname === '/' ? '' : u.pathname.replace(/\/+$/, '');
+  return `${u.origin}${path}${u.search}`;
+}
+
+/**
+ * RFC 8707 resource match check preventing cross-origin or sibling-path token reuse.
+ */
+export function oauthTokenMatchesServerUrl(tokenResource: string, serverUrl: string): boolean {
+  try {
+    const t = new URL(tokenResource);
+    const s = new URL(serverUrl);
+    if (t.origin !== s.origin) return false;
+    if (t.search !== '' && t.search !== s.search) return false;
+    const tPath = t.pathname.replace(/\/+$/, '') || '/';
+    const sPath = s.pathname.replace(/\/+$/, '') || '/';
+    if (tPath === '/' || tPath === sPath) return true;
+    return sPath.startsWith(`${tPath}/`);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * RFC 9728 Protected Resource Metadata discovery.
+ */
+export async function discoverProtectedResourceMetadata(
+  serverUrl: string,
+  opts?: OAuthFetchOptions & { readonly challenge?: BearerChallenge | undefined },
+): Promise<ProtectedResourceMetadata> {
+  const parsedServer = await assertSafeOAuthUrl(serverUrl, opts);
+  const pathSuffix = parsedServer.pathname === '/' ? '' : parsedServer.pathname.replace(/\/+$/, '');
+  const candidates: Array<{ readonly url: string; readonly isRootFallback: boolean }> = [];
+  if (opts?.challenge?.resourceMetadata) {
+    candidates.push({ url: opts.challenge.resourceMetadata, isRootFallback: false });
+  } else {
+    if (pathSuffix) {
+      candidates.push({ url: `${parsedServer.origin}/.well-known/oauth-protected-resource${pathSuffix}`, isRootFallback: false });
+    }
+    candidates.push({ url: `${parsedServer.origin}/.well-known/oauth-protected-resource`, isRootFallback: pathSuffix.length > 0 });
+  }
+
+  let lastErr: Error | undefined;
+  for (const cand of candidates) {
+    try {
+      const { status, json } = await fetchSafeOAuthJson(cand.url, opts);
+      if (status !== 200) {
+        lastErr = new Error(`PRM discovery at "${cand.url}" returned HTTP ${status}`);
+        continue;
+      }
+      const resource = typeof json['resource'] === 'string' ? json['resource'] : '';
+      const authServers = Array.isArray(json['authorization_servers'])
+        ? json['authorization_servers'].filter((x): x is string => typeof x === 'string' && x.length > 0)
+        : [];
+      if (!resource || authServers.length === 0) {
+        throw new Error(`Invalid PRM metadata at "${cand.url}": missing resource or authorization_servers`);
+      }
+      const canonServer = canonicalizeResourceUrl(serverUrl);
+      const canonRes = canonicalizeResourceUrl(resource);
+      const validResource = cand.isRootFallback
+        ? oauthTokenMatchesServerUrl(canonRes, canonServer)
+        : canonRes === canonServer;
+      if (!validResource) {
+        throw new Error(`PRM resource mismatch: expected "${canonServer}", got "${canonRes}"`);
+      }
+      const bearerMethods = Array.isArray(json['bearer_methods_supported'])
+        ? json['bearer_methods_supported'].filter((x): x is string => typeof x === 'string')
+        : undefined;
+      if (bearerMethods && !bearerMethods.includes('header')) {
+        throw new Error(`PRM at "${cand.url}" does not support header bearer tokens`);
+      }
+      const scopes = Array.isArray(json['scopes_supported'])
+        ? json['scopes_supported'].filter((x): x is string => typeof x === 'string')
+        : undefined;
+      return {
+        resource,
+        authorization_servers: authServers,
+        ...(scopes ? { scopes_supported: scopes } : {}),
+        ...(bearerMethods ? { bearer_methods_supported: bearerMethods } : {}),
+      };
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  throw lastErr ?? new Error(`Failed RFC 9728 PRM discovery for "${serverUrl}"`);
+}
+
+/**
+ * RFC 8414 / OIDC Authorization Server Metadata discovery with exact issuer verification and fail-closed PKCE S256.
+ */
+export async function discoverAuthorizationServerMetadata(
+  authServerUrl: string,
+  opts?: OAuthFetchOptions,
+): Promise<AuthorizationServerMetadata> {
+  const parsed = await assertSafeOAuthUrl(authServerUrl, opts);
+  const pathPart = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+  const urls = pathPart
+    ? [
+        `${parsed.origin}/.well-known/oauth-authorization-server${pathPart}`,
+        `${parsed.origin}/.well-known/openid-configuration${pathPart}`,
+        `${parsed.origin}${pathPart}/.well-known/openid-configuration`,
+      ]
+    : [
+        `${parsed.origin}/.well-known/oauth-authorization-server`,
+        `${parsed.origin}/.well-known/openid-configuration`,
+      ];
+
+  let lastErr: Error | undefined;
+  for (const url of urls) {
+    try {
+      const { status, json } = await fetchSafeOAuthJson(url, opts);
+      if (status !== 200) {
+        lastErr = new Error(`AS metadata at "${url}" returned HTTP ${status}`);
+        continue;
+      }
+      const issuer = typeof json['issuer'] === 'string' ? json['issuer'] : '';
+      // RFC 8414 §3.3 exact string issuer comparison (no trailing-slash folding)
+      if (issuer !== authServerUrl) {
+        throw new Error(`AS issuer mismatch: expected "${authServerUrl}", got "${issuer}"`);
+      }
+      const authEp = typeof json['authorization_endpoint'] === 'string' ? json['authorization_endpoint'] : '';
+      const tokenEp = typeof json['token_endpoint'] === 'string' ? json['token_endpoint'] : '';
+      if (!authEp || !tokenEp) {
+        throw new Error(`AS metadata at "${url}" missing authorization_endpoint or token_endpoint`);
+      }
+      await assertSafeOAuthUrl(authEp, opts);
+      await assertSafeOAuthUrl(tokenEp, opts);
+      if (typeof json['registration_endpoint'] === 'string' && json['registration_endpoint']) {
+        await assertSafeOAuthUrl(json['registration_endpoint'], opts);
+      }
+      const respTypes = Array.isArray(json['response_types_supported'])
+        ? json['response_types_supported'].filter((x): x is string => typeof x === 'string')
+        : undefined;
+      if (respTypes && !respTypes.includes('code')) {
+        throw new Error(`AS at "${url}" does not support response_type=code`);
+      }
+      const grantTypes = Array.isArray(json['grant_types_supported'])
+        ? json['grant_types_supported'].filter((x): x is string => typeof x === 'string')
+        : undefined;
+      if (grantTypes && !grantTypes.includes('authorization_code')) {
+        throw new Error(`AS at "${url}" does not support authorization_code grant`);
+      }
+      const challengeMethods = Array.isArray(json['code_challenge_methods_supported'])
+        ? json['code_challenge_methods_supported'].filter((x): x is string => typeof x === 'string')
+        : undefined;
+      const pkceSupported = Boolean(challengeMethods?.includes('S256'));
+      return {
+        issuer,
+        authorization_endpoint: authEp,
+        token_endpoint: tokenEp,
+        ...(typeof json['registration_endpoint'] === 'string' ? { registration_endpoint: json['registration_endpoint'] } : {}),
+        ...(Array.isArray(json['scopes_supported']) ? { scopes_supported: json['scopes_supported'].filter((x): x is string => typeof x === 'string') } : {}),
+        ...(respTypes ? { response_types_supported: respTypes } : {}),
+        ...(grantTypes ? { grant_types_supported: grantTypes } : {}),
+        ...(Array.isArray(json['token_endpoint_auth_methods_supported']) ? { token_endpoint_auth_methods_supported: json['token_endpoint_auth_methods_supported'].filter((x): x is string => typeof x === 'string') } : {}),
+        ...(challengeMethods ? { code_challenge_methods_supported: challengeMethods } : {}),
+        ...(typeof json['authorization_response_iss_parameter_supported'] === 'boolean' ? { authorization_response_iss_parameter_supported: json['authorization_response_iss_parameter_supported'] } : {}),
+        pkceSupported,
+      };
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  throw lastErr ?? new Error(`Failed RFC 8414 / OIDC discovery for "${authServerUrl}"`);
+}
+
+/**
+ * Build an OAuth 2.1 PKCE S256 authorization URL with RFC 8707 `resource` binding.
+ */
+export function buildMcpOAuthPkceAuthorization(params: {
+  readonly asMetadata: AuthorizationServerMetadata;
+  readonly clientId: string;
+  readonly redirectUri: string;
+  readonly resourceUrl: string;
+  readonly callerScope?: string | undefined;
+  readonly challengeScope?: string | undefined;
+  readonly prmScopes?: readonly string[] | undefined;
+}): {
+  readonly authorizationUrl: string;
+  readonly state: string;
+  readonly codeVerifier: string;
+  readonly codeChallenge: string;
+  readonly resource: string;
+} {
+  if (!params.asMetadata.pkceSupported) {
+    throw new Error(`Authorization server "${params.asMetadata.issuer}" does not advertise PKCE S256 support; refusing insecure OAuth flow.`);
+  }
+  const codeVerifier = randomBytes(32).toString('base64url');
+  const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
+  const state = randomBytes(24).toString('base64url');
+  const resource = canonicalizeResourceUrl(params.resourceUrl);
+  const scope =
+    params.callerScope
+    ?? params.challengeScope
+    ?? (params.prmScopes?.length ? params.prmScopes.join(' ') : undefined)
+    ?? (params.asMetadata.scopes_supported?.length ? params.asMetadata.scopes_supported.join(' ') : undefined);
+
+  const url = new URL(params.asMetadata.authorization_endpoint);
+  const authHost = url.hostname.toLowerCase();
+  const isLoopback = authHost === '127.0.0.1' || authHost === 'localhost' || authHost === '::1' || authHost === '[::1]';
+  if (isCloudMetadataHost(authHost)) {
+    throw new Error(`Refused cloud metadata authorization_endpoint "${params.asMetadata.authorization_endpoint}".`);
+  }
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopback)) {
+    throw new Error(`Refused unsafe authorization_endpoint scheme "${url.protocol}" (expected https: or loopback http:).`);
+  }
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('client_id', params.clientId);
+  url.searchParams.set('redirect_uri', params.redirectUri);
+  url.searchParams.set('state', state);
+  url.searchParams.set('code_challenge', codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
+  url.searchParams.set('resource', resource);
+  if (scope) url.searchParams.set('scope', scope);
+
+  return { authorizationUrl: url.toString(), state, codeVerifier, codeChallenge, resource };
+}
+
+/**
+ * RFC 7591 Dynamic Client Registration.
+ */
+export async function registerMcpOAuthClient(
+  asMetadata: AuthorizationServerMetadata,
+  params: {
+    readonly clientName: string;
+    readonly redirectUris: readonly string[];
+    readonly scope?: string | undefined;
+  },
+  opts?: OAuthFetchOptions,
+): Promise<McpOAuthClientRegistration> {
+  if (!asMetadata.registration_endpoint) {
+    throw new Error(`Authorization server "${asMetadata.issuer}" does not expose a registration_endpoint`);
+  }
+  const supported = asMetadata.token_endpoint_auth_methods_supported ?? ['none'];
+  const preferredMethod: 'none' | 'client_secret_basic' | 'client_secret_post' = supported.includes('none')
+    ? 'none'
+    : supported.includes('client_secret_basic')
+      ? 'client_secret_basic'
+      : 'client_secret_post';
+
+  const { status, json } = await fetchSafeOAuthJson(asMetadata.registration_endpoint, {
+    ...opts,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_name: params.clientName,
+      redirect_uris: params.redirectUris,
+      grant_types: ['authorization_code', 'refresh_token'],
+      response_types: ['code'],
+      token_endpoint_auth_method: preferredMethod,
+      ...(params.scope ? { scope: params.scope } : {}),
+    }),
+  });
+  if (status !== 200 && status !== 201) {
+    throw new Error(`Dynamic client registration failed with HTTP ${status}: ${JSON.stringify(json)}`);
+  }
+  const clientId = typeof json['client_id'] === 'string' ? json['client_id'] : '';
+  if (!clientId) throw new Error('Dynamic client registration response missing client_id');
+  const echoedUris = Array.isArray(json['redirect_uris'])
+    ? json['redirect_uris'].filter((x): x is string => typeof x === 'string')
+    : [];
+  for (const reqUri of params.redirectUris) {
+    if (!echoedUris.includes(reqUri)) {
+      throw new Error(`Dynamic client registration did not echo requested redirect_uri "${reqUri}"`);
+    }
+  }
+  const authMethodRaw = typeof json['token_endpoint_auth_method'] === 'string' ? json['token_endpoint_auth_method'] : preferredMethod;
+  const tokenEndpointAuthMethod: 'none' | 'client_secret_basic' | 'client_secret_post' =
+    authMethodRaw === 'client_secret_basic' || authMethodRaw === 'client_secret_post' ? authMethodRaw : 'none';
+  return {
+    clientId,
+    ...(typeof json['client_secret'] === 'string' ? { clientSecret: json['client_secret'] } : {}),
+    ...(typeof json['client_secret_expires_at'] === 'number' ? { clientSecretExpiresAt: json['client_secret_expires_at'] } : {}),
+    tokenEndpointAuthMethod,
+    redirectUris: echoedUris,
+  };
+}
+
+/**
+ * RFC 9207 §2.4 callback issuer verification.
+ */
+export function verifyOAuthCallbackIssuer(
+  asMetadata: AuthorizationServerMetadata,
+  callbackIss: string | null | undefined,
+): void {
+  if (asMetadata.authorization_response_iss_parameter_supported) {
+    if (!callbackIss || callbackIss !== asMetadata.issuer) {
+      throw new Error(`OAuth callback missing or mismatched RFC 9207 iss parameter (expected "${asMetadata.issuer}", got "${callbackIss ?? ''}")`);
+    }
+  } else if (callbackIss && callbackIss !== asMetadata.issuer) {
+    throw new Error(`OAuth callback iss mismatch (expected "${asMetadata.issuer}", got "${callbackIss}")`);
+  }
+}
+
+function applyClientAuth(
+  headers: Record<string, string>,
+  form: URLSearchParams,
+  authMethod: 'none' | 'client_secret_basic' | 'client_secret_post',
+  clientId: string,
+  clientSecret?: string,
+): void {
+  if (authMethod === 'client_secret_basic' && clientSecret !== undefined) {
+    const encoded = Buffer.from(`${encodeURIComponent(clientId)}:${encodeURIComponent(clientSecret)}`, 'utf8').toString('base64');
+    headers['Authorization'] = `Basic ${encoded}`;
+  } else {
+    form.set('client_id', clientId);
+    if (authMethod === 'client_secret_post' && clientSecret !== undefined) {
+      form.set('client_secret', clientSecret);
+    }
+  }
+}
+
+export async function exchangeMcpOAuthCode(
+  params: {
+    readonly asMetadata: AuthorizationServerMetadata;
+    readonly registration: McpOAuthClientRegistration;
+    readonly code: string;
+    readonly codeVerifier: string;
+    readonly redirectUri: string;
+    readonly resourceUrl: string;
+    readonly callbackIss?: string | null | undefined;
+  },
+  opts?: OAuthFetchOptions,
+): Promise<McpOAuthTokenRecord> {
+  verifyOAuthCallbackIssuer(params.asMetadata, params.callbackIss);
+  const resource = canonicalizeResourceUrl(params.resourceUrl);
+  const headers: Record<string, string> = { 'Content-Type': 'application/x-www-form-urlencoded' };
+  const form = new URLSearchParams({
+    grant_type: 'authorization_code',
+    code: params.code,
+    code_verifier: params.codeVerifier,
+    redirect_uri: params.redirectUri,
+    resource,
+  });
+  applyClientAuth(headers, form, params.registration.tokenEndpointAuthMethod, params.registration.clientId, params.registration.clientSecret);
+
+  const { status, json } = await fetchSafeOAuthJson(params.asMetadata.token_endpoint, {
+    ...opts,
+    method: 'POST',
+    headers,
+    body: form.toString(),
+  });
+  if (status !== 200) {
+    throw new Error(`OAuth token exchange failed with HTTP ${status}: ${JSON.stringify(json)}`);
+  }
+  const accessToken = typeof json['access_token'] === 'string' ? json['access_token'] : '';
+  if (!accessToken) throw new Error('OAuth token response missing access_token');
+  const expiresIn = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in']) ? json['expires_in'] : undefined;
+  return {
+    accessToken,
+    tokenType: typeof json['token_type'] === 'string' ? json['token_type'] : 'Bearer',
+    ...(typeof json['refresh_token'] === 'string' ? { refreshToken: json['refresh_token'] } : {}),
+    ...(expiresIn !== undefined ? { expiresAt: Date.now() + expiresIn * 1_000 } : {}),
+    ...(typeof json['scope'] === 'string' ? { scope: json['scope'] } : {}),
+    resource,
+    issuer: params.asMetadata.issuer,
+    clientId: params.registration.clientId,
+    ...(params.registration.clientSecret !== undefined ? { clientSecret: params.registration.clientSecret } : {}),
+    ...(params.registration.clientSecretExpiresAt !== undefined ? { clientSecretExpiresAt: params.registration.clientSecretExpiresAt } : {}),
+    tokenEndpoint: params.asMetadata.token_endpoint,
+    tokenEndpointAuthMethod: params.registration.tokenEndpointAuthMethod,
+  };
+}
+
+async function withExclusiveFileLock<T>(lockPath: string, fn: () => Promise<T>): Promise<T> {
+  mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + 5_000;
+  let fd: number | undefined;
+  let backoffMs = 15;
+  while (fd === undefined) {
+    try {
+      fd = openSync(lockPath, 'wx', 0o600);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST') throw err;
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 30_000) {
+          try { unlinkSync(lockPath); } catch { /* raced */ }
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring MCP OAuth refresh lock at "${lockPath}"`);
+      }
+      await new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, backoffMs);
+        (t as unknown as { unref?: () => void }).unref?.();
+      });
+      backoffMs = Math.min(200, backoffMs * 2);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    try { closeSync(fd); } catch { /* ignore */ }
+    try { unlinkSync(lockPath); } catch { /* ignore */ }
+  }
+}
+
+const inFlightMcpRefreshes = new Map<string, Promise<McpOAuthTokenRecord>>();
+
+/**
+ * Single-flight + file-locked OAuth refresh preventing rotating refresh tokens from being double-spent.
+ */
+export async function refreshMcpOAuthTokens(
+  token: McpOAuthTokenRecord,
+  serverUrl: string,
+  opts?: OAuthFetchOptions & { readonly lockDir?: string | undefined },
+): Promise<McpOAuthTokenRecord> {
+  if (!token.refreshToken) {
+    throw new Error('Cannot refresh MCP OAuth token: no refresh_token present.');
+  }
+  if (!oauthTokenMatchesServerUrl(token.resource, serverUrl)) {
+    throw new Error(`Refused cross-origin OAuth token refresh: token resource "${token.resource}" does not match server "${serverUrl}".`);
+  }
+  if (token.clientSecretExpiresAt !== undefined && token.clientSecretExpiresAt > 0 && Date.now() >= token.clientSecretExpiresAt * 1_000) {
+    throw new Error('MCP OAuth client_secret has expired; re-registration is required.');
+  }
+
+  const key = `${token.issuer}::${token.clientId}::${token.resource}`;
+  const existing = inFlightMcpRefreshes.get(key);
+  if (existing) {
+    return existing;
+  }
+
+  const doRefresh = async (): Promise<McpOAuthTokenRecord> => {
+    const run = async (): Promise<McpOAuthTokenRecord> => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/x-www-form-urlencoded' };
+      const form = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: token.refreshToken!,
+        resource: token.resource,
+      });
+      applyClientAuth(headers, form, token.tokenEndpointAuthMethod, token.clientId, token.clientSecret);
+      const { status, json } = await fetchSafeOAuthJson(token.tokenEndpoint, {
+        ...opts,
+        method: 'POST',
+        headers,
+        body: form.toString(),
+        // Decouple shared refresh request from single caller abort signal
+        signal: undefined,
+      });
+      if (status !== 200) {
+        throw new Error(`OAuth token refresh failed with HTTP ${status}: ${JSON.stringify(json)}`);
+      }
+      const accessToken = typeof json['access_token'] === 'string' ? json['access_token'] : '';
+      if (!accessToken) throw new Error('OAuth refresh response missing access_token');
+      const expiresIn = typeof json['expires_in'] === 'number' && Number.isFinite(json['expires_in']) ? json['expires_in'] : undefined;
+      return {
+        ...token,
+        accessToken,
+        tokenType: typeof json['token_type'] === 'string' ? json['token_type'] : token.tokenType,
+        refreshToken: typeof json['refresh_token'] === 'string' ? json['refresh_token'] : token.refreshToken,
+        ...(expiresIn !== undefined ? { expiresAt: Date.now() + expiresIn * 1_000 } : {}),
+        ...(typeof json['scope'] === 'string' ? { scope: json['scope'] } : {}),
+      };
+    };
+    if (opts?.lockDir) {
+      const lockFile = join(opts.lockDir, `mcp-oauth-refresh-${createHash('sha256').update(key).digest('hex').slice(0, 12)}.lock`);
+      return withExclusiveFileLock(lockFile, run);
+    }
+    return run();
+  };
+
+  const promise = doRefresh().finally(() => {
+    inFlightMcpRefreshes.delete(key);
+  });
+  inFlightMcpRefreshes.set(key, promise);
+  return promise;
+}

@@ -1,0 +1,837 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, posix, relative, resolve, sep } from 'node:path';
+import {
+  assertSafePublicHttpUrlResolved,
+  assertSafeServiceBaseUrlResolved,
+  runContained,
+} from '@goodvibes/sandbox';
+import {
+  isHighRiskCapability,
+  isPluginCapability,
+  PLUGIN_NAME_RE,
+  type PluginCapability,
+  type PluginTrustTier,
+  resolveCapabilityManifest,
+} from './trust.ts';
+
+/**
+ * Signed/SHA-256 pinned capability bundles, safe USTAR tar unpacker, quarantine planner,
+ * runtime bundle capability guard, and governed marketplace index parser, lifted from
+ * `main@0793f5bee:platform/runtime/ecosystem/bundle-*.ts` & `marketplace-index.ts`.
+ */
+
+export const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
+export const MAX_MARKETPLACE_INDEX_BYTES = 4 * 1024 * 1024;
+export const BUNDLE_FETCH_TIMEOUT_MS = 60_000;
+export const MAX_BUNDLE_REDIRECTS = 5;
+export const RESERVED_GRANT_FILENAME = '.bundle-grant.json';
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+export type BundleKind = 'plugin' | 'skill' | 'hook-pack' | 'policy-pack';
+const ALLOWED_BUNDLE_KINDS = new Set<string>(['plugin', 'skill', 'hook-pack', 'policy-pack']);
+
+export interface BundleCapabilities {
+  readonly runtime: readonly PluginCapability[];
+  readonly tools: readonly string[];
+  readonly hooks: readonly string[];
+  readonly configDomains: readonly string[];
+  readonly channels: readonly string[];
+}
+
+export interface BundleManifestV1 {
+  readonly schemaVersion: 1;
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly description: string;
+  readonly kind: BundleKind;
+  readonly author: string;
+  readonly minRuntimeVersion?: string | undefined;
+  readonly capabilities: BundleCapabilities;
+}
+
+export interface PinnedBundleSource {
+  readonly kind: 'file' | 'url' | 'git';
+  readonly location: string;
+  readonly sha256: string;
+  readonly ref?: string | undefined;
+}
+
+export class BundlePinRefusal extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'BundlePinRefusal';
+  }
+}
+
+export class BundleCapabilityViolation extends Error {
+  readonly bundleId: string;
+  readonly surface: string;
+  readonly target: string;
+
+  constructor(bundleId: string, surface: string, target: string) {
+    super(`Bundle "${bundleId}" is not granted ${surface} capability for "${target}"`);
+    this.name = 'BundleCapabilityViolation';
+    this.bundleId = bundleId;
+    this.surface = surface;
+    this.target = target;
+  }
+}
+
+export function sanitizeDisplayText(text: string): string {
+  // Strip ANSI escape sequences and Unicode bidi/control spoofing characters
+  return text
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, '');
+}
+
+export function validateBundleManifest(
+  raw: unknown,
+): { readonly ok: true; readonly manifest: BundleManifestV1 } | { readonly ok: false; readonly errors: readonly string[] } {
+  const errors: string[] = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, errors: ['Bundle manifest must be a JSON object.'] };
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec['schemaVersion'] !== 1) errors.push('Bundle manifest "schemaVersion" must be 1.');
+  const id = typeof rec['id'] === 'string' ? rec['id'].trim() : '';
+  if (!PLUGIN_NAME_RE.test(id)) errors.push('Bundle "id" must match /^[a-z0-9][a-z0-9-]*$/.');
+  const name = typeof rec['name'] === 'string' ? rec['name'].trim() : '';
+  if (!name) errors.push('Bundle "name" must be a non-empty string.');
+  const version = typeof rec['version'] === 'string' ? rec['version'].trim() : '';
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
+    errors.push('Bundle "version" must be a valid semver string.');
+  }
+  const description = typeof rec['description'] === 'string' ? rec['description'].trim() : '';
+  if (!description) errors.push('Bundle "description" must be a non-empty string.');
+  const kind = typeof rec['kind'] === 'string' ? rec['kind'].trim() : '';
+  if (!ALLOWED_BUNDLE_KINDS.has(kind)) {
+    errors.push(`Bundle "kind" must be one of plugin | skill | hook-pack | policy-pack (got "${kind}").`);
+  }
+  const author = typeof rec['author'] === 'string' ? rec['author'].trim() : '';
+  if (!author) errors.push('Bundle "author" must be a non-empty string.');
+
+  const capsRaw = rec['capabilities'];
+  const runtime: PluginCapability[] = [];
+  const tools: string[] = [];
+  const hooks: string[] = [];
+  const configDomains: string[] = [];
+  const channels: string[] = [];
+
+  if (!capsRaw || typeof capsRaw !== 'object' || Array.isArray(capsRaw)) {
+    errors.push('Bundle "capabilities" object is required.');
+  } else {
+    const c = capsRaw as Record<string, unknown>;
+    const readStrArr = (key: string, dest: string[]): void => {
+      if (c[key] === undefined) return;
+      if (!Array.isArray(c[key])) {
+        errors.push(`capabilities.${key} must be an array of strings.`);
+        return;
+      }
+      for (const item of c[key] as unknown[]) {
+        if (typeof item !== 'string' || !item.trim()) {
+          errors.push(`capabilities.${key} contains invalid non-string entry.`);
+        } else {
+          dest.push(item.trim());
+        }
+      }
+    };
+    if (c['runtime'] !== undefined) {
+      if (!Array.isArray(c['runtime'])) {
+        errors.push('capabilities.runtime must be an array.');
+      } else {
+        for (const item of c['runtime'] as unknown[]) {
+          if (typeof item !== 'string' || !isPluginCapability(item)) {
+            errors.push(`Unknown runtime capability "${String(item)}" in bundle manifest.`);
+          } else {
+            runtime.push(item);
+          }
+        }
+      }
+    }
+    readStrArr('tools', tools);
+    readStrArr('hooks', hooks);
+    readStrArr('configDomains', configDomains);
+    readStrArr('channels', channels);
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+  return {
+    ok: true,
+    manifest: {
+      schemaVersion: 1,
+      id,
+      name,
+      version,
+      description,
+      kind: kind as BundleKind,
+      author,
+      ...(typeof rec['minRuntimeVersion'] === 'string' ? { minRuntimeVersion: rec['minRuntimeVersion'] } : {}),
+      capabilities: { runtime, tools, hooks, configDomains, channels },
+    },
+  };
+}
+
+export interface BundleCapabilityGuard {
+  readonly bundleId: string;
+  readonly granted: BundleCapabilities;
+  allows(surface: 'runtime' | 'tools' | 'hooks' | 'configDomains' | 'channels', target: string): boolean;
+  enforce(surface: 'runtime' | 'tools' | 'hooks' | 'configDomains' | 'channels', target: string): void;
+}
+
+export function createBundleCapabilityGuard(bundleId: string, granted: BundleCapabilities): BundleCapabilityGuard {
+  const sets = {
+    runtime: new Set<string>(granted.runtime),
+    tools: new Set<string>(granted.tools),
+    hooks: new Set<string>(granted.hooks),
+    configDomains: new Set<string>(granted.configDomains),
+    channels: new Set<string>(granted.channels),
+  };
+  return {
+    bundleId,
+    granted,
+    allows(surface, target) {
+      return sets[surface].has(target);
+    },
+    enforce(surface, target) {
+      if (!sets[surface].has(target)) {
+        throw new BundleCapabilityViolation(bundleId, surface, target);
+      }
+    },
+  };
+}
+
+export function enforceBundleCapability(
+  guard: BundleCapabilityGuard,
+  surface: 'runtime' | 'tools' | 'hooks' | 'configDomains' | 'channels',
+  target: string,
+): void {
+  guard.enforce(surface, target);
+}
+
+export interface BundleActivationPlan {
+  readonly manifest: BundleManifestV1;
+  readonly trustTier: PluginTrustTier;
+  readonly activeCapabilities: BundleCapabilities;
+  readonly quarantine: {
+    readonly required: boolean;
+    readonly revokedCapabilities: readonly PluginCapability[];
+    readonly reason?: string | undefined;
+  };
+}
+
+export function planBundleActivation(
+  manifest: BundleManifestV1,
+  opts?: { readonly trustTier?: PluginTrustTier | undefined },
+): BundleActivationPlan {
+  const trustTier: PluginTrustTier = opts?.trustTier ?? 'untrusted';
+  const resolved = resolveCapabilityManifest(manifest.capabilities.runtime, trustTier);
+  const quarantined = resolved.highRiskWithheld.length > 0;
+  return {
+    manifest,
+    trustTier,
+    activeCapabilities: {
+      runtime: resolved.granted,
+      tools: resolved.granted.includes('register.tool') ? manifest.capabilities.tools : [],
+      hooks: resolved.granted.includes('register.hook') ? manifest.capabilities.hooks : [],
+      configDomains: manifest.capabilities.configDomains,
+      channels: trustTier === 'untrusted' ? [] : manifest.capabilities.channels,
+    },
+    quarantine: {
+      required: quarantined,
+      revokedCapabilities: resolved.withheld,
+      ...(quarantined
+        ? {
+            reason: `Bundle "${manifest.id}" requests high-risk capabilities (${resolved.highRiskWithheld.join(', ')}) unavailable at trust tier "${trustTier}".`,
+          }
+        : {}),
+    },
+  };
+}
+
+async function readBoundedBytes(resp: Response, maxBytes: number): Promise<Uint8Array> {
+  const lenHeader = resp.headers.get('content-length');
+  if (lenHeader && Number(lenHeader) > maxBytes) {
+    throw new BundlePinRefusal(`Bundle download exceeded ${maxBytes} byte cap`);
+  }
+  if (!resp.body) {
+    const ab = await resp.arrayBuffer();
+    if (ab.byteLength > maxBytes) throw new BundlePinRefusal(`Bundle download exceeded ${maxBytes} byte cap`);
+    return new Uint8Array(ab);
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new BundlePinRefusal(`Bundle download exceeded ${maxBytes} byte cap`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Fetch bundle bytes from `file`, `url`, or `git` and verify exact 64-hex SHA-256 pin BEFORE returning bytes.
+ * No bypass flag exists; any missing or mismatched pin throws `BundlePinRefusal`.
+ */
+export async function fetchAndVerifyBundle(
+  source: PinnedBundleSource,
+  opts?: {
+    readonly fetchImpl?: typeof fetch | undefined;
+    readonly allowLocalhostUrl?: boolean | undefined;
+    readonly cwd?: string | undefined;
+  },
+): Promise<{ readonly bytes: Uint8Array; readonly sha256: string }> {
+  const expected = source.sha256.trim().toLowerCase();
+  if (!SHA256_HEX_RE.test(expected)) {
+    throw new BundlePinRefusal('A 64-character lowercase hexadecimal --sha256 pin is required for all bundle installs.');
+  }
+
+  let bytes: Uint8Array;
+  if (source.kind === 'file') {
+    const st = statSync(source.location);
+    if (!st.isFile()) throw new BundlePinRefusal(`Bundle file "${source.location}" is not a regular file.`);
+    if (st.size > MAX_BUNDLE_BYTES) throw new BundlePinRefusal(`Bundle file exceeds ${MAX_BUNDLE_BYTES} byte limit.`);
+    bytes = new Uint8Array(readFileSync(source.location));
+  } else if (source.kind === 'url') {
+    const fetcher = opts?.fetchImpl ?? fetch;
+    let currentUrl = source.location;
+    let resp: Response | undefined;
+    for (let hop = 0; hop <= MAX_BUNDLE_REDIRECTS; hop += 1) {
+      const validatedUrl = opts?.allowLocalhostUrl
+        ? await assertSafeServiceBaseUrlResolved(currentUrl, 'bundle URL', {
+            allowQuery: true,
+            preserveTrailingSlash: true,
+            ...(opts?.fetchImpl ? { dnsLookupFn: async () => [] } : {}),
+          })
+        : (await assertSafePublicHttpUrlResolved(currentUrl)).toString();
+      resp = await fetcher(validatedUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(BUNDLE_FETCH_TIMEOUT_MS),
+      });
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get('location');
+        if (!loc || hop === MAX_BUNDLE_REDIRECTS) {
+          throw new BundlePinRefusal(`Bundle URL redirect refused or exceeded ${MAX_BUNDLE_REDIRECTS} hops.`);
+        }
+        currentUrl = new URL(loc, validatedUrl).toString();
+        continue;
+      }
+      break;
+    }
+    if (!resp || !resp.ok) {
+      throw new BundlePinRefusal(`Failed to fetch bundle URL "${source.location}": HTTP ${resp?.status ?? 0}`);
+    }
+    bytes = await readBoundedBytes(resp, MAX_BUNDLE_BYTES);
+  } else {
+    const ref = source.ref?.trim() ?? '';
+    if (!ref || ref.startsWith('-') || /[\s\0]/.test(ref)) {
+      throw new BundlePinRefusal('Git bundle source requires a safe non-empty --ref (commit/tag/branch).');
+    }
+    const validatedGitUrl = opts?.allowLocalhostUrl
+      ? await assertSafeServiceBaseUrlResolved(source.location, 'git bundle remote', { allowQuery: false })
+      : (await assertSafePublicHttpUrlResolved(source.location)).toString();
+    const tmpDir = mkdtempSync(join(tmpdir(), 'gv-git-bundle-'));
+    const outTar = join(tmpDir, 'bundle.tar');
+    try {
+      const res = await runContained(
+        ['git', 'archive', '--format=tar', `--output=${outTar}`, `--remote=${validatedGitUrl}`, ref],
+        {
+          cwd: opts?.cwd ?? process.cwd(),
+          useBubblewrap: false,
+          timeoutMs: BUNDLE_FETCH_TIMEOUT_MS,
+          maxOutputBytes: 64 * 1024,
+          env: {
+            GIT_ALLOW_PROTOCOL: 'https',
+            GIT_TERMINAL_PROMPT: '0',
+          },
+        },
+      );
+      if (res.exitCode !== 0) {
+        throw new BundlePinRefusal(`git archive failed (exit ${res.exitCode}): ${res.stderr.trim()}`);
+      }
+      const st = statSync(outTar);
+      if (st.size > MAX_BUNDLE_BYTES) {
+        throw new BundlePinRefusal(`Git bundle archive exceeded ${MAX_BUNDLE_BYTES} byte limit.`);
+      }
+      bytes = new Uint8Array(readFileSync(outTar));
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  const actual = createHash('sha256').update(bytes).digest('hex');
+  if (actual !== expected) {
+    throw new BundlePinRefusal(
+      `Bundle SHA-256 pin mismatch: expected ${expected}, got ${actual}. Refusing to unpack unverified bundle.`,
+    );
+  }
+  return { bytes, sha256: actual };
+}
+
+function readTarString(block: Uint8Array, offset: number, length: number): string {
+  let end = offset;
+  const max = offset + length;
+  while (end < max && block[end] !== 0) end += 1;
+  return new TextDecoder('utf-8').decode(block.subarray(offset, end));
+}
+
+function readTarOctal(block: Uint8Array, offset: number, length: number): number {
+  const raw = readTarString(block, offset, length).trim();
+  if (!raw) return 0;
+  if (!/^[0-7]+$/.test(raw)) {
+    throw new Error(`Invalid tar octal field: "${raw}"`);
+  }
+  return Number.parseInt(raw, 8);
+}
+
+function verifyTarChecksum(block: Uint8Array): boolean {
+  const stored = readTarOctal(block, 148, 8);
+  let sum = 0;
+  for (let i = 0; i < 512; i += 1) {
+    sum += i >= 148 && i < 156 ? 32 : block[i]!;
+  }
+  return sum === stored;
+}
+
+function parsePaxRecords(data: Uint8Array): Record<string, string> {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const out: Record<string, string> = {};
+  let pos = 0;
+  while (pos < data.byteLength) {
+    let sp = -1;
+    for (let i = pos; i < data.byteLength; i += 1) {
+      if (data[i] === 0x20) {
+        sp = i;
+        break;
+      }
+    }
+    if (sp === -1) throw new Error('Malformed PAX header record');
+    const lenAscii = decoder.decode(data.subarray(pos, sp));
+    if (!/^\d+$/.test(lenAscii)) throw new Error('Invalid PAX record length');
+    const len = Number.parseInt(lenAscii, 10);
+    if (!Number.isFinite(len) || len <= sp - pos + 1 || pos + len > data.byteLength) {
+      throw new Error('Invalid PAX record length bounds');
+    }
+    const end = pos + len;
+    if (data[end - 1] !== 0x0a) {
+      throw new Error('PAX record missing trailing newline');
+    }
+    const payload = decoder.decode(data.subarray(sp + 1, end - 1));
+    const eq = payload.indexOf('=');
+    if (eq === -1) throw new Error('Malformed PAX key=value record');
+    out[payload.slice(0, eq)] = payload.slice(eq + 1);
+    pos = end;
+  }
+  return out;
+}
+
+function normalizeAndCheckArchivePath(rawPath: string, isDir: boolean): string {
+  if (!rawPath || rawPath.includes('\0') || rawPath.includes('\\')) {
+    throw new Error(`Unsafe archive entry path: "${rawPath}"`);
+  }
+  if (/^[A-Za-z]:/.test(rawPath) || rawPath.startsWith('/')) {
+    throw new Error(`Refused absolute or drive-prefixed archive path: "${rawPath}"`);
+  }
+  const stripped = rawPath.replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!stripped || stripped === '.') {
+    if (isDir) return '';
+    throw new Error(`Unsafe archive file path: "${rawPath}"`);
+  }
+  const segments = stripped.split('/');
+  for (const seg of segments) {
+    if (!seg || seg === '.' || seg === '..') {
+      throw new Error(`Refused path traversal in archive entry: "${rawPath}"`);
+    }
+  }
+  const normalized = posix.join(...segments);
+  if (normalized === RESERVED_GRANT_FILENAME || normalized.endsWith(`/${RESERVED_GRANT_FILENAME}`)) {
+    throw new Error(`Bundles may not ship reserved file "${RESERVED_GRANT_FILENAME}".`);
+  }
+  return normalized;
+}
+
+export interface UnpackedBundle {
+  readonly manifest: BundleManifestV1;
+  readonly files: ReadonlyMap<string, Uint8Array>;
+}
+
+/**
+ * Unpack a USTAR tar bundle (or bare `goodvibes-bundle.json`) with fail-closed archive safety:
+ * regular files + directories + safe PAX only; refuses symlinks, devices, `..`, absolute paths,
+ * drive letters, backslashes, NUL bytes, duplicate entries, file/dir conflicts, and `.bundle-grant.json`.
+ */
+export function unpackBundleArchive(bytes: Uint8Array): UnpackedBundle {
+  const isTar =
+    bytes.byteLength >= 512 &&
+    readTarString(bytes.subarray(0, 512), 257, 5) === 'ustar';
+
+  if (!isTar) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+    } catch {
+      throw new Error('Bundle payload is neither a valid USTAR tar archive nor a bare goodvibes-bundle.json.');
+    }
+    const validated = validateBundleManifest(parsed);
+    if (!validated.ok) {
+      throw new Error(`Invalid bundle manifest: ${validated.errors.join('; ')}`);
+    }
+    const files = new Map<string, Uint8Array>([['goodvibes-bundle.json', bytes]]);
+    return { manifest: validated.manifest, files };
+  }
+
+  const files = new Map<string, Uint8Array>();
+  const dirs = new Set<string>();
+  let offset = 0;
+  let nextPaxPath: string | undefined;
+
+  while (offset + 512 <= bytes.byteLength) {
+    const header = bytes.subarray(offset, offset + 512);
+    if (header.every((b) => b === 0)) {
+      offset += 512;
+      continue;
+    }
+    if (!verifyTarChecksum(header)) {
+      throw new Error(`Corrupt tar header checksum at offset ${offset}`);
+    }
+    const typeFlag = String.fromCharCode(header[156]!);
+    const size = readTarOctal(header, 124, 12);
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    if (dataEnd > bytes.byteLength) {
+      throw new Error('Truncated tar archive entry');
+    }
+    const payload = bytes.subarray(dataStart, dataEnd);
+    const paddedSize = Math.ceil(size / 512) * 512;
+    offset = dataStart + paddedSize;
+
+    if (typeFlag === 'x' || typeFlag === 'g') {
+      const pax = parsePaxRecords(payload);
+      if ('size' in pax || 'linkpath' in pax) {
+        throw new Error('Refused PAX size/linkpath override in bundle archive.');
+      }
+      if (typeFlag === 'g' && 'path' in pax) {
+        throw new Error('Refused global PAX path override in bundle archive.');
+      }
+      if (typeFlag === 'x' && typeof pax['path'] === 'string') {
+        nextPaxPath = pax['path'];
+      }
+      continue;
+    }
+
+    if (typeFlag !== '0' && typeFlag !== '\0' && typeFlag !== '5') {
+      throw new Error(`Refused unsupported tar entry type "${typeFlag}" (symlinks/devices are forbidden).`);
+    }
+
+    const namePart = readTarString(header, 0, 100);
+    const prefixPart = readTarString(header, 345, 155);
+    const rawName = nextPaxPath ?? (prefixPart ? `${prefixPart}/${namePart}` : namePart);
+    nextPaxPath = undefined;
+
+    const isDir = typeFlag === '5';
+    const relPath = normalizeAndCheckArchivePath(rawName, isDir);
+    if (!relPath) continue;
+
+    if (isDir) {
+      if (files.has(relPath)) throw new Error(`Archive file/directory conflict at "${relPath}"`);
+      dirs.add(relPath);
+    } else {
+      if (files.has(relPath)) throw new Error(`Duplicate archive entry "${relPath}"`);
+      if (dirs.has(relPath)) throw new Error(`Archive directory/file conflict at "${relPath}"`);
+      // Check parent prefixes do not collide with existing files
+      const parts = relPath.split('/');
+      for (let i = 1; i < parts.length; i += 1) {
+        const parent = parts.slice(0, i).join('/');
+        if (files.has(parent)) throw new Error(`Archive parent path "${parent}" conflicts with file`);
+        dirs.add(parent);
+      }
+      files.set(relPath, new Uint8Array(payload));
+    }
+  }
+
+  const manifestBytes = files.get('goodvibes-bundle.json');
+  if (!manifestBytes) {
+    throw new Error('Bundle archive missing required top-level "goodvibes-bundle.json".');
+  }
+  let manifestJson: unknown;
+  try {
+    manifestJson = JSON.parse(new TextDecoder('utf-8').decode(manifestBytes));
+  } catch {
+    throw new Error('Unparseable top-level "goodvibes-bundle.json".');
+  }
+  const validated = validateBundleManifest(manifestJson);
+  if (!validated.ok) {
+    throw new Error(`Invalid bundle manifest: ${validated.errors.join('; ')}`);
+  }
+  return { manifest: validated.manifest, files };
+}
+
+export interface InstalledBundleReceipt {
+  readonly id: string;
+  readonly kind: BundleKind;
+  readonly name: string;
+  readonly version: string;
+  readonly sha256: string;
+  readonly source: PinnedBundleSource;
+  readonly installDir: string;
+  readonly installedAt: string;
+  readonly trustTier: PluginTrustTier;
+  readonly quarantined: boolean;
+  readonly grantedCapabilities: BundleCapabilities;
+  readonly revokedCapabilities: readonly PluginCapability[];
+}
+
+export function installVerifiedBundle(params: {
+  readonly unpacked: UnpackedBundle;
+  readonly source: PinnedBundleSource;
+  readonly sha256: string;
+  readonly ecosystemDir: string;
+  readonly trustTier?: PluginTrustTier | undefined;
+}): InstalledBundleReceipt {
+  const plan = planBundleActivation(params.unpacked.manifest, { trustTier: params.trustTier });
+  const m = params.unpacked.manifest;
+  const installDir = join(params.ecosystemDir, 'bundles', `${m.kind}-${m.id}`);
+  rmSync(installDir, { recursive: true, force: true });
+  mkdirSync(installDir, { recursive: true, mode: 0o700 });
+
+  for (const [relPath, content] of params.unpacked.files.entries()) {
+    const dest = join(installDir, relPath);
+    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+    writeFileSync(dest, content);
+  }
+
+  // Persist authoritative runtime capability grant inside bundle directory
+  writeFileSync(
+    join(installDir, RESERVED_GRANT_FILENAME),
+    `${JSON.stringify(
+      {
+        bundleId: m.id,
+        trustTier: plan.trustTier,
+        quarantined: plan.quarantine.required,
+        granted: plan.activeCapabilities,
+        revoked: plan.quarantine.revokedCapabilities,
+      },
+      null,
+      2,
+    )}\n`,
+    { mode: 0o600 },
+  );
+
+  const receipt: InstalledBundleReceipt = {
+    id: m.id,
+    kind: m.kind,
+    name: m.name,
+    version: m.version,
+    sha256: params.sha256,
+    source: params.source,
+    installDir,
+    installedAt: new Date().toISOString(),
+    trustTier: plan.trustTier,
+    quarantined: plan.quarantine.required,
+    grantedCapabilities: plan.activeCapabilities,
+    revokedCapabilities: plan.quarantine.revokedCapabilities,
+  };
+  const receiptsDir = join(params.ecosystemDir, 'installed');
+  mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(receiptsDir, `${m.kind}-${m.id}.json`), `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
+  return receipt;
+}
+
+export function listInstalledBundles(ecosystemDir: string): InstalledBundleReceipt[] {
+  const receiptsDir = join(ecosystemDir, 'installed');
+  if (!existsSync(receiptsDir)) return [];
+  const out: InstalledBundleReceipt[] = [];
+  for (const file of readdirSync(receiptsDir).sort()) {
+    if (!file.endsWith('.json')) continue;
+    try {
+      out.push(JSON.parse(readFileSync(join(receiptsDir, file), 'utf8')) as InstalledBundleReceipt);
+    } catch { /* skip corrupt */ }
+  }
+  return out;
+}
+
+export function uninstallBundle(ecosystemDir: string, bundleId: string): boolean {
+  const installed = listInstalledBundles(ecosystemDir);
+  const match = installed.find((r) => r.id === bundleId);
+  if (!match) return false;
+  const bundlesRoot = resolve(ecosystemDir, 'bundles');
+  const resolvedInstall = resolve(match.installDir);
+  const rel = relative(bundlesRoot, resolvedInstall);
+  if (!rel || rel.startsWith('..') || rel.startsWith(sep)) {
+    throw new Error(`Refused to remove bundle directory outside "${bundlesRoot}": "${match.installDir}"`);
+  }
+  rmSync(resolvedInstall, { recursive: true, force: true });
+  rmSync(join(ecosystemDir, 'installed', `${match.kind}-${match.id}.json`), { force: true });
+  return true;
+}
+
+export interface PinnedMarketplaceIndexEntry {
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly kind: BundleKind;
+  readonly description: string;
+  readonly source: PinnedBundleSource;
+  readonly capabilities: {
+    readonly runtime: readonly PluginCapability[];
+    readonly toolCount: number;
+    readonly hookCount: number;
+    readonly configDomainCount: number;
+    readonly channelCount: number;
+    readonly highRisk: boolean;
+  };
+}
+
+export interface GovernedMarketplaceIndex {
+  readonly version: 1;
+  readonly bundles: readonly PinnedMarketplaceIndexEntry[];
+}
+
+/**
+ * Governed marketplace index parser: structurally requires 64-hex `source.sha256` AND
+ * full capability summary on every entry; rejects any entry missing them.
+ */
+export function parseMarketplaceIndex(raw: unknown): GovernedMarketplaceIndex {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Marketplace index must be a JSON object.');
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec['version'] !== 1 || !Array.isArray(rec['bundles'])) {
+    throw new Error('Marketplace index must have version=1 and a bundles array.');
+  }
+  const bundles: PinnedMarketplaceIndexEntry[] = [];
+  for (const [idx, entry] of (rec['bundles'] as unknown[]).entries()) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`Marketplace bundle entry #${idx} must be an object.`);
+    }
+    const e = entry as Record<string, unknown>;
+    const id = typeof e['id'] === 'string' ? e['id'].trim() : '';
+    const name = typeof e['name'] === 'string' ? sanitizeDisplayText(e['name'].trim()) : '';
+    const version = typeof e['version'] === 'string' ? e['version'].trim() : '';
+    const kind = typeof e['kind'] === 'string' ? e['kind'].trim() : '';
+    const description = typeof e['description'] === 'string' ? sanitizeDisplayText(e['description'].trim()) : '';
+    if (!PLUGIN_NAME_RE.test(id) || !name || !version || !ALLOWED_BUNDLE_KINDS.has(kind)) {
+      throw new Error(`Marketplace entry #${idx} ("${id}") missing required metadata.`);
+    }
+    const src = e['source'] as Record<string, unknown> | undefined;
+    const srcKind = src && typeof src['kind'] === 'string' ? src['kind'] : '';
+    const srcLoc = src && typeof src['location'] === 'string' ? src['location'].trim() : '';
+    const srcSha = src && typeof src['sha256'] === 'string' ? src['sha256'].trim().toLowerCase() : '';
+    if (!['file', 'url', 'git'].includes(srcKind) || !srcLoc || !SHA256_HEX_RE.test(srcSha)) {
+      throw new Error(`Marketplace entry "${id}" missing valid source or 64-hex sha256 pin.`);
+    }
+    const caps = e['capabilities'] as Record<string, unknown> | undefined;
+    if (!caps || !Array.isArray(caps['runtime'])) {
+      throw new Error(`Marketplace entry "${id}" missing capabilities summary.`);
+    }
+    const runtime: PluginCapability[] = [];
+    for (const r of caps['runtime'] as unknown[]) {
+      if (typeof r !== 'string' || !isPluginCapability(r)) {
+        throw new Error(`Marketplace entry "${id}" declares unknown runtime capability "${String(r)}".`);
+      }
+      runtime.push(r);
+    }
+    const toolCount = typeof caps['toolCount'] === 'number' && Number.isInteger(caps['toolCount']) && caps['toolCount'] >= 0 ? caps['toolCount'] : -1;
+    const hookCount = typeof caps['hookCount'] === 'number' && Number.isInteger(caps['hookCount']) && caps['hookCount'] >= 0 ? caps['hookCount'] : -1;
+    const configDomainCount = typeof caps['configDomainCount'] === 'number' && Number.isInteger(caps['configDomainCount']) && caps['configDomainCount'] >= 0 ? caps['configDomainCount'] : -1;
+    const channelCount = typeof caps['channelCount'] === 'number' && Number.isInteger(caps['channelCount']) && caps['channelCount'] >= 0 ? caps['channelCount'] : -1;
+    if (toolCount < 0 || hookCount < 0 || configDomainCount < 0 || channelCount < 0 || typeof caps['highRisk'] !== 'boolean') {
+      throw new Error(`Marketplace entry "${id}" has incomplete capability summary counts.`);
+    }
+    const actualHighRisk = runtime.some(isHighRiskCapability);
+    if (actualHighRisk && !caps['highRisk']) {
+      throw new Error(`Marketplace entry "${id}" claims highRisk=false despite declaring high-risk runtime capabilities.`);
+    }
+    bundles.push({
+      id,
+      name,
+      version,
+      kind: kind as BundleKind,
+      description,
+      source: {
+        kind: srcKind as 'file' | 'url' | 'git',
+        location: srcLoc,
+        sha256: srcSha,
+        ...(typeof src?.['ref'] === 'string' ? { ref: src['ref'] } : {}),
+      },
+      capabilities: {
+        runtime,
+        toolCount,
+        hookCount,
+        configDomainCount,
+        channelCount,
+        highRisk: caps['highRisk'] || actualHighRisk,
+      },
+    });
+  }
+  return { version: 1, bundles };
+}
+
+/**
+ * Helper to build a valid USTAR tar archive from in-memory `{ path -> bytes }` (used by CLI `plugin` tooling & tests).
+ */
+export function buildUstarTar(entries: ReadonlyArray<{ readonly path: string; readonly content: Uint8Array | string }>): Uint8Array {
+  const blocks: Uint8Array[] = [];
+  const encoder = new TextEncoder();
+
+  const writeField = (buf: Uint8Array, offset: number, len: number, text: string): void => {
+    const encoded = encoder.encode(text);
+    buf.set(encoded.subarray(0, Math.min(len, encoded.length)), offset);
+  };
+
+  for (const entry of entries) {
+    const data = typeof entry.content === 'string' ? encoder.encode(entry.content) : entry.content;
+    const header = new Uint8Array(512);
+    writeField(header, 0, 100, entry.path);
+    writeField(header, 100, 8, '0000644\0');
+    writeField(header, 108, 8, '0000000\0');
+    writeField(header, 116, 8, '0000000\0');
+    writeField(header, 124, 12, `${data.byteLength.toString(8).padStart(11, '0')}\0`);
+    writeField(header, 136, 12, `${Math.floor(Date.now() / 1000).toString(8).padStart(11, '0')}\0`);
+    header.fill(32, 148, 156);
+    header[156] = '0'.charCodeAt(0);
+    writeField(header, 257, 6, 'ustar\0');
+    writeField(header, 263, 2, '00');
+    let checksum = 0;
+    for (let i = 0; i < 512; i += 1) checksum += header[i]!;
+    writeField(header, 148, 8, `${checksum.toString(8).padStart(6, '0')}\0 `);
+
+    blocks.push(header);
+    const paddedLen = Math.ceil(data.byteLength / 512) * 512;
+    if (paddedLen > 0) {
+      const padded = new Uint8Array(paddedLen);
+      padded.set(data, 0);
+      blocks.push(padded);
+    }
+  }
+  blocks.push(new Uint8Array(1024));
+  const total = blocks.reduce((acc, b) => acc + b.byteLength, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const b of blocks) {
+    out.set(b, off);
+    off += b.byteLength;
+  }
+  return out;
+}

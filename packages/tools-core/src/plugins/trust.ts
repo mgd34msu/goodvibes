@@ -1,0 +1,565 @@
+import { createHash, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, extname, join, posix, relative, resolve, sep } from 'node:path';
+
+/**
+ * Deny-by-default plugin capability model, content-bound trust store (`plugin-trust.json`),
+ * and Ed25519 manifest + code-digest signing/verification, lifted from
+ * `main@0793f5bee:platform/runtime/plugins/{types,manifest,trust}.ts`.
+ */
+
+export const SAFE_CAPABILITIES = ['register.panel', 'filesystem.read'] as const;
+export const LIMITED_ONLY_CAPABILITIES = ['register.tool', 'register.provider', 'register.hook'] as const;
+export const HIGH_RISK_CAPABILITIES = ['filesystem.write', 'network.outbound', 'shell.exec'] as const;
+
+export const ALL_CAPABILITIES = [
+  ...SAFE_CAPABILITIES,
+  ...LIMITED_ONLY_CAPABILITIES,
+  ...HIGH_RISK_CAPABILITIES,
+] as const;
+
+export type PluginCapability = (typeof ALL_CAPABILITIES)[number];
+export type PluginTrustTier = 'untrusted' | 'limited' | 'trusted';
+
+const ALL_CAP_SET = new Set<string>(ALL_CAPABILITIES);
+const SAFE_CAP_SET = new Set<string>(SAFE_CAPABILITIES);
+const LIMITED_CAP_SET = new Set<string>([...SAFE_CAPABILITIES, ...LIMITED_ONLY_CAPABILITIES]);
+const HIGH_RISK_CAP_SET = new Set<string>(HIGH_RISK_CAPABILITIES);
+
+export const PLUGIN_NAME_RE = /^[a-z0-9][a-z0-9-]*$/;
+export const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+const DIGESTED_EXTENSIONS = new Set([
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.wasm',
+  '.node',
+  '.json',
+  '.toml',
+  '.yaml',
+  '.yml',
+]);
+
+export interface PluginManifest {
+  readonly name: string;
+  readonly version: string;
+  readonly description: string;
+  readonly author?: string | undefined;
+  readonly main?: string | undefined;
+  readonly capabilities?: readonly PluginCapability[] | undefined;
+  readonly minRuntimeVersion?: string | undefined;
+  readonly codeDigests?: Readonly<Record<string, string>> | undefined;
+  readonly signature?: string | undefined;
+}
+
+export interface CapabilityResolution {
+  readonly tier: PluginTrustTier;
+  readonly granted: readonly PluginCapability[];
+  readonly withheld: readonly PluginCapability[];
+  readonly highRiskWithheld: readonly PluginCapability[];
+  readonly allowedToStart: boolean;
+}
+
+export class PluginTierRefusalError extends Error {
+  readonly capability: string;
+  readonly requiredTier: PluginTrustTier;
+
+  constructor(message: string, capability: string, requiredTier: PluginTrustTier = 'trusted') {
+    super(message);
+    this.name = 'PluginTierRefusalError';
+    this.capability = capability;
+    this.requiredTier = requiredTier;
+  }
+}
+
+export function isPluginCapability(value: string): value is PluginCapability {
+  return ALL_CAP_SET.has(value);
+}
+
+export function isHighRiskCapability(cap: PluginCapability): boolean {
+  return HIGH_RISK_CAP_SET.has(cap);
+}
+
+export function resolveCapabilityManifest(
+  declared: readonly PluginCapability[] | undefined,
+  tier: PluginTrustTier,
+): CapabilityResolution {
+  const unique = [...new Set(declared ?? [])];
+  const granted: PluginCapability[] = [];
+  const withheld: PluginCapability[] = [];
+  const highRiskWithheld: PluginCapability[] = [];
+
+  for (const cap of unique) {
+    const allowed =
+      tier === 'trusted'
+        ? true
+        : tier === 'limited'
+          ? LIMITED_CAP_SET.has(cap)
+          : SAFE_CAP_SET.has(cap);
+    if (allowed) {
+      granted.push(cap);
+    } else {
+      withheld.push(cap);
+      if (HIGH_RISK_CAP_SET.has(cap)) {
+        highRiskWithheld.push(cap);
+      }
+    }
+  }
+
+  return {
+    tier,
+    granted,
+    withheld,
+    highRiskWithheld,
+    allowedToStart: highRiskWithheld.length === 0,
+  };
+}
+
+export function validatePluginManifest(
+  raw: unknown,
+): { readonly ok: true; readonly manifest: PluginManifest } | { readonly ok: false; readonly errors: readonly string[] } {
+  const errors: string[] = [];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, errors: ['Plugin manifest must be a JSON object.'] };
+  }
+  const rec = raw as Record<string, unknown>;
+  const name = typeof rec['name'] === 'string' ? rec['name'].trim() : '';
+  if (!PLUGIN_NAME_RE.test(name)) {
+    errors.push('Manifest "name" must match /^[a-z0-9][a-z0-9-]*$/.');
+  }
+  const version = typeof rec['version'] === 'string' ? rec['version'].trim() : '';
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
+    errors.push('Manifest "version" must be a valid semver string.');
+  }
+  const description = typeof rec['description'] === 'string' ? rec['description'].trim() : '';
+  if (!description) {
+    errors.push('Manifest "description" must be a non-empty string.');
+  }
+
+  let main: string | undefined;
+  if (rec['main'] !== undefined) {
+    if (typeof rec['main'] !== 'string' || !rec['main'].trim()) {
+      errors.push('Manifest "main" must be a non-empty relative path string.');
+    } else {
+      const m = rec['main'].trim().replaceAll('\\', '/');
+      if (m.startsWith('/') || m.includes('\0') || m.split('/').includes('..')) {
+        errors.push(`Manifest "main" path "${m}" must be relative and confined to plugin directory.`);
+      } else {
+        main = m;
+      }
+    }
+  }
+
+  let capabilities: PluginCapability[] | undefined;
+  if (rec['capabilities'] !== undefined) {
+    if (!Array.isArray(rec['capabilities'])) {
+      errors.push('Manifest "capabilities" must be an array of capability strings.');
+    } else {
+      capabilities = [];
+      for (const entry of rec['capabilities']) {
+        if (typeof entry !== 'string' || !isPluginCapability(entry)) {
+          errors.push(`Unknown plugin capability "${String(entry)}".`);
+        } else {
+          capabilities.push(entry);
+        }
+      }
+    }
+  }
+
+  let codeDigests: Record<string, string> | undefined;
+  if (rec['codeDigests'] !== undefined) {
+    if (!rec['codeDigests'] || typeof rec['codeDigests'] !== 'object' || Array.isArray(rec['codeDigests'])) {
+      errors.push('Manifest "codeDigests" must be an object mapping relative paths to sha256:<64hex>.');
+    } else {
+      codeDigests = {};
+      for (const [relPath, digest] of Object.entries(rec['codeDigests'] as Record<string, unknown>)) {
+        if (relPath.startsWith('/') || relPath.includes('\\') || relPath.includes('\0') || relPath.split('/').includes('..')) {
+          errors.push(`Invalid codeDigests path "${relPath}".`);
+        } else if (typeof digest !== 'string' || !SHA256_DIGEST_RE.test(digest)) {
+          errors.push(`Invalid codeDigests value for "${relPath}" (expected sha256:<64hex>).`);
+        } else {
+          codeDigests[relPath] = digest;
+        }
+      }
+    }
+  }
+
+  let signature: string | undefined;
+  if (rec['signature'] !== undefined) {
+    if (typeof rec['signature'] !== 'string' || !/^[A-Za-z0-9+/=]+$/.test(rec['signature'].trim())) {
+      errors.push('Manifest "signature" must be a base64 string.');
+    } else {
+      signature = rec['signature'].trim();
+    }
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+
+  return {
+    ok: true,
+    manifest: {
+      name,
+      version,
+      description,
+      ...(typeof rec['author'] === 'string' ? { author: rec['author'] } : {}),
+      ...(main !== undefined ? { main } : {}),
+      ...(capabilities !== undefined ? { capabilities } : {}),
+      ...(typeof rec['minRuntimeVersion'] === 'string' ? { minRuntimeVersion: rec['minRuntimeVersion'] } : {}),
+      ...(codeDigests !== undefined ? { codeDigests } : {}),
+      ...(signature !== undefined ? { signature } : {}),
+    },
+  };
+}
+
+export interface PluginDirectorySnapshot {
+  readonly rootRealpath: string;
+  readonly files: Readonly<Record<string, string>>;
+  readonly aggregateDigest: string;
+}
+
+/**
+ * Single-pass tree walk computing SHA-256 digests of all executable/config files inside `pluginDir`
+ * (excluding `manifest.json` and `.bundle-grant.json`). Fails closed on any symlink (dangling,
+ * escaping, or cyclic) to eliminate symlink substitution attacks.
+ */
+export function computePluginDirectorySnapshot(pluginDir: string, mainFile = 'index.js'): PluginDirectorySnapshot {
+  const rootReal = realpathSync(resolve(pluginDir));
+  const normalizedMain = posix.normalize(mainFile.replaceAll('\\', '/')).replace(/^\.\//, '');
+  const files: Record<string, string> = {};
+  const allTrustFiles: Record<string, string> = {};
+
+  const walk = (absDir: string): void => {
+    const entries = readdirSync(absDir, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name === '.git') continue;
+      const absPath = join(absDir, entry.name);
+      const lst = lstatSync(absPath);
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Refused symlink inside plugin directory: "${relative(rootReal, absPath)}"`);
+      }
+      if (lst.isDirectory()) {
+        walk(absPath);
+        continue;
+      }
+      if (!lst.isFile()) {
+        throw new Error(`Refused non-regular file inside plugin directory: "${relative(rootReal, absPath)}"`);
+      }
+      const relPosix = relative(rootReal, absPath).split(sep).join('/');
+      if (relPosix === '.bundle-grant.json') continue;
+      const ext = extname(relPosix).toLowerCase();
+      const shouldHashCode = relPosix !== 'manifest.json' && (DIGESTED_EXTENSIONS.has(ext) || relPosix === normalizedMain);
+      const shouldHashTrust = relPosix === 'manifest.json' || shouldHashCode;
+      if (shouldHashTrust) {
+        const bytes = readFileSync(absPath);
+        const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+        allTrustFiles[relPosix] = digest;
+        if (shouldHashCode) {
+          files[relPosix] = digest;
+        }
+      }
+    }
+  };
+
+  walk(rootReal);
+  const sortedKeys = Object.keys(allTrustFiles).sort();
+  const agg = createHash('sha256');
+  for (const key of sortedKeys) {
+    agg.update(key);
+    agg.update('\0');
+    agg.update(allTrustFiles[key]!);
+    agg.update('\n');
+  }
+  return {
+    rootRealpath: rootReal,
+    files,
+    aggregateDigest: `sha256:${agg.digest('hex')}`,
+  };
+}
+
+function canonicalizeObject(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalizeObject);
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    const v = (value as Record<string, unknown>)[key];
+    if (v !== undefined) out[key] = canonicalizeObject(v);
+  }
+  return out;
+}
+
+export function canonicalManifestSignPayload(manifest: PluginManifest): Buffer {
+  const { signature: _ignored, ...unsigned } = manifest;
+  return Buffer.from(JSON.stringify(canonicalizeObject(unsigned)), 'utf8');
+}
+
+export function computePublicKeyFingerprint(publicKeyPem: string): string {
+  return `sha256:${createHash('sha256').update(publicKeyPem.trim(), 'utf8').digest('hex')}`;
+}
+
+/**
+ * Compute code digests for `pluginDir`, attach them to `manifest.json`, and sign with Ed25519 private key PEM.
+ */
+export function signPluginManifest(
+  pluginDir: string,
+  privateKeyPem: string,
+): { readonly manifest: PluginManifest; readonly aggregateDigest: string } {
+  const manifestPath = join(pluginDir, 'manifest.json');
+  const raw = JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown;
+  const parsed = validatePluginManifest(raw);
+  if (!parsed.ok) {
+    throw new Error(`Invalid plugin manifest: ${parsed.errors.join('; ')}`);
+  }
+  const snapshot = computePluginDirectorySnapshot(pluginDir, parsed.manifest.main ?? 'index.js');
+  const withDigests: PluginManifest = {
+    ...parsed.manifest,
+    codeDigests: snapshot.files,
+  };
+  const payload = canonicalManifestSignPayload(withDigests);
+  const sig = cryptoSign(null, payload, privateKeyPem).toString('base64');
+  const signed: PluginManifest = {
+    ...withDigests,
+    signature: sig,
+  };
+  writeFileSync(manifestPath, `${JSON.stringify(signed, null, 2)}\n`, 'utf8');
+  const postSignSnapshot = computePluginDirectorySnapshot(pluginDir, parsed.manifest.main ?? 'index.js');
+  return { manifest: signed, aggregateDigest: postSignSnapshot.aggregateDigest };
+}
+
+export interface PluginSignatureVerificationResult {
+  readonly valid: boolean;
+  readonly reason?: string | undefined;
+  readonly codeVerified: boolean;
+  readonly signatureFingerprint?: string | undefined;
+  readonly aggregateDigest?: string | undefined;
+}
+
+/**
+ * Verify Ed25519 signature on `manifest.json` and fail-closed against tampered bytes, missing files,
+ * symlink escapes, or unsigned extra code files.
+ */
+export function validatePluginSignature(
+  pluginDir: string,
+  publicKeyPem: string,
+  opts?: { readonly requireCodeDigests?: boolean | undefined },
+): PluginSignatureVerificationResult {
+  const manifestPath = join(pluginDir, 'manifest.json');
+  if (!existsSync(manifestPath)) {
+    return { valid: false, reason: 'Missing manifest.json', codeVerified: false };
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  } catch {
+    return { valid: false, reason: 'Unparseable manifest.json', codeVerified: false };
+  }
+  const parsed = validatePluginManifest(raw);
+  if (!parsed.ok) {
+    return { valid: false, reason: parsed.errors.join('; '), codeVerified: false };
+  }
+  const manifest = parsed.manifest;
+  if (!manifest.signature) {
+    return { valid: false, reason: 'Manifest is unsigned (missing signature)', codeVerified: false };
+  }
+
+  let verifiedSig = false;
+  try {
+    const payload = canonicalManifestSignPayload(manifest);
+    verifiedSig = cryptoVerify(null, payload, publicKeyPem, Buffer.from(manifest.signature, 'base64'));
+  } catch (err) {
+    return {
+      valid: false,
+      reason: `Ed25519 verification error: ${err instanceof Error ? err.message : String(err)}`,
+      codeVerified: false,
+    };
+  }
+  if (!verifiedSig) {
+    return { valid: false, reason: 'Invalid Ed25519 signature', codeVerified: false };
+  }
+
+  let snapshot: PluginDirectorySnapshot;
+  try {
+    snapshot = computePluginDirectorySnapshot(pluginDir, manifest.main ?? 'index.js');
+  } catch (err) {
+    return {
+      valid: false,
+      reason: err instanceof Error ? err.message : String(err),
+      codeVerified: false,
+    };
+  }
+
+  const fingerprint = computePublicKeyFingerprint(publicKeyPem);
+  const declared = manifest.codeDigests;
+  if (!declared || Object.keys(declared).length === 0) {
+    if (opts?.requireCodeDigests) {
+      return { valid: false, reason: 'Manifest missing required codeDigests', codeVerified: false };
+    }
+    return { valid: true, codeVerified: false, signatureFingerprint: fingerprint, aggregateDigest: snapshot.aggregateDigest };
+  }
+
+  // Every declared file must exist and match exactly
+  for (const [relPath, expectedDigest] of Object.entries(declared)) {
+    const actual = snapshot.files[relPath];
+    if (!actual) {
+      return { valid: false, reason: `Signed file missing from plugin directory: "${relPath}"`, codeVerified: false };
+    }
+    if (actual !== expectedDigest) {
+      return { valid: false, reason: `Tampered file detected: "${relPath}"`, codeVerified: false };
+    }
+  }
+  // Every executable/config file on disk must be covered by signed codeDigests (fail closed on extra unsigned files)
+  for (const relPath of Object.keys(snapshot.files)) {
+    if (!(relPath in declared)) {
+      return { valid: false, reason: `Unsigned extra code/config file detected: "${relPath}"`, codeVerified: false };
+    }
+  }
+
+  return {
+    valid: true,
+    codeVerified: true,
+    signatureFingerprint: fingerprint,
+    aggregateDigest: snapshot.aggregateDigest,
+  };
+}
+
+export interface PluginTrustRecord {
+  readonly pluginName: string;
+  readonly tier: PluginTrustTier;
+  readonly updatedAt: string;
+  readonly grantedBy: 'operator' | 'signed-manifest';
+  readonly signatureFingerprint?: string | undefined;
+  readonly signatureAlgorithm?: 'ed25519-v1' | undefined;
+  readonly codeVerified?: boolean | undefined;
+  readonly boundDir?: string | undefined;
+  readonly contentDigest?: string | undefined;
+}
+
+export interface ResolvedPluginTrust {
+  readonly effectiveTier: PluginTrustTier;
+  readonly record?: PluginTrustRecord | undefined;
+  readonly unappliedTier?: 'files-changed' | 'moved' | 'unbound' | undefined;
+}
+
+interface TrustFileShape {
+  readonly version: 1;
+  readonly plugins: Record<string, PluginTrustRecord>;
+}
+
+/**
+ * Content-bound plugin trust store (`~/.goodvibes/next/plugin-trust.json`, `0o600`).
+ * Automatically degrades trust to `'untrusted'` whenever plugin files change or move directories.
+ */
+export class PluginTrustStore {
+  constructor(readonly filePath: string) {}
+
+  private load(): TrustFileShape {
+    if (!existsSync(this.filePath)) return { version: 1, plugins: {} };
+    try {
+      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as TrustFileShape;
+      if (parsed && parsed.version === 1 && parsed.plugins && typeof parsed.plugins === 'object') {
+        return parsed;
+      }
+    } catch { /* corrupt store fails closed to empty */ }
+    return { version: 1, plugins: {} };
+  }
+
+  private save(data: TrustFileShape): void {
+    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
+    const tmp = `${this.filePath}.tmp.${process.pid}.${Date.now()}`;
+    writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, this.filePath);
+  }
+
+  setTrust(
+    pluginName: string,
+    tier: PluginTrustTier,
+    opts?: {
+      readonly pluginDir?: string | undefined;
+      readonly mainFile?: string | undefined;
+      readonly grantedBy?: 'operator' | 'signed-manifest' | undefined;
+      readonly signatureFingerprint?: string | undefined;
+      readonly codeVerified?: boolean | undefined;
+    },
+  ): PluginTrustRecord {
+    let boundDir: string | undefined;
+    let contentDigest: string | undefined;
+    if (opts?.pluginDir) {
+      const snap = computePluginDirectorySnapshot(opts.pluginDir, opts.mainFile);
+      boundDir = snap.rootRealpath;
+      contentDigest = snap.aggregateDigest;
+    }
+    const record: PluginTrustRecord = {
+      pluginName,
+      tier,
+      updatedAt: new Date().toISOString(),
+      grantedBy: opts?.grantedBy ?? 'operator',
+      ...(opts?.signatureFingerprint ? { signatureFingerprint: opts.signatureFingerprint, signatureAlgorithm: 'ed25519-v1' as const } : {}),
+      ...(opts?.codeVerified !== undefined ? { codeVerified: opts.codeVerified } : {}),
+      ...(boundDir !== undefined ? { boundDir } : {}),
+      ...(contentDigest !== undefined ? { contentDigest } : {}),
+    };
+    const data = this.load();
+    data.plugins[pluginName] = record;
+    this.save(data);
+    return record;
+  }
+
+  revoke(pluginName: string): boolean {
+    const data = this.load();
+    if (!(pluginName in data.plugins)) return false;
+    delete data.plugins[pluginName];
+    this.save(data);
+    return true;
+  }
+
+  list(): readonly PluginTrustRecord[] {
+    return Object.values(this.load().plugins);
+  }
+
+  tierFor(pluginName: string, pluginDir?: string, mainFile?: string): ResolvedPluginTrust {
+    const data = this.load();
+    const record = data.plugins[pluginName];
+    if (!record) return { effectiveTier: 'untrusted' };
+    if (record.tier === 'untrusted') return { effectiveTier: 'untrusted', record };
+
+    if (!pluginDir) {
+      if (!record.boundDir || !record.contentDigest) {
+        return { effectiveTier: 'untrusted', record, unappliedTier: 'unbound' };
+      }
+      return { effectiveTier: record.tier, record };
+    }
+
+    if (!record.boundDir || !record.contentDigest) {
+      return { effectiveTier: 'untrusted', record, unappliedTier: 'unbound' };
+    }
+
+    let snap: PluginDirectorySnapshot;
+    try {
+      snap = computePluginDirectorySnapshot(pluginDir, mainFile);
+    } catch {
+      return { effectiveTier: 'untrusted', record, unappliedTier: 'files-changed' };
+    }
+    if (snap.rootRealpath !== record.boundDir) {
+      return { effectiveTier: 'untrusted', record, unappliedTier: 'moved' };
+    }
+    if (snap.aggregateDigest !== record.contentDigest) {
+      return { effectiveTier: 'untrusted', record, unappliedTier: 'files-changed' };
+    }
+    return { effectiveTier: record.tier, record };
+  }
+}

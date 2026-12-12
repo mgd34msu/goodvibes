@@ -1,4 +1,4 @@
-import type { Fetch } from '@typesafe-ai/sdk';
+import type { Fetch } from './wire-types.ts';
 import { JudgmentError } from './errors.ts';
 import { retryPolicy, type JudgmentRetryPolicy } from './retry.ts';
 import { validEndpointURL } from './endpoint-validation.ts';

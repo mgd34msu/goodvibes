@@ -7,13 +7,20 @@ import { z } from 'zod';
 import {
   ApprovalScopeSchema,
   AttachmentRecordSchema,
+  AUTONOMY_LEVEL_SPECS,
+  AutonomyLevelSchema,
+  autonomyLevelToPermissionMode,
   defineModule,
   DriverIdSchema,
   EventDomainSchema,
+  getAutonomyLevelSpec,
   getEventDomain,
+  parseAutonomyLevel,
   PermissionModeSchema,
+  permissionModeToAutonomyLevel,
   ReasoningEffortSchema,
   RENDER_GRADE_SESSION_DOMAINS,
+  type AutonomyLevel,
   type DriverId,
   type EventDomain,
   type EventEnvelope,
@@ -47,6 +54,9 @@ import {
   DEFAULT_MODEL,
   endpointKind,
   HOSTED_BASE_URL,
+  SqliteDecisionLog,
+  withDecisionLog,
+  type JudgmentAdapterKind,
   type JudgmentConfig,
   type JudgmentFallback,
   type JudgmentPort,
@@ -68,11 +78,19 @@ import { intersectModeCeiling, type PeerLinkStore } from '@goodvibes/mod-peer-li
 import type { PowerManager } from '@goodvibes/mod-power';
 import type { RemoteAccessService } from '@goodvibes/mod-remote-access';
 import type { TriggerEngine } from '@goodvibes/mod-triggers';
-import { createJudgmentPolicyEvaluator, ExposureTracker, PolicyGate } from '@goodvibes/policy-jev';
+import {
+  createJudgmentPolicyEvaluator,
+  ExposureTracker,
+  findLocalCalibrationRecord,
+  gateRegistry,
+  platformDecisionRegistry,
+  PolicyGate,
+  type StakesTieredPorts,
+} from '@goodvibes/policy';
 import { createPreviewModule, PreviewRegistry } from '@goodvibes/preview';
 import { createPtyModule, PtyManager } from '@goodvibes/pty';
 import { redactExportText, redactValue } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, assertSafeWorkspaceDir, assertWithinWorkspace, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
+import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, assertSafeWorkspaceDir, assertWithinWorkspace, discoverLocalOpenAiRuntimes, resolvePathThroughSymlinks } from '@goodvibes/sandbox';
 import { createSecretsModule, EncryptedSecretsStore } from '@goodvibes/secrets';
 import { createBuiltinCoreTools, expandWorkspaceAtFileMentions, McpHttpClient, McpStdioPluginClient, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';
 import { createHiddenCheckpoint, createVcsGitModule, restoreHiddenCheckpoint } from '@goodvibes/vcs-git';
@@ -292,6 +310,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   }
 
   let sinkCleanupRef: EventSink | null = null;
+  let decisionLogCleanupRef: SqliteDecisionLog | null = null;
   let engineRef: SessionEngine | null = null;
   let hubCleanupRef: KernelWsHub | null = null;
   let registryCleanupRef: ModuleRegistry | null = null;
@@ -324,12 +343,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     save: (sessionId, entry) => sink.saveExposure(sessionId, entry),
     deleteSession: (sessionId) => sink.clearSessionExposure(sessionId),
   });
+  const decisionLog = new SqliteDecisionLog(join(dataDir, 'decisions.db'));
+  decisionLogCleanupRef = decisionLog;
 
   let currentJudgmentPort: JudgmentPort | undefined;
+  let currentDecisionTarget: { readonly endpoint: string; readonly model: string; readonly adapter: JudgmentAdapterKind | 'auto' } | undefined;
+  const parseAdapterKind = (val: unknown): JudgmentAdapterKind | undefined =>
+    val === 'system-one' || val === 'cloudflare-workers-ai' || val === 'laya' || val === 'openai-logprobs'
+      ? val
+      : undefined;
+
   // Wire System One / Jev decision model evaluator automatically when configured (supporting hosted keys,
-  // keyless local/self-hosted System One endpoints, ordered fallbacks, and live secret/setting reload).
+  // keyless local/self-hosted System One & OpenAI-logprobs endpoints, stakes-tiered low/high targets,
+  // ordered fallbacks, SQLite decision logging, and live secret/setting reload).
   const buildJevEvaluator = (): ReturnType<typeof createJudgmentPolicyEvaluator> | undefined => {
     currentJudgmentPort = undefined;
+    currentDecisionTarget = undefined;
     const savedDecisionUrl = sink.getSetting<unknown>('decision.baseUrl', null);
     const envBaseUrl = process.env['TYPESAFE_BASE_URL']?.trim();
     const rawBaseUrl = (typeof savedDecisionUrl === 'string' && savedDecisionUrl.trim())
@@ -354,6 +383,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       const model = (typeof savedModel === 'string' && savedModel.trim())
         ? savedModel.trim()
         : (process.env['TYPESAFE_DEFAULT_MODEL']?.trim() || DEFAULT_MODEL);
+      const adapter = parseAdapterKind(sink.getSetting<unknown>('decision.adapter', null));
 
       const rawFallbacks = sink.getSetting<unknown>('decision.fallbacks', []);
       const fallbacks: JudgmentFallback[] = [];
@@ -363,6 +393,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           const rec = item as Record<string, unknown>;
           const fbUrlRaw = typeof rec['baseUrl'] === 'string' ? rec['baseUrl'].trim() : '';
           const fbModel = typeof rec['model'] === 'string' && rec['model'].trim() ? rec['model'].trim() : DEFAULT_MODEL;
+          const fbAdapter = parseAdapterKind(rec['adapter']);
           if (!fbUrlRaw) continue;
           try {
             const fbUrl = assertSafeServiceBaseUrl(fbUrlRaw, 'decision.fallbacks[].baseUrl');
@@ -376,6 +407,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
                 baseURL: fbUrl,
                 apiKey: fbApiKey,
                 authentication: fbAuth,
+                ...(fbAdapter !== undefined ? { adapter: fbAdapter } : {}),
               },
               model: fbModel,
             });
@@ -397,15 +429,48 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           baseURL: safeBaseUrl,
           apiKey,
           authentication: apiKey ? 'bearer' : 'none',
+          ...(adapter !== undefined ? { adapter } : {}),
         },
         model,
         timeoutMs,
         retry: {},
         ...(fallbacks.length > 0 ? { fallbacks } : {}),
       };
-      const port = createSystemOnePort(cfg);
-      currentJudgmentPort = port;
-      return createJudgmentPolicyEvaluator(port, { timeoutMs, secretValuesProvider });
+      const highPort = withDecisionLog(createSystemOnePort(cfg), decisionLog);
+      currentJudgmentPort = highPort;
+      currentDecisionTarget = { endpoint: safeBaseUrl, model, adapter: adapter ?? 'auto' };
+
+      // Optional low-stakes local target for stakes-tiered routing
+      let portOrTiers: JudgmentPort | StakesTieredPorts = highPort;
+      const lowUrlRaw = sink.getSetting<unknown>('decision.lowStakesBaseUrl', null);
+      if (typeof lowUrlRaw === 'string' && lowUrlRaw.trim()) {
+        try {
+          const safeLowUrl = assertSafeServiceBaseUrl(lowUrlRaw.trim(), 'decision.lowStakesBaseUrl');
+          const lowModelRaw = sink.getSetting<unknown>('decision.lowStakesModel', null);
+          const lowModel = typeof lowModelRaw === 'string' && lowModelRaw.trim() ? lowModelRaw.trim() : model;
+          const lowAdapter = parseAdapterKind(sink.getSetting<unknown>('decision.lowStakesAdapter', null));
+          const lowPort = withDecisionLog(
+            createSystemOnePort({
+              endpoint: {
+                kind: endpointKind(safeLowUrl),
+                baseURL: safeLowUrl,
+                apiKey: safeLowUrl === HOSTED_BASE_URL ? apiKey : '',
+                authentication: safeLowUrl === HOSTED_BASE_URL && apiKey ? 'bearer' : 'none',
+                ...(lowAdapter !== undefined ? { adapter: lowAdapter } : {}),
+              },
+              model: lowModel,
+              timeoutMs,
+              retry: {},
+            }),
+            decisionLog,
+          );
+          portOrTiers = { low: lowPort, high: highPort };
+        } catch {
+          // Invalid low-stakes override; fall back cleanly to primary high-stakes port
+        }
+      }
+
+      return createJudgmentPolicyEvaluator(portOrTiers, { timeoutMs, secretValuesProvider });
     } catch {
       // Invalid decision model config; PolicyGate fails safe to ask
       return undefined;
@@ -428,6 +493,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const policy = new PolicyGate({
     exposure,
     jev: jevEvaluator,
+    taintPort: currentJudgmentPort,
     neverRunPatterns: savedNeverRun,
     ruleStore: {
       load: () => sink.listPermissionRules(),
@@ -438,6 +504,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   const engine = new SessionEngine(sink, policy);
   engineRef = engine;
   engine.setSecretValuesProvider(secretValuesProvider);
+  engine.setJudgmentPortProvider(() => currentJudgmentPort);
+  engine.setApprovalTruthCallback(({ decisionId, approved }) => {
+    if (!decisionId) return;
+    decisionLog.attach(decisionId, {
+      kind: 'action',
+      action: approved ? 'owner:approved' : 'owner:denied',
+    });
+  });
   const tools = new ToolRegistry();
   const registry = new ModuleRegistry(sink, {
     hasTool: (name) => tools.get(name) !== undefined,
@@ -595,6 +669,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     nativeDriver = new NativeAgentDriver({
       tools,
       exposure,
+      taintLedger: policy.taintLedger,
       judgmentPort: () => currentJudgmentPort,
       secretResolver: (k) => secrets.resolveRef(k),
       secretWriter: (k, v) => secrets.set(k, v),
@@ -721,6 +796,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     });
     if (req.parentSessionId) {
       exposure.inherit(req.parentSessionId, child.id);
+      policy.taintLedger.inherit(req.parentSessionId, child.id);
       if (triggerOriginSessions.has(req.parentSessionId)) {
         triggerOriginSessions.add(child.id);
       }
@@ -770,6 +846,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
       };
       const readLastAssistant = (): { readonly content: string; readonly status: 'completed' | 'failed' | 'cancelled' } => {
         exposure.inherit(child.id, req.parentSessionId);
+        policy.taintLedger.inherit(child.id, req.parentSessionId);
         const msgs = sink.listMessages(req.childSessionId);
         const last = msgs.findLast((m) => m.role === 'assistant');
         const status: 'completed' | 'failed' | 'cancelled' =
@@ -797,6 +874,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           unsub();
           req.signal?.removeEventListener('abort', onAbort);
           exposure.inherit(child.id, req.parentSessionId);
+          policy.taintLedger.inherit(child.id, req.parentSessionId);
           resolveWait({ ...res, content: capDelegateOutput(res.content) });
         };
         const onAbort = (): void => {
@@ -1225,6 +1303,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   for (const entry of createDefaultOptInCatalog({
     db: sink.db,
     exposure,
+    taintLedger: policy.taintLedger,
+    judgmentPort: () => currentJudgmentPort,
     secretResolver: (k) => secrets.resolveRef(k),
     getHostCeiling: () => {
       const parsed = PermissionModeSchema.safeParse(sink.getSetting<unknown>('permissions.mode', 'jev-decides'));
@@ -1301,6 +1381,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         const s = engine.createSession({ projectId: project.id, title: `CI failure: ${target.owner}/${target.repo}@${target.ref}` });
         triggerOriginSessions.add(s.id);
         exposure.record(s.id, 'ci', `${target.owner}/${target.repo}`);
+        policy.taintLedger.recordRead(s.id, 'ci', `${target.owner}/${target.repo}`, summary);
         engine.sendMessage(s.id, `CI watch detected a failing check on ${target.owner}/${target.repo} (${target.ref}):\n${summary}\n\nInspect the failure and summarize root cause and recommended fix.`, { explicitOwnerTurn: false });
       }
     },
@@ -1315,6 +1396,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           })();
       if (targetSessionId) {
         exposure.record(targetSessionId, 'channel', msg.channelId);
+        policy.taintLedger.recordRead(targetSessionId, 'channel', msg.channelId, msg.content);
         engine.sendMessage(targetSessionId, `[Channel ${msg.channelId} from ${msg.sender}]: ${msg.content}`, { explicitOwnerTurn: false });
       }
     },
@@ -1729,6 +1811,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         description: 'Set active permission mode (ask, jev-decides, plan, just-vibes, yolo)',
         inputSchema: z.object({ mode: PermissionModeSchema }),
         handler: async (p) => {
+          sink.setSetting('autonomy.level', permissionModeToAutonomyLevel(p.mode));
           const mode = engine.setPermissionMode(p.mode);
           // Evict cached external driver sessions so CLI permission flags (e.g. --permission-mode plan) never stay stale
           for (const [sid, active] of activeDriverSessions.entries()) {
@@ -1827,7 +1910,62 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         riskClass: 'admin',
         description: 'Explicitly clear untrusted external-content exposure for a session',
         inputSchema: z.object({ sessionId: z.string().min(1) }),
-        handler: async (p) => ({ cleared: exposure.resetOnOwnerTurn(p.sessionId, true) }),
+        handler: async (p) => {
+          const cleared = exposure.resetOnOwnerTurn(p.sessionId, true);
+          policy.taintLedger.clear(p.sessionId);
+          policy.clearSemanticCache();
+          return { cleared };
+        },
+      });
+      ctx.registerRpc({
+        method: 'decision.calibration',
+        riskClass: 'read',
+        description: 'Inspect configured System One / Jev decision model target and local calibration status',
+        inputSchema: z.object({}).optional(),
+        handler: async () => {
+          const record = currentDecisionTarget
+            ? findLocalCalibrationRecord(dataDir, [{ endpoint: currentDecisionTarget.endpoint, model: currentDecisionTarget.model }])
+            : null;
+          return {
+            configured: Boolean(currentDecisionTarget),
+            target: currentDecisionTarget ?? null,
+            calibrated: Boolean(record),
+            calibrationRecord: record,
+            gateBatteryCount: gateRegistry.list().length,
+            platformBatteryCount: platformDecisionRegistry.list().length,
+          };
+        },
+      });
+      ctx.registerRpc({
+        method: 'decision.drift',
+        riskClass: 'read',
+        description: 'Summarize recent System One decision log entries and owner override rates',
+        inputSchema: z.object({ limit: z.number().int().min(1).max(500).optional() }).optional(),
+        handler: async (p) => {
+          const entries = decisionLog.query({ limit: p?.limit ?? 100 });
+          let answered = 0;
+          let failed = 0;
+          let ownerApproved = 0;
+          let ownerDenied = 0;
+          for (const entry of entries) {
+            if (entry.status === 'failed') {
+              failed += 1;
+              continue;
+            }
+            answered += 1;
+            for (const note of entry.notes) {
+              if (note.kind === 'action' && note.action === 'owner:approved') ownerApproved += 1;
+              if (note.kind === 'action' && note.action === 'owner:denied') ownerDenied += 1;
+            }
+          }
+          return {
+            total: entries.length,
+            answered,
+            failed,
+            ownerApproved,
+            ownerDenied,
+          };
+        },
       });
       ctx.registerRpc({
         method: 'providers.list',
@@ -2148,6 +2286,94 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
         }),
       });
       ctx.registerRpc({
+        method: 'providers.discoverLocal',
+        riskClass: 'read',
+        description: 'Open local runtime discovery across loopback OpenAI-compatible servers (defaults + custom endpoints) for both main LLMs and local System One models',
+        inputSchema: z.object({
+          timeoutMs: z.number().int().min(250).max(10_000).optional(),
+          includeDefaults: z.boolean().optional(),
+          extraEndpoints: z.array(z.object({
+            id: z.string().optional(),
+            displayName: z.string().optional(),
+            baseUrl: z.string().url(),
+          })).max(24).optional(),
+        }).optional(),
+        handler: async (p) => {
+          // Also include any custom endpoints saved in daemon settings (`providers.localEndpoints`) or `decision.baseUrl`
+          const savedExtras = sink.getSetting<unknown>('providers.localEndpoints', []);
+          const extraEndpoints: Array<{ readonly id?: string | undefined; readonly displayName?: string | undefined; readonly baseUrl: string }> = [
+            ...(p?.extraEndpoints ?? []),
+          ];
+          if (Array.isArray(savedExtras)) {
+            for (const entry of savedExtras) {
+              if (typeof entry === 'string' && entry.trim()) {
+                extraEndpoints.push({ baseUrl: entry.trim() });
+              } else if (entry && typeof entry === 'object' && typeof (entry as Record<string, unknown>)['baseUrl'] === 'string') {
+                const rec = entry as Record<string, unknown>;
+                extraEndpoints.push({
+                  ...(typeof rec['id'] === 'string' ? { id: rec['id'] } : {}),
+                  ...(typeof rec['displayName'] === 'string' ? { displayName: rec['displayName'] } : {}),
+                  baseUrl: (rec['baseUrl'] as string).trim(),
+                });
+              }
+            }
+          }
+          if (currentDecisionTarget?.endpoint && endpointKind(currentDecisionTarget.endpoint) === 'local') {
+            extraEndpoints.push({
+              id: 'decision-target',
+              displayName: 'Configured Local Decision Target',
+              baseUrl: currentDecisionTarget.endpoint,
+            });
+          }
+          return {
+            runtimes: await discoverLocalOpenAiRuntimes({
+              timeoutMs: p?.timeoutMs,
+              includeDefaults: p?.includeDefaults,
+              extraEndpoints,
+            }),
+          };
+        },
+      });
+      ctx.registerRpc({
+        method: 'autonomy.get',
+        riskClass: 'read',
+        description: 'Get the active Autonomy Slider level (off|low|medium|high|max|yolo) and full slider specification',
+        inputSchema: z.object({}).optional(),
+        handler: async () => {
+          const saved = sink.getSetting<unknown>('autonomy.level', null);
+          const mode = sink.getSetting<PermissionMode>('permissions.mode', 'jev-decides');
+          const level: AutonomyLevel =
+            typeof saved === 'string' && AutonomyLevelSchema.safeParse(saved).success
+              ? (saved as AutonomyLevel)
+              : permissionModeToAutonomyLevel(mode);
+          return {
+            level,
+            spec: getAutonomyLevelSpec(level),
+            levels: AUTONOMY_LEVEL_SPECS,
+            permissionMode: mode,
+          };
+        },
+      });
+      ctx.registerRpc({
+        method: 'autonomy.set',
+        riskClass: 'admin',
+        description: 'Set the unified Autonomy Slider level (off|low|medium|high|max|yolo) and sync permission mode',
+        inputSchema: z.object({ level: z.string().min(1) }),
+        handler: async (p) => {
+          const parsed = parseAutonomyLevel(p.level);
+          if (!parsed) throw new Error('autonomy.set level must be one of off, low, medium, high, max, yolo');
+          const spec = getAutonomyLevelSpec(parsed);
+          engine.setPermissionMode(spec.permissionMode, parsed);
+          for (const [sid, active] of activeDriverSessions.entries()) {
+            if (active.session.driverId !== 'native') {
+              activeDriverSessions.delete(sid);
+              await active.session.stop().catch(() => {});
+            }
+          }
+          return { ok: true, level: parsed, spec, permissionMode: spec.permissionMode };
+        },
+      });
+      ctx.registerRpc({
         method: 'auth.deviceFlow.start',
         riskClass: 'admin',
         description: 'Initiate an RFC 8628 OAuth 2.0 Device Authorization Grant flow (e.g. GitHub Copilot / OpenAI)',
@@ -2257,8 +2483,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             throw new Error('Use permissions.neverRun.remove to modify never-run patterns');
           }
           const deleted = sink.deleteSetting(p.key);
-          if (p.key === 'decision.baseUrl' || p.key === 'decision.model' || p.key === 'decision.fallbacks' || p.key === 'decision.timeoutMs' || p.key === 'decision.policy') {
+          if (p.key.startsWith('decision.')) {
             policy.setJevEvaluator(buildJevEvaluator());
+            policy.setTaintPort(currentJudgmentPort);
           }
           sink.commit([{
             event: {
@@ -2280,9 +2507,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (p.key === 'modules.enabled' && (!Array.isArray(p.value) || !p.value.every((v) => typeof v === 'string'))) {
             throw new Error('modules.enabled must be an array of module IDs');
           }
+          if (p.key === 'autonomy.level') {
+            const parsed = typeof p.value === 'string' ? parseAutonomyLevel(p.value) : undefined;
+            if (!parsed) throw new Error('autonomy.level must be one of off, low, medium, high, max, yolo');
+            engine.setPermissionMode(autonomyLevelToPermissionMode(parsed), parsed);
+            for (const [sid, active] of activeDriverSessions.entries()) {
+              if (active.session.driverId !== 'native') {
+                activeDriverSessions.delete(sid);
+                await active.session.stop().catch(() => {});
+              }
+            }
+            return { ok: true };
+          }
           if (p.key === 'permissions.mode') {
             const parsed = PermissionModeSchema.safeParse(p.value);
             if (!parsed.success) throw new Error('permissions.mode must be one of ask, jev-decides, plan, just-vibes, yolo');
+            sink.setSetting('autonomy.level', permissionModeToAutonomyLevel(parsed.data));
             engine.setPermissionMode(parsed.data);
             for (const [sid, active] of activeDriverSessions.entries()) {
               if (active.session.driverId !== 'native') {
@@ -2321,12 +2561,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
             const parsed = ReasoningEffortSchema.safeParse(p.value);
             if (!parsed.success) throw new Error('model.reasoningEffort must be one of none, low, medium, high, max');
           }
-          if (p.key === 'decision.baseUrl') {
+          if (p.key === 'decision.baseUrl' || p.key === 'decision.lowStakesBaseUrl') {
             if (p.value !== null && typeof p.value !== 'string') {
-              throw new Error('decision.baseUrl must be a string or null');
+              throw new Error(`${p.key} must be a string or null`);
             }
             if (typeof p.value === 'string' && p.value.trim()) {
-              await assertSafeServiceBaseUrlResolved(p.value.trim(), 'decision.baseUrl');
+              await assertSafeServiceBaseUrlResolved(p.value.trim(), p.key);
             }
           }
           if (p.key === 'decision.model') {
@@ -2358,8 +2598,9 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
           if (p.key === 'update.releasesUrl' && autoUpdater.isEnabled()) {
             autoUpdater.start();
           }
-          if (p.key === 'decision.baseUrl' || p.key === 'decision.model' || p.key === 'decision.fallbacks' || p.key === 'decision.timeoutMs' || p.key === 'decision.policy') {
+          if (p.key.startsWith('decision.')) {
             policy.setJevEvaluator(buildJevEvaluator());
+            policy.setTaintPort(currentJudgmentPort);
           }
           sink.commit([{
             event: {
@@ -2610,6 +2851,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
   await registry.register(createSecretsModule(secrets, {
     onChange: () => {
       policy.setJevEvaluator(buildJevEvaluator());
+      policy.setTaintPort(currentJudgmentPort);
     },
   }));
   await registry.register(createVcsGitModule({
@@ -3117,6 +3359,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     hub.dispose();
     await registry.disposeAll();
     server.stop(true);
+    try { decisionLog[Symbol.dispose](); } catch { /* ignore */ }
+    decisionLogCleanupRef = null;
     sink.close();
     homeLock?.release();
     if (options.writeDiscoveryFile !== false && existsSync(discoveryPath)) {
@@ -3156,6 +3400,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<RunningD
     try { hubCleanupRef?.dispose(); } catch { /* ignore */ }
     try { await registryCleanupRef?.disposeAll(); } catch { /* ignore */ }
     try { serverCleanupRef?.stop(true); } catch { /* ignore */ }
+    try { decisionLogCleanupRef?.[Symbol.dispose](); } catch { /* ignore */ }
     try { sinkCleanupRef?.close(); } catch { /* ignore */ }
     try { homeLock?.release(); } catch { /* ignore */ }
     throw startupErr;

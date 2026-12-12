@@ -2,7 +2,9 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
+import { curatorScoreBattery, memoryClassBattery } from './batteries.ts';
 
 export interface MemoryRecord {
   readonly id: string;
@@ -167,7 +169,10 @@ export class MemoryStore {
   }
 }
 
-export function createMemoryModule(db: Database): GoodVibesModule {
+export function createMemoryModule(
+  db: Database,
+  options?: { readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined },
+): GoodVibesModule {
   let store: MemoryStore | null = null;
   const getStore = (): MemoryStore => {
     if (!store) store = new MemoryStore(db);
@@ -226,6 +231,39 @@ export function createMemoryModule(db: Database): GoodVibesModule {
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getStore().delete(p.id) }),
       });
+      ctx.registerRpc({
+        method: 'memory.curate',
+        riskClass: 'read',
+        description: 'Score candidate memory durability, secret safety, and class via System One batteries',
+        inputSchema: z.object({ text: z.string().trim().min(1) }),
+        handler: async (p) => {
+          const safe = redactLocalText(p.text);
+          if (safe !== p.text) {
+            return { evaluatedBy: 'rule', promote: false, containsSecret: true, kind: 'fact', durability: 0 };
+          }
+          const port = options?.judgmentPort?.();
+          if (!port) {
+            return { evaluatedBy: 'classic', promote: safe.length >= 16, containsSecret: false, kind: 'fact', durability: 2 };
+          }
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(new Error('Memory curation timed out')), 15_000);
+          (timer as unknown as { unref?: () => void }).unref?.();
+          try {
+            const [scoreRun, classRun] = await Promise.all([
+              curatorScoreBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal: controller.signal }),
+              memoryClassBattery.run(port, { text: safe }, { site: 'mod-memory.curate', signal: controller.signal }),
+            ]);
+            const containsSecret = !(scoreRun.readings.contains_secret.outcome === 'act' && scoreRun.readings.contains_secret.verdict === 'no');
+            const durability = scoreRun.readings.durability.level;
+            const kind = classRun.readings.kind.choice;
+            const promote = !containsSecret && durability >= 2;
+            scoreRun.recordAction(promote ? 'memory:promote' : 'memory:reject');
+            return { evaluatedBy: 'system-one', promote, containsSecret, kind, durability };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+      });
       ctx.registerTool?.({
         name: 'memory_save',
         description: 'Save a durable memory about the user, preferences, or project conventions.',
@@ -260,3 +298,5 @@ export function createMemoryModule(db: Database): GoodVibesModule {
     },
   });
 }
+
+export * from './batteries.ts';

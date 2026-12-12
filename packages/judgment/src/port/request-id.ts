@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { Fetch } from '@typesafe-ai/sdk';
+import type { Fetch } from './wire-types.ts';
 
 /** The response header carrying the endpoint's id for a request. */
 const REQUEST_ID_HEADER = 'x-typesafe-request-id';

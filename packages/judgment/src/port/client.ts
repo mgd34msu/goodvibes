@@ -1,4 +1,4 @@
-import { APIConnectionError, APIError, APIUserAbortError, TypeSafeError, type Fetch, type SystemOneRequest, type SystemOneResult, type Questions } from '@typesafe-ai/sdk';
+import { APIConnectionError, APIError, APIUserAbortError, TypeSafeError, type Fetch, type SystemOneRequest, type SystemOneResult, type Questions } from './wire-types.ts';
 import type { JudgmentConfig } from './config.ts';
 import { JudgmentContextLimitError, JudgmentError } from './errors.ts';
 import { recordingRequestIds } from './request-id.ts';

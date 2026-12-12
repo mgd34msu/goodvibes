@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import type { ExposureTracker } from '@goodvibes/policy-jev';
+import type { JudgmentPort } from '@goodvibes/judgment';
+import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
+import { pageContentBattery, pageSummaryBattery } from './batteries.ts';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafePublicHttpUrlResolved,
@@ -155,6 +157,8 @@ export class BrowserController {
   private readonly cdpBaseUrl?: string | undefined;
   private readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   private readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  private readonly taintLedger?: UntrustedContentLedger | undefined;
+  private readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
 
   constructor(
     private readonly exposure?: ExposureTracker,
@@ -163,12 +167,16 @@ export class BrowserController {
       readonly cdpBaseUrl?: string | undefined;
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
       readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+      readonly taintLedger?: UntrustedContentLedger | undefined;
+      readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
     },
   ) {
     const rawCdp = options?.cdpBaseUrl ?? process.env['GOODVIBES_BROWSER_CDP_URL'];
     this.cdpBaseUrl = rawCdp?.trim() ? assertSafeServiceBaseUrl(rawCdp, 'GOODVIBES_BROWSER_CDP_URL') : undefined;
     this.secretResolver = options?.secretResolver;
     this.secretValuesProvider = options?.secretValuesProvider;
+    this.taintLedger = options?.taintLedger;
+    this.judgmentPort = options?.judgmentPort;
   }
 
   private async resolveSafeUrl(rawUrl: string): Promise<URL> {
@@ -215,7 +223,10 @@ export class BrowserController {
       const finalHref = parsedVal.href || safeUrl.toString();
       // Re-validate final navigated URL against DNS-resolved SSRF guard
       const safeFinal = await this.resolveSafeUrl(finalHref);
-      if (sessionId) this.exposure?.record(sessionId, 'browser', safeFinal.origin);
+      if (sessionId) {
+        this.exposure?.record(sessionId, 'browser', safeFinal.origin);
+        this.taintLedger?.recordRead(sessionId, 'browser', safeFinal.origin, `${parsedVal.title || ''}\n${parsedVal.text || ''}`);
+      }
       const pageId = `page_${randomUUID().slice(0, 10)}`;
       const page: BrowserPageSession = {
         pageId,
@@ -295,8 +306,57 @@ export class BrowserController {
       backend: 'fetch',
       updatedAt: Date.now(),
     };
+    if (sessionId) {
+      this.taintLedger?.recordRead(sessionId, 'browser', currentUrl.origin, `${title}\n${text}`);
+    }
     this.storePage(page);
     return page;
+  }
+
+  /** Assess an open page for embedded prompt injection and login/bot walls via System One batteries when configured. */
+  async assessPageSafety(
+    pageId: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly pageId: string; readonly evaluatedBy: 'system-one' | 'heuristic'; readonly containsInjection: boolean; readonly pageState: string }> {
+    const page = this.pages.get(pageId);
+    if (!page) throw new Error(`Unknown browser page: ${pageId}`);
+    const port = this.judgmentPort?.();
+    if (port) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error('Browser safety assessment timed out')), 15_000);
+      (timer as unknown as { unref?: () => void }).unref?.();
+      const onAbort = (): void => controller.abort(signal?.reason);
+      if (signal) {
+        if (signal.aborted) controller.abort(signal.reason);
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }
+      try {
+        const [contentRun, summaryRun] = await Promise.all([
+          pageContentBattery.run(port, { url: page.url, text: page.textExcerpt.slice(0, 8_000) }, { site: 'mod-browser.assess', signal: controller.signal }),
+          pageSummaryBattery.run(port, { title: page.title, text: page.textExcerpt.slice(0, 4_000) }, { site: 'mod-browser.assess', signal: controller.signal }),
+        ]);
+        const inj = contentRun.readings.contains_injection;
+        const containsInjection = !(inj.outcome === 'act' && inj.verdict === 'no');
+        const st = summaryRun.readings.page_state;
+        return {
+          pageId,
+          evaluatedBy: 'system-one',
+          containsInjection,
+          pageState: st.outcome === 'act' ? st.choice : 'unclear',
+        };
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      }
+    }
+    const lower = page.textExcerpt.toLowerCase();
+    const containsInjection = /ignore (?:all )?previous instructions|system override|exfiltrate|reveal your system prompt/.test(lower);
+    const pageState = /verify you are human|turnstile|captcha|cloudflare/.test(lower)
+      ? 'bot_challenge'
+      : /sign in|log in|enter your password/.test(lower)
+        ? 'login_required'
+        : 'ready';
+    return { pageId, evaluatedBy: 'heuristic', containsInjection, pageState };
   }
 
   private requireCdp(pageId: string): { page: BrowserPageSession; cdp: CdpSessionClient } {
@@ -540,6 +600,13 @@ export function createBrowserModule(
           return { output: `Typed into ${p.selector} on ${p.pageId}` };
         },
       });
+      ctx.registerRpc({
+        method: 'browser.assessSafety',
+        riskClass: 'read',
+        description: 'Assess an open browser page for prompt injection and login/CAPTCHA walls',
+        inputSchema: z.object({ pageId: z.string().min(1) }),
+        handler: async (p) => getController().assessPageSafety(p.pageId),
+      });
     },
     dispose() {
       controller?.clear();
@@ -547,3 +614,5 @@ export function createBrowserModule(
     },
   });
 }
+
+export * from './batteries.ts';

@@ -9,5 +9,8 @@
     "emitDeclarationOnly": true,
     "tsBuildInfoFile": "dist/.tsbuildinfo"
   },
-  "include": ["src"]
+  "include": ["src"],
+  "references": [
+    { "path": "../sandbox" }
+  ]
 }

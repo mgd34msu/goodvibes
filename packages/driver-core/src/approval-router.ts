@@ -8,7 +8,7 @@ import {
   type PolicyGate,
   type PolicyRequest,
   type TurnInputParty,
-} from '@goodvibes/policy-jev';
+} from '@goodvibes/policy';
 
 /**
  * Unified Harness Approval Router lifted from `main@0793f5bee:harnesses/approval-router.ts`:

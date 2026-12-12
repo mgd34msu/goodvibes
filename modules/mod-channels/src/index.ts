@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import type { ExposureTracker } from '@goodvibes/policy-jev';
+import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafePublicHttpUrlResolved, isRestrictedHost, readBoundedJsonStrict } from '@goodvibes/sandbox';
 
@@ -83,6 +83,7 @@ export class ChannelManager {
       readonly secretResolver?: ((key: string) => string | undefined) | undefined;
       readonly fetchImpl?: typeof fetch | undefined;
       readonly onInboundMessage?: ((msg: ChannelInboundMessage) => Promise<void> | void) | undefined;
+      readonly taintLedger?: UntrustedContentLedger | undefined;
     },
   ) {
     this.db.exec(`
@@ -195,6 +196,7 @@ export class ChannelManager {
     ).run(MAX_RETAINED_CHANNEL_MESSAGES);
     if (input.sessionId) {
       this.exposure?.record(input.sessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`);
+      this.options?.taintLedger?.recordRead(input.sessionId, `channel:${profile.kind}`, `${profile.id}:${sender}`, content);
     }
     const record: ChannelInboundMessage = {
       id,
@@ -339,6 +341,7 @@ export function createChannelsModule(
     readonly secretResolver?: ((key: string) => string | undefined) | undefined;
     readonly fetchImpl?: typeof fetch | undefined;
     readonly onInboundMessage?: ((msg: ChannelInboundMessage) => Promise<void> | void) | undefined;
+    readonly taintLedger?: UntrustedContentLedger | undefined;
   },
 ): GoodVibesModule {
   let manager: ChannelManager | null = null;

@@ -54,7 +54,7 @@
     "@goodvibes/mod-voice": "workspace:*",
     "@goodvibes/mod-watchers": "workspace:*",
     "@goodvibes/mod-workflows": "workspace:*",
-    "@goodvibes/policy-jev": "workspace:*",
+    "@goodvibes/policy": "workspace:*",
     "@goodvibes/preview": "workspace:*",
     "@goodvibes/pty": "workspace:*",
     "@goodvibes/redaction": "workspace:*",

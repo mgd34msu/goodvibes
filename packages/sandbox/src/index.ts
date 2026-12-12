@@ -16,6 +16,16 @@ export {
   readBoundedTextStrict,
   type DnsLookupFn,
 } from './ssrf.ts';
+export {
+  DEFAULT_LOCAL_OPENAI_RUNTIMES,
+  discoverLocalOpenAiRuntimes,
+  discoverOpenAiModels,
+  LOCAL_OPENAI_RUNTIMES,
+  type CustomLocalEndpointInput,
+  type DiscoveredLocalRuntime,
+  type DiscoverOpenAiModelsOptions,
+  type LocalRuntimeDescriptor,
+} from './local-discovery.ts';
 
 export interface ContainedRunOptions {
   readonly cwd: string;

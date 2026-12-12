@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { ExposureTracker } from '@goodvibes/policy-jev';
+import { ExposureTracker } from '@goodvibes/policy';
 import { assertSafeBrowserUrl, BrowserController } from './index.ts';
 
 describe('mod-browser', () => {

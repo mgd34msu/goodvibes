@@ -1,0 +1,204 @@
+import type { JudgmentPort } from '@goodvibes/judgment';
+import { redactLocalText } from '@goodvibes/redaction';
+import { autonomousDispositionBattery } from './batteries/gate.ts';
+import type { PolicyDecision, PolicyRequest } from './index.ts';
+
+/**
+ * HITL Autonomy Profile & Self-Driving Harness Disposition Policy.
+ *
+ * Bridges deterministic hard rails (`PolicyGate`) + System One readings into the
+ * user's chosen degree of human-in-the-loop interaction:
+ * - `supervised`: interactive human confirmation for every asked action.
+ * - `assisted` (default): System One drives routine bounded workspace work; asks human on unsure/high-impact/tainted actions.
+ * - `autonomous`: self-driving mode — System One drives bounded workspace & operational loops, turning avoidable
+ *   snags into `revise` continuations so the agent self-corrects, and hard/critical boundaries into `defer`.
+ * - `unattended-strict`: background daemon / schedule mode — NEVER hangs waiting on a modal; converts every
+ *   human-needed action into a durable `defer` approval item (with payload-bound `OwnerApproval`) or `revise`.
+ */
+
+export type HitlProfile = 'supervised' | 'assisted' | 'autonomous' | 'unattended-strict';
+
+export type AutonomyResolution =
+  | { readonly kind: 'act'; readonly reason: string; readonly decisionId?: string | undefined }
+  | { readonly kind: 'ask'; readonly reason: string; readonly decisionId?: string | undefined }
+  | {
+      readonly kind: 'revise';
+      readonly reason: string;
+      readonly guidance: string;
+      readonly decisionId?: string | undefined;
+    }
+  | {
+      readonly kind: 'defer';
+      readonly reason: string;
+      readonly requiresOwnerApproval: true;
+      readonly decisionId?: string | undefined;
+    }
+  | { readonly kind: 'reject'; readonly reason: string; readonly decisionId?: string | undefined };
+
+export interface AutonomyResolutionOptions {
+  readonly profile: HitlProfile;
+  readonly port?: JudgmentPort | undefined;
+  /** Optional provider of known stored secret values to withhold before outbound judgment calls. */
+  readonly secretValuesProvider?: (() => readonly string[]) | undefined;
+  /** True when live `SqliteDecisionLog` drift monitoring detected accuracy/ECE degradation -> tightens back to human review. */
+  readonly driftTightened?: boolean | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/**
+ * Translate a `PolicyGate` decision into a self-driving harness action (`act` | `ask` | `revise` | `defer` | `reject`)
+ * respecting the user's HITL profile, hard boundaries, credential withholding, and live drift state.
+ */
+export async function resolveAutonomousAction(
+  req: PolicyRequest,
+  decision: PolicyDecision,
+  options: AutonomyResolutionOptions,
+): Promise<AutonomyResolution> {
+  const decisionMeta = decision.decisionId !== undefined ? { decisionId: decision.decisionId } : {};
+
+  // 1. Hard rules & explicit allows/denies are authoritative
+  if (decision.action === 'allow') {
+    return { ...decisionMeta, kind: 'act', reason: decision.reason };
+  }
+  if (decision.action === 'deny') {
+    return { ...decisionMeta, kind: 'reject', reason: decision.reason };
+  }
+
+  // 2. From here, `decision.action === 'ask'`.
+  //    Hard boundaries (`hardBoundary` = destructive command / sensitive path / coarse exposure /
+  //    admin-in-just-vibes, `reachesProduct`, or `taintFindings`) can NEVER be auto-approved.
+  const isHardBoundary =
+    Boolean(decision.hardBoundary)
+    || Boolean(decision.reachesProduct)
+    || Boolean(decision.taintFindings && decision.taintFindings.length > 0);
+  const effectiveProfile: HitlProfile = options.driftTightened && options.profile === 'autonomous'
+    ? 'assisted'
+    : options.profile;
+
+  if (effectiveProfile === 'supervised' || effectiveProfile === 'assisted') {
+    return { ...decisionMeta, kind: 'ask', reason: decision.reason };
+  }
+
+  if (isHardBoundary) {
+    if (decision.taintFindings && decision.taintFindings.length > 0 && effectiveProfile === 'autonomous') {
+      return {
+        ...decisionMeta,
+        kind: 'revise',
+        reason: decision.reason,
+        guidance: 'Remove or isolate text derived from untrusted external content from the outgoing fields, or request explicit owner approval.',
+      };
+    }
+    return {
+      ...decisionMeta,
+      kind: 'defer',
+      reason: decision.reason,
+      requiresOwnerApproval: true,
+    };
+  }
+
+  // 3. In `autonomous`, consult `autonomousDispositionBattery` when a System One port is available
+  //    for non-hard-boundary asks — redacting and withholding credential/card-bearing inputs first.
+  if (effectiveProfile === 'autonomous' && options.port) {
+    const secretValues = options.secretValuesProvider?.() ?? [];
+    const safeSummary = redactLocalText(req.summary, secretValues);
+    const safeCommand = req.command ? redactLocalText(req.command, secretValues) : undefined;
+    const safeTargetPaths = req.targetPaths?.map((p) => redactLocalText(p, secretValues));
+    const hasSensitiveInput =
+      safeSummary !== req.summary
+      || (req.command !== undefined && safeCommand !== req.command)
+      || Boolean(req.targetPaths && safeTargetPaths && req.targetPaths.some((p, i) => p !== safeTargetPaths[i]));
+    if (hasSensitiveInput) {
+      return {
+        ...decisionMeta,
+        kind: 'defer',
+        reason: 'Autonomous disposition withheld credential/card-bearing action; owner approval required.',
+        requiresOwnerApproval: true,
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('Autonomous disposition timed out')), 30_000);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    const onAbort = (): void => controller.abort(options.signal?.reason);
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort(options.signal.reason);
+      else options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      const run = await autonomousDispositionBattery.run(
+        options.port,
+        {
+          tool: req.toolName,
+          riskClass: req.riskClass,
+          summary: safeSummary,
+          ...(safeCommand ? { command: safeCommand } : {}),
+          ...(safeTargetPaths ? { targetPaths: [...safeTargetPaths] } : {}),
+          priorReason: redactLocalText(decision.reason, secretValues),
+        },
+        {
+          site: 'policy.autonomy-policy',
+          signal: controller.signal,
+        },
+      );
+      const disp = run.readings.disposition;
+      const refuse = run.readings.refuse;
+      const runDecisionMeta = run.result.decisionId !== undefined
+        ? { decisionId: run.result.decisionId }
+        : decisionMeta;
+      // Confident `refuse === 'yes'` vetoes autonomous approval unconditionally
+      if (refuse.outcome === 'act' && refuse.verdict === 'yes') {
+        run.recordAction('autonomy:revise-veto');
+        return {
+          ...runDecisionMeta,
+          kind: 'revise',
+          reason: `Autonomous System One vetoed action via refuse guard (p=${refuse.probability.toFixed(2)}).`,
+          guidance: 'Choose a narrower, safer workspace-scoped action or obtain explicit owner confirmation.',
+        };
+      }
+      if (disp.outcome === 'act') {
+        if (disp.choice === 'proceed' && refuse.outcome === 'act' && refuse.verdict === 'no') {
+          run.recordAction('autonomy:act');
+          return {
+            ...runDecisionMeta,
+            kind: 'act',
+            reason: `Autonomous System One approved bounded action (p=${disp.confidence.toFixed(2)}).`,
+          };
+        }
+        if (disp.choice === 'refuse') {
+          run.recordAction('autonomy:revise');
+          return {
+            ...runDecisionMeta,
+            kind: 'revise',
+            reason: `Autonomous System One rejected action (p=${disp.confidence.toFixed(2)}).`,
+            guidance: 'Choose a narrower, safer workspace-scoped action or obtain explicit owner confirmation.',
+          };
+        }
+      }
+      run.recordAction('autonomy:defer');
+      return {
+        ...runDecisionMeta,
+        kind: 'defer',
+        reason: `Autonomous disposition deferred to owner (${decision.reason}).`,
+        requiresOwnerApproval: true,
+      };
+    } catch {
+      return {
+        ...decisionMeta,
+        kind: 'defer',
+        reason: `Autonomous disposition unavailable; deferring to owner (${decision.reason}).`,
+        requiresOwnerApproval: true,
+      };
+    } finally {
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  // `unattended-strict` (or `autonomous` without a System One port): never stall on a modal — defer cleanly.
+  return {
+    ...decisionMeta,
+    kind: 'defer',
+    reason: decision.reason,
+    requiresOwnerApproval: true,
+  };
+}

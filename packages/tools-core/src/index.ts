@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ModuleToolRegistration, RiskClass } from '@goodvibes/contracts';
-import type { ExposureTracker } from '@goodvibes/policy-jev';
+import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import {
   assertSafeServiceBaseUrlResolved,
@@ -20,6 +20,7 @@ import {
 import { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
 
 export { jsonSchemaToGeminiSchema, zodToJsonSchema, type JsonSchemaObject } from './json-schema.ts';
+export * from './batteries.ts';
 export {
   assertSafePublicHttpUrl,
   assertSafePublicHttpUrlResolved,
@@ -125,6 +126,7 @@ export interface ToolExecutionContext {
   readonly workspaceRoot: string;
   readonly signal: AbortSignal;
   readonly exposure?: ExposureTracker | undefined;
+  readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly secretValuesProvider?: (() => readonly string[]) | undefined;
 }
 
@@ -720,8 +722,10 @@ export function createBuiltinCoreTools(options?: {
     },
     async execute(input, ctx) {
       const res = await fetchSafePublicText(input.url, { signal: ctx.signal, maxBytes: 128 * 1024, fetchImpl });
-      ctx.exposure?.record(ctx.sessionId, 'web', new URL(res.finalUrl).origin);
+      const origin = new URL(res.finalUrl).origin;
+      ctx.exposure?.record(ctx.sessionId, 'web', origin);
       const safe = redactLocalText(res.text, ctx.secretValuesProvider?.());
+      ctx.taintLedger?.recordRead(ctx.sessionId, 'web', origin, safe);
       const output = res.truncated ? `${safe}\n[Response truncated at 128 KB.]` : safe;
       if (!res.ok) {
         return { ok: false, output, error: `HTTP ${res.status}` };
@@ -758,9 +762,11 @@ export function createBuiltinCoreTools(options?: {
       const cached = searchCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
         ctx.exposure?.record(ctx.sessionId, 'web-search', cached.origin);
+        ctx.taintLedger?.recordRead(ctx.sessionId, 'web-search', cached.origin, cached.output);
         return { ok: true, output: cached.output, summary: `${cached.summary} (cached)` };
       }
       const saveCache = (origin: string, output: string, summary: string): ToolRunOutput => {
+        ctx.taintLedger?.recordRead(ctx.sessionId, 'web-search', origin, output);
         if (searchCache.size >= 64) {
           const oldest = searchCache.keys().next().value as string | undefined;
           if (oldest) searchCache.delete(oldest);

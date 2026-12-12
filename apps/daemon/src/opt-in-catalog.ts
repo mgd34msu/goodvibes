@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import type { PermissionMode } from '@goodvibes/contracts';
-import type { ExposureTracker } from '@goodvibes/policy-jev';
+import type { JudgmentPort } from '@goodvibes/judgment';
+import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { GitHubForgeService } from '@goodvibes/forge-github';
 import { createForgejoModule, ForgejoService } from '@goodvibes/forge-forgejo';
 import { createGitLabForgeModule, GitLabForgeService } from '@goodvibes/forge-gitlab';
@@ -61,6 +62,8 @@ function createSecretBackedEnv(secretResolver?: (key: string) => string | undefi
 export function createDefaultOptInCatalog(deps: {
   readonly db: Database;
   readonly exposure: ExposureTracker;
+  readonly taintLedger?: UntrustedContentLedger | undefined;
+  readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly getHostCeiling?: (() => PermissionMode) | undefined;
   readonly getExtraSecrets?: (() => readonly string[]) | undefined;
@@ -84,8 +87,8 @@ export function createDefaultOptInCatalog(deps: {
   const secretEnv = createSecretBackedEnv(deps.secretResolver);
   const factories = [
     // Milestone 2 — Intelligence, Browser & Automation
-    () => createMemoryModule(deps.db),
-    () => createKnowledgeModule(deps.db),
+    () => createMemoryModule(deps.db, { judgmentPort: deps.judgmentPort }),
+    () => createKnowledgeModule(deps.db, { judgmentPort: deps.judgmentPort }),
     () => createSchedulesModule(deps.db, { onDue: deps.onScheduleDue, getTimeZone: deps.getTimeZone }),
     () => createWatchersModule(deps.db, { onChanges: deps.onWatcherChanges, pollIntervalMs: 10_000 }),
     () => createTriggersModule(deps.db, deps.onTriggersReady),
@@ -97,17 +100,20 @@ export function createDefaultOptInCatalog(deps: {
     () => createBrowserModule(() => new BrowserController(deps.exposure, fetch, {
       secretResolver: deps.secretResolver,
       secretValuesProvider: deps.getExtraSecrets,
+      taintLedger: deps.taintLedger,
+      judgmentPort: deps.judgmentPort,
     })),
     () => createSkillsModule(deps.db),
     () => createTemplatesModule(deps.db),
     () => createHooksModule(deps.db, deps.onHooksReady, { isNeverRun: deps.isNeverRun }),
     // Milestone 3 — Personal Ops & Channels
-    () => createEmailModule(deps.db, deps.exposure, undefined, { secretResolver: deps.secretResolver, env: secretEnv }),
+    () => createEmailModule(deps.db, deps.exposure, undefined, { secretResolver: deps.secretResolver, env: secretEnv, taintLedger: deps.taintLedger }),
     () => createCalendarModule(deps.db, { secretResolver: deps.secretResolver }),
     () => createVoiceModule(new VoiceService(fetch, secretEnv)),
     () => createPaymentsModule(deps.db, {
       isSessionExposed: (sid) => deps.exposure.isExposed(sid),
       hasAnyExposedSession: () => deps.exposure.hasAnyExposed(),
+      judgmentPort: deps.judgmentPort,
     }),
     () => createHomeAssistantModule(new HomeAssistantClient(fetch, secretEnv)),
     () => createBookmarksModule(deps.db),
@@ -116,6 +122,7 @@ export function createDefaultOptInCatalog(deps: {
     () => createChannelsModule(deps.db, deps.exposure, undefined, {
       secretResolver: deps.secretResolver,
       onInboundMessage: deps.onChannelInbound,
+      taintLedger: deps.taintLedger,
     }),
     () => createOwnerProfileModule(deps.db, deps.onOwnerProfileReady),
     // Milestone 4 — Multi-Environment, Remote, Cluster & Extra Forges/Trackers
@@ -131,7 +138,7 @@ export function createDefaultOptInCatalog(deps: {
     () => createJiraTrackerModule(new JiraTrackerService(fetch, secretEnv)),
     () => createOnePasswordModule(new OnePasswordService(undefined, secretEnv)),
     // Milestone 6 — Work Contracts, Power & Observability
-    () => createContractsModule(deps.db, { launchAttempt: deps.launchContractAttempt }),
+    () => createContractsModule(deps.db, { launchAttempt: deps.launchContractAttempt, judgmentPort: deps.judgmentPort }),
     () => createPowerModule(undefined, deps.onPowerReady),
     () => createObserveModule(deps.db, deps.getExtraSecrets, deps.onObserveReady),
   ];

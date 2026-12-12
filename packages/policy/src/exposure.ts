@@ -24,6 +24,7 @@ const MAX_EXPOSURES_PER_SESSION = 16;
 
 export class ExposureTracker {
   private readonly bySession = new Map<string, ConversationExposure[]>();
+  private readonly revisions = new Map<string, number>();
   private readonly store?: ExposurePersistenceStore | undefined;
 
   constructor(store?: ExposurePersistenceStore) {
@@ -34,9 +35,19 @@ export class ExposureTracker {
         if (list.length < MAX_EXPOSURES_PER_SESSION && !list.some((e) => e.surface === row.surface && e.origin === row.origin)) {
           list.push({ surface: row.surface, origin: row.origin, at: row.at });
           this.bySession.set(row.sessionId, list);
+          this.bumpRevision(row.sessionId);
         }
       }
     }
+  }
+
+  private bumpRevision(sessionId: string): void {
+    this.revisions.set(sessionId, (this.revisions.get(sessionId) ?? 0) + 1);
+  }
+
+  /** Monotonic per-session revision incremented on every exposure state change (invalidates semantic verdict caches). */
+  getRevision(sessionId: string): number {
+    return this.revisions.get(sessionId) ?? 0;
   }
 
   record(sessionId: string, surface: string, origin: string): void {
@@ -46,6 +57,7 @@ export class ExposureTracker {
       const entry: ConversationExposure = { surface, origin, at: Date.now() };
       list.push(entry);
       this.bySession.set(sessionId, list);
+      this.bumpRevision(sessionId);
       this.store?.save(sessionId, entry);
     }
   }
@@ -82,6 +94,7 @@ export class ExposureTracker {
     if (!explicitOwnerReset) return false;
     const existed = this.bySession.delete(sessionId);
     if (existed) {
+      this.bumpRevision(sessionId);
       this.store?.deleteSession(sessionId);
     }
     return existed;
@@ -89,6 +102,7 @@ export class ExposureTracker {
 
   clear(sessionId: string): void {
     this.bySession.delete(sessionId);
+    this.bumpRevision(sessionId);
     this.store?.deleteSession(sessionId);
   }
 }

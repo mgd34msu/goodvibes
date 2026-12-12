@@ -1,5 +1,5 @@
 import { assertSynchronousJudgmentGuard } from './attempt-guard.ts';
-import { APIError, APITimeoutError, type Questions } from '@typesafe-ai/sdk';
+import { APIError, APITimeoutError, type Questions } from './wire-types.ts';
 import { checkAnswers, markCheckedAnswers, projectAnswers } from './answers.ts';
 import { PreparedBody, toJudgmentError } from './client.ts';
 import { acceptsBackendModel, askBackend, cloudflareContextFits, judgmentAdapter, sharedContextForm, validateBackendInput } from './backends.ts';

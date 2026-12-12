@@ -1,6 +1,9 @@
 import type { GoodVibesClient } from '@goodvibes/client-runtime';
 import {
+  AUTONOMY_LEVELS,
+  AUTONOMY_LEVEL_SPECS,
   DRIVER_IDS,
+  parseAutonomyLevel,
   PERMISSION_MODES,
   REASONING_EFFORTS,
   type CheckpointRecord,
@@ -25,6 +28,7 @@ export const CORE_SLASH_COMMANDS: ReadonlySet<string> = new Set([
   'clear',
   'model',
   'driver',
+  'autonomy',
   'mode',
   'diff',
   'undo',
@@ -681,6 +685,30 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
     }),
 
     // --- Permissions & Safety ---
+    defineCommand({
+      name: 'autonomy',
+      category: 'permissions',
+      summary: 'Set Autonomy Slider level (off|low|medium|high|max|yolo)',
+      usage: `/autonomy [<${AUTONOMY_LEVELS.join('|')}>]`,
+      complete: (a) => (a.length <= 1 ? AUTONOMY_LEVELS : []),
+      async run(args, ctx) {
+        if (!args[0]) {
+          const res = await ctx.client.call<{ level: string; spec: { label: string; description: string } }>('autonomy.get', {});
+          ctx.write(`Autonomy: ${res.spec.label} (${res.level}) — ${res.spec.description}\n`);
+          ctx.write(`Levels: ${AUTONOMY_LEVEL_SPECS.map((s) => `${s.level} (${s.label})`).join(' | ')}\n`);
+          return;
+        }
+        const level = parseAutonomyLevel(args[0]);
+        if (!level) {
+          ctx.write(`Usage: /autonomy <${AUTONOMY_LEVELS.join('|')}>\n`);
+          return;
+        }
+        const res = await ctx.client.call<{ level: string; spec: { label: string }; permissionMode: PermissionMode }>('autonomy.set', { level });
+        await ctx.onModeChanged?.(res.permissionMode);
+        ctx.refreshStatus?.();
+        ctx.write(`Autonomy set to ${res.spec.label} (${res.level}).\n`);
+      },
+    }),
     defineCommand({
       name: 'mode',
       category: 'permissions',

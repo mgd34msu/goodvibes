@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { createSystemOnePort } from '@goodvibes/judgment';
-import { fakePort, noulAnswer } from '@goodvibes/judgment/testing';
+import { choiceAnswer, fakePort, noulAnswer } from '@goodvibes/judgment/testing';
 import {
   ExposureTracker,
   PolicyGate,
@@ -9,9 +9,17 @@ import {
   type ConversationExposure,
 } from './index.ts';
 
-describe('@goodvibes/policy-jev', () => {
+describe('@goodvibes/policy', () => {
   test('enforces Plan mode, destructive rails, exposure tightening, remembered rules, and real @goodvibes/judgment evaluation', async () => {
-    const { port } = fakePort(() => noulAnswer(0.95));
+    const { port } = fakePort((name, question) => {
+      if (question.type === 'choice') {
+        const opts = Object.keys(question.criteria);
+        const pick = opts.includes('shell') ? 'shell' : opts[0]!;
+        return choiceAnswer(question, pick, 0.96);
+      }
+      if (name.endsWith('__workspace_dev')) return noulAnswer(0.96);
+      return noulAnswer(0.02);
+    });
     const gate = new PolicyGate({ jev: createJudgmentPolicyEvaluator(port) });
 
     const planWrite = await gate.evaluate({
@@ -61,7 +69,11 @@ describe('@goodvibes/policy-jev', () => {
       scope: 'daemon-needed',
       relocated: true,
     });
-    expect(resolveEffectiveCredentialScope('client.sessionToken', 'surface-local')).toEqual({
+    expect(resolveEffectiveCredentialScope('mcp.github.headers', 'surface-local')).toEqual({
+      scope: 'daemon-needed',
+      relocated: true,
+    });
+    expect(resolveEffectiveCredentialScope('client.uiPreference', 'surface-local')).toEqual({
       scope: 'surface-local',
       relocated: false,
     });
@@ -114,8 +126,15 @@ describe('@goodvibes/policy-jev', () => {
       expect(blocked.action).toBe('deny');
     }
 
-    // Confident Jev 'no' returns 'deny' (not 'ask'); unsure reading returns 'ask'
-    const { port: denyPort } = fakePort(() => noulAnswer(0.02));
+    // Confident Jev catastrophic reading returns 'deny' (not 'ask'); unsure reading returns 'ask'
+    const { port: denyPort } = fakePort((name, question) => {
+      if (question.type === 'choice') {
+        const opts = Object.keys(question.criteria);
+        return choiceAnswer(question, opts[0]!, 0.96);
+      }
+      if (name.endsWith('__catastrophic')) return noulAnswer(0.98);
+      return noulAnswer(0.02);
+    });
     const denyGate = new PolicyGate({ jev: createJudgmentPolicyEvaluator(denyPort) });
     const denied = await denyGate.evaluate({
       sessionId: 's3', workspaceRoot: '/ws', toolName: 'exec', riskClass: 'exec',
@@ -123,7 +142,13 @@ describe('@goodvibes/policy-jev', () => {
     });
     expect(denied.action).toBe('deny');
 
-    const { port: unsurePort } = fakePort(() => noulAnswer(0.5));
+    const { port: unsurePort } = fakePort((_name, question) => {
+      if (question.type === 'choice') {
+        const opts = Object.keys(question.criteria);
+        return choiceAnswer(question, opts[0]!, 0.5);
+      }
+      return noulAnswer(0.5);
+    });
     const unsureGate = new PolicyGate({ jev: createJudgmentPolicyEvaluator(unsurePort) });
     const asked = await unsureGate.evaluate({
       sessionId: 's3', workspaceRoot: '/ws', toolName: 'exec', riskClass: 'exec',
@@ -196,11 +221,27 @@ describe('@goodvibes/policy-jev', () => {
       hostname: '127.0.0.1',
       async fetch(req) {
         receivedAuth = req.headers.get('authorization') ?? '';
-        const body = (await req.json()) as { questions?: Record<string, unknown> };
-        const qKey = Object.keys(body.questions ?? {})[0] ?? 'safe';
+        const body = (await req.json()) as {
+          questions?: Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        };
+        const answers: Record<string, unknown> = {};
+        for (const [qKey, q] of Object.entries(body.questions ?? {})) {
+          if (q?.type === 'choice' && q.criteria) {
+            const opts = Object.keys(q.criteria);
+            const pick = opts.includes('shell') ? 'shell' : opts[0]!;
+            const probs: Record<string, number> = {};
+            const rest = opts.length > 1 ? 0.04 / (opts.length - 1) : 0;
+            for (const o of opts) probs[o] = o === pick ? 0.96 : rest;
+            answers[qKey] = { type: 'choice', choice: pick, confidence: 0.96, probabilities: probs };
+          } else if (qKey.endsWith('__workspace_dev')) {
+            answers[qKey] = { type: 'noul', noul: 0.96 };
+          } else {
+            answers[qKey] = { type: 'noul', noul: 0.02 };
+          }
+        }
         return Response.json({
           model: 'local-sys1',
-          answers: { [qKey]: { type: 'noul', noul: 0.95 } },
+          answers,
           usage: { input_tokens: 10, output_tokens: 2 },
         });
       },

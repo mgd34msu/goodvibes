@@ -1,4 +1,4 @@
-import type { TurnInputParty } from '@goodvibes/policy-jev';
+import type { TurnInputParty } from '@goodvibes/policy';
 
 /**
  * ACP Connection Party propagation lifted from `main@0793f5bee:platform/acp/connection-party.ts`:

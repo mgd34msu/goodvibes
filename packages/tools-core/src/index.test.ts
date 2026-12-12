@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ExposureTracker } from '@goodvibes/policy-jev';
+import { ExposureTracker } from '@goodvibes/policy';
 import { createBuiltinCoreTools, expandWorkspaceAtFileMentions, McpStdioPluginClient, McpStdioServer, ToolRegistry } from './index.ts';
 
 describe('tools-core', () => {

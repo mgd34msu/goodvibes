@@ -1,5 +1,5 @@
 /** Wire adapters describe a protocol, independently of where a model runs. */
-export const JUDGMENT_ADAPTER_KINDS = Object.freeze(['system-one', 'cloudflare-workers-ai', 'laya'] as const);
+export const JUDGMENT_ADAPTER_KINDS = Object.freeze(['system-one', 'cloudflare-workers-ai', 'laya', 'openai-logprobs'] as const);
 
 export type JudgmentAdapterKind = typeof JUDGMENT_ADAPTER_KINDS[number];
 
@@ -24,4 +24,5 @@ export const DECISION_MODEL_PROFILES: readonly DecisionModelProfile[] = Object.f
   { id: 'diffusiongemma-jev', name: 'DiffusionGemma Jev', model: 'dgemma', adapter: 'system-one', documentation: 'https://github.com/mmastrac/djev' },
   { id: 'kev-9b', name: 'Kev-9B', model: 'kev-latest', adapter: 'system-one', documentation: 'https://github.com/jaredpalmer/kev' },
   { id: 'laya', name: 'Laya', model: 'english', adapter: 'laya', responseModels: Object.freeze(['laya-rl-agent']), documentation: 'https://github.com/NandhaKishorM/laya' },
+  { id: 'local-openai-logprobs', name: 'Local OpenAI Logprobs (llama.cpp / vLLM / Ollama / LM Studio)', model: 'qwen2.5-7b-instruct', adapter: 'openai-logprobs', documentation: 'https://github.com/ggml-org/llama.cpp/tree/master/tools/server' },
 ].map(profile => Object.freeze(profile as DecisionModelProfile)));

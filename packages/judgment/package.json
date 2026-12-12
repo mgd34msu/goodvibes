@@ -57,6 +57,6 @@
     "calibrate": "bun run scripts/calibrate.ts"
   },
   "dependencies": {
-    "@typesafe-ai/sdk": "0.6.0"
+    "@goodvibes/sandbox": "workspace:*"
   }
 }

@@ -1,6 +1,7 @@
-import type { Questions, SystemOneRequest, SystemOneResult } from '@typesafe-ai/sdk';
+import type { Questions, SystemOneRequest, SystemOneResult } from './wire-types.ts';
 import type { JudgmentConfig, JudgmentEndpoint } from './config.ts';
 import { requestWithoutDeadline, systemOneWithoutDeadline, type PreparedBody } from './client.ts';
+import { askOpenAiLogprobs } from './openai-logprobs.ts';
 import { JudgmentError } from './errors.ts';
 import { matchesJudgmentModel } from './endpoint-validation.ts';
 import type { SharedContextForm } from './shared-context.ts';
@@ -19,7 +20,7 @@ export function judgmentAdapter(endpoint: JudgmentEndpoint): JudgmentAdapterKind
  * How each adapter's wire carries a request's shared context. None of them has
  * a field for it, so each sends it once at the head of the state: the System
  * One body (TypeSafe's hosted Jev and every loopback model on the same wire:
- * Kev, DiffusionGemma Jev) is `SystemOneRequest` in @typesafe-ai/sdk, whose
+ * Kev, DiffusionGemma Jev) is `SystemOneRequest` in `./wire-types.ts`, whose
  * only fields are state, questions and model; the Cloudflare run endpoint
  * (clef, clef-flash) and Laya take that same body.
  */
@@ -27,6 +28,7 @@ const SHARED_CONTEXT_FORMS: Readonly<Record<JudgmentAdapterKind, SharedContextFo
   'system-one': 'state-head',
   'cloudflare-workers-ai': 'state-head',
   laya: 'state-head',
+  'openai-logprobs': 'state-head',
 };
 
 export function sharedContextForm(endpoint: JudgmentEndpoint): SharedContextForm {
@@ -80,6 +82,9 @@ export async function askBackend<Q extends Questions>(
   headers?: Readonly<Record<string, string>>,
 ): Promise<SystemOneResult<Q>> {
   const adapter = judgmentAdapter(config.endpoint);
+  if (adapter === 'openai-logprobs') {
+    return await askOpenAiLogprobs(config, request, signal, headers);
+  }
   const cloudflareHeaders = headers
     ? Object.fromEntries(Object.entries(headers).filter(([k]) => {
       const lower = k.toLowerCase();

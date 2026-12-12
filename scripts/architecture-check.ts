@@ -69,7 +69,7 @@ let violations = 0;
 const repoRoot = resolve('.');
 
 // 1. Core spine packages must never import upward from apps/ or modules/ (static, dynamic, require, or relative)
-for (const spinePkg of ['contracts', 'redaction', 'judgment', 'policy-jev', 'sandbox', 'secrets', 'kernel']) {
+for (const spinePkg of ['contracts', 'redaction', 'judgment', 'policy', 'sandbox', 'secrets', 'kernel']) {
   const files = collectTs(resolve('packages', spinePkg, 'src'));
   for (const file of files) {
     const sf = ts.createSourceFile(file, readFileSync(file, 'utf8'), ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);

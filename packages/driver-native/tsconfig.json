@@ -9,7 +9,7 @@
     { "path": "../contracts" },
     { "path": "../driver-core" },
     { "path": "../judgment" },
-    { "path": "../policy-jev" },
+    { "path": "../policy" },
     { "path": "../redaction" },
     { "path": "../sandbox" },
     { "path": "../tools-core" }

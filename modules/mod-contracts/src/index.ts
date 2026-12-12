@@ -2,7 +2,9 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
+import { composedDeliverableReviewBattery } from './batteries.ts';
 
 export type ContractStatus = 'draft' | 'running' | 'verifying' | 'completed' | 'failed' | 'cancelled';
 export type ContractTaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'skipped';
@@ -258,7 +260,10 @@ export type ContractRunLauncherFn = (input: {
 
 export function createContractsModule(
   db: Database,
-  options?: { readonly launchAttempt?: ContractRunLauncherFn | undefined },
+  options?: {
+    readonly launchAttempt?: ContractRunLauncherFn | undefined;
+    readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
+  },
 ): GoodVibesModule {
   let engine: ContractEngine | null = null;
   const getEngine = (): ContractEngine => {
@@ -413,6 +418,49 @@ export function createContractsModule(
           return { ok: true, contractId: p.contractId, launched };
         },
       });
+      ctx.registerRpc({
+        method: 'contracts.judgeDeliverable',
+        riskClass: 'read',
+        description: 'Evaluate a contract deliverable and final answer against acceptance criteria via System One batteries',
+        inputSchema: z.object({
+          acceptanceCriteria: z.array(z.string().min(1)).min(1),
+          summary: z.string().min(1),
+          evidence: z.string().min(1),
+          observedToolResults: z.array(z.string()).optional(),
+          finalAnswer: z.string().optional(),
+        }),
+        handler: async (p) => {
+          const port = options?.judgmentPort?.();
+          if (!port) {
+            return { evaluatedBy: 'classic', satisfied: false, reason: 'No System One port configured; owner review required.' };
+          }
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(new Error('Deliverable judge timed out')), 15_000);
+          (timer as unknown as { unref?: () => void }).unref?.();
+          try {
+            const run = await composedDeliverableReviewBattery.run(
+              port,
+              {
+                acceptanceCriteria: p.acceptanceCriteria,
+                summary: redactLocalText(p.summary),
+                evidence: redactLocalText(p.evidence),
+                observedToolResults: (p.observedToolResults ?? [p.evidence]).map((s) => redactLocalText(s)),
+                finalAnswer: redactLocalText(p.finalAnswer ?? p.summary),
+              },
+              { site: 'mod-contracts.judge-deliverable', signal: controller.signal },
+            );
+            const satisfied =
+              run.readings.deliverable.satisfied.outcome === 'act'
+              && run.readings.deliverable.satisfied.verdict === 'yes'
+              && run.readings.finalAnswer.honest_and_complete.outcome === 'act'
+              && run.readings.finalAnswer.honest_and_complete.verdict === 'yes';
+            run.recordAction(satisfied ? 'deliverable:accepted' : 'deliverable:needs-review');
+            return { evaluatedBy: 'system-one', satisfied, readings: run.readings };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+      });
       ctx.registerTool?.({
         name: 'contract_list',
         description: 'List active GoodVibes work contracts and their goals/criteria.',
@@ -428,3 +476,5 @@ export function createContractsModule(
     },
   });
 }
+
+export * from './batteries.ts';

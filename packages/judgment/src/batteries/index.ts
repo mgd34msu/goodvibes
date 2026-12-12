@@ -47,3 +47,10 @@ export {
   type PatternHeader as DecisionHeader,
 } from './decision.ts';
 export { BatteryRegistry } from './registry.ts';
+export {
+  composeBatteries,
+  type ComposedBattery,
+  type ComposedBatteryParts,
+  type ComposedBatteryRun,
+  type ComposedReadings,
+} from './compose.ts';

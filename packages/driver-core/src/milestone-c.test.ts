@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PolicyGate, reachesProductPastGate } from '@goodvibes/policy-jev';
+import { PolicyGate, reachesProductPastGate } from '@goodvibes/policy';
 import {
   buildSeatbeltProfile,
   ContainmentUnavailableError,

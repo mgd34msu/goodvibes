@@ -10,7 +10,7 @@
     { "path": "../../packages/contracts" },
     { "path": "../../packages/redaction" },
     { "path": "../../packages/judgment" },
-    { "path": "../../packages/policy-jev" },
+    { "path": "../../packages/policy" },
     { "path": "../../packages/sandbox" },
     { "path": "../../packages/secrets" },
     { "path": "../../packages/kernel" },

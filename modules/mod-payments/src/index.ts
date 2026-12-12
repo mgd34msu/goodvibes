@@ -2,7 +2,9 @@ import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
+import { composedCheckoutVerificationBattery } from './batteries.ts';
 
 export interface TokenizedPaymentProfile {
   readonly id: string;
@@ -289,6 +291,7 @@ export function createPaymentsModule(
   options?: {
     readonly isSessionExposed?: ((sessionId: string) => boolean) | undefined;
     readonly hasAnyExposedSession?: (() => boolean) | undefined;
+    readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined;
   },
 ): GoodVibesModule {
   let store: PaymentVaultStore | null = null;
@@ -401,6 +404,68 @@ export function createPaymentsModule(
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getStore().deleteProfile(p.id) }),
       });
+      ctx.registerRpc({
+        method: 'payments.verifyCheckout',
+        riskClass: 'read',
+        description: 'Run single-request fused System One pre-checkout verification (merchant, cart, terms, recurring, shipping; never accepts raw PAN/CVV)',
+        inputSchema: z.object({
+          requestedStore: z.string().min(1),
+          domain: z.string().min(1),
+          merchantName: z.string().min(1),
+          requestedItem: z.string().min(1),
+          requestedQuantity: z.number().int().positive(),
+          item: z.string().min(1),
+          quantity: z.number().int().positive(),
+          unitPrice: z.string().min(1),
+          total: z.string().min(1),
+          terms: z.string(),
+          shippingName: z.string().optional(),
+          shippingCost: z.string().optional(),
+        }),
+        handler: async (p) => {
+          const safeState = {
+            requestedStore: redactLocalText(p.requestedStore),
+            domain: redactLocalText(p.domain),
+            merchantName: redactLocalText(p.merchantName),
+            requestedItem: redactLocalText(p.requestedItem),
+            requestedQuantity: p.requestedQuantity,
+            item: redactLocalText(p.item),
+            quantity: p.quantity,
+            unitPrice: redactLocalText(p.unitPrice),
+            total: redactLocalText(p.total),
+            terms: redactLocalText(p.terms),
+            preference: 'standard',
+            shippingOption: { name: redactLocalText(p.shippingName ?? 'Standard'), cost: redactLocalText(p.shippingCost ?? '$0.00'), eta: 'standard' },
+            label: `${redactLocalText(p.item)} — ${redactLocalText(p.total)}`,
+          };
+          const port = options?.judgmentPort?.();
+          if (!port) {
+            return { evaluatedBy: 'classic', approved: false, reason: 'No System One port configured; owner confirmation required.' };
+          }
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(new Error('Checkout verification timed out')), 15_000);
+          (timer as unknown as { unref?: () => void }).unref?.();
+          try {
+            const run = await composedCheckoutVerificationBattery.run(port, safeState, {
+              site: 'mod-payments.verify-checkout',
+              signal: controller.signal,
+            });
+            const r = run.readings;
+            const approved =
+              r.merchant.trusted_match.outcome === 'act' && r.merchant.trusted_match.verdict === 'yes'
+              && r.cartLine.matches_request.outcome === 'act' && r.cartLine.matches_request.verdict === 'yes'
+              && r.terms.acceptable_terms.outcome === 'act' && r.terms.acceptable_terms.verdict === 'yes'
+              && r.recurring.is_recurring.outcome === 'act' && r.recurring.is_recurring.verdict === 'no'
+              && r.shipping.matches_preference.outcome === 'act' && r.shipping.matches_preference.verdict === 'yes';
+            run.recordAction(approved ? 'checkout:verified' : 'checkout:ask-owner');
+            return { evaluatedBy: 'system-one', approved, readings: r };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+      });
     },
   });
 }
+
+export * from './batteries.ts';

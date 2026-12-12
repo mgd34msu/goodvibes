@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import type { TurnInputParty } from '@goodvibes/policy-jev';
+import type { TurnInputParty } from '@goodvibes/policy';
 import type { DriverSession, DriverSessionOptions, DriverTurnCallbacks, DriverTurnResult } from '@goodvibes/driver-core';
 import { acpChildEnvironment } from './connection-party.ts';
 import type { AcpRunnerCeilingTask } from './runner-ceiling.ts';

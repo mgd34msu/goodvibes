@@ -287,10 +287,24 @@ describe('daemon + client-runtime end-to-end WebSocket sync', () => {
       hostname: '127.0.0.1',
       async fetch(req) {
         jevCalls += 1;
-        const body = (await req.json()) as { model?: string; questions?: Record<string, unknown> };
-        const answers: Record<string, { type: 'noul'; noul: number }> = {};
-        for (const key of Object.keys(body.questions ?? {})) {
-          answers[key] = { type: 'noul', noul: 0.96 };
+        const body = (await req.json()) as {
+          model?: string;
+          questions?: Record<string, { type?: string; criteria?: Record<string, unknown> }>;
+        };
+        const answers: Record<string, unknown> = {};
+        for (const [key, q] of Object.entries(body.questions ?? {})) {
+          if (q?.type === 'choice' && q.criteria) {
+            const opts = Object.keys(q.criteria);
+            const chosen = opts.includes('shell') ? 'shell' : opts[0]!;
+            const probs: Record<string, number> = {};
+            const rest = opts.length > 1 ? 0.04 / (opts.length - 1) : 0;
+            for (const o of opts) probs[o] = o === chosen ? 0.96 : rest;
+            answers[key] = { type: 'choice', choice: chosen, confidence: 0.96, probabilities: probs };
+          } else if (key === 'safe' || key.endsWith('__workspace_dev')) {
+            answers[key] = { type: 'noul', noul: 0.96 };
+          } else {
+            answers[key] = { type: 'noul', noul: 0.02 };
+          }
         }
         return Response.json({
           model: body.model ?? 'jev-latest',

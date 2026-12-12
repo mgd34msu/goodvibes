@@ -1,0 +1,240 @@
+import { assertSafeServiceBaseUrlResolved, readBoundedJsonStrict } from './ssrf.ts';
+
+/**
+ * Open, extensible local runtime discovery (single source of truth for BOTH
+ * native LLM provider discovery in `@goodvibes/driver-native` AND local System One /
+ * `openai-logprobs` model discovery in `@goodvibes/judgment` & `apps/daemon`).
+ *
+ * Never closed to a fixed provider allowlist:
+ * - Ships sensible loopback defaults (Ollama, LM Studio, llama.cpp, vLLM, SGLang, LocalAI).
+ * - Accepts arbitrary user-configured / custom loopback or service `extraEndpoints`
+ *   (from `providers.json`, `settings`, env vars, or caller params) and probes them uniformly.
+ */
+
+export interface LocalRuntimeDescriptor {
+  readonly id: string;
+  readonly displayName: string;
+  readonly defaultBaseUrl: string;
+  readonly baseUrlEnv?: string | undefined;
+  readonly apiKeyEnv?: string | undefined;
+}
+
+export const DEFAULT_LOCAL_OPENAI_RUNTIMES: readonly LocalRuntimeDescriptor[] = Object.freeze([
+  {
+    id: 'ollama',
+    displayName: 'Ollama (Local)',
+    defaultBaseUrl: 'http://127.0.0.1:11434/v1',
+    baseUrlEnv: 'OLLAMA_BASE_URL',
+    apiKeyEnv: 'OLLAMA_API_KEY',
+  },
+  {
+    id: 'lm-studio',
+    displayName: 'LM Studio (Local)',
+    defaultBaseUrl: 'http://127.0.0.1:1234/v1',
+    baseUrlEnv: 'LM_STUDIO_BASE_URL',
+    apiKeyEnv: 'LM_STUDIO_API_KEY',
+  },
+  {
+    id: 'llama-cpp',
+    displayName: 'llama.cpp Server (Local)',
+    defaultBaseUrl: 'http://127.0.0.1:8080/v1',
+    baseUrlEnv: 'LLAMA_CPP_BASE_URL',
+    apiKeyEnv: 'LLAMA_CPP_API_KEY',
+  },
+  {
+    id: 'vllm',
+    displayName: 'vLLM (Local)',
+    defaultBaseUrl: 'http://127.0.0.1:8000/v1',
+    baseUrlEnv: 'VLLM_BASE_URL',
+    apiKeyEnv: 'VLLM_API_KEY',
+  },
+  {
+    id: 'sglang',
+    displayName: 'SGLang (Local)',
+    defaultBaseUrl: 'http://127.0.0.1:30000/v1',
+    baseUrlEnv: 'SGLANG_BASE_URL',
+    apiKeyEnv: 'SGLANG_API_KEY',
+  },
+]);
+
+/** Backwards-compatible alias for the default local runtime descriptors. */
+export const LOCAL_OPENAI_RUNTIMES = DEFAULT_LOCAL_OPENAI_RUNTIMES;
+
+export interface CustomLocalEndpointInput {
+  readonly id?: string | undefined;
+  readonly displayName?: string | undefined;
+  readonly baseUrl: string;
+  readonly apiKey?: string | undefined;
+}
+
+export type LocalDiscoveryFetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export interface DiscoverOpenAiModelsOptions {
+  readonly apiKey?: string | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly maxModels?: number | undefined;
+  readonly fetchImpl?: LocalDiscoveryFetchLike | undefined;
+  readonly signal?: AbortSignal | undefined;
+}
+
+/**
+ * Query `GET <baseUrl>/models` on any OpenAI-compatible server with SSRF protection
+ * and bounded JSON reading. Returns raw model IDs (empty array on unreachable/error).
+ */
+export async function discoverOpenAiModels(
+  baseUrl: string,
+  options: DiscoverOpenAiModelsOptions = {},
+): Promise<readonly string[]> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const safeBase = await assertSafeServiceBaseUrlResolved(baseUrl, 'local runtime baseUrl', {
+    ...(fetchImpl !== fetch ? { dnsLookupFn: async () => [] } : {}),
+  });
+  const timeoutMs = Math.max(250, Math.min(15_000, options.timeoutMs ?? 2_500));
+  const maxModels = Math.max(1, Math.min(200, options.maxModels ?? 100));
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('Model discovery timed out')), timeoutMs);
+  (timer as unknown as { unref?: () => void }).unref?.();
+  const onParentAbort = (): void => controller.abort(options.signal?.reason);
+  if (options.signal) {
+    if (options.signal.aborted) controller.abort(options.signal.reason);
+    else options.signal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  try {
+    const clean = safeBase.replace(/\/+$/, '');
+    const candidates = clean.endsWith('/models')
+      ? [clean]
+      : clean.endsWith('/v1')
+        ? [`${clean}/models`]
+        : [`${clean}/v1/models`, `${clean}/models`];
+
+    for (const modelsUrl of candidates) {
+      const resp = await fetchImpl(modelsUrl, {
+        redirect: 'error',
+        headers: {
+          accept: 'application/json',
+          ...(options.apiKey ? { authorization: `Bearer ${options.apiKey}` } : {}),
+        },
+        signal: controller.signal,
+      });
+      if (!resp.ok) continue;
+      const data = (await readBoundedJsonStrict(resp, 512 * 1024, 'OpenAI models')) as {
+        data?: Array<{ id?: string }>;
+        models?: Array<{ id?: string; name?: string }>;
+      };
+      const rawList = Array.isArray(data.data)
+        ? data.data.map((m) => (typeof m.id === 'string' ? m.id.trim() : ''))
+        : Array.isArray(data.models)
+          ? data.models.map((m) => (typeof m.id === 'string' ? m.id.trim() : typeof m.name === 'string' ? m.name.trim() : ''))
+          : [];
+      const filtered = rawList.filter(Boolean).slice(0, maxModels);
+      if (filtered.length > 0) return filtered;
+    }
+    return [];
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onParentAbort);
+  }
+}
+
+export interface DiscoveredLocalRuntime {
+  readonly id: string;
+  readonly displayName: string;
+  readonly baseUrl: string;
+  readonly reachable: boolean;
+  readonly models: readonly string[];
+  readonly custom?: boolean | undefined;
+}
+
+/**
+ * Open local runtime discovery: probes all default runtimes PLUS any user-supplied
+ * `extraEndpoints` (from `providers.json`, `settings`, `GOODVIBES_LOCAL_ENDPOINTS`,
+ * or direct caller arguments), deduplicating by normalized base URL.
+ */
+export async function discoverLocalOpenAiRuntimes(options: {
+  readonly env?: Readonly<Record<string, string | undefined>> | undefined;
+  readonly extraEndpoints?: readonly CustomLocalEndpointInput[] | undefined;
+  readonly includeDefaults?: boolean | undefined;
+  readonly timeoutMs?: number | undefined;
+  readonly fetchImpl?: LocalDiscoveryFetchLike | undefined;
+  readonly signal?: AbortSignal | undefined;
+} = {}): Promise<readonly DiscoveredLocalRuntime[]> {
+  const env = options.env ?? process.env;
+  const targets: Array<{
+    readonly id: string;
+    readonly displayName: string;
+    readonly baseUrl: string;
+    readonly apiKey?: string | undefined;
+    readonly custom: boolean;
+  }> = [];
+  const seenUrls = new Set<string>();
+  const addTarget = (t: { id: string; displayName: string; baseUrl: string; apiKey?: string | undefined; custom: boolean }): void => {
+    const norm = t.baseUrl.trim().replace(/\/+$/, '').toLowerCase();
+    if (!norm || seenUrls.has(norm)) return;
+    seenUrls.add(norm);
+    targets.push({ ...t, baseUrl: t.baseUrl.trim() });
+  };
+
+  if (options.includeDefaults !== false) {
+    for (const rt of DEFAULT_LOCAL_OPENAI_RUNTIMES) {
+      const baseUrl = (rt.baseUrlEnv ? env[rt.baseUrlEnv]?.trim() : undefined) || rt.defaultBaseUrl;
+      const apiKey = (rt.apiKeyEnv ? env[rt.apiKeyEnv]?.trim() : undefined) || undefined;
+      addTarget({ id: rt.id, displayName: rt.displayName, baseUrl, apiKey, custom: false });
+    }
+  }
+
+  // Optional comma-separated user env override: GOODVIBES_LOCAL_ENDPOINTS=http://127.0.0.1:9000/v1,...
+  const envExtra = env['GOODVIBES_LOCAL_ENDPOINTS']?.trim();
+  if (envExtra) {
+    for (const raw of envExtra.split(',').map((s) => s.trim()).filter(Boolean)) {
+      let label = raw;
+      try { label = `Custom (${new URL(raw).host})`; } catch { /* keep raw */ }
+      addTarget({ id: `custom:${label}`, displayName: label, baseUrl: raw, custom: true });
+    }
+  }
+
+  for (const extra of options.extraEndpoints ?? []) {
+    if (!extra.baseUrl.trim()) continue;
+    let fallbackHost = extra.baseUrl.trim();
+    try { fallbackHost = new URL(extra.baseUrl.trim()).host; } catch { /* keep raw */ }
+    addTarget({
+      id: extra.id?.trim() || `custom:${fallbackHost}`,
+      displayName: extra.displayName?.trim() || `Custom (${fallbackHost})`,
+      baseUrl: extra.baseUrl.trim(),
+      apiKey: extra.apiKey,
+      custom: true,
+    });
+  }
+
+  return await Promise.all(
+    targets.map(async (rt) => {
+      try {
+        const models = await discoverOpenAiModels(rt.baseUrl, {
+          apiKey: rt.apiKey,
+          timeoutMs: options.timeoutMs ?? 1_500,
+          fetchImpl: options.fetchImpl,
+          signal: options.signal,
+        });
+        return {
+          id: rt.id,
+          displayName: rt.displayName,
+          baseUrl: rt.baseUrl,
+          reachable: models.length > 0,
+          models,
+          ...(rt.custom ? { custom: true } : {}),
+        };
+      } catch {
+        return {
+          id: rt.id,
+          displayName: rt.displayName,
+          baseUrl: rt.baseUrl,
+          reachable: false,
+          models: [],
+          ...(rt.custom ? { custom: true } : {}),
+        };
+      }
+    }),
+  );
+}

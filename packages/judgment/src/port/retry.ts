@@ -1,4 +1,4 @@
-import { APIConnectionError, APIError, APITimeoutError } from '@typesafe-ai/sdk';
+import { APIConnectionError, APIError, APITimeoutError } from './wire-types.ts';
 import { JudgmentError } from './errors.ts';
 
 /**

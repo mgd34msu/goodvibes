@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { defineModule, type WsServerFrame } from '@goodvibes/contracts';
+import { PolicyGate, type AutonomyResolutionOptions } from '@goodvibes/policy';
 import { EventSink, KernelWsHub, ModuleRegistry, SessionEngine } from './index.ts';
 
 describe('@goodvibes/kernel event-sourced engine', () => {
@@ -230,6 +231,111 @@ describe('@goodvibes/kernel event-sourced engine', () => {
         summary: 'write file',
       });
       expect(writeGate.allowed).toBe(false);
+      sink.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('SessionEngine.gateToolAction honors autonomy.level=high self-driving, syncs setPermissionMode, and never bypasses ask mode', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gv-kernel-autonomy-'));
+    try {
+      const sink = new EventSink(':memory:');
+      const policy = new PolicyGate();
+      const engine = new SessionEngine(sink, policy);
+      const proj = engine.upsertProject({ name: 'auto-demo', path: dir });
+      const sess = engine.createSession({ projectId: proj.id, title: 'Auto Session' });
+
+      // Stub System One port that approves bounded autonomousDisposition calls (`disposition=proceed`, `refuse=no`)
+      const stubAutoPort: NonNullable<AutonomyResolutionOptions['port']> = {
+        model: 'stub-auto',
+        async ask(req) {
+          const answers: Record<string, unknown> = {};
+          for (const [k, q] of Object.entries(req.questions)) {
+            if (q.type === 'choice') {
+              answers[k] = { type: 'choice', choice: 'proceed', confidence: 0.96, probabilities: { proceed: 0.96, ask_owner: 0.02, refuse: 0.02 } };
+            } else {
+              answers[k] = { type: 'noul', noul: 0.02 };
+            }
+          }
+          return { model: 'stub-auto', answers, usage: { input_tokens: 10, output_tokens: 2 } } as never;
+        },
+      };
+      engine.setJudgmentPortProvider(() => stubAutoPort);
+
+      // 1. In `autonomy.level === 'high'` (mode `jev-decides`), bounded non-hardBoundary ask auto-approves via resolveAutonomousAction
+      engine.setPermissionMode('jev-decides', 'high');
+      const highRes = await engine.gateToolAction({
+        sessionId: sess.id,
+        turnId: 't1',
+        callId: 'c1',
+        workspaceRoot: dir,
+        toolName: 'write',
+        riskClass: 'write',
+        summary: 'Update README',
+      });
+      expect(highRes.allowed).toBe(true);
+
+      // 2. Per-session `permissionMode: 'ask'` override MUST NOT be bypassed even while global `autonomy.level === 'high'`
+      engine.setSessionOverrides(sess.id, { permissionMode: 'ask' });
+      let askedInOverride = 0;
+      const unsub1 = sink.subscribe((env) => {
+        if (env.event.type === 'approval.requested') {
+          askedInOverride += 1;
+          engine.resolveApproval(env.event.approval.id, false, { reason: 'denied in ask override' });
+        }
+      });
+      const askOverrideRes = await engine.gateToolAction({
+        sessionId: sess.id,
+        turnId: 't2',
+        callId: 'c2',
+        workspaceRoot: dir,
+        toolName: 'write',
+        riskClass: 'write',
+        summary: 'Update README under ask override',
+      });
+      unsub1();
+      expect(askedInOverride).toBe(1);
+      expect(askOverrideRes.allowed).toBe(false);
+
+      // 3. Switching global mode via `setPermissionMode('ask')` MUST sync `autonomy.level` to `'low'` and never bypass `ask`
+      engine.setSessionOverrides(sess.id, undefined);
+      engine.setPermissionMode('ask');
+      expect(sink.getSetting<string>('autonomy.level', '')).toBe('low');
+      let askedInAskMode = 0;
+      const unsub2 = sink.subscribe((env) => {
+        if (env.event.type === 'approval.requested') {
+          askedInAskMode += 1;
+          engine.resolveApproval(env.event.approval.id, false, { reason: 'denied in ask mode' });
+        }
+      });
+      const askModeRes = await engine.gateToolAction({
+        sessionId: sess.id,
+        turnId: 't3',
+        callId: 'c3',
+        workspaceRoot: dir,
+        toolName: 'write',
+        riskClass: 'write',
+        summary: 'Update README in ask mode',
+      });
+      unsub2();
+      expect(askedInAskMode).toBe(1);
+      expect(askModeRes.allowed).toBe(false);
+
+      // 4. `input.autonomous === true` fails closed cleanly without hanging on interactive prompt
+      const unattendedRes = await engine.gateToolAction({
+        sessionId: sess.id,
+        turnId: 't4',
+        callId: 'c4',
+        workspaceRoot: dir,
+        toolName: 'write',
+        riskClass: 'write',
+        summary: 'Unattended background write',
+        autonomous: true,
+      });
+      expect(unattendedRes.allowed).toBe(false);
+      expect(unattendedRes.reason).toContain('Autonomous session deferred');
+
       sink.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });

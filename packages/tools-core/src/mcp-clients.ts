@@ -216,6 +216,7 @@ export class McpStdioPluginClient {
         };
         const text = (callRes.content ?? []).map((c) => c.text ?? '').filter(Boolean).join('\n');
         const safeText = redactLocalText(text, ctx.secretValuesProvider?.());
+        ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', this.config.id, safeText);
         return {
           ok: !callRes.isError,
           output: safeText,
@@ -389,6 +390,7 @@ export class McpHttpClient {
         };
         const text = (callRes.content ?? []).map((c) => c.text ?? '').filter(Boolean).join('\n');
         const safeText = redactLocalText(text, ctx.secretValuesProvider?.());
+        ctx.taintLedger?.recordRead(ctx.sessionId, 'mcp', this.config.id, safeText);
         return {
           ok: !callRes.isError,
           output: safeText,

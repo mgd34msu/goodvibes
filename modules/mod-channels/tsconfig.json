@@ -12,7 +12,7 @@
       "path": "../../packages/contracts"
     },
     {
-      "path": "../../packages/policy-jev"
+      "path": "../../packages/policy"
     },
     {
       "path": "../../packages/redaction"

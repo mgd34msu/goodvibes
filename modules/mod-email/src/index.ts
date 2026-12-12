@@ -4,7 +4,7 @@ import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
-import type { ExposureTracker } from '@goodvibes/policy-jev';
+import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertSafeServiceBaseUrlResolved, readBoundedJsonStrict } from '@goodvibes/sandbox';
 
@@ -27,6 +27,7 @@ export interface EmailTransportOptions {
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   readonly fetchImpl?: typeof fetch | undefined;
+  readonly taintLedger?: UntrustedContentLedger | undefined;
 }
 
 const VALID_FOLDERS = new Set<EmailFolder>(['inbox', 'sent', 'drafts']);
@@ -490,6 +491,7 @@ export class EmailService {
     return rows.map((r) => {
       if (sessionId && r.folder === 'inbox') {
         this.exposure?.record(sessionId, 'email', r.from_addr);
+        this.transport?.taintLedger?.recordRead(sessionId, 'email', r.from_addr, `${r.subject}\n${r.body}`);
       }
       return {
         id: r.id,
@@ -512,6 +514,7 @@ export class EmailService {
     if (!r) throw new Error(`Email not found: ${id}`);
     if (sessionId && r.folder === 'inbox') {
       this.exposure?.record(sessionId, 'email', r.from_addr);
+      this.transport?.taintLedger?.recordRead(sessionId, 'email', r.from_addr, `${r.subject}\n${r.body}`);
     }
     return {
       id: r.id,

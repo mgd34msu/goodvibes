@@ -22,6 +22,7 @@ export {
   type JudgmentTraceHeaderProvider,
 } from './transport.ts';
 export { DECISION_MODEL_PROFILES, judgmentAdapter, sharedContextForm, type JudgmentAdapterKind, type DecisionModelProfile } from './backends.ts';
+export { askOpenAiLogprobs, probeLocalLogprobsTarget, type LocalLogprobsProbeResult } from './openai-logprobs.ts';
 export {
   placeSharedContext, prefixInstructions, readSharedContext, SHARED_CONTEXT_KEY, SHARED_CONTEXT_POINTER,
   type SharedContextForm, type WireInput,

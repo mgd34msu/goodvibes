@@ -11,9 +11,14 @@ import {
   type DriverTurnUsage,
 } from '@goodvibes/driver-core';
 import type { JudgmentPort } from '@goodvibes/judgment';
-import type { ExposureTracker } from '@goodvibes/policy-jev';
+import type { ExposureTracker, UntrustedContentLedger } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
-import { assertSafeServiceBaseUrl, assertSafeServiceBaseUrlResolved, readBoundedJsonStrict } from '@goodvibes/sandbox';
+import {
+  assertSafeServiceBaseUrl,
+  assertSafeServiceBaseUrlResolved,
+  discoverOpenAiModels,
+  readBoundedJsonStrict,
+} from '@goodvibes/sandbox';
 import {
   assertSafePublicHttpUrl,
   assertSafePublicHttpUrlResolved,
@@ -109,6 +114,7 @@ export {
 export * from './catalog.ts';
 export * from './cloud-auth.ts';
 export * from './compaction.ts';
+export * from './routing-batteries.ts';
 export * from './prompt-cache.ts';
 export * from './retry.ts';
 export * from './tool-batch.ts';
@@ -135,6 +141,7 @@ export type FetchLike = (input: string | URL | Request, init?: RequestInit) => P
 export interface NativeDriverOptions {
   readonly tools: ToolRegistry;
   readonly exposure?: ExposureTracker | undefined;
+  readonly taintLedger?: UntrustedContentLedger | undefined;
   readonly judgmentPort?: JudgmentPort | (() => JudgmentPort | undefined) | undefined;
   readonly resolveEndpoint?: ((model: string) => NativeProviderEndpoint | undefined) | undefined;
   readonly secretResolver?: ((key: string) => string | undefined) | undefined;
@@ -1785,6 +1792,16 @@ export class NativeAgentDriver implements AgentDriver {
         extraHeaders['Editor-Plugin-Version'] = 'copilot-chat/0.26.0';
         extraHeaders['Copilot-Integration-Id'] = 'vscode-chat';
       }
+      if (Object.keys(extraHeaders).length === 0) {
+        const discovered = await discoverOpenAiModels(effectiveBase, {
+          apiKey: effectiveToken,
+          timeoutMs: 8_000,
+          maxModels: 100,
+          fetchImpl,
+        });
+        const ids = discovered.map((id) => (id.includes('/') ? id : `${spec.id}/${id}`));
+        return ids.length > 0 ? ids : [...spec.defaultModels];
+      }
       const resp = await fetchImpl(`${effectiveBase.replace(/\/$/, '')}/models`, {
         redirect: 'error',
         headers: { accept: 'application/json', ...extraHeaders, ...(effectiveToken ? { authorization: `Bearer ${effectiveToken}` } : {}) },
@@ -2685,6 +2702,7 @@ export class NativeAgentDriver implements AgentDriver {
                             workspaceRoot: sessionOpts.cwd,
                             signal: localAbort.signal,
                             exposure: this.options.exposure,
+                            taintLedger: this.options.taintLedger,
                             secretValuesProvider: this.options.secretValuesProvider,
                           });
                           for (const p of desc.targetPaths ?? []) {

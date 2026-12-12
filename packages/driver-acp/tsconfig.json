@@ -8,7 +8,7 @@
   "references": [
     { "path": "../contracts" },
     { "path": "../driver-core" },
-    { "path": "../policy-jev" },
+    { "path": "../policy" },
     { "path": "../sandbox" }
   ]
 }

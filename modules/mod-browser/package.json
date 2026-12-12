@@ -8,7 +8,8 @@
   },
   "dependencies": {
     "@goodvibes/contracts": "workspace:*",
-    "@goodvibes/policy-jev": "workspace:*",
+    "@goodvibes/judgment": "workspace:*",
+    "@goodvibes/policy": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",
     "zod": "^3.24.2"

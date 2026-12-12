@@ -7,7 +7,7 @@ import {
   classifyCredentialScope,
   resolveEffectiveCredentialScope,
   type CredentialScopeClass,
-} from '@goodvibes/policy-jev';
+} from '@goodvibes/policy';
 
 export interface SecretMetadataRecord {
   readonly key: string;
@@ -40,7 +40,7 @@ function validateSecretKey(raw: string): string {
 
 /**
  * AES-256-GCM encrypted at-rest secrets store wired to GoodVibes's
- * Credential Scope Registry (`@goodvibes/policy-jev`).
+ * Credential Scope Registry (`@goodvibes/policy`).
  * Master keyfile is persisted with 0600 permissions inside the v4 state dir.
  */
 export class EncryptedSecretsStore {

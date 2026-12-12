@@ -9,7 +9,7 @@ import type {
   ResultFor,
   ScoreCriteria,
   ScoreQuestion,
-} from '@typesafe-ai/sdk';
+} from './wire-types.ts';
 
 export type {
   ChoiceCriteria,
@@ -26,7 +26,7 @@ export type {
   ScoreCriteria,
   ScoreQuestion,
   ScoreResponse,
-} from '@typesafe-ai/sdk';
+} from './wire-types.ts';
 
 /**
  * Who is asking and why. The port does not send this to the model; the

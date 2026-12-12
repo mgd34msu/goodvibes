@@ -1,5 +1,5 @@
 import type { AttachmentRecord, DriverId, DriverStatusRecord, PermissionMode, ReasoningEffort, RiskClass, ToolActivitySummary } from '@goodvibes/contracts';
-import type { TurnInputParty } from '@goodvibes/policy-jev';
+import type { TurnInputParty } from '@goodvibes/policy';
 import type { SpawnSandboxPolicy } from '@goodvibes/sandbox';
 import { redactLocalText } from '@goodvibes/redaction';
 export { redactLocalText };

@@ -3,6 +3,11 @@
  *
  * Rule: any credential the daemon executes with is `daemon-needed` regardless of
  * which surface captured it, preventing siloed credentials across CLI/Web/Desktop.
+ *
+ * Zero-ghost invariant (enforced bidirectionally by `bun run credential-scope:check`):
+ * Every declared key/prefix MUST correspond to real implemented runtime code in
+ * `packages/`, `modules/`, or `apps/`. Add new declarations alongside the real
+ * code that reads or stores them.
  */
 
 export type CredentialScopeClass = 'daemon-needed' | 'surface-local';
@@ -15,7 +20,7 @@ export interface CredentialScopeDeclaration {
 }
 
 export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[] = [
-  // Model providers (50-provider native catalog + decision models)
+  // Model providers (native catalog, harness env allowlists, and System One / Jev decision models)
   { key: 'OPENAI_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes OpenAI.' },
   { key: 'ANTHROPIC_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes Anthropic.' },
   { key: 'GEMINI_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes Google Gemini.' },
@@ -31,20 +36,15 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'COHERE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes Cohere.' },
   { key: 'CEREBRAS_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes Cerebras.' },
   { key: 'SAMBANOVA_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes SambaNova.' },
-  { key: 'HUGGINGFACE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes Hugging Face.' },
   { key: 'HF_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes Hugging Face.' },
-  { key: 'REPLICATE_API_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes Replicate.' },
-  { key: 'AZURE_OPENAI_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes Azure OpenAI.' },
-  { key: 'VERTEX_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon native driver invokes Google Vertex AI.' },
+  { key: 'AZURE_OPENAI_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Driver env allowlist forwards Azure OpenAI key.' },
   { key: 'AWS_ACCESS_KEY_ID', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes AWS Bedrock.' },
   { key: 'AWS_SECRET_ACCESS_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes AWS Bedrock.' },
   { key: 'AWS_SESSION_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon signs temporary STS AWS Bedrock requests.' },
-  { key: 'OLLAMA_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes remote Ollama endpoints.' },
+  { key: 'OLLAMA_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Ollama endpoints.' },
   { key: 'VENICE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Venice AI.' },
   { key: 'MOONSHOT_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Moonshot Kimi.' },
-  { key: 'ZHIPU_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Zhipu GLM.' },
   { key: 'MINIMAX_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes MiniMax.' },
-  { key: 'QWEN_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Qwen.' },
   { key: 'QWEN_TOKEN_PLAN_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Qwen token-plan endpoints.' },
   { key: 'DASHSCOPE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Alibaba DashScope.' },
   { key: 'GITHUB_COPILOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon exchanges GitHub Copilot session tokens.' },
@@ -54,6 +54,7 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'OLLAMA_CLOUD_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Ollama Cloud.' },
   { key: 'LM_STUDIO_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes LM Studio.' },
   { key: 'LLAMA_CPP_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes llama.cpp server.' },
+  { key: 'VLLM_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes local vLLM server.' },
   { key: 'AWS_BEARER_TOKEN_BEDROCK', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes AWS Bedrock bearer token auth.' },
   { key: 'BEDROCK_MANTLE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes AWS Bedrock Mantle.' },
   { key: 'GOOGLE_VERTEX_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon invokes Google Vertex AI.' },
@@ -82,13 +83,13 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
   { key: 'TYPESAFE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon Jev / System One decision evaluator.' },
   { key: 'GOODVIBES_DECISION_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon System One decision evaluator.' },
 
-  // Search, voice & browser tools
+  // Search tools
   { key: 'BRAVE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Brave Search.' },
+  { key: 'BRAVE_SEARCH_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Brave Search (alternate env alias).' },
   { key: 'TAVILY_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Tavily.' },
   { key: 'EXA_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Exa.' },
   { key: 'FIRECRAWL_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries Firecrawl.' },
-  { key: 'ELEVENLABS_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice invokes ElevenLabs TTS.' },
-  { key: 'DEEPGRAM_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-voice invokes Deepgram STT.' },
+  { key: 'SEARXNG_URL', match: 'exact', scope: 'daemon-needed', why: 'Daemon web_search tool queries configured SearXNG endpoint (may carry query token).' },
 
   // Forges & issue trackers
   { key: 'GITHUB_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon forge-github creates/reads PRs and checks.' },
@@ -100,39 +101,22 @@ export const CREDENTIAL_SCOPE_DECLARATIONS: readonly CredentialScopeDeclaration[
 
   // Channels & personal ops
   { key: 'SLACK_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter holds the Slack socket.' },
-  { key: 'SLACK_APP_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter connects Slack Socket Mode.' },
   { key: 'TELEGRAM_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter holds Telegram polling.' },
   { key: 'DISCORD_BOT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter connects Discord gateway.' },
-  { key: 'WHATSAPP_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon channel adapter sends WhatsApp messages.' },
   { key: 'SMTP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email sends outbound email.' },
   { key: 'IMAP_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email reads inbound email.' },
   { key: 'GMAIL_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-email accesses Gmail API.' },
   { key: 'CALDAV_PASSWORD', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs CalDAV calendars.' },
   { key: 'GOOGLE_CALENDAR_ACCESS_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-calendar syncs Google Calendar.' },
-  { key: 'VAPID_PRIVATE_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-remote-access signs Web Push VAPID JWTs.' },
   { key: 'HOME_ASSISTANT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
   { key: 'HA_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon mod-homeassistant queries and controls Home Assistant.' },
 
   // Remote, infrastructure & external vaults
   { key: 'CLOUDFLARE_API_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon manages Cloudflare tunnels.' },
-  { key: 'TAILSCALE_API_KEY', match: 'exact', scope: 'daemon-needed', why: 'Daemon manages Tailscale tailnet status.' },
   { key: 'OP_SERVICE_ACCOUNT_TOKEN', match: 'exact', scope: 'daemon-needed', why: 'Daemon secrets-1password resolves 1Password references.' },
 
-  // Namespaced prefixes
-  { key: 'provider.', match: 'prefix', scope: 'daemon-needed', why: 'Provider OAuth/API tokens are used by daemon turns.' },
-  { key: 'surfaces.', match: 'prefix', scope: 'daemon-needed', why: 'Channel surface tokens are owned by the daemon.' },
-  { key: 'channel.', match: 'prefix', scope: 'daemon-needed', why: 'Channel tokens are owned by the daemon.' },
-  { key: 'mcp.', match: 'prefix', scope: 'daemon-needed', why: 'MCP server credentials are resolved by the daemon.' },
-  { key: 'forge.', match: 'prefix', scope: 'daemon-needed', why: 'Forge credentials are resolved by the daemon.' },
-  { key: 'tracker.', match: 'prefix', scope: 'daemon-needed', why: 'Issue tracker credentials are resolved by the daemon.' },
-  { key: 'ssh.', match: 'prefix', scope: 'daemon-needed', why: 'SSH key passphrases/tokens are resolved by the daemon.' },
-  { key: 'tunnel.', match: 'prefix', scope: 'daemon-needed', why: 'Remote tunnel credentials are resolved by the daemon.' },
-  { key: 'payment.', match: 'prefix', scope: 'daemon-needed', why: 'Payment vault references are handled by the daemon.' },
-
-  // Surface-local client tokens
-  { key: 'client.sessionToken', match: 'exact', scope: 'surface-local', why: 'Per-client bearer token authenticating to the daemon.' },
-  { key: 'client.deviceToken', match: 'exact', scope: 'surface-local', why: 'Per-device paired remote-access bearer token.' },
-  { key: 'client.localPreferenceKey', match: 'exact', scope: 'surface-local', why: 'Client-only UI/TUI local state key.' },
+  // Active namespaced prefixes
+  { key: 'mcp.', match: 'prefix', scope: 'daemon-needed', why: 'MCP server headers/env credentials are stored and resolved by the daemon.' },
 ];
 
 export function classifyCredentialScope(key: string): CredentialScopeDeclaration | undefined {

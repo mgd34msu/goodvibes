@@ -10,7 +10,7 @@
     "@goodvibes/contracts": "workspace:*",
     "@goodvibes/driver-core": "workspace:*",
     "@goodvibes/judgment": "workspace:*",
-    "@goodvibes/policy-jev": "workspace:*",
+    "@goodvibes/policy": "workspace:*",
     "@goodvibes/redaction": "workspace:*",
     "@goodvibes/sandbox": "workspace:*",
     "@goodvibes/tools-core": "workspace:*",

@@ -1,4 +1,4 @@
-import type { ModelCard } from '@typesafe-ai/sdk';
+import type { ModelCard } from './wire-types.ts';
 import { requestWithoutDeadline, toJudgmentError } from './client.ts';
 import { judgmentAdapter } from './backends.ts';
 import { DEFAULT_ATTEMPT_TIMEOUT_MS, validateJudgmentConfig, type JudgmentConfig } from './config.ts';

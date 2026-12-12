@@ -2,7 +2,9 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { defineModule, type GoodVibesModule } from '@goodvibes/contracts';
+import type { JudgmentPort } from '@goodvibes/judgment';
 import { redactLocalText } from '@goodvibes/redaction';
+import { contentRankBattery, scopeSelectionBattery } from './batteries.ts';
 
 export interface KnowledgeNode {
   readonly id: string;
@@ -246,7 +248,10 @@ export class KnowledgeGraphStore {
   }
 }
 
-export function createKnowledgeModule(db: Database): GoodVibesModule {
+export function createKnowledgeModule(
+  db: Database,
+  options?: { readonly judgmentPort?: (() => JudgmentPort | undefined) | undefined },
+): GoodVibesModule {
   let store: KnowledgeGraphStore | null = null;
   const getStore = (): KnowledgeGraphStore => {
     if (!store) store = new KnowledgeGraphStore(db);
@@ -330,6 +335,45 @@ export function createKnowledgeModule(db: Database): GoodVibesModule {
         inputSchema: z.object({ id: z.string().min(1) }),
         handler: async (p) => ({ deleted: getStore().deleteNode(p.id) }),
       });
+      ctx.registerRpc({
+        method: 'knowledge.rank',
+        riskClass: 'read',
+        description: 'Select retrieval scope and rank candidate knowledge packets via System One batteries',
+        inputSchema: z.object({
+          query: z.string().trim().min(1),
+          candidates: z.array(z.string().min(1)).max(16),
+        }),
+        handler: async (p) => {
+          const port = options?.judgmentPort?.();
+          if (!port) {
+            return {
+              evaluatedBy: 'classic',
+              scope: 'both',
+              ranked: p.candidates.map((text, index) => ({ index, text, relevance: 2 })),
+            };
+          }
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(new Error('Knowledge rank timed out')), 15_000);
+          (timer as unknown as { unref?: () => void }).unref?.();
+          try {
+            const scopeRun = await scopeSelectionBattery.run(port, { prompt: redactLocalText(p.query) }, { site: 'mod-knowledge.rank', signal: controller.signal });
+            const scored = await Promise.all(
+              p.candidates.map(async (text, index) => {
+                const run = await contentRankBattery.run(
+                  port,
+                  { query: redactLocalText(p.query), candidate: redactLocalText(text) },
+                  { site: 'mod-knowledge.rank', signal: controller.signal },
+                );
+                return { index, text, relevance: run.readings.relevance.level };
+              }),
+            );
+            scored.sort((a, b) => b.relevance - a.relevance);
+            return { evaluatedBy: 'system-one', scope: scopeRun.readings.scope.choice, ranked: scored };
+          } finally {
+            clearTimeout(timer);
+          }
+        },
+      });
       ctx.registerTool?.({
         name: 'knowledge_search',
         description: 'Search the workspace knowledge graph and wiki nodes.',
@@ -359,3 +403,5 @@ export function createKnowledgeModule(db: Database): GoodVibesModule {
     },
   });
 }
+
+export * from './batteries.ts';

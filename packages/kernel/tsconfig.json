@@ -7,7 +7,7 @@
   "include": ["src"],
   "references": [
     { "path": "../contracts" },
-    { "path": "../policy-jev" },
+    { "path": "../policy" },
     { "path": "../redaction" }
   ]
 }

@@ -22,7 +22,7 @@ import { acpConnectionParty, createAcpStdioHost } from '@goodvibes/driver-acp';
 import { BUILTIN_PROVIDERS } from '@goodvibes/driver-native';
 import { importFromV3 } from '@goodvibes/import-v3';
 import { EventSink } from '@goodvibes/kernel';
-import { PolicyGate } from '@goodvibes/policy-jev';
+import { PolicyGate } from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import { assertWithinWorkspace, launchDetachedCommand, runContained } from '@goodvibes/sandbox';
 import { createBuiltinCoreTools, McpStdioServer, stopAllBackgroundProcesses, ToolRegistry } from '@goodvibes/tools-core';

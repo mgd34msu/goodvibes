@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
-import { ExposureTracker } from '@goodvibes/policy-jev';
+import { ExposureTracker } from '@goodvibes/policy';
 import { EmailService } from './index.ts';
 
 describe('mod-email', () => {

@@ -1,21 +1,29 @@
 import { randomUUID } from 'node:crypto';
-import type {
-  ApprovalRecord,
-  ApprovalScope,
-  AttachmentRecord,
-  CheckpointRecord,
-  DriverId,
-  FleetNodeRecord,
-  MessageRecord,
-  PermissionMode,
-  ProjectRecord,
-  QueuedMessageRecord,
-  RiskClass,
-  SessionRecord,
-  ToolActivitySummary,
-  TurnUsage,
+import {
+  permissionModeToAutonomyLevel,
+  type ApprovalRecord,
+  type ApprovalScope,
+  type AttachmentRecord,
+  type AutonomyLevel,
+  type CheckpointRecord,
+  type DriverId,
+  type FleetNodeRecord,
+  type MessageRecord,
+  type PermissionMode,
+  type ProjectRecord,
+  type QueuedMessageRecord,
+  type RiskClass,
+  type SessionRecord,
+  type ToolActivitySummary,
+  type TurnUsage,
 } from '@goodvibes/contracts';
-import { PolicyGate, type TurnInputParty } from '@goodvibes/policy-jev';
+import {
+  PolicyGate,
+  resolveAutonomousAction,
+  type AutonomyResolutionOptions,
+  type OwnerApproval,
+  type TurnInputParty,
+} from '@goodvibes/policy';
 import { redactLocalText } from '@goodvibes/redaction';
 import type { EventSink, OutboxRow } from './event-sink.ts';
 
@@ -54,11 +62,19 @@ export class SessionEngine {
       toolName: string;
       workspaceRoot: string;
       reachesProduct: boolean;
+      decisionId?: string | undefined;
     }
   >();
   private turnExecutor?: TurnExecutor | undefined;
   private lifecycleHooks?: SessionLifecycleHooks | undefined;
   private secretValuesProvider?: (() => readonly string[]) | undefined;
+  private judgmentPortProvider?: (() => AutonomyResolutionOptions['port']) | undefined;
+  private approvalTruthCallback?: ((info: {
+    readonly decisionId?: string | undefined;
+    readonly approved: boolean;
+    readonly toolName: string;
+    readonly sessionId: string;
+  }) => void) | undefined;
   private readonly sessionOverrides = new Map<string, {
     readonly permissionMode?: PermissionMode | undefined;
     readonly reasoningEffort?: string | undefined;
@@ -123,6 +139,21 @@ export class SessionEngine {
 
   setSecretValuesProvider(provider: (() => readonly string[]) | undefined): void {
     this.secretValuesProvider = provider;
+  }
+
+  setJudgmentPortProvider(provider: (() => AutonomyResolutionOptions['port']) | undefined): void {
+    this.judgmentPortProvider = provider;
+  }
+
+  setApprovalTruthCallback(
+    cb: ((info: {
+      readonly decisionId?: string | undefined;
+      readonly approved: boolean;
+      readonly toolName: string;
+      readonly sessionId: string;
+    }) => void) | undefined,
+  ): void {
+    this.approvalTruthCallback = cb;
   }
 
   setSessionOverrides(
@@ -211,8 +242,9 @@ export class SessionEngine {
     }]);
   }
 
-  setPermissionMode(mode: PermissionMode): PermissionMode {
+  setPermissionMode(mode: PermissionMode, autonomyLevel?: AutonomyLevel): PermissionMode {
     this.sink.setSetting('permissions.mode', mode);
+    this.sink.setSetting('autonomy.level', autonomyLevel ?? permissionModeToAutonomyLevel(mode));
     this.emitSettingsUpdated();
     return mode;
   }
@@ -307,6 +339,7 @@ export class SessionEngine {
       this.queuedAttachments.delete(q.id);
     }
     this.policy.exposure.clear(sessionId);
+    this.policy.taintLedger.clear(sessionId);
     this.sink.commit([{ event: { type: 'session.deleted', sessionId }, sessionId }]);
   }
 
@@ -687,6 +720,12 @@ export class SessionEngine {
     readonly turnInputParty?: TurnInputParty | undefined;
     readonly goodvibesHomes?: readonly string[] | undefined;
     readonly autonomous?: boolean | undefined;
+    readonly outgoingFields?: Readonly<Record<string, string | undefined>> | undefined;
+    readonly exactMatchFields?: readonly string[] | undefined;
+    readonly replyToEnvelopeSenders?: readonly string[] | undefined;
+    readonly stripQuotedFields?: readonly string[] | undefined;
+    readonly ownerAddresses?: readonly string[] | undefined;
+    readonly ownerApproval?: OwnerApproval | undefined;
     readonly signal?: AbortSignal | undefined;
   }): Promise<{ readonly allowed: boolean; readonly scope: ApprovalScope; readonly reason: string }> {
     if (this.lifecycleHooks?.onPreTool) {
@@ -712,7 +751,7 @@ export class SessionEngine {
       overrides?.turnInputParty?.party === 'other'
         ? overrides.turnInputParty
         : input.turnInputParty ?? overrides?.turnInputParty;
-    const decision = await this.policy.evaluate({
+    const policyReq = {
       sessionId: input.sessionId,
       workspaceRoot: input.workspaceRoot,
       toolName: input.toolName,
@@ -725,18 +764,48 @@ export class SessionEngine {
       turnInputParty: effectiveParty,
       goodvibesHomes: input.goodvibesHomes,
       mode,
+      ...(input.outgoingFields ? { outgoingFields: input.outgoingFields } : {}),
+      ...(input.exactMatchFields ? { exactMatchFields: input.exactMatchFields } : {}),
+      ...(input.replyToEnvelopeSenders ? { replyToEnvelopeSenders: input.replyToEnvelopeSenders } : {}),
+      ...(input.stripQuotedFields ? { stripQuotedFields: input.stripQuotedFields } : {}),
+      ...(input.ownerAddresses ? { ownerAddresses: input.ownerAddresses } : {}),
+      ...(input.ownerApproval ? { ownerApproval: input.ownerApproval } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
-    });
+    };
+    const decision = await this.policy.evaluate(policyReq);
     if (decision.action === 'allow') return { allowed: true, scope: 'once', reason: decision.reason };
     if (decision.action === 'deny') return { allowed: false, scope: 'once', reason: decision.reason };
 
-    // Autonomous / background / delegated sessions NEVER block on an interactive owner prompt — fail closed on 'ask'
-    if (input.autonomous) {
-      return {
-        allowed: false,
-        scope: 'once',
-        reason: `Autonomous session requires explicit approval (fail-closed): ${decision.reason}`,
-      };
+    // When Autonomy Slider is on `high` (self-driving, ONLY while active effective mode is `jev-decides` —
+    // never overriding `ask` mode or a per-session `permissionMode: 'ask'` override) or session is autonomous/unattended,
+    // consult `resolveAutonomousAction` (respecting hard boundaries, credential withholding, and drift).
+    const autonomySetting = this.sink.getSetting<string>('autonomy.level', 'medium');
+    const useAutonomousHigh = mode === 'jev-decides' && autonomySetting === 'high';
+    if (input.autonomous || useAutonomousHigh) {
+      const profile = input.autonomous ? 'unattended-strict' : 'autonomous';
+      const resolved = await resolveAutonomousAction(policyReq, decision, {
+        profile,
+        port: this.judgmentPortProvider?.(),
+        secretValuesProvider: this.secretValuesProvider,
+        ...(input.signal ? { signal: input.signal } : {}),
+      });
+      if (resolved.kind === 'act') {
+        return { allowed: true, scope: 'once', reason: resolved.reason };
+      }
+      if (resolved.kind === 'revise') {
+        return { allowed: false, scope: 'once', reason: `${resolved.reason} Revise guidance: ${resolved.guidance}` };
+      }
+      if (resolved.kind === 'reject') {
+        return { allowed: false, scope: 'once', reason: resolved.reason };
+      }
+      if (input.autonomous) {
+        return {
+          allowed: false,
+          scope: 'once',
+          reason: `Autonomous session deferred to owner approval (fail-closed): ${resolved.reason}`,
+        };
+      }
+      // For interactive `autonomy.level === 'high'` with `defer` or `ask`, fall through to owner approval prompt below.
     }
 
     const extraSecrets = this.secretValuesProvider?.();
@@ -782,6 +851,7 @@ export class SessionEngine {
         toolName: input.toolName,
         workspaceRoot: input.workspaceRoot,
         reachesProduct,
+        decisionId: decision.decisionId,
       });
       this.sink.commit([{ event: { type: 'approval.requested', approval }, sessionId: input.sessionId }]);
       if (!this.pendingApprovals.has(approval.id)) {
@@ -828,6 +898,16 @@ export class SessionEngine {
       resolvedAt: Date.now(),
     };
     this.sink.commit([{ event: { type: 'approval.resolved', approval: resolved }, sessionId: existing.sessionId }]);
+    if (pending) {
+      try {
+        this.approvalTruthCallback?.({
+          decisionId: pending.decisionId,
+          approved,
+          toolName: pending.toolName,
+          sessionId: pending.sessionId,
+        });
+      } catch { /* never let decision-log telemetry fail approval resolution */ }
+    }
     pending?.resolve({ approved, scope: effectiveScope });
     this.pendingApprovals.delete(approvalId);
     return resolved;
@@ -859,8 +939,9 @@ export class SessionEngine {
     if (copied.length > 0) {
       this.sink.commit(copied.map((message) => ({ event: { type: 'message.upserted' as const, message }, sessionId: forked.id })));
     }
-    // Propagate untrusted-content exposure into the forked session
+    // Propagate untrusted-content exposure & retained taint ledger into the forked session
     this.policy.exposure.inherit(sourceSessionId, forked.id);
+    this.policy.taintLedger.inherit(sourceSessionId, forked.id);
     return forked;
   }
 

@@ -52,6 +52,7 @@ export interface SlashCommandContext {
   readonly setTheme: (themeId: string) => void;
   readonly onModeChanged?: ((mode: PermissionMode) => Promise<void> | void) | undefined;
   readonly openPalette?: (() => Promise<void>) | undefined;
+  readonly openWorkspaceModal?: ((kind: 'context' | 'compaction' | 'changes' | 'bookmarks' | 'mcp' | 'model' | 'setup') => Promise<void> | void) | undefined;
   readonly clearScreen?: (() => void) | undefined;
   readonly pushUndoPrompt?: (prompt: string) => void;
   readonly popUndoPrompt?: () => string | undefined;
@@ -1364,11 +1365,11 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
       complete: (a) => (a.length <= 1 ? ['list', ...TUI_THEME_IDS] : []),
       async run(args, ctx) {
         const allThemes = getAllTuiThemes(ctx.dataDir);
-        const validIds = [...allThemes.map((t) => t.id), 'system'];
+        const validIds = [...allThemes.map((t) => t.id), 'system', 'auto'];
         const next = args[0]?.toLowerCase();
         if (!next || next === 'list') {
           const lines = allThemes.map((t) => `  ${t.id.padEnd(18)} ${t.name}`);
-          ctx.write(`Themes (plus "system"):\n${lines.join('\n')}\n`);
+          ctx.write(`Themes (plus "system" / "auto"):\n${lines.join('\n')}\n`);
           return;
         }
         if (!validIds.includes(next)) {
@@ -1379,6 +1380,47 @@ export function createBuiltinSlashCommands(): readonly SlashCommandDef[] {
         await ctx.client.call('settings.set', { key: 'display.theme', value: next }).catch(() => {});
         ctx.refreshStatus?.();
         ctx.write(`Terminal theme set to "${next}".\n`);
+      },
+    }),
+    defineCommand({
+      name: 'setup',
+      category: 'system',
+      summary: 'Open the interactive Onboarding & Setup Wizard modal',
+      usage: '/setup',
+      async run(_args, ctx) {
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('setup');
+          return;
+        }
+        ctx.write('Run `goodvibes setup` or press Ctrl+K -> Onboarding Wizard in full-screen TUI.\n');
+      },
+    }),
+    defineCommand({
+      name: 'context',
+      category: 'session',
+      summary: 'Open the Context Inspector modal showing token usage breakdown',
+      usage: '/context',
+      async run(_args, ctx) {
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('context');
+          return;
+        }
+        const msgs = ctx.client.getState().messagesBySession[ctx.sessionId] ?? [];
+        const est = msgs.reduce((acc, m) => acc + Math.ceil(m.content.length / 4), 0);
+        ctx.write(`Context: ${msgs.length} messages (~${est} tokens).\n`);
+      },
+    }),
+    defineCommand({
+      name: 'bookmarks',
+      category: 'workspace',
+      summary: 'Open the Bookmarks & Saved Blocks workspace modal',
+      usage: '/bookmarks',
+      async run(_args, ctx) {
+        if (ctx.openWorkspaceModal) {
+          await ctx.openWorkspaceModal('bookmarks');
+          return;
+        }
+        ctx.write('Bookmarks are stored in ~/.goodvibes/next/bookmarks.json.\n');
       },
     }),
     defineCommand({

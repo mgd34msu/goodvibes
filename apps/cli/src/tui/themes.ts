@@ -39,9 +39,13 @@ export const BUNDLED_TUI_THEMES: readonly TuiThemePalette[] = [
   { id: 'github-light', name: 'GitHub Light', accent: '\x1b[38;5;26m', heading: '\x1b[1;38;5;24m', muted: '\x1b[38;5;244m', success: '\x1b[38;5;28m', warning: '\x1b[38;5;130m', danger: '\x1b[38;5;160m', code: '\x1b[38;5;25m', border: '\x1b[38;5;250m' },
 ];
 
-export const TUI_THEME_IDS: readonly string[] = [...BUNDLED_TUI_THEMES.map((t) => t.id), 'system'];
+export const TUI_THEME_IDS: readonly string[] = [...BUNDLED_TUI_THEMES.map((t) => t.id), 'system', 'auto'];
 
-const RESERVED_THEME_IDS = new Set(['system', 'plain', 'list']);
+const RESERVED_THEME_IDS = new Set(['system', 'auto', 'plain', 'list']);
+
+export function isLightTuiTheme(theme: TuiThemePalette): boolean {
+  return theme.id.includes('light');
+}
 
 function sanitizeThemeLabel(raw: string): string {
   // Strip C0/C1 control characters and ESC sequences so custom theme labels cannot inject terminal escapes
@@ -107,15 +111,18 @@ export function resolveTuiTheme(
   themeId?: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
   dataDir?: string,
+  probedMode?: 'light' | 'dark' | undefined,
 ): TuiThemePalette {
   const noColor = env['NO_COLOR'] !== undefined || env['TERM'] === 'dumb';
   if (noColor) {
     return { id: 'plain', name: 'No Color', accent: '', heading: '', muted: '', success: '', warning: '', danger: '', code: '', border: '' };
   }
   const normalized = (themeId ?? 'goodvibes-dark').toLowerCase().trim();
-  if (normalized === 'system') {
+  if (normalized === 'system' || normalized === 'auto') {
     const colorfgbg = env['COLORFGBG'] ?? '';
-    const isLight = colorfgbg.endsWith(';15') || colorfgbg.endsWith(';7');
+    const isLight = probedMode
+      ? probedMode === 'light'
+      : (colorfgbg.endsWith(';15') || colorfgbg.endsWith(';7'));
     return BUNDLED_TUI_THEMES.find((t) => t.id === (isLight ? 'github-light' : 'goodvibes-dark'))!;
   }
   const all = getAllTuiThemes(dataDir);

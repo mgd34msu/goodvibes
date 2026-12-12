@@ -4,7 +4,7 @@
  * bordered panes align cleanly across terminals.
  */
 
-const ANSI_SGR_OR_CSI_RE = /\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+const ANSI_SGR_OR_CSI_RE = /\x1b(?:\[[0-9:;<=>?]*[ -/]*[@-~]|[\]_P^][^\x07\x1b]*(?:\x07|\x1b\\))/g;
 
 export function stripAnsi(text: string): string {
   return text.replace(ANSI_SGR_OR_CSI_RE, '');
@@ -68,15 +68,22 @@ export function truncateDisplay(text: string, maxWidth: number): string {
   let out = '';
   let width = 0;
   let hasAnsi = false;
+  let activeOsc8 = '';
   let i = 0;
   while (i < text.length) {
     if (text[i] === '\x1b') {
       ANSI_SGR_OR_CSI_RE.lastIndex = i;
       const m = ANSI_SGR_OR_CSI_RE.exec(text);
       if (m && m.index === i) {
-        out += m[0];
-        hasAnsi = true;
-        i += m[0].length;
+        const seq = m[0];
+        out += seq;
+        if (seq.startsWith('\x1b]8;')) {
+          const isClose = seq === '\x1b]8;;\x07' || seq === '\x1b]8;;\x1b\\';
+          activeOsc8 = isClose ? '' : seq;
+        } else {
+          hasAnsi = true;
+        }
+        i += seq.length;
         continue;
       }
     }
@@ -89,7 +96,7 @@ export function truncateDisplay(text: string, maxWidth: number): string {
     width += cw;
     i += ch.length;
   }
-  return `${out}…${hasAnsi ? '\x1b[0m' : ''}`;
+  return `${out}${activeOsc8 ? '\x1b]8;;\x1b\\' : ''}…${hasAnsi ? '\x1b[0m' : ''}`;
 }
 
 /** Pad or truncate an ANSI-styled line to an exact terminal column width. */
@@ -124,16 +131,24 @@ export function wrapAnsiLine(line: string, maxWidth: number): string[] {
   let cur = '';
   let curWidth = 0;
   let activeSgr = '';
+  let activeOsc8 = '';
   let i = 0;
   while (i < line.length) {
     if (line[i] === '\x1b') {
       ANSI_SGR_OR_CSI_RE.lastIndex = i;
       const m = ANSI_SGR_OR_CSI_RE.exec(line);
       if (m && m.index === i) {
-        cur += m[0];
-        if (m[0] === '\x1b[0m' || m[0] === '\x1b[m') activeSgr = '';
-        else if (m[0].endsWith('m')) activeSgr += m[0];
-        i += m[0].length;
+        const seq = m[0];
+        cur += seq;
+        if (seq.startsWith('\x1b]8;')) {
+          const isClose = seq === '\x1b]8;;\x07' || seq === '\x1b]8;;\x1b\\';
+          activeOsc8 = isClose ? '' : seq;
+        } else if (seq === '\x1b[0m' || seq === '\x1b[m') {
+          activeSgr = '';
+        } else if (seq.endsWith('m')) {
+          activeSgr += seq;
+        }
+        i += seq.length;
         continue;
       }
     }
@@ -142,8 +157,8 @@ export function wrapAnsiLine(line: string, maxWidth: number): string[] {
     const ch = String.fromCodePoint(cp);
     const cw = charDisplayWidth(cp);
     if (curWidth + cw > widthLimit && curWidth > 0) {
-      rows.push(activeSgr ? `${cur}\x1b[0m` : cur);
-      cur = activeSgr + ch;
+      rows.push(`${cur}${activeOsc8 ? '\x1b]8;;\x1b\\' : ''}${activeSgr ? '\x1b[0m' : ''}`);
+      cur = `${activeSgr}${activeOsc8}${ch}`;
       curWidth = cw;
     } else {
       cur += ch;
@@ -152,7 +167,7 @@ export function wrapAnsiLine(line: string, maxWidth: number): string[] {
     i += ch.length;
   }
   if (cur.length > 0 || rows.length === 0) {
-    rows.push(activeSgr ? `${cur}\x1b[0m` : cur);
+    rows.push(`${cur}${activeOsc8 ? '\x1b]8;;\x1b\\' : ''}${activeSgr ? '\x1b[0m' : ''}`);
   }
   return rows;
 }

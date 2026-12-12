@@ -1,21 +1,56 @@
-import type { ApprovalRecord, FleetNodeRecord, PermissionMode, QueuedMessageRecord } from '@goodvibes/contracts';
+import type { ApprovalRecord, AutonomyLevel, FleetNodeRecord, PermissionMode, QueuedMessageRecord } from '@goodvibes/contracts';
 import { redactLocalText } from '@goodvibes/redaction';
+import {
+  composeLayers,
+  DiffEngine,
+  probeTermCaps,
+  stringToLine,
+  TerminalBuffer,
+  type Line,
+  type SurfaceLayer,
+  type TerminalCapabilities,
+} from './cell-grid.ts';
 import { ComposerBuffer } from './composer.ts';
 import { filterPickerItems, type PickerItem } from './palette.ts';
+import {
+  createTerminalLifecycle,
+  TERM_ALT_ENTER,
+  TERM_ALT_EXIT,
+  TERM_CLEAR_VIEWPORT,
+  TERM_CURSOR_SHOW,
+  TERM_FOCUS_DISABLE,
+  TERM_FOCUS_ENABLE,
+  TERM_KEYBOARD_EXT_DISABLE,
+  TERM_KEYBOARD_EXT_ENABLE,
+  TERM_MOUSE_DISABLE,
+  TERM_MOUSE_ENABLE,
+  TERM_PASTE_DISABLE,
+  TERM_PASTE_ENABLE,
+  type TerminalLifecycleController,
+} from './selection-clipboard.ts';
 import { renderSplashAnsi, type SplashOptions } from './splash.ts';
 import { ansiBold, ansiWrap, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
 import { fitDisplayWidth, getDisplayWidth, stripAnsi, truncateDisplay, wrapAnsiLine } from './width.ts';
 
 export const SYNC_OUTPUT_START = '\x1b[?2026h';
 export const SYNC_OUTPUT_END = '\x1b[?2026l';
-export const ALT_SCREEN_ENTER = '\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H';
-export const ALT_SCREEN_LEAVE = '\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l';
+export const ALT_SCREEN_ENTER = `${TERM_ALT_ENTER}${TERM_CLEAR_VIEWPORT}${TERM_KEYBOARD_EXT_ENABLE}${TERM_PASTE_ENABLE}${TERM_FOCUS_ENABLE}${TERM_MOUSE_ENABLE}`;
+export const ALT_SCREEN_LEAVE = `${TERM_MOUSE_DISABLE}${TERM_FOCUS_DISABLE}${TERM_PASTE_DISABLE}${TERM_KEYBOARD_EXT_DISABLE}${TERM_CURSOR_SHOW}${TERM_ALT_EXIT}`;
 
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 
 export type TerminalEvent =
   | { readonly kind: 'paste'; readonly text: string }
   | { readonly kind: 'mouse_wheel'; readonly direction: 'up' | 'down' }
+  | {
+      readonly kind: 'mouse_down' | 'mouse_drag' | 'mouse_up';
+      readonly col: number; // 0-based terminal column
+      readonly row: number; // 0-based terminal row
+      readonly button: number; // 0=left, 1=middle, 2=right
+      readonly shift?: boolean | undefined;
+      readonly alt?: boolean | undefined;
+      readonly ctrl?: boolean | undefined;
+    }
   | {
       readonly kind: 'key';
       readonly name: string;
@@ -68,9 +103,28 @@ export class TerminalInputDecoder {
         // SGR mouse event: \x1b[<btn;col;row[Mm]
         const mouseMatch = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(data);
         if (mouseMatch) {
-          const btn = Number.parseInt(mouseMatch[1]!, 10);
-          if (btn === 64) events.push({ kind: 'mouse_wheel', direction: 'up' });
-          else if (btn === 65) events.push({ kind: 'mouse_wheel', direction: 'down' });
+          const rawBtn = Number.parseInt(mouseMatch[1]!, 10);
+          const col = Math.max(0, Number.parseInt(mouseMatch[2]!, 10) - 1);
+          const row = Math.max(0, Number.parseInt(mouseMatch[3]!, 10) - 1);
+          const suffix = mouseMatch[4]!;
+          const baseBtn = rawBtn & 0b11;
+          const isWheel = (rawBtn & 64) !== 0;
+          const isMotion = (rawBtn & 32) !== 0;
+          if (isWheel) {
+            if ((rawBtn & 1) === 0) events.push({ kind: 'mouse_wheel', direction: 'up' });
+            else events.push({ kind: 'mouse_wheel', direction: 'down' });
+          } else {
+            const kind = suffix === 'm' ? 'mouse_up' : isMotion ? 'mouse_drag' : 'mouse_down';
+            events.push({
+              kind,
+              col,
+              row,
+              button: baseBtn,
+              shift: (rawBtn & 4) !== 0,
+              alt: (rawBtn & 8) !== 0,
+              ctrl: (rawBtn & 16) !== 0,
+            });
+          }
           data = data.slice(mouseMatch[0].length);
           continue;
         }
@@ -189,6 +243,7 @@ export interface CompositorHeaderState {
   readonly driverId: string;
   readonly model?: string | undefined;
   readonly permissionMode: PermissionMode;
+  readonly autonomyLevel?: AutonomyLevel | undefined;
   readonly gitBranch?: string | undefined;
   readonly activeFleetCount: number;
   readonly pendingApprovals: number;
@@ -198,13 +253,14 @@ export interface CompositorHeaderState {
 }
 
 export interface CompositorModalState {
-  readonly kind: 'picker' | 'shortcuts';
+  readonly kind: 'picker' | 'shortcuts' | 'surface';
   readonly title: string;
   readonly placeholder?: string | undefined;
   readonly query: string;
   readonly items: readonly PickerItem[];
   readonly selectedIndex: number;
   readonly bodyLines?: readonly string[] | undefined;
+  readonly surfaceLayer?: SurfaceLayer | undefined;
 }
 
 export interface CompositorSearchState {
@@ -217,6 +273,8 @@ export interface CompositorRenderState {
   readonly header: CompositorHeaderState;
   readonly splash: SplashOptions;
   readonly transcriptLines: readonly string[];
+  /** Optional pre-painted typed Work Tree `Line[]` rows appended to the transcript viewport. */
+  readonly workTreeLines?: readonly Line[] | undefined;
   readonly composer: ComposerBuffer;
   readonly pendingApproval?: ApprovalRecord | undefined;
   readonly queued: readonly QueuedMessageRecord[];
@@ -226,6 +284,16 @@ export interface CompositorRenderState {
   readonly search?: CompositorSearchState | undefined;
   readonly theme: TuiThemePalette;
   readonly noColor?: boolean | undefined;
+  readonly isLightTheme?: boolean | undefined;
+  readonly terminalBg?: string | undefined;
+  readonly terminalFg?: string | undefined;
+  readonly extraLayers?: readonly SurfaceLayer[] | undefined;
+  /** Runs BEFORE modal `composeLayers` so selection highlights never bleed over modals. */
+  readonly preModalTransformGrid?: ((
+    grid: TerminalBuffer,
+    meta: { readonly transcriptStartRow: number; readonly transcriptHeight: number; readonly scrollTop: number; readonly historyLength: number },
+  ) => void) | undefined;
+  readonly transformGrid?: ((grid: TerminalBuffer) => void) | undefined;
 }
 
 export interface CursorPosition {
@@ -236,6 +304,11 @@ export interface CursorPosition {
 
 export interface ScreenFrame {
   readonly rows: string[];
+  readonly grid: TerminalBuffer;
+  readonly historyLines: readonly Line[];
+  readonly transcriptStartRow: number;
+  readonly transcriptHeight: number;
+  readonly scrollTop: number;
   readonly cols: number;
   readonly height: number;
   readonly cursor: CursorPosition;
@@ -292,6 +365,18 @@ export function buildScreenFrame(
   const noColor = Boolean(state.noColor || !theme.accent);
   const colorOn = !noColor;
 
+  const AUTONOMY_ORDER: readonly AutonomyLevel[] = ['off', 'low', 'medium', 'high', 'max', 'yolo'];
+  const renderAutonomyDial = (lvl: AutonomyLevel | undefined): string => {
+    if (!lvl) return `mode:${ansiWrap(theme.warning, state.header.permissionMode)}`;
+    const idx = AUTONOMY_ORDER.indexOf(lvl);
+    const bar = AUTONOMY_ORDER.map((_, i) => (i <= idx ? '━' : '┄')).join('');
+    const label = lvl === 'yolo' ? 'YOLO!' : lvl === 'off' ? 'off(plan)' : lvl;
+    const styledLabel = lvl === 'yolo'
+      ? ansiWrap(theme.danger, ansiBold(label, colorOn))
+      : ansiWrap(theme.warning, label);
+    return `autonomy:[${ansiWrap(lvl === 'yolo' ? theme.danger : theme.accent, bar)}] ${styledLabel}`;
+  };
+
   // 1. Build Pinned Header (2 rows)
   const spinGlyph = state.header.turnRunning
     ? ansiWrap(theme.accent, `${SPINNER_FRAMES[spinnerTick % SPINNER_FRAMES.length]} `)
@@ -299,7 +384,7 @@ export function buildScreenFrame(
   const headerParts = [
     `${spinGlyph}${ansiBold('GoodVibes v4', colorOn)}`,
     ansiBold(`${state.header.driverId}${state.header.model ? `:${state.header.model}` : ''}`, colorOn),
-    `mode:${ansiWrap(theme.warning, state.header.permissionMode)}`,
+    renderAutonomyDial(state.header.autonomyLevel),
     ...(state.header.gitBranch ? [`git:${ansiWrap(theme.success, state.header.gitBranch)}`] : []),
     ...(state.header.activeFleetCount > 0 ? [`fleet:${ansiWrap(theme.accent, String(state.header.activeFleetCount))}`] : []),
     ...(state.header.pendingApprovals > 0 ? [`approvals:${ansiWrap(theme.danger, String(state.header.pendingApprovals))}`] : []),
@@ -364,7 +449,7 @@ export function buildScreenFrame(
   }
   const visibleComposerLines = wrappedComposer.lines.slice(visibleStart, visibleStart + maxComposerLines);
   const composerBoxRows: string[] = [];
-  const topLabel = state.header.turnRunning ? '─ Type follow-up (queued) or Esc to cancel ' : '─ Prompt (Enter send · Shift+Enter newline · Ctrl+G $EDITOR) ';
+  const topLabel = state.header.turnRunning ? '─ Type follow-up (queued) or Esc to cancel ' : '─ Prompt (Enter send · Shift+Enter newline · Alt+E $EDITOR) ';
   composerBoxRows.push(
     ansiWrap(theme.border, `╭${truncateDisplay(topLabel, Math.max(4, cols - 2))}${'─'.repeat(Math.max(0, cols - 2 - getDisplayWidth(truncateDisplay(topLabel, Math.max(4, cols - 2)))))}╮`),
   );
@@ -391,39 +476,78 @@ export function buildScreenFrame(
   // 3. Build Scrollable Viewport (either centered vaporwave splash OR transcript + search + scrollback)
   const viewportHeight = Math.max(3, height - headerRows.length - footerTotalHeight);
   const viewportRows: string[] = [];
+  const viewportCellLines: Line[] = [];
+  const historyLines: Line[] = [];
   let clampedScroll = 0;
   let maxScroll = 0;
+  let scrollTop = 0;
   let searchMatchCount = 0;
   let searchStatusRow = '';
+  const hasTranscript = state.transcriptLines.length > 0 || (state.workTreeLines?.length ?? 0) > 0;
 
-  if (state.transcriptLines.length === 0) {
+  if (!hasTranscript) {
     const splashRows = renderSplashAnsi(cols, { ...state.splash, noColor });
     const topPad = Math.max(0, Math.floor((viewportHeight - splashRows.length) / 2));
     for (let i = 0; i < topPad && viewportRows.length < viewportHeight; i += 1) {
       viewportRows.push(' '.repeat(cols));
+      viewportCellLines.push(stringToLine('', { width: cols, chrome: true }));
     }
     for (const row of splashRows) {
       if (viewportRows.length >= viewportHeight) break;
-      viewportRows.push(fitDisplayWidth(row, cols));
+      const fitted = fitDisplayWidth(row, cols);
+      viewportRows.push(fitted);
+      viewportCellLines.push(stringToLine(fitted, { width: cols, chrome: true }));
     }
     while (viewportRows.length < viewportHeight) {
       viewportRows.push(' '.repeat(cols));
+      viewportCellLines.push(stringToLine('', { width: cols, chrome: true }));
     }
   } else {
-    const wrappedTranscript: string[] = [];
+    interface WrappedTranscriptRow {
+      readonly text: string;
+      readonly line: Line;
+    }
+    const wrappedTranscript: WrappedTranscriptRow[] = [];
     const innerCols = Math.max(20, cols - 2);
     for (const rawLine of state.transcriptLines) {
-      for (const seg of wrapAnsiLine(rawLine, innerCols)) {
-        wrappedTranscript.push(` ${seg}`);
+      const plainRaw = stripAnsi(rawLine);
+      const isCodeBorder = /^[┌└]─/.test(plainRaw);
+      const isCodeBody = plainRaw.startsWith('│ ');
+      const segs = wrapAnsiLine(rawLine, innerCols);
+      segs.forEach((seg, segIdx) => {
+        const text = ` ${seg}`;
+        const cellLine = stringToLine(text, {
+          width: cols,
+          chrome: isCodeBorder,
+          verbatim: isCodeBody,
+          ...(segIdx > 0 && !isCodeBody && !isCodeBorder ? { wrapJoin: ' ' as const } : {}),
+        });
+        if (cellLine[0]) cellLine[0].chrome = true;
+        if (isCodeBody) {
+          if (cellLine[1]) cellLine[1].chrome = true;
+          if (cellLine[2]) cellLine[2].chrome = true;
+        }
+        wrappedTranscript.push({ text, line: cellLine });
+      });
+    }
+
+    if (state.workTreeLines && state.workTreeLines.length > 0) {
+      for (const wtLine of state.workTreeLines) {
+        const plain = wtLine.map((c) => c.char).join('').trimEnd();
+        wrappedTranscript.push({ text: fitDisplayWidth(plain, cols), line: wtLine });
       }
+    }
+
+    for (const entry of wrappedTranscript) {
+      historyLines.push(entry.line);
     }
 
     const searchQuery = state.search?.active ? state.search.query.trim() : '';
     const matchLineIndices: number[] = [];
     if (searchQuery) {
       const qLower = searchQuery.toLowerCase();
-      wrappedTranscript.forEach((line, idx) => {
-        if (stripAnsi(line).toLowerCase().includes(qLower)) {
+      wrappedTranscript.forEach((entry, idx) => {
+        if (stripAnsi(entry.text).toLowerCase().includes(qLower)) {
           matchLineIndices.push(idx);
         }
       });
@@ -437,7 +561,6 @@ export function buildScreenFrame(
       ? matchLineIndices[((state.search.matchIndex % searchMatchCount) + searchMatchCount) % searchMatchCount]
       : undefined;
 
-    // Auto-scroll to active search match when searching
     if (activeMatchLine !== undefined) {
       const targetOffsetFromBottom = Math.max(0, Math.min(maxScroll, wrappedTranscript.length - 1 - activeMatchLine - Math.floor(viewportHeight / 2)));
       clampedScroll = targetOffsetFromBottom;
@@ -445,25 +568,33 @@ export function buildScreenFrame(
 
     const endIndex = wrappedTranscript.length - clampedScroll;
     const startIndex = Math.max(0, endIndex - viewportHeight);
+    scrollTop = startIndex;
     const slice = wrappedTranscript.slice(startIndex, endIndex);
 
     for (let i = 0; i < slice.length; i += 1) {
       const absIdx = startIndex + i;
-      const rendered = searchQuery
-        ? highlightSearchRow(slice[i]!, searchQuery, absIdx === activeMatchLine, noColor)
-        : slice[i]!;
-      viewportRows.push(fitDisplayWidth(rendered, cols));
+      const item = slice[i]!;
+      if (searchQuery) {
+        const rendered = fitDisplayWidth(highlightSearchRow(item.text, searchQuery, absIdx === activeMatchLine, noColor), cols);
+        viewportRows.push(rendered);
+        viewportCellLines.push(stringToLine(rendered, { width: cols }));
+      } else {
+        viewportRows.push(fitDisplayWidth(item.text, cols));
+        viewportCellLines.push(item.line);
+      }
     }
     while (viewportRows.length < viewportHeight) {
       viewportRows.push(' '.repeat(cols));
+      viewportCellLines.push(stringToLine('', { width: cols, chrome: true }));
     }
 
-    // Floating "↓ Back to bottom" pill on the last viewport row when scrolled up
     if (clampedScroll > 0 && viewportRows.length > 0) {
       const pillPlain = ` ↓ Back to bottom (${clampedScroll} line${clampedScroll === 1 ? '' : 's'} below · End) `;
       const pill = noColor ? pillPlain : `\x1b[1;30;46m${pillPlain}\x1b[0m`;
       const padLeft = Math.max(0, cols - getDisplayWidth(pillPlain) - 1);
-      viewportRows[viewportRows.length - 1] = fitDisplayWidth(`${' '.repeat(padLeft)}${pill}`, cols);
+      const pillRow = fitDisplayWidth(`${' '.repeat(padLeft)}${pill}`, cols);
+      viewportRows[viewportRows.length - 1] = pillRow;
+      viewportCellLines[viewportCellLines.length - 1] = stringToLine(pillRow, { width: cols, chrome: true });
     }
   }
 
@@ -500,66 +631,113 @@ export function buildScreenFrame(
     visible: !state.modal && !state.search?.active,
   };
 
-  // 4. Overlay Centered Modal Layer if active
+  // Populate 2D typed Cell-grid from base screen rows (before modal overlay so dimming works cleanly!)
+  const grid = new TerminalBuffer(cols, height);
+  const transcriptStartRow = headerRows.length;
+  const transcriptHeight = viewportRows.length;
+  for (let y = 0; y < height; y += 1) {
+    if (y >= transcriptStartRow && y < transcriptStartRow + transcriptHeight) {
+      const vpLine = viewportCellLines[y - transcriptStartRow];
+      grid.blitLine(y, vpLine ?? stringToLine(rows[y] ?? '', { width: cols }));
+    } else {
+      grid.blitLine(y, stringToLine(rows[y] ?? '', { width: cols, chrome: true }));
+    }
+  }
+
+  // Apply pre-modal transforms (e.g. text selection highlight) BEFORE modals dim/cover the grid
+  state.preModalTransformGrid?.(grid, {
+    transcriptStartRow,
+    transcriptHeight,
+    scrollTop,
+    historyLength: historyLines.length,
+  });
+
+  // 4. Overlay Centered Modal Layer if active (both on `rows` for string callers AND as dimmed `SurfaceLayer` on `grid`)
+  const layersToCompose: SurfaceLayer[] = [...(state.extraLayers ?? [])];
   if (state.modal) {
     const modal = state.modal;
-    const modalWidth = Math.max(36, Math.min(cols - 4, 76));
-    const innerWidth = modalWidth - 4;
-    const modalRows: string[] = [];
-    const titleStr = `─ ${truncateDisplay(singleLine(modal.title), innerWidth - 2)} `;
-    modalRows.push(ansiWrap(theme.accent, `╭${titleStr}${'─'.repeat(Math.max(0, modalWidth - 2 - getDisplayWidth(titleStr)))}╮`));
-
-    if (modal.kind === 'picker') {
-      const searchText = modal.query
-        ? `${ansiWrap(theme.accent, '>')} ${modal.query}`
-        : `${ansiWrap(theme.accent, '>')} ${ansiWrap(theme.muted, modal.placeholder ?? 'Type to filter...')}`;
-      modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(searchText, innerWidth)} ${ansiWrap(theme.accent, '│')}`);
-      modalRows.push(ansiWrap(theme.border, `├${'─'.repeat(modalWidth - 2)}┤`));
-      const filtered = filterPickerItems(modal.items, modal.query);
-      const maxRows = Math.max(3, Math.min(10, height - 10));
-      const clampedSel = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, modal.selectedIndex)) : 0;
-      const winStart = clampedSel >= maxRows ? clampedSel - maxRows + 1 : 0;
-      const windowItems = filtered.slice(winStart, winStart + maxRows);
-      if (windowItems.length === 0) {
-        modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(ansiWrap(theme.muted, 'No matching items.'), innerWidth)} ${ansiWrap(theme.accent, '│')}`);
-      } else {
-        windowItems.forEach((item, idx) => {
-          const isSel = winStart + idx === clampedSel;
-          const cat = item.category ? `[${singleLine(item.category)}] ` : '';
-          const det = item.detail ? ` — ${singleLine(item.detail)}` : '';
-          const plain = truncateDisplay(`${isSel ? '▸ ' : '  '}${cat}${singleLine(item.label)}${det}`, innerWidth);
-          const styled = isSel
-            ? (noColor ? fitDisplayWidth(`> ${plain.slice(2)}`, innerWidth) : `\x1b[1;30;46m${fitDisplayWidth(plain, innerWidth)}\x1b[0m`)
-            : fitDisplayWidth(plain, innerWidth);
-          modalRows.push(`${ansiWrap(theme.accent, '│')} ${styled} ${ansiWrap(theme.accent, '│')}`);
-        });
-      }
-      modalRows.push(ansiWrap(theme.border, `├${'─'.repeat(modalWidth - 2)}┤`));
-      modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(ansiWrap(theme.muted, '↑/↓ move · Enter select · Esc cancel'), innerWidth)} ${ansiWrap(theme.accent, '│')}`);
+    if (modal.kind === 'surface' && modal.surfaceLayer) {
+      layersToCompose.push(modal.surfaceLayer);
+      cursor = { row: 1, col: 1, visible: false };
     } else {
-      for (const line of (modal.bodyLines ?? []).slice(0, Math.max(4, height - 8))) {
-        modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(line, innerWidth)} ${ansiWrap(theme.accent, '│')}`);
-      }
-      modalRows.push(ansiWrap(theme.border, `├${'─'.repeat(modalWidth - 2)}┤`));
-      modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(ansiWrap(theme.muted, 'Press Esc or Enter to close'), innerWidth)} ${ansiWrap(theme.accent, '│')}`);
-    }
-    modalRows.push(ansiWrap(theme.accent, `╰${'─'.repeat(modalWidth - 2)}╯`));
+      const modalWidth = Math.max(36, Math.min(cols - 4, 76));
+      const innerWidth = modalWidth - 4;
+      const modalRows: string[] = [];
+      const titleStr = `─ ${truncateDisplay(singleLine(modal.title), innerWidth - 2)} `;
+      modalRows.push(ansiWrap(theme.accent, `╭${titleStr}${'─'.repeat(Math.max(0, modalWidth - 2 - getDisplayWidth(titleStr)))}╮`));
 
-    const startRow = Math.max(1, Math.floor((height - modalRows.length) / 2));
-    const startCol = Math.max(0, Math.floor((cols - modalWidth) / 2));
-    const leftPad = ' '.repeat(startCol);
-    const rightPad = ' '.repeat(Math.max(0, cols - startCol - modalWidth));
-    modalRows.forEach((mRow, idx) => {
-      const targetRow = startRow + idx;
-      if (targetRow >= 0 && targetRow < rows.length) {
-        rows[targetRow] = `${leftPad}${mRow}${rightPad}`;
+      if (modal.kind === 'picker') {
+        const searchText = modal.query
+          ? `${ansiWrap(theme.accent, '>')} ${modal.query}`
+          : `${ansiWrap(theme.accent, '>')} ${ansiWrap(theme.muted, modal.placeholder ?? 'Type to filter...')}`;
+        modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(searchText, innerWidth)} ${ansiWrap(theme.accent, '│')}`);
+        modalRows.push(ansiWrap(theme.border, `├${'─'.repeat(modalWidth - 2)}┤`));
+        const filtered = filterPickerItems(modal.items, modal.query);
+        const maxRows = Math.max(3, Math.min(10, height - 10));
+        const clampedSel = filtered.length > 0 ? Math.max(0, Math.min(filtered.length - 1, modal.selectedIndex)) : 0;
+        const winStart = clampedSel >= maxRows ? clampedSel - maxRows + 1 : 0;
+        const windowItems = filtered.slice(winStart, winStart + maxRows);
+        if (windowItems.length === 0) {
+          modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(ansiWrap(theme.muted, 'No matching items.'), innerWidth)} ${ansiWrap(theme.accent, '│')}`);
+        } else {
+          windowItems.forEach((item, idx) => {
+            const isSel = winStart + idx === clampedSel;
+            const cat = item.category ? `[${singleLine(item.category)}] ` : '';
+            const det = item.detail ? ` — ${singleLine(item.detail)}` : '';
+            const plain = truncateDisplay(`${isSel ? '▸ ' : '  '}${cat}${singleLine(item.label)}${det}`, innerWidth);
+            const styled = isSel
+              ? (noColor ? fitDisplayWidth(`> ${plain.slice(2)}`, innerWidth) : `\x1b[1;30;46m${fitDisplayWidth(plain, innerWidth)}\x1b[0m`)
+              : fitDisplayWidth(plain, innerWidth);
+            modalRows.push(`${ansiWrap(theme.accent, '│')} ${styled} ${ansiWrap(theme.accent, '│')}`);
+          });
+        }
+        modalRows.push(ansiWrap(theme.border, `├${'─'.repeat(modalWidth - 2)}┤`));
+        modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(ansiWrap(theme.muted, '↑/↓ move · Enter select · Esc cancel'), innerWidth)} ${ansiWrap(theme.accent, '│')}`);
+      } else {
+        for (const line of (modal.bodyLines ?? []).slice(0, Math.max(4, height - 8))) {
+          modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(line, innerWidth)} ${ansiWrap(theme.accent, '│')}`);
+        }
+        modalRows.push(ansiWrap(theme.border, `├${'─'.repeat(modalWidth - 2)}┤`));
+        modalRows.push(`${ansiWrap(theme.accent, '│')} ${fitDisplayWidth(ansiWrap(theme.muted, 'Press Esc or Enter to close'), innerWidth)} ${ansiWrap(theme.accent, '│')}`);
       }
+      modalRows.push(ansiWrap(theme.accent, `╰${'─'.repeat(modalWidth - 2)}╯`));
+
+      const startRow = Math.max(1, Math.floor((height - modalRows.length) / 2));
+      const startCol = Math.max(0, Math.floor((cols - modalWidth) / 2));
+      const leftPad = ' '.repeat(startCol);
+      const rightPad = ' '.repeat(Math.max(0, cols - startCol - modalWidth));
+      const layerLines: Line[] = [];
+      modalRows.forEach((mRow, idx) => {
+        const targetRow = startRow + idx;
+        if (targetRow >= 0 && targetRow < rows.length) {
+          rows[targetRow] = `${leftPad}${mRow}${rightPad}`;
+        }
+        const parsedRow = stringToLine(mRow, { width: modalWidth, chrome: true });
+        for (const cell of parsedRow) {
+          if (!cell.bg) cell.bg = state.isLightTheme ? '#f6f8fa' : '#161b22';
+        }
+        layerLines.push(parsedRow);
+      });
+      layersToCompose.push({ x: startCol, y: startRow, lines: layerLines, dim: true });
+      cursor = { row: 1, col: 1, visible: false };
+    }
+  }
+
+  if (layersToCompose.length > 0) {
+    composeLayers(grid, layersToCompose, {
+      isLight: state.isLightTheme,
+      terminalBg: state.terminalBg,
+      terminalFg: state.terminalFg,
     });
-    cursor = { row: 1, col: 1, visible: false };
   }
 
   return {
     rows,
+    grid,
+    historyLines,
+    transcriptStartRow,
+    transcriptHeight,
+    scrollTop,
     cols,
     height,
     cursor,
@@ -590,11 +768,14 @@ export function diffFramesToAnsi(nextFrame: ScreenFrame, prevRows: readonly stri
 }
 
 /**
- * Double-buffered full-screen TUI compositor managing alternate-screen lifecycle,
- * row-level diff flushing, scrollback state, and safe restoration on exit.
+ * Double-buffered full-screen 2D Cell-grid TUI compositor managing alternate-screen lifecycle,
+ * COW buffer diffing (`DiffEngine`), scrollback state, and safe restoration on exit.
  */
 export class TuiCompositor {
-  private prevRows: string[] | null = null;
+  private frontBuffer: TerminalBuffer | null = null;
+  private backBuffer: TerminalBuffer | null = null;
+  private readonly diffEngine: DiffEngine;
+  private readonly lifecycle: TerminalLifecycleController;
   private active = false;
   private scrollOffset = 0;
   private spinnerTick = 0;
@@ -606,7 +787,26 @@ export class TuiCompositor {
       cols: process.stdout.columns ?? 100,
       rows: process.stdout.rows ?? 30,
     }),
-  ) {}
+    caps: TerminalCapabilities = process.stdout.isTTY
+      ? probeTermCaps(process.stdout)
+      : { capability: process.env['NO_COLOR'] ? 'none' : 'truecolor', syncedOutput: true },
+  ) {
+    this.diffEngine = new DiffEngine(caps);
+    this.lifecycle = createTerminalLifecycle({
+      write: this.write,
+      inlineMode: false,
+      mouseCapture: true,
+    });
+  }
+
+  setCapabilities(caps: TerminalCapabilities): void {
+    this.diffEngine.setCapabilities(caps);
+    this.invalidate();
+  }
+
+  getLastFrame(): ScreenFrame | null {
+    return this.lastFrame;
+  }
 
   isActive(): boolean {
     return this.active;
@@ -615,19 +815,33 @@ export class TuiCompositor {
   enter(): void {
     if (this.active) return;
     this.active = true;
-    this.prevRows = null;
-    this.write(ALT_SCREEN_ENTER);
+    this.frontBuffer = null;
+    this.backBuffer = null;
+    this.diffEngine.reset();
+    this.lifecycle.enter();
   }
 
   leave(): void {
     if (!this.active) return;
     this.active = false;
-    this.prevRows = null;
-    this.write(ALT_SCREEN_LEAVE);
+    this.frontBuffer = null;
+    this.backBuffer = null;
+    this.diffEngine.reset();
+    this.lifecycle.restore();
+  }
+
+  /** Scroll directly to an absolute transcript history row (used by Work Tree focus navigation). */
+  scrollToHistoryRow(row: number): void {
+    const frame = this.lastFrame;
+    if (!frame) return;
+    const total = frame.historyLines.length;
+    const offset = Math.max(0, Math.min(frame.maxScrollOffset, total - 1 - row - Math.floor(frame.transcriptHeight / 2)));
+    this.scrollOffset = offset;
   }
 
   invalidate(): void {
-    this.prevRows = null;
+    this.frontBuffer = null;
+    this.diffEngine.reset();
   }
 
   getScrollOffset(): number {
@@ -654,27 +868,47 @@ export class TuiCompositor {
   render(state: CompositorRenderState): ScreenFrame {
     const { cols, rows } = this.getSize();
     const frame = buildScreenFrame(cols, rows, state, this.scrollOffset, this.spinnerTick);
+    state.transformGrid?.(frame.grid);
     this.scrollOffset = frame.scrollOffset;
     this.lastFrame = frame;
     if (this.active) {
-      const ansi = diffFramesToAnsi(frame, this.prevRows);
-      this.prevRows = [...frame.rows];
-      this.write(ansi);
+      if (!this.backBuffer) {
+        this.backBuffer = new TerminalBuffer(frame.cols, frame.height);
+      }
+      this.backBuffer.reset(frame.cols, frame.height, this.frontBuffer);
+      for (let y = 0; y < frame.height; y += 1) {
+        this.backBuffer.blitLine(y, frame.grid.cells[y]!);
+      }
+      const needClear =
+        !this.frontBuffer
+        || this.frontBuffer.width !== this.backBuffer.width
+        || this.frontBuffer.height !== this.backBuffer.height;
+      const out = this.diffEngine.diff(this.frontBuffer, this.backBuffer, frame.cursor, needClear);
+      if (out) this.write(out);
+      // Swap double buffers without cloning
+      const prevFront = this.frontBuffer;
+      this.frontBuffer = this.backBuffer;
+      this.frontBuffer.clearDirty();
+      this.backBuffer = prevFront;
     }
     return frame;
   }
 }
 
 export const TUI_SHORTCUTS_HELP_LINES: readonly string[] = [
-  'Ctrl+K / Ctrl+P   Open Command Palette (actions, modals, commands)',
+  'Ctrl+K / Ctrl+P   Open Command Palette (modals, models, diff, bookmarks, MCP)',
   'Ctrl+R            Reverse history search (loads into composer)',
   'Ctrl+F            In-transcript search (Enter next · Esc close)',
-  'Shift+Tab         Cycle permission mode (2-step confirm for YOLO)',
+  'Shift+Tab         Cycle autonomy / permission level (2-step confirm for YOLO!)',
   'Ctrl+O / F2       Toggle Agent / Autonomy & Fleet cockpit',
-  'Ctrl+G            Open prompt in external $VISUAL / $EDITOR',
+  'Alt+Up            Focus Work Tree beads (arrows/Enter/y copy/b bookmark/Esc)',
+  'Mouse drag        Select transcript text (strips chrome & auto-copies)',
+  'Ctrl+G <key>      Leader chords (e=$EDITOR · m=Models · d=Diff · c=Context · b=Bookmarks · s=Setup)',
+  'Ctrl+U / Alt+K    Emacs kill to start/end of line (Ctrl+W/Alt+D word)',
+  'Ctrl+Y / Alt+Y    Yank / Yank-pop from Kill Ring (or redo)',
   'Shift+Enter       Insert newline in multiline composer (or Alt+Enter / Ctrl+J)',
   'PageUp / PageDown Scroll transcript (or mouse wheel · End = bottom)',
   'y / a / w / n     Approve once / session / workspace or deny (when pending)',
-  'Ctrl+Z / Ctrl+Y   Undo / Redo in composer',
+  'Ctrl+Z            Undo in composer',
   'Esc / Ctrl+C      Close modal, cancel active turn, or exit',
 ];

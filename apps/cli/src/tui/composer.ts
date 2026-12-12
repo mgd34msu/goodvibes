@@ -2,6 +2,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInteractiveTtyCommand } from '@goodvibes/sandbox';
+import { KillRing, wordBoundaryBack, wordBoundaryForward } from './keybindings.ts';
 import { charDisplayWidth, getDisplayWidth } from './width.ts';
 
 /**
@@ -157,6 +158,7 @@ export class ComposerBuffer {
   private readonly undoStack: UndoEntry[] = [];
   private readonly redoStack: UndoEntry[] = [];
   private readonly pasteBlocks = new Map<string, PasteBlock>();
+  readonly killRing = new KillRing();
   private nextPasteId = 1;
   private history: string[] = [];
   private historyIdx = -1;
@@ -221,11 +223,82 @@ export class ComposerBuffer {
 
   insert(chars: string, now = Date.now()): void {
     if (!chars) return;
+    this.killRing.clearYankState();
     const normalized = chars.replace(/\r\n?/g, '\n');
     this.pushUndo(now, normalized.length === 1 && normalized !== '\n');
     this.text = this.text.slice(0, this.cursor) + normalized + this.text.slice(this.cursor);
     this.cursor += normalized.length;
     this.historyIdx = -1;
+  }
+
+  /** Emacs `Ctrl+U`: kill from current line start to cursor and push to kill ring. */
+  killToLineStart(now = Date.now()): string {
+    const start = this.prevNewlineBefore(this.cursor) + 1;
+    if (start >= this.cursor) return '';
+    const killed = this.text.slice(start, this.cursor);
+    this.pushUndo(now, false);
+    this.text = this.text.slice(0, start) + this.text.slice(this.cursor);
+    this.cursor = start;
+    this.killRing.push(killed);
+    return killed;
+  }
+
+  /** Emacs `Alt+K` / `Ctrl+K`: kill from cursor to end of current line and push to kill ring. */
+  killToLineEnd(now = Date.now()): string {
+    const nl = this.text.indexOf('\n', this.cursor);
+    const end = nl === -1 ? this.text.length : nl;
+    if (end <= this.cursor) return '';
+    const killed = this.text.slice(this.cursor, end);
+    this.pushUndo(now, false);
+    this.text = this.text.slice(0, this.cursor) + this.text.slice(end);
+    this.killRing.push(killed);
+    return killed;
+  }
+
+  /** Emacs `Ctrl+W`: kill word backward using Unicode word boundaries and push to kill ring. */
+  killWordBackward(now = Date.now()): string {
+    const start = wordBoundaryBack(this.text, this.cursor);
+    if (start >= this.cursor) return '';
+    const killed = this.text.slice(start, this.cursor);
+    this.pushUndo(now, false);
+    this.text = this.text.slice(0, start) + this.text.slice(this.cursor);
+    this.cursor = start;
+    this.killRing.push(killed);
+    return killed;
+  }
+
+  /** Emacs `Alt+D`: kill word forward using Unicode word boundaries and push to kill ring. */
+  killWordForward(now = Date.now()): string {
+    const end = wordBoundaryForward(this.text, this.cursor);
+    if (end <= this.cursor) return '';
+    const killed = this.text.slice(this.cursor, end);
+    this.pushUndo(now, false);
+    this.text = this.text.slice(0, this.cursor) + this.text.slice(end);
+    this.killRing.push(killed);
+    return killed;
+  }
+
+  /** Emacs `Ctrl+Y`: yank latest entry from kill ring at cursor. */
+  yank(now = Date.now()): boolean {
+    const inserted = this.killRing.yank(this.cursor);
+    if (inserted === undefined) return false;
+    this.pushUndo(now, false);
+    this.text = this.text.slice(0, this.cursor) + inserted + this.text.slice(this.cursor);
+    this.cursor += inserted.length;
+    return true;
+  }
+
+  /** Emacs `Alt+Y`: replace previous yank span with the next entry in the kill ring. */
+  yankPop(now = Date.now()): boolean {
+    const popped = this.killRing.yankPop();
+    if (!popped) return false;
+    this.pushUndo(now, false);
+    this.text =
+      this.text.slice(0, popped.replaceStart)
+      + popped.text
+      + this.text.slice(popped.replaceStart + popped.replaceLength);
+    this.cursor = popped.replaceStart + popped.text.length;
+    return true;
   }
 
   insertNewline(now = Date.now()): void {
@@ -286,30 +359,7 @@ export class ComposerBuffer {
   }
 
   deleteWordBack(now = Date.now()): void {
-    if (this.cursor <= 0) return;
-    this.pushUndo(now, false);
-    let idx = this.cursor;
-    while (idx > 0 && /\s/.test(this.text[idx - 1]!)) idx = prevCodePointIndex(this.text, idx);
-    while (idx > 0 && !/\s/.test(this.text[idx - 1]!)) idx = prevCodePointIndex(this.text, idx);
-    this.text = this.text.slice(0, idx) + this.text.slice(this.cursor);
-    this.cursor = idx;
-  }
-
-  killToLineStart(now = Date.now()): void {
-    const nl = this.prevNewlineBefore(this.cursor);
-    const lineStart = nl + 1;
-    if (lineStart === this.cursor) return;
-    this.pushUndo(now, false);
-    this.text = this.text.slice(0, lineStart) + this.text.slice(this.cursor);
-    this.cursor = lineStart;
-  }
-
-  killToLineEnd(now = Date.now()): void {
-    const nl = this.text.indexOf('\n', this.cursor);
-    const lineEnd = nl === -1 ? this.text.length : nl;
-    if (lineEnd === this.cursor) return;
-    this.pushUndo(now, false);
-    this.text = this.text.slice(0, this.cursor) + this.text.slice(lineEnd);
+    this.killWordBackward(now);
   }
 
   moveLeft(): void {

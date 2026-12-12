@@ -225,6 +225,9 @@ The importer is strictly read-only (`{ readonly: true }` for SQLite; zero writes
 - `/reload` — Reload live daemon snapshot, settings, and active module state (system)
 - `/update [check|status]` — Check GoodVibes CLI & daemon version status (system)
 - `/theme [list|goodvibes-dark|goodvibes-neon|dracula|nord|...]` — List or switch terminal ANSI color theme (supports bundled + custom ~/.goodvibes/next/themes/*.json) (system)
+- `/setup` — Open the interactive Onboarding & Setup Wizard modal (system)
+- `/context` — Open the Context Inspector modal showing token usage breakdown (session)
+- `/bookmarks` — Open the Bookmarks & Saved Blocks workspace modal (workspace)
 - `/status` — Show daemon connection, cursor, mode, and active session status (system)
 - `/quit` — Exit GoodVibes TUI (system)
 

@@ -1,0 +1,883 @@
+import { getDisplayWidth } from './width.ts';
+
+/**
+ * 2D typed `Cell`-grid terminal buffer, copy-on-write row storage, sub-row layer compositing
+ * with background modal dimming, OSC 8 cell hyperlinks, color downsampling, and run-coalescing
+ * differential ANSI renderer, lifted from `main@0793f5bee:terminal-shell/src/renderer/`.
+ */
+
+export interface Cell {
+  char: string; // '' marks wide-glyph continuation cell (or transparent when fg==='' && bg==='')
+  fg: string; // '#rrggbb' | '0'..'255' | ''
+  bg: string; // '#rrggbb' | '0'..'255' | ''
+  bold: boolean;
+  dim: boolean;
+  underline: boolean;
+  italic: boolean;
+  strikethrough: boolean;
+  link?: string | undefined; // OSC 8 hyperlink URL
+  chrome?: boolean | undefined; // layout chrome (gutters/frames/lane marks): shown, never copied
+  wrapJoin?: string | undefined; // on row[0]: separator stripped on soft-wrap so copy rejoins cleanly
+  verbatim?: boolean | undefined; // on row[0]: preserve leading indentation on copy (code/diff blocks)
+}
+
+export type Line = Cell[];
+
+export type ColorCapability = 'truecolor' | 'ansi256' | 'basic16' | 'none';
+
+export interface TerminalCapabilities {
+  readonly capability: ColorCapability;
+  readonly syncedOutput: boolean;
+}
+
+export interface SurfaceLayer {
+  readonly x: number;
+  readonly y: number;
+  readonly lines: readonly Line[];
+  readonly dim: boolean;
+  readonly clearBlank?: boolean | undefined;
+}
+
+export interface DimGridOptions {
+  readonly isLight?: boolean | undefined;
+  readonly terminalBg?: string | undefined;
+  readonly terminalFg?: string | undefined;
+  readonly scrimColor?: string | undefined;
+  readonly amount?: number | undefined;
+}
+
+export const SYNC_START = '\x1b[?2026h';
+export const SYNC_END = '\x1b[?2026l';
+
+export function createEmptyCell(): Cell {
+  return {
+    char: ' ',
+    fg: '',
+    bg: '',
+    bold: false,
+    dim: false,
+    underline: false,
+    italic: false,
+    strikethrough: false,
+  };
+}
+
+export function createTransparentCell(): Cell {
+  return {
+    char: '',
+    fg: '',
+    bg: '',
+    bold: false,
+    dim: false,
+    underline: false,
+    italic: false,
+    strikethrough: false,
+  };
+}
+
+export function cloneCell(c: Cell): Cell {
+  return {
+    char: c.char,
+    fg: c.fg,
+    bg: c.bg,
+    bold: c.bold,
+    dim: c.dim,
+    underline: c.underline,
+    italic: c.italic,
+    strikethrough: c.strikethrough,
+    ...(c.link !== undefined ? { link: c.link } : {}),
+    ...(c.chrome !== undefined ? { chrome: c.chrome } : {}),
+    ...(c.wrapJoin !== undefined ? { wrapJoin: c.wrapJoin } : {}),
+    ...(c.verbatim !== undefined ? { verbatim: c.verbatim } : {}),
+  };
+}
+
+export function cellsVisuallyEqual(a: Cell, b: Cell): boolean {
+  return (
+    a.char === b.char
+    && a.fg === b.fg
+    && a.bg === b.bg
+    && a.bold === b.bold
+    && a.dim === b.dim
+    && a.underline === b.underline
+    && a.italic === b.italic
+    && a.strikethrough === b.strikethrough
+    && (a.link ?? '') === (b.link ?? '')
+  );
+}
+
+/** Validate an OSC 8 hyperlink URL (http/https/mailto/file only; zero control/escape/whitespace chars). */
+export function safeTerminalLink(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return undefined;
+  if (/[\x00-\x20\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(trimmed)) return undefined;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol === 'http:' || u.protocol === 'https:' || u.protocol === 'mailto:' || u.protocol === 'file:') {
+      return trimmed;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/** Sanitize a single cell glyph so C0/C1/bidi characters can never corrupt terminal cursor position. */
+export function sanitizeCellChar(raw: string): string {
+  if (raw === '') return '';
+  const cleaned = raw
+    .replace(/[\t\n\r]/g, ' ')
+    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '');
+  return cleaned.length > 0 ? cleaned : ' ';
+}
+
+const ANSI_16_HEX: readonly string[] = [
+  '#000000', '#aa0000', '#00aa00', '#aa5500', '#0000aa', '#aa00aa', '#00aaaa', '#aaaaaa',
+  '#555555', '#ff5555', '#55ff55', '#ffff55', '#5555ff', '#ff55ff', '#55ffff', '#ffffff',
+];
+
+export function ansiIndexToHex(idx: number): string {
+  const n = Math.max(0, Math.min(255, Math.floor(idx)));
+  if (n < 16) return ANSI_16_HEX[n]!;
+  if (n < 232) {
+    const c = n - 16;
+    const r = Math.floor(c / 36);
+    const g = Math.floor((c % 36) / 6);
+    const b = c % 6;
+    const ch = (v: number): string => (v === 0 ? 0 : 55 + v * 40).toString(16).padStart(2, '0');
+    return `#${ch(r)}${ch(g)}${ch(b)}`;
+  }
+  const gray = (8 + (n - 232) * 10).toString(16).padStart(2, '0');
+  return `#${gray}${gray}${gray}`;
+}
+
+export function parseColorToRgb(color: string): { readonly r: number; readonly g: number; readonly b: number } | undefined {
+  if (!color) return undefined;
+  if (color.startsWith('#')) {
+    const hex = color.slice(1);
+    if (hex.length === 6 && /^[0-9a-fA-F]{6}$/.test(hex)) {
+      return {
+        r: Number.parseInt(hex.slice(0, 2), 16),
+        g: Number.parseInt(hex.slice(2, 4), 16),
+        b: Number.parseInt(hex.slice(4, 6), 16),
+      };
+    }
+    if (hex.length === 3 && /^[0-9a-fA-F]{3}$/.test(hex)) {
+      return {
+        r: Number.parseInt(hex[0]! + hex[0]!, 16),
+        g: Number.parseInt(hex[1]! + hex[1]!, 16),
+        b: Number.parseInt(hex[2]! + hex[2]!, 16),
+      };
+    }
+    return undefined;
+  }
+  if (/^\d{1,3}$/.test(color)) {
+    return parseColorToRgb(ansiIndexToHex(Number.parseInt(color, 10)));
+  }
+  const rgbMatch = /^(\d{1,3});(\d{1,3});(\d{1,3})$/.exec(color);
+  if (rgbMatch) {
+    return {
+      r: Math.min(255, Number.parseInt(rgbMatch[1]!, 10)),
+      g: Math.min(255, Number.parseInt(rgbMatch[2]!, 10)),
+      b: Math.min(255, Number.parseInt(rgbMatch[3]!, 10)),
+    };
+  }
+  return undefined;
+}
+
+export function mixHex(baseColor: string, scrimColor: string, amount: number): string {
+  const a = parseColorToRgb(baseColor);
+  const b = parseColorToRgb(scrimColor);
+  if (!a || !b) return baseColor || scrimColor;
+  const f = Math.max(0, Math.min(1, amount));
+  const r = Math.round(a.r + (b.r - a.r) * f);
+  const g = Math.round(a.g + (b.g - a.g) * f);
+  const bl = Math.round(a.b + (b.b - a.b) * f);
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${bl.toString(16).padStart(2, '0')}`;
+}
+
+function rgbToAnsi256(r: number, g: number, b: number): number {
+  if (r === g && g === b) {
+    if (r < 8) return 16;
+    if (r > 248) return 231;
+    return Math.round(((r - 8) / 247) * 24) + 232;
+  }
+  const ri = Math.round((r / 255) * 5);
+  const gi = Math.round((g / 255) * 5);
+  const bi = Math.round((b / 255) * 5);
+  return 16 + 36 * ri + 6 * gi + bi;
+}
+
+function rgbToBasic16(r: number, g: number, b: number): number {
+  let best = 7;
+  let bestDist = Infinity;
+  for (let i = 0; i < 16; i += 1) {
+    const p = parseColorToRgb(ANSI_16_HEX[i]!)!;
+    const d = (r - p.r) ** 2 + (g - p.g) ** 2 + (b - p.b) ** 2;
+    if (d < bestDist) {
+      bestDist = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
+const TRUECOLOR_TERMS = new Set([
+  'xterm-ghostty', 'xterm-kitty', 'alacritty', 'foot', 'foot-extra', 'wezterm', 'contour', 'rio', 'xterm-direct',
+]);
+const TRUECOLOR_PROGRAMS = new Set([
+  'ghostty', 'wezterm', 'iterm.app', 'vscode', 'hyper', 'tabby', 'rio', 'warpterminal',
+]);
+
+export function probeTermCaps(
+  stdout: { readonly getColorDepth?: (() => number) | undefined } | undefined = process.stdout,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): TerminalCapabilities {
+  if (env['TERM'] === 'dumb') {
+    return { capability: 'none', syncedOutput: false };
+  }
+  if (env['NO_COLOR'] !== undefined && env['NO_COLOR'] !== '') {
+    return { capability: 'none', syncedOutput: true };
+  }
+  const colorterm = (env['COLORTERM'] ?? '').toLowerCase();
+  const term = (env['TERM'] ?? '').toLowerCase();
+  const termProgram = (env['TERM_PROGRAM'] ?? '').toLowerCase();
+  const advertisesTruecolor =
+    colorterm === 'truecolor'
+    || colorterm === '24bit'
+    || term.endsWith('-direct')
+    || TRUECOLOR_TERMS.has(term)
+    || TRUECOLOR_PROGRAMS.has(termProgram);
+  if (advertisesTruecolor) {
+    return { capability: 'truecolor', syncedOutput: true };
+  }
+  const depth = typeof stdout?.getColorDepth === 'function' ? stdout.getColorDepth() : 24;
+  if (depth >= 24) return { capability: 'truecolor', syncedOutput: true };
+  if (depth >= 8) return { capability: 'ansi256', syncedOutput: true };
+  if (depth >= 4) return { capability: 'basic16', syncedOutput: false };
+  return { capability: 'none', syncedOutput: false };
+}
+
+function emitColorSgr(color: string, isBg: boolean, cap: ColorCapability): string {
+  if (cap === 'none') return '';
+  if (!color) return isBg ? '49' : '39';
+  const rgb = parseColorToRgb(color);
+  if (!rgb) return isBg ? '49' : '39';
+  if (cap === 'truecolor') {
+    return `${isBg ? 48 : 38};2;${rgb.r};${rgb.g};${rgb.b}`;
+  }
+  if (cap === 'ansi256') {
+    const idx = /^\d{1,3}$/.test(color) ? Math.min(255, Number.parseInt(color, 10)) : rgbToAnsi256(rgb.r, rgb.g, rgb.b);
+    return `${isBg ? 48 : 38};5;${idx}`;
+  }
+  const b16 = rgbToBasic16(rgb.r, rgb.g, rgb.b);
+  if (b16 < 8) return String((isBg ? 40 : 30) + b16);
+  return String((isBg ? 100 : 90) + (b16 - 8));
+}
+
+/**
+ * Parse an ANSI-styled string (SGR 16/256/RGB + OSC 8 hyperlinks) into a typed `Line` (`Cell[]`)
+ * with wide-glyph continuation cells (`char: ''`).
+ */
+export function stringToLine(
+  text: string,
+  opts?: {
+    readonly width?: number | undefined;
+    readonly chrome?: boolean | undefined;
+    readonly wrapJoin?: string | undefined;
+    readonly verbatim?: boolean | undefined;
+  },
+): Line {
+  const cells: Line = [];
+  let fg = '';
+  let bg = '';
+  let bold = false;
+  let dim = false;
+  let italic = false;
+  let underline = false;
+  let strikethrough = false;
+  let link: string | undefined;
+
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === '\x1b') {
+      // OSC 8 hyperlink: \x1b]8;params;url(\x07|\x1b\\)
+      if (text[i + 1] === ']' && text.startsWith(']8;', i + 1)) {
+        const bell = text.indexOf('\x07', i + 4);
+        const st = text.indexOf('\x1b\\', i + 4);
+        let end = -1;
+        let skip = 0;
+        if (bell !== -1 && (st === -1 || bell < st)) {
+          end = bell;
+          skip = 1;
+        } else if (st !== -1) {
+          end = st;
+          skip = 2;
+        }
+        if (end !== -1) {
+          const body = text.slice(i + 4, end);
+          const semi = body.indexOf(';');
+          const rawUrl = semi >= 0 ? body.slice(semi + 1) : '';
+          link = rawUrl ? safeTerminalLink(rawUrl) : undefined;
+          i = end + skip;
+          continue;
+        }
+      }
+      // CSI SGR: \x1b[...m
+      if (text[i + 1] === '[') {
+        const m = /^\x1b\[([0-9;]*)m/.exec(text.slice(i));
+        if (m) {
+          const codes = m[1] ? m[1].split(';').map((s) => Number.parseInt(s, 10)) : [0];
+          for (let ci = 0; ci < codes.length; ci += 1) {
+            const c = codes[ci] ?? 0;
+            if (c === 0) {
+              fg = '';
+              bg = '';
+              bold = false;
+              dim = false;
+              italic = false;
+              underline = false;
+              strikethrough = false;
+            } else if (c === 1) bold = true;
+            else if (c === 2) dim = true;
+            else if (c === 3) italic = true;
+            else if (c === 4) underline = true;
+            else if (c === 7) {
+              const tmp = fg;
+              fg = bg || '#111111';
+              bg = tmp || '#e5e7eb';
+            } else if (c === 9) strikethrough = true;
+            else if (c === 22) { bold = false; dim = false; }
+            else if (c === 23) italic = false;
+            else if (c === 24) underline = false;
+            else if (c === 29) strikethrough = false;
+            else if (c === 39) fg = '';
+            else if (c === 49) bg = '';
+            else if (c >= 30 && c <= 37) fg = String(c - 30);
+            else if (c >= 90 && c <= 97) fg = String(c - 90 + 8);
+            else if (c >= 40 && c <= 47) bg = String(c - 40);
+            else if (c >= 100 && c <= 107) bg = String(c - 100 + 8);
+            else if (c === 38 || c === 48) {
+              const isBg = c === 48;
+              const mode = codes[ci + 1];
+              if (mode === 5 && codes[ci + 2] !== undefined) {
+                const idx = String(Math.max(0, Math.min(255, codes[ci + 2]!)));
+                if (isBg) bg = idx;
+                else fg = idx;
+                ci += 2;
+              } else if (mode === 2 && codes[ci + 4] !== undefined) {
+                const r = Math.max(0, Math.min(255, codes[ci + 2]!));
+                const g = Math.max(0, Math.min(255, codes[ci + 3]!));
+                const b = Math.max(0, Math.min(255, codes[ci + 4]!));
+                const hex = `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+                if (isBg) bg = hex;
+                else fg = hex;
+                ci += 4;
+              }
+            }
+          }
+          i += m[0].length;
+          continue;
+        }
+        // Skip any other non-SGR CSI sequence safely
+        const otherCsi = /^\x1b\[[0-?]*[ -/]*[@-~]/.exec(text.slice(i));
+        if (otherCsi) {
+          i += otherCsi[0].length;
+          continue;
+        }
+      }
+      // Skip any non-OSC-8 OSC, APC (`\x1b_`), DCS (`\x1bP`), or PM (`\x1b^`) sequence completely
+      if (text[i + 1] === ']' || text[i + 1] === '_' || text[i + 1] === 'P' || text[i + 1] === '^') {
+        const bell = text.indexOf('\x07', i + 2);
+        const st = text.indexOf('\x1b\\', i + 2);
+        if (bell !== -1 && (st === -1 || bell < st)) {
+          i = bell + 1;
+          continue;
+        }
+        if (st !== -1) {
+          i = st + 2;
+          continue;
+        }
+        // Unterminated OSC/APC/DCS/PM: discard remainder safely
+        i = text.length;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    const cp = text.codePointAt(i)!;
+    const ch = String.fromCodePoint(cp);
+    i += ch.length;
+
+    const w = getDisplayWidth(ch);
+    if (w === 0) {
+      // Drop C0/C1 control chars and Unicode bidi overrides so they never leak into cells/clipboard
+      if (
+        cp < 0x20
+        || (cp >= 0x7f && cp < 0xa0)
+        || (cp >= 0x202a && cp <= 0x202e)
+        || (cp >= 0x2066 && cp <= 0x2069)
+      ) {
+        continue;
+      }
+      // Attach combining mark to preceding lead cell (including wide glyphs whose last cell is '' continuation)
+      if (cells.length > 0) {
+        const last = cells[cells.length - 1]!;
+        if (last.char !== '') {
+          last.char += ch;
+        } else if (cells.length >= 2 && cells[cells.length - 2]!.char !== '') {
+          cells[cells.length - 2]!.char += ch;
+        }
+      }
+      continue;
+    }
+
+    if (opts?.width !== undefined && cells.length + w > opts.width) {
+      break;
+    }
+
+    const safeCh = sanitizeCellChar(ch);
+    const cell: Cell = {
+      char: safeCh,
+      fg,
+      bg,
+      bold,
+      dim,
+      underline,
+      italic,
+      strikethrough,
+      ...(link !== undefined ? { link } : {}),
+      ...(opts?.chrome ? { chrome: true } : {}),
+    };
+    cells.push(cell);
+    if (w === 2) {
+      cells.push({
+        char: '',
+        fg,
+        bg,
+        bold,
+        dim,
+        underline,
+        italic,
+        strikethrough,
+        ...(link !== undefined ? { link } : {}),
+        ...(opts?.chrome ? { chrome: true } : {}),
+      });
+    }
+  }
+
+  if (opts?.width !== undefined) {
+    while (cells.length < opts.width) {
+      const empty = createEmptyCell();
+      if (opts.chrome) empty.chrome = true;
+      cells.push(empty);
+    }
+    if (cells.length > opts.width) {
+      cells.length = opts.width;
+      // Avoid orphan half of a wide glyph at right clip boundary
+      const last = cells[cells.length - 1];
+      if (last && last.char !== '' && getDisplayWidth(last.char) > 1) {
+        last.char = ' ';
+      }
+    }
+  }
+
+  if (cells.length > 0) {
+    if (opts?.wrapJoin !== undefined) cells[0]!.wrapJoin = opts.wrapJoin;
+    if (opts?.verbatim !== undefined) cells[0]!.verbatim = opts.verbatim;
+  }
+
+  return cells;
+}
+
+/**
+ * Copy-on-Write 2D terminal cell grid.
+ * `reset(w, h, source)` aliases unchanged rows with zero per-cell allocation; mutating writes
+ * lazily clone only touched rows and mark `dirtyRows[y] = true` only when visual content changes.
+ */
+export class TerminalBuffer {
+  width: number;
+  height: number;
+  cells: Line[];
+  dirtyRows: boolean[];
+  private sharedRows: boolean[];
+
+  constructor(width: number, height: number) {
+    this.width = Math.max(1, width);
+    this.height = Math.max(1, height);
+    this.cells = Array.from({ length: this.height }, () =>
+      Array.from({ length: this.width }, () => createEmptyCell()),
+    );
+    this.dirtyRows = new Array<boolean>(this.height).fill(true);
+    this.sharedRows = new Array<boolean>(this.height).fill(false);
+  }
+
+  reset(width: number, height: number, source?: TerminalBuffer | null): void {
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    if (source && source.width === w && source.height === h) {
+      this.width = w;
+      this.height = h;
+      this.cells = source.cells.slice();
+      this.dirtyRows = new Array<boolean>(h).fill(false);
+      this.sharedRows = new Array<boolean>(h).fill(true);
+      source.sharedRows.fill(true);
+      return;
+    }
+    this.width = w;
+    this.height = h;
+    this.cells = Array.from({ length: h }, () =>
+      Array.from({ length: w }, () => createEmptyCell()),
+    );
+    this.dirtyRows = new Array<boolean>(h).fill(true);
+    this.sharedRows = new Array<boolean>(h).fill(false);
+  }
+
+  private ensureOwnRow(y: number): Line {
+    if (this.sharedRows[y]) {
+      this.cells[y] = this.cells[y]!.map(cloneCell);
+      this.sharedRows[y] = false;
+    }
+    return this.cells[y]!;
+  }
+
+  getCell(x: number, y: number): Cell | undefined {
+    if (y < 0 || y >= this.height || x < 0 || x >= this.width) return undefined;
+    return this.cells[y]![x];
+  }
+
+  setCell(x: number, y: number, next: Cell): void {
+    if (y < 0 || y >= this.height || x < 0 || x >= this.width) return;
+    const current = this.cells[y]![x]!;
+    if (
+      cellsVisuallyEqual(current, next)
+      && current.chrome === next.chrome
+      && current.wrapJoin === next.wrapJoin
+      && current.verbatim === next.verbatim
+    ) {
+      return;
+    }
+    const row = this.ensureOwnRow(y);
+    row[x] = cloneCell(next);
+    this.dirtyRows[y] = true;
+  }
+
+  blitLine(y: number, incoming: Line): void {
+    if (y < 0 || y >= this.height) return;
+    const current = this.cells[y]!;
+    let matches = true;
+    for (let x = 0; x < this.width; x += 1) {
+      const inc = x < incoming.length ? incoming[x]! : createEmptyCell();
+      const cur = current[x]!;
+      if (
+        !cellsVisuallyEqual(cur, inc)
+        || cur.chrome !== inc.chrome
+        || cur.wrapJoin !== inc.wrapJoin
+        || cur.verbatim !== inc.verbatim
+      ) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) return;
+    const row = this.ensureOwnRow(y);
+    for (let x = 0; x < this.width; x += 1) {
+      const c = x < incoming.length ? cloneCell(incoming[x]!) : createEmptyCell();
+      // Never place a 2-column wide lead glyph at the rightmost column without its continuation cell
+      if (x === this.width - 1 && c.char !== '' && getDisplayWidth(c.char) > 1) {
+        c.char = ' ';
+      }
+      row[x] = c;
+    }
+    this.dirtyRows[y] = true;
+  }
+
+  clearDirty(): void {
+    this.dirtyRows.fill(false);
+  }
+
+  markAllDirty(): void {
+    this.dirtyRows.fill(true);
+  }
+}
+
+/**
+ * Dim every cell in `grid` toward a scrim color (dark mode: `#000000` @ 0.62; light mode: `#1f2328` @ 0.38)
+ * with per-pass color memoization, forcing `bold: false`.
+ */
+export function dimGrid(grid: TerminalBuffer, opts?: DimGridOptions): void {
+  const isLight = Boolean(opts?.isLight);
+  const scrim = opts?.scrimColor ?? (isLight ? '#1f2328' : '#000000');
+  const amount = opts?.amount ?? (isLight ? 0.38 : 0.62);
+  const fallbackBg = opts?.terminalBg ?? (isLight ? '#ffffff' : '#0d1117');
+  const fallbackFg = opts?.terminalFg ?? (isLight ? '#1f2328' : '#e6edf3');
+  const memo = new Map<string, string>();
+
+  const blend = (color: string, fallback: string): string => {
+    const key = color || `__fb:${fallback}`;
+    const hit = memo.get(key);
+    if (hit !== undefined) return hit;
+    const mixed = mixHex(color || fallback, scrim, amount);
+    memo.set(key, mixed);
+    return mixed;
+  };
+
+  for (let y = 0; y < grid.height; y += 1) {
+    for (let x = 0; x < grid.width; x += 1) {
+      const c = grid.getCell(x, y)!;
+      grid.setCell(x, y, {
+        ...c,
+        fg: blend(c.fg, fallbackFg),
+        bg: blend(c.bg, fallbackBg),
+        bold: false,
+      });
+    }
+  }
+}
+
+/**
+ * Stamp a `SurfaceLayer` onto `grid` with:
+ * - transparent cell skipping (`char === '' && fg === '' && bg === ''`)
+ * - underlying `bg` preservation when layer cell has `bg === ''` (enables half-block `▄`/`▀` modal caps)
+ * - wide-glyph boundary repair on left/right edges
+ * - outward `clearGlyphs` on dimmed modal rows so transcript glyphs beside the modal cannot bleed through.
+ */
+export function stampLayer(grid: TerminalBuffer, layer: SurfaceLayer): void {
+  for (let r = 0; r < layer.lines.length; r += 1) {
+    const y = layer.y + r;
+    if (y < 0 || y >= grid.height) continue;
+    const line = layer.lines[r]!;
+    let firstX = -1;
+    let lastX = -1;
+
+    const writtenXs = new Set<number>();
+    for (let q = 0; q < line.length; q += 1) {
+      const x = layer.x + q;
+      if (x < 0 || x >= grid.width) continue;
+      const cell = line[q]!;
+      const isWideContinuation =
+        cell.char === ''
+        && q > 0
+        && line[q - 1]!.char !== ''
+        && getDisplayWidth(line[q - 1]!.char) > 1;
+      // Transparent cell: skip (NEVER skip an unstyled wide-glyph continuation cell!)
+      if (!isWideContinuation && cell.char === '' && cell.fg === '' && cell.bg === '') {
+        continue;
+      }
+      if (firstX === -1) firstX = x;
+      lastX = x;
+      writtenXs.add(x);
+
+      const under = grid.getCell(x, y) ?? createEmptyCell();
+      if (layer.clearBlank && cell.char === ' ' && cell.bg === '') {
+        grid.setCell(x, y, createEmptyCell());
+        continue;
+      }
+      const safeChar =
+        (x === grid.width - 1 && cell.char !== '' && getDisplayWidth(cell.char) > 1)
+        || (isWideContinuation && x === 0)
+          ? ' '
+          : cell.char;
+      grid.setCell(x, y, {
+        ...cell,
+        char: safeChar,
+        bg: cell.bg === '' ? under.bg : cell.bg,
+      });
+    }
+
+    if (firstX === -1 || lastX === -1) continue;
+
+    // Repair split wide glyphs on EVERY opaque-to-transparent boundary (outer edges AND internal transparent gaps)
+    for (const wx of writtenXs) {
+      if (wx > 0 && !writtenXs.has(wx - 1)) {
+        const left = grid.getCell(wx - 1, y);
+        if (left && left.char !== '' && getDisplayWidth(left.char) > 1) {
+          grid.setCell(wx - 1, y, { ...left, char: ' ' });
+        }
+      }
+      if (wx + 1 < grid.width && !writtenXs.has(wx + 1)) {
+        const right = grid.getCell(wx + 1, y);
+        if (right && right.char === '') {
+          grid.setCell(wx + 1, y, { ...right, char: ' ' });
+        }
+      }
+    }
+
+    // Clear glyphs outward on dimmed modal rows while keeping dimmed background
+    if (layer.dim) {
+      for (let x = firstX - 1; x >= 0; x -= 1) {
+        const c = grid.getCell(x, y);
+        if (c && c.char !== ' ') grid.setCell(x, y, { ...c, char: ' ', link: undefined });
+      }
+      for (let x = lastX + 1; x < grid.width; x += 1) {
+        const c = grid.getCell(x, y);
+        if (c && c.char !== ' ') grid.setCell(x, y, { ...c, char: ' ', link: undefined });
+      }
+    }
+  }
+}
+
+export function composeLayers(
+  grid: TerminalBuffer,
+  layers: readonly SurfaceLayer[],
+  dimOpts?: DimGridOptions,
+): void {
+  for (const layer of layers) {
+    if (layer.dim) {
+      dimGrid(grid, dimOpts);
+    }
+    stampLayer(grid, layer);
+  }
+}
+
+/**
+ * Differential cell-to-ANSI emitter with run-coalescing, dirty-row skipping,
+ * wide-glyph continuation skipping, color downsampling, safe OSC 8 hyperlinks,
+ * and DEC 2026 synchronized output framing.
+ */
+export class DiffEngine {
+  private lastFg = '';
+  private lastBg = '';
+  private lastBold = false;
+  private lastDim = false;
+  private lastUnderline = false;
+  private lastItalic = false;
+  private lastStrikethrough = false;
+  private lastLink = '';
+
+  constructor(private caps: TerminalCapabilities = probeTermCaps()) {}
+
+  setCapabilities(caps: TerminalCapabilities): void {
+    this.caps = caps;
+    this.reset();
+  }
+
+  getCapabilities(): TerminalCapabilities {
+    return this.caps;
+  }
+
+  reset(): void {
+    this.lastFg = '';
+    this.lastBg = '';
+    this.lastBold = false;
+    this.lastDim = false;
+    this.lastUnderline = false;
+    this.lastItalic = false;
+    this.lastStrikethrough = false;
+    this.lastLink = '';
+  }
+
+  diff(
+    oldBuf: TerminalBuffer | null,
+    newBuf: TerminalBuffer,
+    cursor?: { readonly row: number; readonly col: number; readonly visible: boolean },
+    clearScreen = false,
+  ): string {
+    const fullRedraw = !oldBuf || oldBuf.width !== newBuf.width || oldBuf.height !== newBuf.height;
+    if (fullRedraw) this.reset();
+
+    const parts: string[] = [];
+    if (clearScreen) {
+      parts.push('\x1b[H\x1b[2J');
+    }
+    let lastEmitX = -2;
+    let lastEmitY = -2;
+    const colorCap = this.caps.capability;
+
+    for (let y = 0; y < newBuf.height; y += 1) {
+      if (!fullRedraw && !newBuf.dirtyRows[y] && !(oldBuf?.dirtyRows[y] ?? true)) {
+        continue;
+      }
+      const newRow = newBuf.cells[y]!;
+      const oldRow = fullRedraw ? null : oldBuf!.cells[y]!;
+
+      for (let x = 0; x < newBuf.width; x += 1) {
+        const nc = newRow[x]!;
+        if (nc.char === '') {
+          // Wide-glyph continuation cell: terminal cursor already advanced 2 cols on lead cell
+          continue;
+        }
+        if (oldRow && cellsVisuallyEqual(oldRow[x]!, nc)) {
+          continue;
+        }
+
+        const safeLink = colorCap === 'none' ? '' : (safeTerminalLink(nc.link) ?? '');
+        let sgrOut = '';
+        if (colorCap !== 'none') {
+          const sgrCodes: string[] = [];
+          const needReset =
+            (this.lastBold && !nc.bold)
+            || (this.lastDim && !nc.dim)
+            || (this.lastUnderline && !nc.underline)
+            || (this.lastItalic && !nc.italic)
+            || (this.lastStrikethrough && !nc.strikethrough);
+          if (needReset) {
+            sgrCodes.push('0');
+            this.lastFg = '';
+            this.lastBg = '';
+            this.lastBold = false;
+            this.lastDim = false;
+            this.lastUnderline = false;
+            this.lastItalic = false;
+            this.lastStrikethrough = false;
+          }
+          if (nc.bold && !this.lastBold) { sgrCodes.push('1'); this.lastBold = true; }
+          if (nc.dim && !this.lastDim) { sgrCodes.push('2'); this.lastDim = true; }
+          if (nc.italic && !this.lastItalic) { sgrCodes.push('3'); this.lastItalic = true; }
+          if (nc.underline && !this.lastUnderline) { sgrCodes.push('4'); this.lastUnderline = true; }
+          if (nc.strikethrough && !this.lastStrikethrough) { sgrCodes.push('9'); this.lastStrikethrough = true; }
+          if (nc.fg !== this.lastFg) {
+            sgrCodes.push(emitColorSgr(nc.fg, false, colorCap));
+            this.lastFg = nc.fg;
+          }
+          if (nc.bg !== this.lastBg) {
+            sgrCodes.push(emitColorSgr(nc.bg, true, colorCap));
+            this.lastBg = nc.bg;
+          }
+          if (sgrCodes.length > 0) {
+            sgrOut = `\x1b[${sgrCodes.join(';')}m`;
+          }
+        }
+
+        let linkOut = '';
+        if (safeLink !== this.lastLink) {
+          linkOut = safeLink ? `\x1b]8;;${safeLink}\x1b\\` : '\x1b]8;;\x1b\\';
+          this.lastLink = safeLink;
+        }
+
+        const safeChar = sanitizeCellChar(nc.char);
+        const charWidth = Math.max(1, getDisplayWidth(safeChar));
+        if (lastEmitY === y && lastEmitX === x) {
+          parts.push(`${linkOut}${sgrOut}${safeChar}`);
+        } else {
+          parts.push(`\x1b[${y + 1};${x + 1}H${linkOut}${sgrOut}${safeChar}`);
+        }
+        lastEmitY = y;
+        lastEmitX = x + charWidth;
+      }
+    }
+
+    if (this.lastLink) {
+      parts.push('\x1b]8;;\x1b\\');
+      this.lastLink = '';
+    }
+    if (parts.length > 0 && colorCap !== 'none') {
+      parts.push('\x1b[0m');
+      this.reset();
+    }
+
+    if (cursor) {
+      if (cursor.visible) {
+        parts.push(`\x1b[${cursor.row};${cursor.col}H\x1b[?25h`);
+      } else {
+        parts.push('\x1b[?25l');
+      }
+    }
+
+    if (parts.length === 0) return '';
+    const body = parts.join('');
+    return this.caps.syncedOutput ? `${SYNC_START}${body}${SYNC_END}` : body;
+  }
+}

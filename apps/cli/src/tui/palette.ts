@@ -1,4 +1,5 @@
-import { emitKeypressEvents } from 'node:readline';
+import { createInterface, emitKeypressEvents } from 'node:readline';
+import { sanitizeTerminalPlainText } from './accessible.ts';
 import { getTerminalWidth } from './renderer.ts';
 import { ansiBold, ansiWrap, resolveTuiTheme, type TuiThemePalette } from './themes.ts';
 
@@ -47,8 +48,36 @@ export async function runInteractivePicker(options: {
   readonly placeholder?: string | undefined;
   readonly theme?: TuiThemePalette | undefined;
   readonly out: (s: string) => void;
+  readonly accessible?: boolean | undefined;
 }): Promise<PickerItem | null> {
   if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
+  if (options.accessible) {
+    // Linear append-only numbered picker with zero ANSI cursor-up overwrites for screen readers
+    options.out(`${sanitizeTerminalPlainText(options.title)}\n`);
+    const shown = options.items.slice(0, 25);
+    shown.forEach((item, idx) => {
+      const cat = item.category ? `[${sanitizeTerminalPlainText(item.category)}] ` : '';
+      const det = item.detail ? ` - ${sanitizeTerminalPlainText(item.detail)}` : '';
+      options.out(`  ${idx + 1}. ${cat}${sanitizeTerminalPlainText(item.label)}${det}\n`);
+    });
+    options.out('Enter number or filter text (blank to cancel): ');
+    return new Promise<PickerItem | null>((resolvePicker) => {
+      const rl = createInterface({ input: process.stdin });
+      rl.once('line', (line) => {
+        rl.close();
+        const trimmed = line.trim();
+        if (!trimmed) { resolvePicker(null); return; }
+        const num = Number.parseInt(trimmed, 10);
+        if (/^\d+$/.test(trimmed) && num >= 1 && num <= shown.length) {
+          resolvePicker(shown[num - 1] ?? null);
+          return;
+        }
+        const hits = filterPickerItems(options.items, trimmed);
+        resolvePicker(hits[0] ?? null);
+      });
+      rl.once('close', () => { resolvePicker(null); });
+    });
+  }
   const theme = options.theme ?? resolveTuiTheme();
   const colorOn = Boolean(theme.accent);
   let query = '';

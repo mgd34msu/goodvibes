@@ -1,0 +1,389 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+
+/**
+ * Rebindable `KeybindingsManager` (leader sequences, context scopes, navigation translation,
+ * conflict detection, atomic `keybindings.json` persistence) and Emacs `KillRing` with Unicode
+ * word boundaries, lifted from `main@0793f5bee:terminal-shell/src/{keybindings,kill-ring}.ts`.
+ */
+
+export interface KeyCombo {
+  readonly key: string; // normalized lowercase key name ('k', 'tab', 'return', 'escape', 'f2', 'up', ...)
+  readonly ctrl?: boolean | undefined;
+  readonly shift?: boolean | undefined;
+  readonly alt?: boolean | undefined;
+  readonly leader?: boolean | undefined;
+}
+
+export interface KeyActionSpec {
+  readonly id: string;
+  readonly label: string;
+  readonly defaultBindings: readonly string[];
+  readonly scope?: string | undefined; // mutually exclusive state scope within a context
+}
+
+export interface KeyContext {
+  readonly id: string;
+  readonly title: string;
+  readonly global?: boolean | undefined;
+  readonly actions: readonly KeyActionSpec[];
+}
+
+export interface KeyConflict {
+  readonly comboLabel: string;
+  readonly actions: readonly string[];
+  readonly winner: string;
+  readonly sentence: string;
+}
+
+export type NavigationAction = 'next-field' | 'choose' | 'back' | 'move-up' | 'move-down' | 'move-left' | 'move-right';
+
+export function normalizeKeyCombo(combo: KeyCombo): string {
+  const parts: string[] = [];
+  if (combo.leader) parts.push('L');
+  if (combo.ctrl) parts.push('C');
+  if (combo.alt) parts.push('A');
+  if (combo.shift) parts.push('S');
+  parts.push(combo.key.toLowerCase());
+  return parts.join('|');
+}
+
+/**
+ * Parse human-readable keybinding text (`ctrl+k`, `F5`, `shift+tab`, `leader m`, `Ctrl+G M`).
+ */
+export function parseKeyText(raw: string): KeyCombo | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+
+  let leader = false;
+  let body = trimmed;
+  if (body.startsWith('leader ')) {
+    leader = true;
+    body = body.slice('leader '.length).trim();
+  } else if (/^ctrl\+g\s+/.test(body)) {
+    leader = true;
+    body = body.replace(/^ctrl\+g\s+/, '').trim();
+  }
+  if (!body) return null;
+
+  const tokens = body.split('+').map((t) => t.trim()).filter(Boolean);
+  if (tokens.length === 0) return null;
+
+  let ctrl = false;
+  let alt = false;
+  let shift = false;
+  const keyParts: string[] = [];
+  for (const tok of tokens) {
+    if (tok === 'ctrl' || tok === 'control') ctrl = true;
+    else if (tok === 'alt' || tok === 'meta' || tok === 'opt') alt = true;
+    else if (tok === 'shift') shift = true;
+    else if (tok === 'enter') keyParts.push('return');
+    else if (tok === 'esc') keyParts.push('escape');
+    else keyParts.push(tok);
+  }
+  if (keyParts.length !== 1) return null;
+  return {
+    key: keyParts[0]!,
+    ...(ctrl ? { ctrl: true } : {}),
+    ...(alt ? { alt: true } : {}),
+    ...(shift ? { shift: true } : {}),
+    ...(leader ? { leader: true } : {}),
+  };
+}
+
+export function formatKeyCombo(combo: KeyCombo): string {
+  const parts: string[] = [];
+  if (combo.ctrl) parts.push('Ctrl');
+  if (combo.alt) parts.push('Alt');
+  if (combo.shift) parts.push('Shift');
+  const k = combo.key === 'return' ? 'Enter' : combo.key === 'escape' ? 'Esc' : combo.key.length === 1 ? combo.key.toUpperCase() : combo.key;
+  parts.push(k);
+  const chord = parts.join('+');
+  return combo.leader ? `Leader ${chord}` : chord;
+}
+
+interface KeybindingsFileShape {
+  readonly version: 1;
+  readonly overrides: Record<string, readonly string[]>;
+}
+
+const DEFAULT_NAV_ACTIONS: readonly KeyActionSpec[] = [
+  { id: 'nav.next-field', label: 'Next field', defaultBindings: ['tab'] },
+  { id: 'nav.choose', label: 'Choose / Confirm', defaultBindings: ['enter'] },
+  { id: 'nav.back', label: 'Back / Cancel', defaultBindings: ['escape'] },
+  { id: 'nav.move-up', label: 'Move up', defaultBindings: ['up'] },
+  { id: 'nav.move-down', label: 'Move down', defaultBindings: ['down'] },
+  { id: 'nav.move-left', label: 'Move left', defaultBindings: ['left'] },
+  { id: 'nav.move-right', label: 'Move right', defaultBindings: ['right'] },
+];
+
+export const DEFAULT_GLOBAL_KEY_CONTEXT: KeyContext = {
+  id: 'global',
+  title: 'Global & Navigation',
+  global: true,
+  actions: [
+    { id: 'leader', label: 'Leader key prefix', defaultBindings: ['ctrl+g'] },
+    { id: 'editor.open', label: 'Open prompt in $EDITOR', defaultBindings: ['leader e', 'alt+e'] },
+    { id: 'modal.models', label: 'Open Model Workspace', defaultBindings: ['leader m'] },
+    { id: 'modal.diff', label: 'Open Changes & Diff Review', defaultBindings: ['leader d'] },
+    { id: 'modal.context', label: 'Open Context Inspector', defaultBindings: ['leader c'] },
+    { id: 'modal.bookmarks', label: 'Open Bookmarks', defaultBindings: ['leader b'] },
+    { id: 'modal.mcp', label: 'Open MCP Workspace', defaultBindings: ['leader p'] },
+    { id: 'modal.setup', label: 'Open Onboarding Wizard', defaultBindings: ['leader s'] },
+    { id: 'palette.open', label: 'Open Command Palette', defaultBindings: ['ctrl+k', 'ctrl+p'] },
+    { id: 'history.search', label: 'Reverse history search', defaultBindings: ['ctrl+r'] },
+    { id: 'transcript.search', label: 'Search transcript', defaultBindings: ['ctrl+f'] },
+    { id: 'mode.cycle', label: 'Cycle autonomy / mode', defaultBindings: ['shift+tab'] },
+    { id: 'fleet.toggle', label: 'Toggle Fleet cockpit', defaultBindings: ['f2', 'ctrl+o'] },
+    { id: 'work-tree.focus', label: 'Focus Work Tree', defaultBindings: ['alt+up'] },
+    { id: 'composer.kill-to-start', label: 'Kill to line start', defaultBindings: ['ctrl+u'] },
+    { id: 'composer.kill-word-back', label: 'Kill word backward', defaultBindings: ['ctrl+w'] },
+    { id: 'composer.kill-word-forward', label: 'Kill word forward', defaultBindings: ['alt+d'] },
+    { id: 'composer.kill-line', label: 'Kill to line end', defaultBindings: ['alt+k'] },
+    { id: 'composer.yank', label: 'Yank from kill ring', defaultBindings: ['ctrl+y'] },
+    { id: 'composer.yank-pop', label: 'Yank-pop previous kill', defaultBindings: ['alt+y'] },
+    ...DEFAULT_NAV_ACTIONS,
+  ],
+};
+
+export class KeybindingsManager {
+  private readonly contexts = new Map<string, KeyContext>();
+  private readonly overrides = new Map<string, readonly string[]>();
+  private leaderPending = false;
+
+  constructor(private readonly filePath?: string | undefined) {
+    this.registerContext(DEFAULT_GLOBAL_KEY_CONTEXT);
+    if (filePath) this.load();
+  }
+
+  isLeaderPending(): boolean {
+    return this.leaderPending;
+  }
+
+  cancelLeader(): void {
+    this.leaderPending = false;
+  }
+
+  registerContext(context: KeyContext): void {
+    this.contexts.set(context.id, context);
+  }
+
+  load(): void {
+    if (!this.filePath || !existsSync(this.filePath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.filePath, 'utf8')) as KeybindingsFileShape;
+      if (parsed && parsed.version === 1 && parsed.overrides && typeof parsed.overrides === 'object') {
+        this.overrides.clear();
+        for (const [k, v] of Object.entries(parsed.overrides)) {
+          if (Array.isArray(v) && v.every((s) => typeof s === 'string')) {
+            this.overrides.set(k, [...v]);
+          }
+        }
+      }
+    } catch { /* ignore corrupt overrides */ }
+  }
+
+  save(): void {
+    if (!this.filePath) return;
+    const obj: Record<string, readonly string[]> = {};
+    for (const [k, v] of this.overrides.entries()) obj[k] = v;
+    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 });
+    const tmp = `${this.filePath}.tmp.${process.pid}.${randomUUID()}`;
+    writeFileSync(tmp, `${JSON.stringify({ version: 1, overrides: obj }, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, this.filePath);
+  }
+
+  /** Rebind an action (persists unrecognized context keys in `overrides` for lazy contexts). */
+  setBinding(actionId: string, bindings: readonly string[]): void {
+    const valid = bindings.filter((b) => parseKeyText(b) !== null);
+    this.overrides.set(actionId, valid);
+    this.save();
+  }
+
+  resetBinding(actionId: string): void {
+    this.overrides.delete(actionId);
+    this.save();
+  }
+
+  getBindings(actionId: string): readonly string[] {
+    if (this.overrides.has(actionId)) return this.overrides.get(actionId)!;
+    for (const ctx of this.contexts.values()) {
+      const found = ctx.actions.find((a) => a.id === actionId);
+      if (found) return found.defaultBindings;
+    }
+    return [];
+  }
+
+  /** Resolve a raw incoming key event against active contexts (handling leader prefix state). */
+  resolve(
+    key: { readonly name: string; readonly ctrl?: boolean; readonly alt?: boolean; readonly shift?: boolean },
+    activeContextIds: readonly string[] = ['global'],
+    activeScope?: string,
+  ): string | null {
+    const combo: KeyCombo = {
+      key: key.name.toLowerCase(),
+      ...(key.ctrl ? { ctrl: true } : {}),
+      ...(key.alt ? { alt: true } : {}),
+      ...(key.shift ? { shift: true } : {}),
+      ...(this.leaderPending ? { leader: true } : {}),
+    };
+    const norm = normalizeKeyCombo(combo);
+
+    if (this.leaderPending) {
+      this.leaderPending = false;
+      return this.matchNormalized(norm, activeContextIds, activeScope);
+    }
+
+    const matched = this.matchNormalized(norm, activeContextIds, activeScope);
+    if (matched === 'leader') {
+      this.leaderPending = true;
+      return 'leader';
+    }
+    return matched;
+  }
+
+  private matchNormalized(norm: string, activeContextIds: readonly string[], activeScope?: string): string | null {
+    // Check non-global active contexts first, then global contexts
+    const ordered: KeyContext[] = [];
+    for (const id of activeContextIds) {
+      const ctx = this.contexts.get(id);
+      if (ctx && !ctx.global) ordered.push(ctx);
+    }
+    for (const ctx of this.contexts.values()) {
+      if (ctx.global && !ordered.includes(ctx)) ordered.push(ctx);
+    }
+
+    for (const ctx of ordered) {
+      for (const action of ctx.actions) {
+        if (action.scope && activeScope && action.scope !== activeScope) continue;
+        const bindings = this.getBindings(action.id);
+        for (const raw of bindings) {
+          const parsed = parseKeyText(raw);
+          if (parsed && normalizeKeyCombo(parsed) === norm) {
+            return action.id;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Translate navigation keys honoring user rebindings (and suppressing shadowed nav keys). */
+  translateNavigation(
+    key: { readonly name: string; readonly ctrl?: boolean; readonly alt?: boolean; readonly shift?: boolean },
+    activeContextIds: readonly string[] = ['global'],
+  ): NavigationAction | null {
+    const norm = normalizeKeyCombo({
+      key: key.name.toLowerCase(),
+      ...(key.ctrl ? { ctrl: true } : {}),
+      ...(key.alt ? { alt: true } : {}),
+      ...(key.shift ? { shift: true } : {}),
+    });
+    const matched = this.matchNormalized(norm, activeContextIds);
+    if (!matched || !matched.startsWith('nav.')) return null;
+    return matched.slice(4) as NavigationAction;
+  }
+
+  /** Detect overlapping keybindings within global or same-context/same-scope catalogs. */
+  getConflicts(): readonly KeyConflict[] {
+    const byBucket = new Map<string, { readonly combo: KeyCombo; readonly actions: string[] }>();
+    for (const ctx of this.contexts.values()) {
+      for (const action of ctx.actions) {
+        const bucketPrefix = ctx.global ? 'global' : `${ctx.id}:${action.scope ?? '*'}`;
+        for (const raw of this.getBindings(action.id)) {
+          const parsed = parseKeyText(raw);
+          if (!parsed) continue;
+          const key = `${bucketPrefix}::${normalizeKeyCombo(parsed)}`;
+          let entry = byBucket.get(key);
+          if (!entry) {
+            entry = { combo: parsed, actions: [] };
+            byBucket.set(key, entry);
+          }
+          if (!entry.actions.includes(action.id)) entry.actions.push(action.id);
+        }
+      }
+    }
+    const conflicts: KeyConflict[] = [];
+    for (const entry of byBucket.values()) {
+      if (entry.actions.length > 1) {
+        const label = formatKeyCombo(entry.combo);
+        conflicts.push({
+          comboLabel: label,
+          actions: entry.actions,
+          winner: entry.actions[0]!,
+          sentence: `${label} is bound to ${entry.actions.join(', ')} (${entry.actions[0]} wins).`,
+        });
+      }
+    }
+    return conflicts;
+  }
+}
+
+export const KILL_RING_MAX = 32;
+const WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
+
+export function wordBoundaryBack(text: string, cursor: number): number {
+  let pos = Math.max(0, Math.min(text.length, cursor));
+  while (pos > 0 && !WORD_CHAR_RE.test(text[pos - 1]!)) pos -= 1;
+  while (pos > 0 && WORD_CHAR_RE.test(text[pos - 1]!)) pos -= 1;
+  return pos;
+}
+
+export function wordBoundaryForward(text: string, cursor: number): number {
+  let pos = Math.max(0, Math.min(text.length, cursor));
+  while (pos < text.length && !WORD_CHAR_RE.test(text[pos]!)) pos += 1;
+  while (pos < text.length && WORD_CHAR_RE.test(text[pos]!)) pos += 1;
+  return pos;
+}
+
+/**
+ * Emacs-compatible KillRing (`KILL_RING_MAX = 32`) supporting `push`, `yank`, and `yankPop`.
+ */
+export class KillRing {
+  private readonly entries: string[] = [];
+  private yankPointer = 0;
+  private lastActionWasYank = false;
+  private lastYankSpan: { readonly start: number; readonly length: number } | null = null;
+
+  size(): number {
+    return this.entries.length;
+  }
+
+  peek(): string | undefined {
+    return this.entries[0];
+  }
+
+  push(text: string): void {
+    if (!text) return;
+    this.entries.unshift(text);
+    if (this.entries.length > KILL_RING_MAX) {
+      this.entries.length = KILL_RING_MAX;
+    }
+    this.yankPointer = 0;
+    this.lastActionWasYank = false;
+    this.lastYankSpan = null;
+  }
+
+  yank(insertOffset = 0): string | undefined {
+    if (this.entries.length === 0) return undefined;
+    const text = this.entries[this.yankPointer]!;
+    this.lastActionWasYank = true;
+    this.lastYankSpan = { start: insertOffset, length: text.length };
+    return text;
+  }
+
+  yankPop(): { readonly text: string; readonly replaceStart: number; readonly replaceLength: number } | undefined {
+    if (!this.lastActionWasYank || !this.lastYankSpan || this.entries.length === 0) return undefined;
+    this.yankPointer = (this.yankPointer + 1) % this.entries.length;
+    const text = this.entries[this.yankPointer]!;
+    const prev = this.lastYankSpan;
+    this.lastYankSpan = { start: prev.start, length: text.length };
+    return { text, replaceStart: prev.start, replaceLength: prev.length };
+  }
+
+  clearYankState(): void {
+    this.lastActionWasYank = false;
+    this.lastYankSpan = null;
+  }
+}
